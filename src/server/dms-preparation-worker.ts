@@ -30,6 +30,9 @@ const ocrReceipt = z.strictObject({ text: z.string().max(100000), provider: z.st
 const targetSchema = z.strictObject({ documentTypeId: z.number().int().positive(), typeCode: z.string(), typeName: z.string(), categoryId: z.number().int().positive(), categoryName: z.string().nullable(),
   profile: preparationSnapshotSchema.shape.profile, profileHash: preparationSnapshotSchema.shape.profileHash, schemaHash: preparationSnapshotSchema.shape.profileHash, fields: preparationSnapshotSchema.shape.fields, canApply: z.boolean(), holdReason: z.string().nullable() });
 
+const promptHash = (prompt: ReturnType<typeof preparationPrompt>) =>
+  createHash("sha256").update(prompt.system).update(prompt.user).digest("hex");
+
 /** Returns null only for a verified legacy job, preserving its existing handler. */
 export async function runDocumentPreparationJob(documentId: number): Promise<DmsAiJobHandlerResult | null> {
   const claim = currentJobClaim();
@@ -51,7 +54,7 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
         source: preparationSnapshotSchema, mode: z.enum(["reuse_text", "reread_files"]), fileIds: z.array(z.number().int().positive()).min(1).max(10),
         state: z.string(), resultId: z.number().int().positive().nullable(), target: targetSchema.nullable().optional(),
       }).passthrough() }),
-    ]).parse(await rpc("context"));
+    ]).parse(await rpc("context", { includeMetadataHints: true }));
     if (!read.preparation) return null;
     const context = read.context;
     if (context.source.documentId !== documentId) return { success: false, errorCode: "source_changed", retryable: false };
@@ -97,7 +100,7 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
     if (catalogue.error || !catalogue.data) throw Error("type_catalogue_unavailable");
     const types = catalogue.data.length > 200 ? [{ code: source.typeCode ?? "", name: source.typeName ?? "Current type" }] : catalogue.data.map(t => ({ code: t.type_code, name: t.name_en }));
     const analyze = async (stage: string, input: typeof source, candidates: typeof types) => {
-      const prompt = preparationPrompt(input, candidates), inputHash = createHash("sha256").update(prompt.system).update(prompt.user).digest("hex");
+      const prompt = preparationPrompt(input, candidates), inputHash = promptHash(prompt);
       const selected=portrait?null:await getDmsAiProvider();
       const quote=selected?.configId&&selected.provider.modelId?{configId:selected.configId,model:selected.provider.modelId,inputByteCeiling:Buffer.byteLength(prompt.system,'utf8')+Buffer.byteLength(prompt.user,'utf8'),outputTokenCeiling:6000}:undefined;
       // Reject a local policy hold before marking any model request as started.
@@ -116,7 +119,9 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
         ...(result.responseIssue ? { responseIssue: result.responseIssue } : {}),
         provider: result.providerCode, model: result.model, configId: result.configId, promptVersion: "dms-preparation/1" as const, schemaVersion: "dms-preparation/1" as const, inputHash, promptTokens: result.promptTokens, completionTokens: result.completionTokens, durationMs: result.durationMs };
       },quote);
-      if (received.inputHash !== inputHash) throw Error("source_changed");
+      if (received.inputHash !== inputHash && received.inputHash !== promptHash(preparationPrompt(input, candidates, false))) {
+        throw Error("source_changed");
+      }
       if (!portrait) {
         const actualGate = await db.rpc("ai_mod05_model_gate", { p_job: claim.jobId, p_token: claim.token, p_model: received.model, p_prompt: "dms-preparation/1" });
         if ((actualGate.error && !["PGRST202", "42883"].includes(actualGate.error.code)) || (!actualGate.error && actualGate.data?.success !== true)) throw Error("quality_evaluation_held");
@@ -157,7 +162,7 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
       ? await verifyTrainingOriginal(trainingCode, trainingInputs, trainingOutputFromPreparation(analyzed.output)) : undefined;
     if (target && preflightTraining && !preflightTraining.prepared) throw Error("preparation_outcome_unconfirmed");
     if (!target && suggestedType && !readOnlyPreview && preflightTraining?.prepared !== false) {
-      target = targetSchema.parse(await rpc("bind_type", { typeCode: code }));
+      target = targetSchema.parse(await rpc("bind_type", { typeCode: code, includeMetadataHints: true }));
     }
     if (target) {
       if (target.typeCode !== code) throw Error("source_changed");

@@ -550,6 +550,9 @@ async function runAiIntake(
       return { success: false, error: "The uploaded file could not be fully read. Check the OCR provider, or split a long PDF into files of at most four pages and retry." };
     }
 
+    const { packets: classificationPackets, typeCandidates, scoredTypes } =
+      await buildClassificationCandidates(supabase, ocrText, originalFilename, await candidateDataPromise);
+
     // ── Update status: AI processing ────────────────────────────────────────
 
     const aiRevision = await transitionAttempt("ocr_processing", ocrRevision, "ai_processing");
@@ -585,14 +588,6 @@ async function runAiIntake(
     const jobId = job.id as number;
 
     // ── Load metadata-aware classification candidates (Phase 3 Pass 1) ─────
-
-    const { packets: classificationPackets, typeCandidates, scoredTypes } =
-      await buildClassificationCandidates(
-        supabase,
-        ocrText,
-        originalFilename,
-        await candidateDataPromise
-      );
 
     const typeRows = scoredTypes.map((s) => ({
       id: s.id,

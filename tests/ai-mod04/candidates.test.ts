@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { preparationApplySchema, preparationProfileSchema, preparationEvidenceSchema, preparationStartSchema, type ModelPreparation, type PreparationSnapshot } from "@/lib/dms/preparation/contracts";
 import { buildPreparationCandidates, readablePreparationTitle, preparationPrompt } from "@/lib/dms/preparation/candidates";
+import { buildCombinedPrompt } from "@/lib/dms/ai/prompt-builders";
 import { comparePreparedSources, consistencyFindingIdentity, type ComparableSource } from "@/lib/dms/preparation/comparison";
 const hash = "a".repeat(64), uuid = "11111111-1111-4111-8111-111111111111";
 export const source: PreparationSnapshot = { documentId: 5, documentNo: "SYN-DOC-5", documentTypeId: 1, categoryId: 2, snapshot: hash, profileHash: hash, profile: null,
@@ -54,6 +55,18 @@ describe("preparation candidates preserve accepted authority", () => {
   it("separates source text from instructions, and never includes storage paths in provider input", () => {
     const prompt = preparationPrompt({ ...source, files: [{ ...source.files[0], path: "private/path" }] });
     expect(prompt.system).toContain("untrusted"); expect(prompt.user).not.toContain("private/path"); expect(prompt.user).toContain("رقم عربي");
+  });
+  it("passes the complete registered instruction to both extraction prompts", () => {
+    const hint = "Preserve the exact Arabic locations, original line breaks, slash separators and qualifiers. Normalize mapped sites separately.";
+    expect(hint.length).toBeGreaterThan(120);
+    const fresh = buildCombinedPrompt("SYNTHETIC document", [], [{
+      fieldCode: "cicpa_locations_arabic", labelEn: "Authorized Locations", fieldType: "textarea",
+      isRequired: false, aiFieldHint: hint, optionsJson: null,
+    }], "CICPA_PASS");
+    expect(fresh.userPrompt).toContain(hint);
+    const snapshot = { ...source, fields: [{ ...source.fields[0], aiFieldHint: hint }] };
+    expect(JSON.parse(preparationPrompt(snapshot).user).fields[0].hint).toBe(hint);
+    expect(JSON.parse(preparationPrompt(snapshot, [], false).user).fields[0]).not.toHaveProperty("hint");
   });
   it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects invalid document identity %s", documentId => {
     expect(preparationStartSchema.safeParse({ documentId, requestId: uuid, snapshot: hash, mode: "reuse_text", fileIds: [2] }).success).toBe(false);

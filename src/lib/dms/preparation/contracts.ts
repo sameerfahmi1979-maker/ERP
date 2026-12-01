@@ -84,7 +84,10 @@ export const preparationSnapshotSchema = z.strictObject({
   profileState:z.enum(["not_configured","draft","evaluated","approved","active","retired","schema_review_required"]).optional(),
   profile: preparationProfileSchema.nullable(), profileHash: preparationHash,
   subject: z.strictObject({ kind: z.enum(["employee", "employee_dependent", "company"]), id: preparationId, name: z.string() }).nullable(),
-  typeName: z.string().nullable(), typeCode: z.string().nullable(), fields: z.array(z.strictObject({ id: preparationId, code: z.string(), label: z.string(), type: z.string(), current: z.string().nullable(), required: z.boolean(), aiExtractable: z.boolean().default(false) })).max(250),
+  typeName: z.string().nullable(), typeCode: z.string().nullable(), fields: z.array(z.strictObject({
+    id: preparationId, code: z.string(), label: z.string(), type: z.string(), current: z.string().nullable(),
+    required: z.boolean(), aiExtractable: z.boolean().default(false), aiFieldHint: z.string().min(1).max(1000).optional(),
+  })).max(250),
   files: z.array(preparationFileSchema).max(100),
   existingTags: z.array(z.strictObject({ id: preparationId, name: z.string() })).max(1000),
 });

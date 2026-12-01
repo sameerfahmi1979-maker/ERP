@@ -14,6 +14,7 @@
 
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logger } from "@/lib/logger";
+import { collectCompletePages } from "@/lib/reads/complete-pages";
 import { VALIDATION_RULES } from "./validation-rules";
 import { upsertDmsValidationFinding, createReviewQueueItemForValidationFinding } from "./validation-upsert";
 import type {
@@ -60,7 +61,7 @@ interface AiResultData {
 interface MetadataDefinitionData {
   id:        number;
   field_code: string;
-  label_en:  string;
+  field_label_en: string;
   is_required: boolean;
 }
 
@@ -71,6 +72,7 @@ interface MetadataValueData {
   value_date:    string | null;
   value_datetime: string | null;
   value_boolean: boolean | null;
+  value_json: unknown;
 }
 
 async function loadDocumentData(documentId: number): Promise<DocumentData | null> {
@@ -114,26 +116,26 @@ async function loadLatestAiResultForDocument(documentId: number): Promise<AiResu
 
 async function loadRequiredMetadataDefinitions(documentTypeId: number): Promise<MetadataDefinitionData[]> {
   const db = createAdminClient();
-  const { data, error } = await db
+  return collectCompletePages((from, to) => db
     .from("dms_metadata_definitions")
-    .select("id, field_code, label_en, is_required")
+    .select("id, field_code, field_label_en, is_required", { count: "exact" })
     .eq("document_type_id", documentTypeId)
     .eq("is_required", true)
     .eq("is_active", true)
-    .is("deleted_at", null);
-  if (error || !data) return [];
-  return data as unknown as MetadataDefinitionData[];
+    .is("deleted_at", null)
+    .order("id")
+    .range(from, to), { identity: (row) => row.id });
 }
 
 async function loadMetadataValues(documentId: number): Promise<MetadataValueData[]> {
   const db = createAdminClient();
-  const { data, error } = await db
+  return collectCompletePages((from, to) => db
     .from("dms_document_metadata_values")
-    .select("definition_id, value_text, value_number, value_date, value_datetime, value_boolean")
+    .select("definition_id, value_text, value_number, value_date, value_datetime, value_boolean, value_json", { count: "exact" })
     .eq("document_id", documentId)
-    .is("deleted_at", null);
-  if (error || !data) return [];
-  return data as unknown as MetadataValueData[];
+    .is("deleted_at", null)
+    .order("definition_id")
+    .range(from, to), { identity: (row) => row.definition_id });
 }
 
 // ── Rule evaluators ───────────────────────────────────────────────────────────
@@ -312,11 +314,12 @@ function evalRequiredFieldsMissing(
     if (hasValue) {
       const val = values.find(v => v.definition_id === def.id);
       const hasNonNullValue = val && (
-        val.value_text != null ||
+        Boolean(val.value_text?.trim()) ||
         val.value_number != null ||
         val.value_date != null ||
         val.value_datetime != null ||
-        val.value_boolean != null
+        val.value_boolean != null ||
+        (val.value_json != null && (!Array.isArray(val.value_json) || val.value_json.length > 0))
       );
       if (hasNonNullValue) continue;
     }
@@ -333,7 +336,7 @@ function evalRequiredFieldsMissing(
       ruleLabel:            rule.ruleLabel,
       ruleVersion:          rule.ruleVersion,
       aiGenerated:          false,
-      reasonMessage:        safeSum(`Required field '${def.label_en}' (${def.field_code}) has no saved value.`, 500),
+      reasonMessage:        safeSum(`Required field '${def.field_label_en}' (${def.field_code}) has no saved value.`, 500),
       evidenceJson:         { document_id: doc.id, definition_id: def.id, field_code: def.field_code },
     });
   }

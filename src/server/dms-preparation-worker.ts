@@ -161,7 +161,9 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
     const preflightTraining = trainingCode && (suggestedType || target)
       ? await verifyTrainingOriginal(trainingCode, trainingInputs, trainingOutputFromPreparation(analyzed.output)) : undefined;
     if (target && preflightTraining && !preflightTraining.prepared) throw Error("preparation_outcome_unconfirmed");
-    if (!target && suggestedType && !readOnlyPreview && preflightTraining?.prepared !== false) {
+    if (target && target.typeCode !== code) throw Error("source_changed");
+    if (target?.canApply || (!target && suggestedType && !readOnlyPreview && preflightTraining?.prepared !== false)) {
+      // The retained binding is authoritative, and the opt-in RPC projects the hints again on replay.
       target = targetSchema.parse(await rpc("bind_type", { typeCode: code, includeMetadataHints: true }));
     }
     if (target) {

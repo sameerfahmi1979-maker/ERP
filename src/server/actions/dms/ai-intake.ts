@@ -437,6 +437,12 @@ async function runAiIntake(
       };
     }
 
+    // A catalog read can fail without retaining an OCR claim or paying for extraction.
+    const candidateData = await loadClassificationCandidateData(supabase).catch(() => null);
+    if (!candidateData) {
+      return { success: false, error: "The document catalog could not be loaded. Retry AI Fill." };
+    }
+
     // ── Update status: processing ───────────────────────────────────────────
 
 
@@ -478,11 +484,6 @@ async function runAiIntake(
       ...auditScope,
       new_values: { event: "ai_intake_started", uploaded_by: ctx.profile.id },
     });
-
-    // ── SPEED.2I: preload classification data concurrently with OCR ─────────
-    // These two DB queries (~0.5-1s) only need the OCR text at scoring time,
-    // so they run in parallel with the file download + OCR below.
-    const candidateDataPromise = loadClassificationCandidateData(supabase).catch(() => null);
 
     // ── Extract file content from dms-temp ─────────────────────────────────
 
@@ -551,7 +552,7 @@ async function runAiIntake(
     }
 
     const { packets: classificationPackets, typeCandidates, scoredTypes } =
-      await buildClassificationCandidates(supabase, ocrText, originalFilename, await candidateDataPromise);
+      await buildClassificationCandidates(supabase, ocrText, originalFilename, candidateData);
 
     // ── Update status: AI processing ────────────────────────────────────────
 
@@ -899,6 +900,10 @@ async function runAiIntake(
         aiOutput.classification.reviewReason = employerWarning;
       }
     }
+
+    const selectedDefinitions = suggestedTypeId ? candidateData.definitionsByType.get(suggestedTypeId) : undefined;
+    const heldFieldCodes = new Set(selectedDefinitions?.filter(def => def.is_ai_extractable === false).map(def => def.field_code));
+    aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field => !heldFieldCodes.has(field.fieldCode));
 
     // ── Build extracted fields JSON ────────────────────────────────────────
 

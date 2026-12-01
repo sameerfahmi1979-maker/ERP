@@ -65,7 +65,7 @@ export function buildPreparationCandidates(source: PreparationSnapshot, raw: unk
     if (original && verified) {
       for (const def of source.fields) {
         const field = verified.fields[def.code];
-        if (field && !seen.has(def.code)) add("metadata:" + def.id, def.label, def.current, field.value, evidenceFor(def.code), 1);
+        if (def.aiExtractable && field && !seen.has(def.code)) add("metadata:" + def.id, def.label, def.current, field.value, evidenceFor(def.code), 1);
       }
     }
     for (const code of profile?.requiredFields ?? []) {

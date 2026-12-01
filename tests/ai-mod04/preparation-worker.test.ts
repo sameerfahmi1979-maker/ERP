@@ -186,6 +186,27 @@ describe("document preparation worker adoption",()=>{
   expect(JSON.parse(m.complete.mock.calls[0][1]).fields[0].hint).toBe("Read the source field only.");
   expect(JSON.parse(m.complete.mock.calls[1][1]).fields[0].hint).toBe("Use the target type field.");
  });
+ it("recovers a hinted target stage when the retained binding omits hints", async () => {
+  const original = rpc.getMockImplementation()!;
+  let lostPublication = true;
+  rpc.mockImplementation(async (name, args) => {
+    if (args.p_action === "publish" && lostPublication) {
+      lostPublication = false;
+      return { error: { code: "XX000" }, data: null };
+    }
+    const result = await original(name, args);
+    if (args.p_action === "bind_type") {
+      return { ...result, data: { ...result.data, fields: [{ ...context.source.fields[0], aiFieldHint: "Read the target identifier." }] } };
+    }
+    return result;
+  });
+  m.complete.mockResolvedValue(response("OTHER"));
+  expect((await runDocumentPreparationJob(1))?.success).toBe(false);
+  expect(context.target.fields[0].aiFieldHint).toBeUndefined();
+  expect((await runDocumentPreparationJob(1))?.success).toBe(true);
+  expect(controlAction("bind_type")).toHaveLength(2);
+  expect(m.complete).toHaveBeenCalledTimes(2);
+ });
  it("recovers the exact legacy prompt receipt after hint delivery is enabled",async()=>{
   const original=rpc.getMockImplementation()!;let once=true;
   rpc.mockImplementation(async(name,args)=>{if(args.p_action==="publish"&&once){once=false;return {error:{code:"XX000"},data:null};}return original(name,args);});

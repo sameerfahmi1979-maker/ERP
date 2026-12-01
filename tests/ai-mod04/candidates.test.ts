@@ -17,6 +17,14 @@ describe("preparation candidates preserve accepted authority", () => {
     expect(result.values.find(v => v.key === "title")?.proposed).toBe("Passport — SYNTHETIC عربي");
     expect(source).toEqual(before);
   });
+  it("keeps AI-disabled metadata out of model and verified-original suggestions", () => {
+    const held = { ...source, fields: [{ ...source.fields[0], current: null, aiExtractable: false }] };
+    const verified = { fileId: 2, sha256: hash, fields: {
+      number: { value: "NEW", raw: "Passport NEW", page: 1, label: "Number" },
+    } };
+    const result = buildPreparationCandidates(held, output, verified);
+    expect(result.values.find(value => value.key === "metadata:4")).toMatchObject({ proposed: "", evidence: [], confidence: null });
+  });
   it("does not erase existing values with unknown/blank suggestions", () => {
     const result = buildPreparationCandidates(source, { ...output, description: " ", fields: [{ ...output.fields[0], value: null }] });
     expect(result.values.find(v=>v.key==="metadata:4")).toMatchObject({current:"OLD",proposed:"OLD",evidence:[],confidence:null});

@@ -317,6 +317,7 @@ function fixture(t, {
     calls, state, signal,
     inventory: () => registerEmployeeFolder({ config, store, graph, policy, signal }),
     step: stage => lifecycle.step(stage),
+    run: () => lifecycle.run(),
     row: (id = source.id) => store.getCase(id, source.version),
     restart() {
       store.close();
@@ -371,6 +372,7 @@ test('a signed generated sidecar has its own terminal outcome and is never admit
   assert.equal(workflow.row('fixture-sidecar').stage, 'excluded');
   assert.equal(workflow.row('fixture-sidecar').reason, 'derived_ocr_metadata_sidecar');
   assert.equal(workflow.calls.admissions.length, 1);
+  await workflow.run();
 });
 
 test('an exact duplicate requires scoped original read-back and never sends filing', async t => {

@@ -12,7 +12,7 @@ const imageMime = new Set(['image/jpeg', 'image/png']);
 const intakeReady = new Set(['review_pending', 'review_in_progress']);
 const intakeWaiting = new Set(['uploading', 'uploaded', 'ocr_pending', 'ocr_processing', 'ocr_complete',
   'ai_pending', 'ai_processing', 'ai_complete']);
-const finalStates = new Set(['completed', 'duplicate', 'held']);
+const finalStates = new Set(['completed', 'duplicate', 'held', 'excluded']);
 const releaseDigest = release => createHash('sha256').update(JSON.stringify(release)).digest('hex');
 
 export async function registerEmployeeFolder({ graph, store, config, signal, policy }) {

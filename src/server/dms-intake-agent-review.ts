@@ -1,0 +1,259 @@
+import "server-only";
+import { createPublicKey, randomUUID, verify } from "node:crypto";
+import { z } from "zod";
+import { canUseApplication, hasPermission, hasPermissionInScope, isGlobalAdmin, type AuthContext } from "@/lib/rbac/check";
+import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { getDmsAiProvider } from "@/lib/dms/ai/factory";
+import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
+import { extractFileContent } from "@/lib/dms/file-content-extractor";
+import { compareIndependentIntakeReview, INTAKE_AGENT_REVIEW_REVISION } from "@/lib/dms/intake-agent-review";
+import { upsertDmsReviewQueueItem } from "@/lib/dms/review-queue/review-queue-upsert";
+import { intakeReviewConfirmationSchema } from "@/lib/dms/intake-review";
+import { aiApprovalInputSchema } from "@/lib/dms/numbered-ai-approval";
+import { getAiIntakeSession } from "@/server/actions/dms/ai-intake";
+import { confirmExactIntakeReview, prepareExactIntakeReview } from "@/server/actions/dms/intake-review";
+import { verifyAndAttestIntakeSource } from "@/server/dms-intake-source-attestation";
+import { recoverNumberedAiApproval } from "@/server/dms-ai-approval-recovery";
+import { approveNumberedAiIntake } from "@/server/numbered-ai-approval";
+import { projectLegacyTrainingFields, trainingType, verifyTrainingOriginal } from "@/server/dms-training-profile-review";
+
+const id = z.number().int().positive().safe();
+const envId = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(id);
+const configSchema = z.object({
+  user: z.uuid(), company: envId, branch: z.union([z.literal("company").transform(() => null), envId]),
+  provider: envId, model: z.string().trim().min(1).max(120),
+});
+const claimSchema = z.strictObject({ id, sessionId: id, resultId: id, operationId: z.uuid().nullable() });
+const releaseSchema = z.strictObject({
+  companyId: id, branchId: id.nullable(), actorId: id, providerId: id, model: z.string(),
+  providerRevision: z.string().min(1).max(100),
+  revision: z.literal(INTAKE_AGENT_REVIEW_REVISION), expiresAt: z.iso.datetime(),
+  cases: z.array(z.strictObject({
+    operationId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    comparison: z.literal("new_credential_verified"),
+    input: aiApprovalInputSchema, review: intakeReviewConfirmationSchema,
+  })).max(50),
+});
+type ReviewConfiguration = z.infer<typeof configSchema>;
+type ReviewReceipt = {
+  reasons: string[];
+  revision?: typeof INTAKE_AGENT_REVIEW_REVISION;
+  verifiedFields?: string[];
+  providerId?: number;
+  model?: string;
+  sourceHash?: string;
+  typeId?: number;
+};
+
+function readFilingRelease(config: ReviewConfiguration, actorId: number) {
+  if (process.env.DMS_REVIEW_AGENT_FILE_ENABLED !== "1") return;
+  try {
+    const key = createPublicKey(process.env.DMS_REVIEW_AGENT_RELEASE_PUBLIC_KEY ?? "");
+    const body = Buffer.from(process.env.DMS_REVIEW_AGENT_RELEASE_B64 ?? "", "base64");
+    const signature = Buffer.from(process.env.DMS_REVIEW_AGENT_RELEASE_SIGNATURE_B64 ?? "", "base64");
+    if (key.asymmetricKeyType !== "ed25519" || !body.length || body.length > 196_608 ||
+        signature.length !== 64 || !verify(null, body, key, signature)) return;
+    const release = releaseSchema.parse(JSON.parse(body.toString("utf8")));
+    if (release.companyId === config.company && release.branchId === config.branch && release.actorId === actorId &&
+        release.providerId === config.provider && release.model === config.model && Date.parse(release.expiresAt) > Date.now()) return release;
+  } catch {
+    return;
+  }
+}
+
+export async function runIndependentDmsReview(
+  ctx: AuthContext, scope: { companyId: number; branchId: number | null }, signal: AbortSignal,
+) {
+  if (process.env.DMS_REVIEW_AGENT_ENABLED !== "1") return { status: "disabled" } as const;
+  const parsed = configSchema.safeParse({
+    user: process.env.DMS_REVIEW_AGENT_AUTH_USER_ID,
+    company: process.env.DMS_REVIEW_AGENT_COMPANY_ID,
+    branch: process.env.DMS_REVIEW_AGENT_BRANCH_ID,
+    provider: process.env.DMS_REVIEW_AGENT_PROVIDER_ID,
+    model: process.env.DMS_REVIEW_AGENT_MODEL,
+  });
+  const actor = ctx.profile;
+  if (!parsed.success || !actor || !canUseApplication(ctx) || actor.auth_user_id !== parsed.data.user ||
+      isGlobalAdmin(ctx) || hasPermission(ctx, "numbering.rules.generate")) return { status: "refused" } as const;
+  const config = parsed.data;
+  if (scope.companyId !== config.company || scope.branchId !== config.branch) return { status: "refused" } as const;
+  const allowed = (permission: string) => hasPermissionInScope(ctx, permission, config.company, config.branch);
+  if (!allowed("dms.documents.preview") || !allowed("dms.documents.review_ai") || !allowed("dms.documents.view")) {
+    return { status: "refused" } as const;
+  }
+  if (signal.aborted) return { status: "unconfirmed" } as const;
+  const admin = createAdminClient();
+  const client = await createClient();
+  const token = randomUUID();
+  const taken = await admin.rpc("dms_intake_agent_claim", {
+    p_actor: actor.id, p_company: config.company, p_branch: config.branch, p_claim: token,
+  });
+  if (taken.error) return { status: "unconfirmed" } as const;
+  if (taken.data === null) return { status: "idle" } as const;
+  const claim = claimSchema.parse(taken.data);
+  let readableCase = false;
+  const record = async (
+    state: "held" | "verified" | "filing" | "filed", receipt: ReviewReceipt,
+    values?: { operationId: string; documentId?: number; number?: string },
+  ) => {
+    const stored = await admin.rpc("dms_intake_agent_record", {
+      p_id: claim.id, p_actor: actor.id, p_claim: token, p_state: state, p_receipt: receipt,
+      p_operation: values?.operationId ?? null, p_document: values?.documentId ?? null, p_number: values?.number ?? null,
+    });
+    if (stored.error || stored.data !== true) return false;
+    if ((state === "held" || state === "verified") && readableCase) {
+      await upsertDmsReviewQueueItem({
+        idempotencyKey: `independent_review:${claim.sessionId}:${claim.resultId}`,
+        reviewType: "intake_metadata_review", sourceType: "intake", sourceId: String(claim.sessionId),
+        uploadSessionId: claim.sessionId, aiResultId: claim.resultId, createdBy: actor.id,
+        reasonCode: "independent_ai_review",
+        reasonMessage: receipt.reasons.map(reason => reason.replaceAll("_", " ")).join(", "),
+      }).catch(() => undefined);
+    }
+    return true;
+  };
+  const outcome = (status: "held" | "verified" | "filed" | "unconfirmed", receipt: ReviewReceipt, documentNo?: string) =>
+    ({ status, sessionId: claim.sessionId, resultId: claim.resultId, reasons: receipt.reasons, ...(documentNo && { documentNo }) });
+  const hold = async (reason: string) => {
+    const receipt = { reasons: [reason] };
+    return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
+  };
+  const reconcileFiling = async (operationId: string, recovery = false) => {
+    const retained = await recoverNumberedAiApproval(claim.sessionId, operationId);
+    const native = retained.success && retained.data?.receipt;
+    if (!native || native.upload_session_id !== claim.sessionId || native.operation_id !== operationId) {
+      return recovery ? hold("native_filing_receipt_unconfirmed") :
+        outcome("unconfirmed", { reasons: ["native_filing_receipt_unconfirmed"] });
+    }
+    const receipt = { reasons: [] };
+    return await record("filed", receipt, { operationId, documentId: native.documentId, number: native.documentNo })
+      ? outcome("filed", receipt, native.documentNo) : outcome("unconfirmed", receipt);
+  };
+  // Recover the original operation using a read-only native receipt lookup.
+  // Restarting the reviewer never dispatches a second numbered filing.
+  if (claim.operationId) return reconcileFiling(claim.operationId, true);
+
+  let filingOperation: string | undefined;
+  try {
+    const row = await client.from("dms_upload_sessions").select("session_code, uploaded_by")
+      .eq("id", claim.sessionId).eq("owning_company_id", config.company).is("deleted_at", null).maybeSingle();
+    if (row.error || !row.data || row.data.uploaded_by === actor.id) return hold("independent_actor_or_scope_unverified");
+    const sessionCode = row.data.session_code;
+    const readCurrent = async () => {
+      const result = await getAiIntakeSession(sessionCode);
+      const session = result.success ? result.data : undefined;
+      if (session?.owning_company_id !== config.company || session.owning_branch_id !== config.branch ||
+          session.status !== "uploaded" || session.intake_status !== "review_pending" || session.document_id !== null ||
+          session.ai_result_id !== claim.resultId || session.ai_result?.id !== claim.resultId ||
+          session.ai_result.upload_session_id !== claim.sessionId) return;
+      return session;
+    };
+    const current = await readCurrent();
+    const result = current?.ai_result;
+    if (!current || !result) return hold("intake_or_analysis_changed");
+    readableCase = true;
+    if (current.draft_values?.length) return hold("officer_draft_exists");
+    if (current.is_duplicate) return hold("duplicate_document_candidate");
+    if (!result.suggested_document_type_id) return hold("document_type_unresolved");
+    if (!["application/pdf", "image/jpeg", "image/png"].includes(current.mime_type) ||
+        current.file_size_bytes > 3 * 1024 * 1024) return hold("original_outside_review_limits");
+
+    const catalog = await client.from("dms_document_types")
+      .select("id,type_code,name_en,description,requires_expiry_tracking,requires_approval")
+      .eq("is_active", true).is("deleted_at", null).order("id").limit(201);
+    const type = catalog.data?.find(item => item.id === result.suggested_document_type_id);
+    if (catalog.error || !type || (catalog.data?.length ?? 0) > 200) return hold("document_catalog_unavailable");
+    const fields = await loadMetadataFieldsForDocumentType(client, type.id, "intake");
+    const definitions = await client.from("dms_metadata_definitions").select("id,field_code,field_type,is_required")
+      .eq("document_type_id", type.id).eq("is_active", true).is("deleted_at", null);
+    if (definitions.error || !definitions.data) return hold("required_metadata_catalog_unavailable");
+    const original = await verifyAndAttestIntakeSource(client, admin, claim.sessionId);
+    if (original.plan.actorId !== actor.id || original.plan.source.company !== config.company ||
+        original.plan.source.branch !== config.branch) return hold("original_scope_changed");
+    const content = await extractFileContent(original.bytes, original.proof.mime, "original");
+    if (!content.hasContent || content.text.length > 60_000 || content.images.length > 4 ||
+        (content.images.length > 0 && original.proof.mime === "application/pdf" &&
+          (!content.pageCount || content.pageCount !== content.images.length))) return hold("original_content_incomplete");
+
+    const selected = await getDmsAiProvider();
+    if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
+        !selected.provider.isConfigured()) return hold("approved_review_provider_unavailable");
+    if (signal.aborted) return hold("review_interrupted");
+    // A fresh original is classified independently of the earlier AI Fill
+    // answer. The retained values are only used in the comparison below.
+    const observed = await selected.provider.analyze({
+      ocrText: content.text, imageFiles: content.images, currentTypeCode: null,
+      typeCandidates: (catalog.data ?? []).map(item => ({
+        typeCode: item.type_code, nameEn: item.name_en, description: item.description, categoryName: null,
+      })),
+      metadataFields: fields, dateEvidenceMode: "source_roles",
+    });
+    const trainingCode = trainingType(config.company, type.type_code);
+    const training = trainingCode ? await verifyTrainingOriginal(trainingCode, [{
+      bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
+    }], observed) : null;
+    const fresh = await readCurrent();
+    const info = await admin.storage.from("dms-temp").info(original.plan.source.path);
+    if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
+        info.error || info.data?.id !== original.object.id || info.data?.version !== original.object.version ||
+        info.data?.lastModified !== original.object.lastModified) return hold("intake_or_original_changed");
+
+    const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
+    const release = readFilingRelease(config, actor.id);
+    const exact = release && release.providerRevision === selected.configUpdatedAt ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
+      item.input.uploadSessionId === claim.sessionId && item.input.aiResultId === claim.resultId) : undefined;
+    const fieldById = new Map(definitions.data.map(item => [item.id, item]));
+    const releaseFields = exact?.input.metadataValues.map(item => fieldById.get(item.definitionId)?.field_code ?? "") ?? [];
+    const checked = compareIndependentIntakeReview({
+      typeCode: type.type_code, fields: expectedFields,
+      requiredCodes: [...definitions.data.filter(field => field.is_required).map(field => field.field_code), ...releaseFields],
+      issueDate: result.issue_date_suggestion, expiryDate: result.expiry_date_suggestion,
+      expiryRequired: type.requires_expiry_tracking, formalApproval: type.requires_approval,
+    }, observed, content.text, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
+    if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
+    const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
+      providerId: config.provider, model: config.model, revision: INTAKE_AGENT_REVIEW_REVISION };
+    if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
+    if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
+      receipt.reasons.push("automatic_filing_release_required");
+      return outcome(await record("verified", receipt) ? "verified" : "unconfirmed", receipt);
+    }
+
+    const configured = await admin.from("erp_ai_provider_configs").select("requires_human_review,updated_at")
+      .eq("id", config.provider).eq("is_active", true).eq("is_enabled", true).is("deleted_at", null).maybeSingle();
+    if (configured.error || configured.data?.requires_human_review !== false ||
+        configured.data.updated_at !== selected.configUpdatedAt) return hold("provider_requires_officer_review");
+    const { input, review, operationId } = exact;
+    const metadataMatches = input.metadataValues.every(item => {
+      const definition = fieldById.get(item.definitionId);
+      return definition?.field_type === item.fieldType && expectedFields[definition.field_code] === item.rawValue;
+    });
+    if (input.prepared || input.allowDuplicate || input.links.length || input.tagIds.length ||
+        !metadataMatches || observed.preparation?.bundle !== "single" ||
+        input.documentTypeId !== type.id || input.title !== result.suggested_title ||
+        input.issueDate !== result.issue_date_suggestion || input.expiryDate !== result.expiry_date_suggestion ||
+        input.owningCompanyId !== config.company || input.owningBranchId !== config.branch ||
+        review.actorId !== actor.id || review.sessionId !== claim.sessionId || review.typeId !== type.id ||
+        review.documentId !== undefined || review.expiryDate !== input.expiryDate || review.override || review.requiresOverride ||
+        signal.aborted) return hold("signed_filing_context_changed");
+
+    const plan = await prepareExactIntakeReview({ sessionId: claim.sessionId, typeId: type.id, expiryDate: input.expiryDate });
+    if (!plan.success || plan.data.fingerprint !== review.fingerprint || plan.data.requiresOverride ||
+        !(await readCurrent()) || signal.aborted) return hold("native_review_changed_or_requires_officer");
+    if (!await record("filing", receipt, { operationId })) return outcome("unconfirmed", receipt);
+    filingOperation = operationId;
+    const confirmed = await confirmExactIntakeReview(review);
+    if (!confirmed.success) return hold("native_exact_confirmation_unconfirmed");
+    if (signal.aborted) return hold("review_interrupted");
+    const contract = { operationId, revision: null };
+    const prepared = await approveNumberedAiIntake(input, contract);
+    if (!prepared.success && prepared.prepared?.snapshot.content_sha256 === original.proof.sha256 &&
+        prepared.prepared.snapshot.analysis_result_id === claim.resultId) {
+      await approveNumberedAiIntake({ ...input, prepared: prepared.prepared.snapshot }, contract);
+    }
+    return reconcileFiling(operationId);
+  } catch {
+    return filingOperation ? reconcileFiling(filingOperation) : hold("independent_review_unavailable");
+  }
+}

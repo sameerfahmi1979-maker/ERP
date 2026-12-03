@@ -200,6 +200,7 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     intake: code => post('intake', { code }),
     start: sessionId => post('start', { sessionId }, 180_000),
     filingTypes: () => post('types'),
+    reviewAgentTick: scope => post('reviewAgentTick', scope, 360_000),
     filingFields: typeId => post('fields', { typeId }),
     verifyForFiling: context => post('verify', context, 60_000),
     fileExactIntake: request => post('approve', request, 120_000),

@@ -37,6 +37,10 @@ async function runAgentCenterHeartbeat() {
 
 async function run() {
   if (mode === 'agent_center_heartbeat') return runAgentCenterHeartbeat();
+  if (mode === 'dms_review') {
+    const { runDmsReviewWorker } = await import('./dms-review-worker.mjs');
+    return runDmsReviewWorker({ env: process.env, signal: shutdown.signal, report });
+  }
   if (mode === 'employee_lifecycle' && process.env.EMPLOYEE_LIFECYCLE_ENABLED !== '1') {
     return report('employee_lifecycle_disabled');
   }

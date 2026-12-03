@@ -17,6 +17,7 @@ import { intakeReviewConfirmationSchema } from "@/lib/dms/intake-review";
 import { aiApprovalInputSchema } from "@/lib/dms/numbered-ai-approval";
 import { approveNumberedAiIntake } from "@/server/numbered-ai-approval";
 import { recoverNumberedAiApproval } from "@/server/dms-ai-approval-recovery";
+import { runIndependentDmsReview } from "@/server/dms-intake-agent-review";
 import { DMS_CONFIDENTIALITY_LEVELS } from "@/features/dms/documents/dms-document-constants";
 import {employeeDocuments} from "@/server/mobile/dms-v5/documents";
 import {mobileDmsV5Command,type MobileDmsV5Command} from "@/server/mobile/dms-v5/contracts";
@@ -60,6 +61,7 @@ const legacyCommand = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("verify"), sessionId: id, typeId: id, expiryDate: z.iso.date().nullable() }),
   z.strictObject({ op: z.literal("approve"), operationId: z.uuid(), input: aiApprovalInputSchema, review: intakeReviewConfirmationSchema }),
   z.strictObject({ op: z.literal("recoverApproval"), sessionId: id, receiptOnly: z.boolean().optional() }),
+  z.strictObject({ op: z.literal("reviewAgentTick"), companyId: id, branchId: id.nullable() }),
 ]);
 type LegacyCommand = z.infer<typeof legacyCommand>;
 const command=z.discriminatedUnion("op",[legacyCommand,mobileDmsV5Command]);
@@ -141,6 +143,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
     return fail("Preview and AI review permission required.", 403);
   }
   switch (input.op) {
+    case "reviewAgentTick": return ok(await runIndependentDmsReview(ctx, input, signal));
     case "documents": return ok(await readMobileDocuments({search:input.search,typeId:input.typeId,page:input.page,personal:input.personal,entityType:input.entityType,entityId:input.entityId,validity:input.validity},ctx));
     case "folder": return input.employeeRecord?ok(await employeeDocuments(input.entityId,input.page,ctx)):ok(await readMobileFolder(input,ctx));
     case "tasks": return ok(await readMobileTasks(input,ctx));

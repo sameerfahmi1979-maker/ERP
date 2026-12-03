@@ -49,7 +49,9 @@ export async function documents(input:CommandFor<DocOp>,ctx:AuthContext){
     if(!r.success||!r.data||!l.success||!l.data)unavailable();const d=r.data;
     const [preview,download,edit,tags,share,admin]=rights;
     const header=summary.parse({id:d.id,title:d.title,number:d.document_no,type:d.document_type?.name_en??null,expiry:d.expiry_date,status:d.status});
-    return {...header,renewalParent,issue:d.issue_date,description:z.string().max(4000).nullable().parse(d.description),currentVersionId:bound.documentVersionId,sourceHash:bound.sourceHash,lifecycle:{stage:l.data.stage,next:l.data.next,owner:l.data.owner,section:l.data.section,blocker:l.data.blocker},actions:{preview,download,editMetadata:(edit||admin)&&!d.is_archived&&!["archived","superseded","deleted"].includes(d.status)&&d.approval_status!=="pending_approval",manageTags:tags||edit,comment:true,compare:preview,ask:flags.questions&&preview&&(!["hr","legal","executive"].includes(d.confidentiality_level)||admin),requestRenewal:renewalParent!==null,share:share&&preview&&download&&!d.is_archived&&!d.superseded_by_document_id}};
+    return {...header,renewalParent,issue:d.issue_date,description:z.string().max(4000).nullable().parse(d.description),currentVersionId:bound.documentVersionId,sourceHash:bound.sourceHash,
+      companyId:d.owning_company_id,branchId:d.owning_branch_id,documentTypeId:d.document_type_id,
+      lifecycle:{stage:l.data.stage,next:l.data.next,owner:l.data.owner,section:l.data.section,blocker:l.data.blocker},actions:{preview,download,editMetadata:(edit||admin)&&!d.is_archived&&!["archived","superseded","deleted"].includes(d.status)&&d.approval_status!=="pending_approval",manageTags:tags||edit,comment:true,compare:preview,ask:flags.questions&&preview&&(!["hr","legal","executive"].includes(d.confidentiality_level)||admin),requestRenewal:renewalParent!==null,share:share&&preview&&download&&!d.is_archived&&!d.superseded_by_document_id}};
    }
    case "documentSources":{
     const offset=(input.page-1)*25;

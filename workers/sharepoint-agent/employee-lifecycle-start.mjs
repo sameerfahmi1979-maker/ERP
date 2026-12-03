@@ -22,6 +22,8 @@ export async function startEmployeeLifecycle({ env, graphConfig, graph, pilot, s
     folderId: env.EMPLOYEE_LIFECYCLE_FOLDER_ID,
     companyId: pilot?.companyId,
     branchId: null,
+    employeeId: env.EMPLOYEE_LIFECYCLE_EMPLOYEE_ID
+      ? Number(env.EMPLOYEE_LIFECYCLE_EMPLOYEE_ID) : undefined,
     authUserId: pilot?.authUserId,
     expiresAt,
   };
@@ -39,9 +41,13 @@ export async function startEmployeeLifecycle({ env, graphConfig, graph, pilot, s
     bytes: readFileSync(policyFile), signature: readFileSync(signatureFile),
     publicKey: env.EMPLOYEE_LIFECYCLE_POLICY_PUBLIC_KEY, scope: config,
   });
+  if (policy.hasBoundAdmissions && (!Number.isSafeInteger(config.employeeId) || config.employeeId <= 0)) {
+    throw new ConnectionError('employee_lifecycle_exact_employee_scope_required');
+  }
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(expiresAt - Date.now())]);
   const store = openEmployeeLifecycleStore(stateFile, config);
   try {
+    store.bindPolicy(policy.generation, policy.policyDigest);
     if (store.getControl().paused) {
       report('employee_lifecycle_paused');
       return;
@@ -59,18 +65,30 @@ export async function startEmployeeLifecycle({ env, graphConfig, graph, pilot, s
       authUserId: fileAuth, intakeAuthUserId: config.authUserId, scope: config,
     }) : null;
     const native = filing();
+    const catalog = clientFor(pilot);
+    async function typeById(typeId) {
+      await catalog.profile();
+      const types = await catalog.filingTypes();
+      return Array.isArray(types) ? types.find(type => type.id === typeId && type.active === true) : null;
+    }
     const files = await registerEmployeeFolder({ graph, store, config, signal, policy });
-    if (native) for (const row of store.listCases()) {
-      if (policy.releaseFor(row)) store.requeueVerification(row.itemId, row.version, { reason: 'exact_policy_released' });
+    for (const row of store.listCases()) {
+      const authorization = policy.admissionFor(row);
+      if (authorization) {
+        store.requeueAdmission(row.itemId, row.version, { admission: authorization, policyDigest: policy.policyDigest });
+      }
+      const release = native && policy.releaseFor({ ...row, subjectBinding: authorization?.subjectBinding });
+      if (release) store.requeueVerification(row.itemId, row.version, {
+        reason: 'exact_policy_released', release, policyDigest: policy.policyDigest,
+      });
     }
     report('employee_lifecycle_inventory_ready', { files });
     await createEmployeeLifecycle({
-      store, config, graph, policy, native, filingNative: filing(), renewalNative: filing(), signal, report,
+      store, config, graph, policy, native, filingNative: filing(), renewalNative: filing(),
+      typeById, signal, report,
       admissions: { intake: admission(), staging: admission(), ai: admission() },
     }).run();
-    const counts = {};
-    for (const row of store.listCases()) counts[row.stage] = (counts[row.stage] ?? 0) + 1;
-    report('employee_lifecycle_checkpoint', { counts });
+    report('employee_lifecycle_checkpoint', store.summarize());
   } finally {
     store.close();
   }

@@ -59,7 +59,7 @@ const legacyCommand = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("fields"), typeId: id }),
   z.strictObject({ op: z.literal("verify"), sessionId: id, typeId: id, expiryDate: z.iso.date().nullable() }),
   z.strictObject({ op: z.literal("approve"), operationId: z.uuid(), input: aiApprovalInputSchema, review: intakeReviewConfirmationSchema }),
-  z.strictObject({ op: z.literal("recoverApproval"), sessionId: id }),
+  z.strictObject({ op: z.literal("recoverApproval"), sessionId: id, receiptOnly: z.boolean().optional() }),
 ]);
 type LegacyCommand = z.infer<typeof legacyCommand>;
 const command=z.discriminatedUnion("op",[legacyCommand,mobileDmsV5Command]);
@@ -260,8 +260,11 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
     case "intakeFile": return json(await getIntakeSessionSignedUrl(input.sessionId));
     case "types": {
       const result = await getDmsDocumentTypes({ is_active: true });
-      return result.success ? ok(result.data?.map(row => ({ id: row.id, label: row.name_en, expiryRequired: row.requires_expiry_tracking,
-        confidentiality: row.default_confidentiality }))) : fail("Document types unavailable.", 503);
+      return result.success ? ok(result.data?.map(row => ({
+        id: row.id, code: row.type_code, label: row.name_en, expiryRequired: row.requires_expiry_tracking,
+        confidentiality: row.default_confidentiality, requiresApproval: row.requires_approval,
+        allowedEntityTypes: row.allowed_entity_types, active: row.is_active,
+      }))) : fail("Document types unavailable.", 503);
     }
     case "fields": {
       const result = await getMetadataDefinitionsForType(input.typeId, "intake");
@@ -274,6 +277,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       if (!result.success) return fail(result.error, 403);
       if (!result.data) return ok(null);
       const retained = result.data;
+      if (input.receiptOnly && !retained.receipt) return ok(null);
       return approvalResponse(retained.receipt ? { success: true, data: retained.receipt } : await approveNumberedAiIntake(retained.input, retained.contract));
     }
     case "approve": {

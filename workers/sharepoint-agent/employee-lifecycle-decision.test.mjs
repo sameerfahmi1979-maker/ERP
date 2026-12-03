@@ -32,7 +32,7 @@ function fixture() {
     },
     intake: {
       id: 1270, status: 'review_pending', mime: 'application/pdf', canReview: true,
-      entityType: null, documentId: null, duplicate: false,
+      entityType: null, documentId: null, duplicate: false, companyId: 1, branchId: null,
       ai: {
         id: 1235, typeId: 64, issue: release.issueDate, expiry: release.expiryDate,
         fields: Object.fromEntries(metadata.map(({ code, value }) => [code, value])),
@@ -134,4 +134,111 @@ test('intro statements, photos, dependants and officer-edited intakes never ente
     change(input);
     assert.deepEqual(decideEmployeeIntake(input), { kind: 'hold', reason });
   }
+});
+
+function passportFixture() {
+  const example = fixture();
+  const metadata = [
+    ['full_name', 'text', 'Synthetic Example'],
+    ['passport_number', 'text', 'XZ0012037'],
+    ['date_of_birth', 'date', '1980-12-03'],
+    ['issuing_country', 'text', 'Sample Country'],
+    ['expiry_date', 'date', '2027-01-20'],
+  ].map(([code, fieldType, value], index) => ({ code, fieldType, value, definitionId: index + 200 }));
+  Object.assign(example.release, {
+    typeId: 9, typeCode: 'PASSPORT_COPY', title: 'Synthetic passport', issueDate: null, metadata,
+    sourceEvidence: { sha256: example.release.sourceSha256,
+      fields: metadata.map(({ code, value }) => ({ code, page: 1, snippet: value,
+        mode: 'independent_original', verified: true })) },
+  });
+  example.caseRow.verification.typeId = 9;
+  example.release.confirmation = { ...example.caseRow.verification, confirmed: true, override: false,
+    canOverride: false, reason: null, reasonText: null };
+  example.caseRow.catalog = {
+    typeId: 9, typeCode: 'PASSPORT_COPY', status: 'active', allowedEntityTypes: ['employee'],
+    requiresApproval: false, requiresExpiryTracking: true,
+    definitions: metadata.map(({ definitionId, code, fieldType }) => ({
+      definitionId, code, fieldType, required: true,
+    })),
+  };
+  Object.assign(example.intake, { companyId: 1, branchId: null });
+  Object.assign(example.intake.ai, {
+    typeId: 9, issue: null, fields: Object.fromEntries(metadata.map(({ code, value }) => [code, value])),
+    fieldConfidence: {},
+  });
+  return example;
+}
+
+test('registered passport with independent original evidence creates exact native filing input', () => {
+  const input = passportFixture();
+  const evidence = input.release.sourceEvidence.fields.find(field => field.code === 'passport_number');
+  evidence.mode = 'native_citation';
+  delete evidence.verified;
+  input.intake.ai.fieldConfidence.passport_number = { source_page: 1, source_snippet: evidence.snippet };
+  const decision = decideEmployeeIntake(input);
+  assert.equal(decision.kind, 'ready_for_filing');
+  assert.deepEqual(decision.approvalInput, buildEmployeeApprovalInput(input.release));
+  assert.equal(decision.approvalInput.documentTypeId, 9);
+  assert.equal(decision.approvalInput.issueDate, null);
+  assert.deepEqual(decision.approvalInput.links, []);
+  assert.equal(decision.approvalInput.metadataValues.length, 5);
+});
+
+test('generic filing holds stale proof, unsupported catalog, formal approval, and changed native origin', () => {
+  for (const [change, reason] of [
+    [input => { input.caseRow.catalog.requiresApproval = true; }, 'formal_approval_required'],
+    [input => { input.caseRow.catalog.status = 'inactive'; }, 'native_catalog_binding_unverified'],
+    [input => { input.caseRow.catalog.allowedEntityTypes = ['contract']; }, 'native_catalog_binding_unverified'],
+    [input => { input.caseRow.catalog.definitions[0].definitionId++; }, 'native_catalog_binding_unverified'],
+    [input => { input.caseRow.catalog.definitions.push({ code: 'required_current_value', definitionId: 300,
+      fieldType: 'text', required: true }); }, 'native_catalog_binding_unverified'],
+    [input => { delete input.release.confirmation; }, 'native_review_authority_unverified'],
+    [input => { input.release.confirmation.override = true; }, 'native_review_authority_unverified'],
+    [input => { input.intake.companyId++; }, 'released_source_changed'],
+    [input => { input.intake.branchId = 7; }, 'released_source_changed'],
+    [input => { input.intake.entityType = 'employee_dependent'; input.intake.entityId = 412; }, 'subject_outside_release'],
+    [input => { input.release.sourceEvidence.sha256 = 'f'.repeat(64); }, 'original_field_evidence_unverified'],
+    [input => { input.release.sourceEvidence.fields.pop(); }, 'original_field_evidence_unverified'],
+    [input => { input.release.sourceEvidence.fields[0].mode = 'native_citation';
+      input.intake.ai.fieldConfidence.full_name = { source_page: 2,
+        source_snippet: input.release.sourceEvidence.fields[0].snippet }; }, 'original_field_evidence_unverified'],
+    [input => { input.intake.ai.fields.date_of_birth = '1989-12-03'; }, 'ai_metadata_conflicts'],
+    [input => { input.intake.ai.fields.unsupported_value = 'Unreviewed value'; }, 'ai_metadata_unreleased'],
+  ]) {
+    const input = passportFixture();
+    change(input);
+    assert.deepEqual(decideEmployeeIntake(input), { kind: 'hold', reason });
+  }
+});
+
+test('unbound optional dates stay null and populated top-level dates need an original anchor', () => {
+  const input = passportFixture();
+  input.release.issueDate = input.intake.ai.issue = '2025-01-20';
+  assert.equal(decideEmployeeIntake(input).reason, 'original_field_evidence_unverified');
+  input.release.sourceEvidence.fields.push({ code: '@issue_date', page: 1, snippet: 'Date of issue 20 Jan 2025',
+    mode: 'independent_original', verified: true });
+  assert.equal(decideEmployeeIntake(input).kind, 'ready_for_filing');
+});
+
+test('generic filing confirms a known optional employee origin and relies on the native link', () => {
+  const input = passportFixture();
+  input.release.subjectBinding = { kind: 'employee', entityId: 75, companyId: 1, branchId: null,
+    relationshipProofRef: 'fixture-record-75' };
+  input.caseRow.subject = { kind: 'verified', employeeId: 75, entityType: 'employee', entityId: 75 };
+  input.intake.entityType = 'employee';
+  input.intake.entityId = 76;
+  assert.equal(decideEmployeeIntake(input).reason, 'subject_outside_release');
+  input.intake.entityId = 75;
+  const decision = decideEmployeeIntake(input);
+  assert.equal(decision.kind, 'ready_for_filing');
+  assert.deepEqual(decision.approvalInput.links, []);
+});
+
+test('photo registry cannot substitute generic AI for the trusted native portrait receipt', () => {
+  const input = passportFixture();
+  Object.assign(input.release, { typeId: 53, typeCode: 'EMPLOYEE_PHOTO' });
+  input.intake.ai = null;
+  input.intake.mime = 'image/jpeg';
+  assert.equal(decideEmployeeIntake(input).reason, 'portrait_native_evidence_unverified');
+  assert.equal(buildEmployeeApprovalInput(input.release), null);
 });

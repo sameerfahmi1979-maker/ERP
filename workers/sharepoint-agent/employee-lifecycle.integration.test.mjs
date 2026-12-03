@@ -20,6 +20,11 @@ const source = {
   id: 'fixture-file', version: 'c:fixture-version', etag: 'fixture-etag',
   size: bytes.length, mime: 'application/pdf', ancestors: [config.folderId],
 };
+const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+const employeeSubject = {
+  kind: 'employee', entityId: 41, companyId: config.companyId, branchId: config.branchId,
+  relationshipProofRef: 'fixture:employee/41',
+};
 const sha256 = createHash('sha256').update(bytes).digest('hex');
 const intakeId = 1270;
 const intakeCode = 'A'.repeat(32);
@@ -41,6 +46,7 @@ function releaseFixture(comparison) {
   const confirmation = {
     actorId: 84, sessionId: intakeId, typeId: 64, expiryDate: '2027-01-20',
     fingerprint: 'b'.repeat(64), requiresOverride: false, confirmed: true, override: false,
+    canOverride: false, reason: null, reasonText: null,
   };
   return {
     campaignId: config.campaignId, companyId: config.companyId, branchId: config.branchId,
@@ -54,12 +60,64 @@ function releaseFixture(comparison) {
   };
 }
 
-function verifiedPolicy(releases) {
+function passportRelease(base) {
+  const metadata = [
+    ['full_name', 'Synthetic Example'],
+    ['passport_number', 'TEST0009'],
+    ['date_of_birth', '1980-01-01'],
+    ['issuing_country', 'SYNTHETIC'],
+    ['expiry_date', '2027-01-20'],
+  ].map(([code, value], index) => ({
+    code, value, fieldType: ['date_of_birth', 'expiry_date'].includes(code) ? 'date' : 'text',
+    definitionId: index + 200,
+  }));
+  return {
+    ...base, typeId: 9, typeCode: 'PASSPORT_COPY', subjectId: 41, issueDate: null,
+    title: 'Synthetic passport', confirmation: { ...base.confirmation, typeId: 9 },
+    subjectEvidence: { employee: {
+      id: employeeSubject.entityId, verified: true, deletedAt: null,
+      companyId: employeeSubject.companyId, branchId: employeeSubject.branchId,
+      relationshipProofRef: employeeSubject.relationshipProofRef,
+    } },
+    metadata, sourceEvidence: {
+      sha256: base.sourceSha256,
+      fields: metadata.map(({ code, value }) => ({
+        code, page: 1, snippet: value, mode: 'independent_original', verified: true,
+      })),
+    },
+  };
+}
+
+function renewalRelease(base) {
+  const common = {
+    companyId: config.companyId, branchId: config.branchId, documentTypeId: base.typeId,
+    typeCode: base.typeCode, credentialFamily: 'h2s-level-2',
+    currentOriginalVerified: true, mimeType: 'application/pdf',
+    archived: false, status: 'active', approvalVerified: true, expiryVerified: true,
+    subject: { entityType: 'employee', entityId: 41 }, subjectVerified: true,
+  };
+  return {
+    ...base, renewalApprovedForPreparation: true,
+    renewal: {
+      allowedRenewalFamilies: [{ credentialFamily: common.credentialFamily, documentTypeId: common.documentTypeId }],
+      predecessor: {
+        ...common, id: base.comparison.documentId, currentVersionId: 401, originalSha256: 'c'.repeat(64),
+        sourceHash: 'd'.repeat(64), expiryDate: '2026-12-31',
+      },
+      candidate: {
+        ...common, id: 331, currentVersionId: 402, originalSha256: base.sourceSha256,
+        sourceHash: 'e'.repeat(64), expiryDate: '2027-01-20',
+      },
+    },
+  };
+}
+
+function verifiedPolicy(releases, admission, exclusions) {
   const keys = generateKeyPairSync('ed25519');
   const content = Buffer.from(JSON.stringify({
     ...config, version: 1, expiresAt: new Date(config.expiresAt).toISOString(),
-    admissions: [{ itemId: source.id, version: source.version, sha256, priorDiscard: null }],
-    releases,
+    admissions: [{ itemId: source.id, version: source.version, sha256, priorDiscard: null, ...admission }],
+    releases, exclusions,
   }));
   return readEmployeeLifecyclePolicy({
     bytes: content, signature: sign(null, content, keys.privateKey),
@@ -67,7 +125,10 @@ function verifiedPolicy(releases) {
   });
 }
 
-function fixture(t, { released = true, comparison, image = false, loseFilingResponse = false } = {}) {
+function fixture(t, {
+  released = true, comparison, sidecar = false, excludeSidecar = false, loseFilingResponse = false,
+  prepareRelease = release => release, intakeBinding = {}, jpeg = false, subjectBinding,
+} = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: start });
   const folder = mkdtempSync(join(tmpdir(), 'employee-lifecycle-integration-'));
   const file = join(folder, 'cases.sqlite');
@@ -77,28 +138,48 @@ function fixture(t, { released = true, comparison, image = false, loseFilingResp
     rmSync(file, { force: true });
     rmdirSync(folder);
   });
-  const release = releaseFixture(comparison);
-  const policy = verifiedPolicy(released ? [release] : []);
+  const original = jpeg ? jpegBytes : bytes;
+  const primary = jpeg ? { ...source, mime: 'image/jpeg', size: original.length } : source;
+  const originalSha256 = createHash('sha256').update(original).digest('hex');
+  const release = prepareRelease({
+    ...releaseFixture(comparison), sourceSha256: originalSha256, mime: primary.mime, subjectBinding,
+  });
+  const policy = verifiedPolicy(released ? [release] : [], {
+    sha256: originalSha256, mime: primary.mime, subjectBinding,
+    ...(jpeg ? { imagePurpose: 'document_scan' } : {}),
+  }, excludeSidecar ? [{
+    itemId: 'fixture-sidecar', version: source.version, mime: 'text/markdown', reason: 'derived_ocr_metadata_sidecar',
+  }] : undefined);
   const calls = {
-    admissions: [], staging: [], ai: [], reviews: [], filing: [], originals: [], listings: [],
+    admissions: [], admissionSources: [], staging: [], ai: [], reviews: [], filing: [], approvalInputs: [],
+    originals: [], listings: [], renewals: [], reports: [],
   };
-  const state = { visible: false, filedByOperation: new Map() };
+  const state = { visible: false, filedByOperation: new Map(), renewal: null };
+  const renewalDocuments = [release.renewal?.predecessor, release.renewal?.candidate].filter(Boolean);
   const graph = {
     async readReconciliationFolder(folderId) {
       assert.equal(folderId, config.folderId);
-      return image ? [source, { ...source, id: 'fixture-image', mime: 'image/jpeg' }] : [source];
+      return sidecar ? [primary, { ...source, id: 'fixture-sidecar', mime: 'text/markdown' }] : [primary];
     },
     async readReconciliationPdf(record, folderId) {
       assert.equal(folderId, config.folderId);
       assert.deepEqual(record, { id: source.id, version: source.version, etag: source.etag, size: source.size });
       return { name: 'synthetic.pdf', bytes };
     },
+    async readReconciliationFile(record, folderId) {
+      assert.equal(folderId, config.folderId);
+      assert.equal(record.id, primary.id);
+      assert.equal(record.version, primary.version);
+      assert.equal(record.etag, primary.etag);
+      return { name: jpeg ? 'synthetic.jpg' : 'synthetic.pdf', bytes: original };
+    },
   };
   const admissions = {
     intake: { async admit(row, fence) {
       assert.ok(await fence());
-      assert.equal(row.sha256, sha256);
+      assert.equal(row.sha256, originalSha256);
       calls.admissions.push(row.admissionOperationId);
+      calls.admissionSources.push({ mime: row.mime, subjectBinding: row.subjectBinding });
       return { status: 'uploading', sessionId: intakeId, sessionCode: intakeCode };
     } },
     staging: { async stage(row, fence) {
@@ -123,9 +204,11 @@ function fixture(t, { released = true, comparison, image = false, loseFilingResp
       assert.equal(code, intakeCode);
       const filed = state.filedByOperation.size > 0;
       return {
-        id: intakeId, code, mime: source.mime, status: filed ? 'approved' : 'review_pending',
+        id: intakeId, code, mime: primary.mime, status: filed ? 'approved' : 'review_pending',
         companyId: config.companyId, branchId: config.branchId,
         documentId: filed ? approvalReceipt.documentId : null, duplicate: false, canReview: true,
+        entityType: null, entityId: null,
+        ...intakeBinding,
         ai: {
           id: aiId, typeId: release.typeId, issue: release.issueDate, expiry: release.expiryDate,
           fields: Object.fromEntries(release.metadata.map(field => [field.code, field.value])),
@@ -138,8 +221,21 @@ function fixture(t, { released = true, comparison, image = false, loseFilingResp
       calls.reviews.push(input);
       return release.confirmation;
     },
+    async filingTypes() {
+      return [{
+        id: release.typeId, active: true, code: release.typeCode, requiresApproval: false,
+        expiryRequired: release.expiryDate != null, allowedEntityTypes: ['employee'],
+      }];
+    },
+    async filingFields(typeId) {
+      assert.equal(typeId, release.typeId);
+      return release.metadata.map(({ definitionId, code, fieldType }) => ({
+        id: definitionId, code, type: fieldType, required: true,
+      }));
+    },
     async fileExactIntake({ operationId, input, review }) {
       calls.filing.push(operationId);
+      calls.approvalInputs.push(input);
       assert.deepEqual(review, release.confirmation);
       assert.equal(input.uploadSessionId, intakeId);
       assert.equal(input.allowDuplicate, false);
@@ -155,17 +251,56 @@ function fixture(t, { released = true, comparison, image = false, loseFilingResp
       return receipt;
     },
     async documentDetails(id) {
-      return { id, status: 'active', currentVersionId: versionId, number: approvalReceipt.documentNo };
+      const renewal = renewalDocuments.find(document => document.id === id);
+      if (renewal) return { ...renewal, expiry: renewal.expiryDate };
+      return {
+        id, status: 'active', currentVersionId: versionId, number: approvalReceipt.documentNo,
+        companyId: config.companyId, branchId: config.branchId, documentTypeId: release.typeId,
+        sourceHash: 'a'.repeat(64),
+      };
+    },
+    async closedApprovalReceipt(sessionId) {
+      assert.equal(sessionId, intakeId);
+      return state.filedByOperation.values().next().value;
     },
     async originalFiles(documentId, currentVersionId) {
       calls.originals.push(documentId);
+      const renewal = renewalDocuments.find(document => document.id === documentId);
       return { hasMore: false, rows: [{
-        id: approvalReceipt.fileId, versionId: currentVersionId, role: 'original', sha256,
+        id: approvalReceipt.fileId, versionId: currentVersionId, role: 'original',
+        sha256: renewal?.originalSha256 ?? originalSha256, mime: primary.mime,
       }] };
     },
     async documentsByNumber(number) {
       calls.listings.push(number);
       return { rows: state.visible ? [{ id: approvalReceipt.documentId, number, status: 'active' }] : [] };
+    },
+    async createReviewedRenewal(request) {
+      calls.renewals.push(request);
+      const previous = release.renewal.predecessor;
+      assert.equal(request.documentId, previous.id);
+      assert.equal(request.sourceHash, previous.sourceHash);
+      state.renewal = {
+        id: 432, revision: 1, kind: 'renewal', status: 'requested', sourceDocumentId: previous.id,
+        sourceVersionId: previous.currentVersionId, parent: previous.subject,
+      };
+      return { operationId: request.operationId, request: state.renewal };
+    },
+    async submitRenewalReplacement(request) {
+      calls.renewals.push(request);
+      const candidate = release.renewal.candidate;
+      assert.equal(request.requestId, 432);
+      assert.equal(request.expectedRevision, 1);
+      assert.equal(request.documentId, candidate.id);
+      assert.equal(request.versionId, candidate.currentVersionId);
+      state.renewal = {
+        ...state.renewal, revision: 2, status: 'submitted',
+        submittedDocumentId: candidate.id, submittedVersionId: candidate.currentVersionId,
+      };
+      return { operationId: request.operationId, request: state.renewal };
+    },
+    async scopedRenewals() {
+      return { rows: state.renewal ? [state.renewal] : [], hasMore: false };
     },
   };
   const native = createEmployeeNativeFiling({
@@ -173,7 +308,10 @@ function fixture(t, { released = true, comparison, image = false, loseFilingResp
   });
   const signal = new AbortController().signal;
   let lifecycle;
-  const makeLifecycle = () => createEmployeeLifecycle({ config, store, graph, admissions, native, policy, signal });
+  const makeLifecycle = () => createEmployeeLifecycle({
+    config, store, graph, admissions, native, policy, signal,
+    report: (event, details) => calls.reports.push({ event, ...details }),
+  });
   lifecycle = makeLifecycle();
   return {
     calls, state, signal,
@@ -215,16 +353,24 @@ test('a signed H2S case completes only after native original and All Documents r
   assert.equal(workflow.calls.listings.length, 2);
 });
 
-test('an unreleased intake stays held and unsupported photos never reach native admission', async t => {
-  const workflow = fixture(t, { released: false, image: true });
+test('an unreleased intake stays held and Markdown sidecars never reach native admission', async t => {
+  const workflow = fixture(t, { released: false, sidecar: true });
   await throughVerification(workflow);
   assert.equal(workflow.row().stage, 'held');
   assert.equal(workflow.row().reason, 'approval_policy_unreleased');
-  assert.equal(workflow.row('fixture-image').stage, 'held');
-  assert.equal(workflow.row('fixture-image').reason, 'image_admission_not_released');
+  assert.equal(workflow.row('fixture-sidecar').stage, 'held');
+  assert.equal(workflow.row('fixture-sidecar').reason, 'unsupported_source_format_or_size');
   assert.equal(workflow.calls.admissions.length, 1);
   assert.equal(workflow.calls.reviews.length, 0);
   assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a signed generated sidecar has its own terminal outcome and is never admitted', async t => {
+  const workflow = fixture(t, { released: false, sidecar: true, excludeSidecar: true });
+  await throughVerification(workflow);
+  assert.equal(workflow.row('fixture-sidecar').stage, 'excluded');
+  assert.equal(workflow.row('fixture-sidecar').reason, 'derived_ocr_metadata_sidecar');
+  assert.equal(workflow.calls.admissions.length, 1);
 });
 
 test('an exact duplicate requires scoped original read-back and never sends filing', async t => {
@@ -236,6 +382,95 @@ test('an exact duplicate requires scoped original read-back and never sends fili
   assert.equal(workflow.row().stage, 'duplicate');
   assert.equal(workflow.row().reason, 'exact_duplicate_verified');
   assert.deepEqual(workflow.calls.originals, [duplicateId]);
+  assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a dependent native intake cannot be filed under an employee H2S release', async t => {
+  const workflow = fixture(t, { intakeBinding: { entityType: 'employee_dependent', entityId: 41 } });
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'held');
+  assert.equal(workflow.row().reason, 'native_filing_intake_binding_changed');
+  assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a signed passport profile files under the exact verified employee binding', async t => {
+  const workflow = fixture(t, {
+    prepareRelease: passportRelease, intakeBinding: { entityType: 'employee', entityId: 41 },
+    subjectBinding: employeeSubject,
+  });
+  workflow.state.visible = true;
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'filing', workflow.row().reason);
+  await workflow.step('filing');
+  assert.equal(workflow.row().stage, 'completed', workflow.row().reason);
+  assert.equal(workflow.row().documentNo, approvalReceipt.documentNo);
+  const [input] = workflow.calls.approvalInputs;
+  assert.equal(input.documentTypeId, 9);
+  assert.equal(input.issueDate, null);
+  assert.deepEqual(input.links, []);
+  assert.equal(workflow.calls.filing.length, 1);
+});
+
+test('a signed employee passport with a different native subject stays held', async t => {
+  const workflow = fixture(t, {
+    prepareRelease: passportRelease, intakeBinding: { entityType: 'employee', entityId: 42 },
+    subjectBinding: employeeSubject,
+  });
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'held');
+  assert.equal(workflow.row().reason, 'native_filing_intake_binding_changed');
+  assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a signed passport scan files as the exact original JPEG under its verified employee', async t => {
+  const workflow = fixture(t, {
+    jpeg: true, prepareRelease: passportRelease, intakeBinding: { entityType: 'employee', entityId: 41 },
+    subjectBinding: employeeSubject,
+  });
+  workflow.state.visible = true;
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'filing', workflow.row().reason);
+  await workflow.step('filing');
+  assert.equal(workflow.row().stage, 'completed', workflow.row().reason);
+  assert.equal(workflow.row().mime, 'image/jpeg');
+  assert.equal(workflow.calls.filing.length, 1);
+});
+
+test('a signed JPEG with an exact subject proceeds through intake and holds without a filing release', async t => {
+  const workflow = fixture(t, { jpeg: true, released: false, subjectBinding: employeeSubject });
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'held');
+  assert.equal(workflow.row().reason, 'approval_policy_unreleased');
+  assert.equal(workflow.calls.admissionSources[0].mime, 'image/jpeg');
+  assert.equal(workflow.calls.admissionSources[0].subjectBinding.entityId, employeeSubject.entityId);
+  assert.deepEqual(workflow.calls.ai, [intakeId]);
+  assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a possible renewal without exact predecessor evidence never reaches ordinary filing', async t => {
+  const workflow = fixture(t, { comparison: { kind: 'renewal_candidate', documentId: 330 } });
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'renewal');
+  await workflow.step('renewal');
+  assert.equal(workflow.row().stage, 'held');
+  assert.equal(workflow.row().reason, 'renewal_exact_predecessor_required');
+  assert.equal(workflow.calls.filing.length, 0);
+});
+
+test('a signed later-expiry replacement yields a native renewal request without superseding its predecessor', async t => {
+  const workflow = fixture(t, {
+    comparison: { kind: 'renewal_candidate', documentId: 330 }, prepareRelease: renewalRelease,
+  });
+  await throughVerification(workflow);
+  assert.equal(workflow.row().stage, 'renewal');
+  await workflow.step('renewal');
+  assert.equal(workflow.row().stage, 'held', workflow.row().reason);
+  assert.equal(workflow.row().reason, 'renewal_officer_confirmation_required');
+  assert.equal(workflow.row().renewalRequestId, 432);
+  assert.equal(workflow.row().renewalRevision, 1);
+  assert.equal(workflow.row().submittedRenewalRevision, 2);
+  assert.deepEqual(workflow.calls.originals, [330, 331]);
+  assert.deepEqual(workflow.calls.renewals.map(request => request.op), ['documentRequestCreate', 'documentRequestAct']);
   assert.equal(workflow.calls.filing.length, 0);
 });
 
@@ -255,7 +490,7 @@ test('a lost native filing response is reconciled after restart with the same op
   await workflow.step('filing');
   assert.equal(workflow.row().stage, 'completed');
   assert.equal(workflow.row().documentNo, approvalReceipt.documentNo);
-  assert.deepEqual(workflow.calls.filing, [operationId, operationId]);
+  assert.deepEqual(workflow.calls.filing, [operationId]);
   assert.equal(workflow.state.filedByOperation.size, 1);
   assert.equal(workflow.calls.admissions.length, 1);
 });

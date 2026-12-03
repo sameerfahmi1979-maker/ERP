@@ -52,6 +52,83 @@ describe("HTTP compatibility",()=>{
    expect(await denied.json()).toMatchObject({ success: true, data: { companyId: 1, branchId: 4, canReview: false } });
  });
 });
+describe("employee lifecycle document catalog API", () => {
+  it("returns exact catalog codes and policy alongside the original native type fields", async () => {
+    mocks.auth.mockResolvedValue(ctx(["dms.documents.view"]));
+    const catalog = query({
+      data: [
+        {
+          id: 11, type_code: "PASSPORT_COPY", name_en: "Passport", requires_expiry_tracking: true,
+          default_confidentiality: "confidential", requires_approval: true, allowed_entity_types: ["employee"],
+          is_active: true, ai_extraction_schema: { type: "object" },
+        },
+        {
+          id: 19, type_code: "OTHER_PASSPORT", name_en: "Passport", requires_expiry_tracking: false,
+          default_confidentiality: "internal", requires_approval: false, allowed_entity_types: [], is_active: true,
+        },
+      ],
+      count: 2,
+      error: null,
+    });
+    const from = vi.fn(() => catalog);
+    mocks.createClient.mockResolvedValue({ from });
+
+    const response = await POST(request({ op: "types" }));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      success: true,
+      data: [
+        {
+          id: 11, code: "PASSPORT_COPY", label: "Passport", expiryRequired: true, confidentiality: "confidential",
+          requiresApproval: true, allowedEntityTypes: ["employee"], active: true,
+        },
+        {
+          id: 19, code: "OTHER_PASSPORT", label: "Passport", expiryRequired: false, confidentiality: "internal",
+          requiresApproval: false, allowedEntityTypes: [], active: true,
+        },
+      ],
+    });
+    expect(from).toHaveBeenCalledExactlyOnceWith("dms_document_types");
+    expect(catalog.eq).toHaveBeenCalledWith("is_active", true);
+    expect(catalog.is).toHaveBeenCalledWith("deleted_at", null);
+  });
+
+  it("denies the catalog to an HR-only account before reading any data", async () => {
+    mocks.auth.mockResolvedValue(ctx(["hr.employees.view"]));
+
+    const response = await POST(request({ op: "types" }));
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ success: false, code: "permission_denied" });
+    expect(mocks.createClient).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { scope: "another company", companyId: 2, branchId: 3 },
+    { scope: "a sibling branch", companyId: 1, branchId: 4 },
+  ])("withholds another uploader's intake from a reviewer in $scope", async ({ companyId, branchId }) => {
+    const permissions = ["dms.documents.view", "dms.documents.preview", "dms.documents.review_ai"];
+    const actor = ctx(permissions);
+    actor.roleAssignments = [{ roleId: 1, roleCode: "reviewer", ownerCompanyId: 1, branchId: 3,
+      permissionCodes: permissions }];
+    mocks.auth.mockResolvedValue(actor);
+    const intake = query({
+      data: { id: 1, uploaded_by: 99, owning_company_id: companyId, owning_branch_id: branchId,
+        intake_status: "review_pending", document_id: null },
+      error: null,
+    });
+    const from = vi.fn(() => intake);
+    mocks.createClient.mockResolvedValue({ from });
+
+    const response = await POST(request({ op: "intake", code: "UP-1" }));
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ success: false, code: "unavailable" });
+    expect(from).toHaveBeenCalledExactlyOnceWith("dms_upload_sessions");
+    expect(mocks.intake).not.toHaveBeenCalled();
+  });
+});
 describe("folder checklist API",()=>{
  const missing=[{ruleId:2,label:"Emirates ID",typeCode:"EMIRATES_ID",documentTypeId:2}];
  const prepare=(items:typeof missing|null,count=items?.length??null)=>{

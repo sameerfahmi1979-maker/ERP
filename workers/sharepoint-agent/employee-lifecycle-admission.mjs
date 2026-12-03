@@ -5,7 +5,14 @@ const folderItemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const operationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const sessionCode = /^[A-F0-9]{32}$/;
 const fingerprint = /^[a-f0-9]{64}$/;
-const maxPdfBytes = 3 * 1024 * 1024;
+const maxSourceBytes = 3 * 1024 * 1024;
+const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const jpegHeader = Buffer.from([0xff, 0xd8, 0xff]);
+const sourceFormats = new Map([
+  ['application/pdf', { extension: /\.pdf$/i, bytes: bytes => bytes.subarray(0, 1024).includes('%PDF-') }],
+  ['image/jpeg', { extension: /\.jpe?g$/i, bytes: bytes => bytes.subarray(0, 3).equals(jpegHeader) }],
+  ['image/png', { extension: /\.png$/i, bytes: bytes => bytes.subarray(0, 8).equals(pngHeader) }],
+]);
 const intakeStates = new Set([
   'uploading', 'uploaded', 'ocr_pending', 'ocr_processing', 'ocr_complete',
   'ai_pending', 'ai_processing', 'ai_complete', 'review_pending', 'review_in_progress',
@@ -16,8 +23,24 @@ function validId(id) {
   return Number.isSafeInteger(id) && id > 0;
 }
 
+function requestContext(caseRow) {
+  if (caseRow.subjectBinding == null) {
+    if (caseRow.mime !== 'application/pdf') {
+      throw new ConnectionError('employee_admission_subject_binding_required');
+    }
+    return null;
+  }
+  const { entityType, entityId } = caseRow.subjectBinding;
+  if (!['employee', 'employee_dependent'].includes(entityType) || !validId(entityId)) {
+    throw new ConnectionError('employee_admission_subject_binding_invalid');
+  }
+  return { entityType, entityId };
+}
+
 export function createEmployeeAdmissionAdapter({ config, client, graph, signal }) {
+  const branchId = config?.branchId ?? null;
   if (!folderItemId.test(config?.folderId ?? '') || !validId(config.companyId) ||
+      (branchId !== null && !validId(branchId)) ||
       !operationId.test(config.authUserId ?? '')) {
     throw new ConnectionError('employee_admission_scope_invalid');
   }
@@ -37,7 +60,7 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
       throw new ConnectionError('employee_admission_actor_refused');
     }
     if (requireUploadScope && (!Array.isArray(scopes) ||
-        scopes.filter(scope => scope?.companyId === config.companyId && scope.branchId === null).length !== 1 ||
+        scopes.filter(scope => scope?.companyId === config.companyId && scope.branchId === branchId).length !== 1 ||
         scopes.some(scope => scope?.companyId !== config.companyId ||
           (scope.branchId !== null && !validId(scope.branchId))))) {
       throw new ConnectionError('employee_admission_scope_refused');
@@ -57,22 +80,25 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
         caseRow.etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(caseRow.etag)) {
       throw new ConnectionError('employee_admission_source_binding_invalid');
     }
-    if (caseRow.mime !== 'application/pdf' || !validId(caseRow.size) || caseRow.size > maxPdfBytes) {
+    const format = sourceFormats.get(caseRow.mime);
+    if (!format || !validId(caseRow.size) || caseRow.size > maxSourceBytes) {
       throw new ConnectionError('employee_admission_file_unsupported');
     }
+    const context = requestContext(caseRow);
 
     let source;
     try {
-      source = await graph.readReconciliationPdf({
-        id: caseRow.itemId, version: caseRow.version, etag: caseRow.etag,
-      }, config.folderId, signal);
+      const record = { id: caseRow.itemId, version: caseRow.version, etag: caseRow.etag };
+      source = caseRow.mime === 'application/pdf'
+        ? await graph.readReconciliationPdf(record, config.folderId, signal)
+        : await graph.readReconciliationFile({ ...record, mime: caseRow.mime, size: caseRow.size }, config.folderId, signal);
     } catch {
       throw new ConnectionError('employee_admission_source_unverified');
     }
     if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== caseRow.size ||
-        !source.bytes.subarray(0, 1024).includes('%PDF-') ||
+        !format.bytes(source.bytes) ||
         createHash('sha256').update(source.bytes).digest('hex') !== caseRow.sha256 ||
-        typeof source.name !== 'string' || !/\.pdf$/i.test(source.name) || [...source.name].length > 500 ||
+        typeof source.name !== 'string' || !format.extension.test(source.name) || [...source.name].length > 500 ||
         /[\u0000-\u001f\u007f-\u009f]/u.test(source.name)) {
       throw new ConnectionError('employee_admission_source_changed');
     }
@@ -82,8 +108,8 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
         version: 1,
         operationId: caseRow.admissionOperationId,
         authUserId: config.authUserId,
-        context: null,
-        scope: { companyId: config.companyId, branchId: null },
+        context,
+        ...(context === null ? { scope: { companyId: config.companyId, branchId } } : {}),
         metadata: {
           original_filename: source.name, mime_type: caseRow.mime,
           file_size_bytes: caseRow.size, sha256_hash: caseRow.sha256,
@@ -112,9 +138,10 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
 
   async function readRetained(caseRow) {
     if (!validId(caseRow?.sessionId) || !sessionCode.test(caseRow.sessionCode ?? '') ||
-        caseRow.mime !== 'application/pdf') {
+        !sourceFormats.has(caseRow.mime)) {
       throw new ConnectionError('employee_admission_handle_invalid');
     }
+    const context = requestContext(caseRow);
     let intake;
     try {
       intake = await client.intake(caseRow.sessionCode);
@@ -126,6 +153,10 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
         intake.canPreview !== true || typeof intake.canStart !== 'boolean' ||
         typeof intake.duplicate !== 'boolean' || (intake.documentId !== null && !validId(intake.documentId))) {
       throw new ConnectionError('employee_admission_read_mismatch');
+    }
+    if (intake.companyId !== config.companyId || intake.branchId !== branchId ||
+        intake.entityType !== (context?.entityType ?? null) || intake.entityId !== (context?.entityId ?? null)) {
+      throw new ConnectionError('employee_admission_read_scope_or_subject_mismatch');
     }
     return intake;
   }
@@ -162,7 +193,7 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
       if (receipt.uploadUrl !== null) {
         await checkFence(fence);
         try {
-          await client.upload(receipt, source.bytes);
+          await client.upload(receipt, source.bytes, caseRow.mime);
         } catch {
           throw new ConnectionError('employee_admission_transfer_unconfirmed');
         }

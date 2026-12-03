@@ -14,6 +14,20 @@ const maxBytes = 3 * 1024 * 1024;
 const intakeStatuses = new Set(['uploading', 'uploaded', 'ocr_processing', 'ai_processing',
   'review_pending', 'review_in_progress', 'failed', 'ocr_failed', 'ai_failed']);
 
+function matchesUploadSignature(bytes, mime) {
+  switch (mime) {
+    case 'application/pdf':
+      return /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) &&
+        bytes.subarray(-8192).includes('%%EOF');
+    case 'image/jpeg':
+      return bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
+    case 'image/png':
+      return bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
+    default:
+      return false;
+  }
+}
+
 export function readDmsPilotConfig(env) {
   if (!env.AGENT_DMS_PILOT) return null;
   const isBatch = env.AGENT_DMS_PILOT === 'small_batch';
@@ -155,7 +169,7 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
         return send();
       }
     },
-    async upload(admission, bytes) {
+    async upload(admission, bytes, mime = 'application/pdf') {
       let target;
       try {
         target = new URL(admission.uploadUrl, storageOrigin);
@@ -167,10 +181,13 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
           !target.searchParams.get('token')) {
         throw new ConnectionError('pilot_invalid_storage_destination');
       }
+      if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes || !matchesUploadSignature(bytes, mime)) {
+        throw new ConnectionError('pilot_invalid_upload_content');
+      }
       let response;
       try {
         response = await fetch(target, {
-          method: 'PUT', headers: { 'Content-Type': 'application/pdf', 'x-upsert': 'false' },
+          method: 'PUT', headers: { 'Content-Type': mime, 'x-upsert': 'false' },
           body: bytes, redirect: 'error', signal: signal(40_000),
         });
       } catch {
@@ -182,15 +199,22 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     complete: (request, sessionId) => post('complete', { request, sessionId }),
     intake: code => post('intake', { code }),
     start: sessionId => post('start', { sessionId }, 180_000),
+    filingTypes: () => post('types'),
+    filingFields: typeId => post('fields', { typeId }),
     verifyForFiling: context => post('verify', context, 60_000),
     fileExactIntake: request => post('approve', request, 120_000),
-    documentDetails: documentId => post('documentDetails', { documentId }),
+    closedApprovalReceipt: sessionId => post('recoverApproval', { sessionId, receiptOnly: true }),
+    documentDetails: (documentId, employeeId) => post('documentDetails', {
+      documentId, ...(employeeId === undefined ? {} : { employeeId }),
+    }),
     originalFiles: (documentId, versionId) => post('documentSources', {
       documentId, versionId, kind: 'files', page: 1,
     }),
     documentsByNumber: number => post('documents', { search: number, page: 1 }),
     createReviewedRenewal: ({ op, ...request }) => post('documentRequestCreate', request),
+    renewalCreationReceipt: original => post('documentReceiptLookup', { original }),
     submitRenewalReplacement: ({ op, ...request }) => post('documentRequestAct', request),
+    scopedRenewals: parent => post('documentRequests', { audience: 'parent', parent, page: 1 }),
   };
 }
 

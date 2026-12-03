@@ -16,19 +16,27 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const identifierPattern = /^[A-Za-z0-9_!-]{1,256}$/;
 const shaPattern = /^[0-9a-f]{64}$/;
 const reasonPattern = /^[a-z][a-z0-9_-]{0,95}$/;
+const typeCodePattern = /^[A-Z][A-Z0-9_-]{0,63}$/;
+const nativeAuthorityHold = 'native_review_authority_unverified';
+const policyHolds = new Set(['approval_policy_unreleased', nativeAuthorityHold]);
 const receiptFields = Object.freeze({
   sha256: value => typeof value === 'string' && shaPattern.test(value),
   admissionOperationId: value => typeof value === 'string' && uuidPattern.test(value),
   sessionId: isPositiveInteger,
   sessionCode: value => typeof value === 'string' && /^[A-Fa-f0-9]{32}$/.test(value),
   aiResultId: isPositiveInteger,
+  reviewedTypeId: isPositiveInteger,
+  reviewedTypeCode: value => typeof value === 'string' && typeCodePattern.test(value),
+  verificationPolicyDigest: value => typeof value === 'string' && shaPattern.test(value),
   approvalOperationId: value => typeof value === 'string' && uuidPattern.test(value),
+  approvalReleaseDigest: value => typeof value === 'string' && shaPattern.test(value),
   approvalRunId: isPositiveInteger,
   documentId: isPositiveInteger,
   documentNo: value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,80}$/.test(value),
   fileId: isPositiveInteger,
   renewalRequestId: isPositiveInteger,
   renewalRevision: isPositiveInteger,
+  submittedRenewalRevision: isPositiveInteger,
 });
 
 function isPositiveInteger(value) {
@@ -67,6 +75,21 @@ function nextEvidence(current, patch) {
   if (next.admissionOperationId && !next.sha256) throw new Error('employee_lifecycle_source_hash_required');
   if (next.sessionCode && !next.sessionId) throw new Error('employee_lifecycle_session_id_required');
   if (next.aiResultId && !next.sessionId) throw new Error('employee_lifecycle_session_id_required');
+  if (Boolean(next.reviewedTypeId) !== Boolean(next.reviewedTypeCode) ||
+      (next.reviewedTypeId && !next.aiResultId)) {
+    throw new Error('employee_lifecycle_reviewed_type_requires_result_and_reference');
+  }
+  if ((next.approvalReleaseDigest && !next.approvalOperationId) ||
+      (Object.hasOwn(patch, 'approvalOperationId') && !next.approvalReleaseDigest)) {
+    throw new Error('employee_lifecycle_approval_operation_and_release_required');
+  }
+  if (current.approvalOperationId && !current.approvalReleaseDigest && next.approvalReleaseDigest) {
+    throw new Error('employee_lifecycle_retained_approval_release_unknown');
+  }
+  if (next.submittedRenewalRevision && (!next.renewalRequestId || !next.renewalRevision ||
+      next.submittedRenewalRevision <= next.renewalRevision)) {
+    throw new Error('employee_lifecycle_renewal_revision_unconfirmed');
+  }
   return next;
 }
 
@@ -80,7 +103,7 @@ function validateStage(caseData) {
   if (['verification', 'filing', 'renewal', 'completed'].includes(stage) && !caseData.aiResultId) {
     throw new Error('employee_lifecycle_ai_receipt_required');
   }
-  if (stage === 'completed' && (!caseData.approvalOperationId || !caseData.documentId ||
+  if (stage === 'completed' && (!caseData.approvalOperationId || !caseData.approvalReleaseDigest || !caseData.documentId ||
       !caseData.documentNo || !caseData.fileId)) {
     throw new Error('employee_lifecycle_filing_receipt_required');
   }
@@ -109,7 +132,7 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
   }
 
   function control() {
-    const row = db.prepare('SELECT campaignId, folderId, companyId, expiresAt, paused, revision, reason FROM lifecycle_control WHERE singleton = 1').get();
+    const row = db.prepare('SELECT campaignId, folderId, companyId, expiresAt, paused, revision, reason, policyGeneration, policyDigest FROM lifecycle_control WHERE singleton = 1').get();
     return { ...row, paused: Boolean(row.paused) };
   }
 
@@ -118,14 +141,16 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
     return row ? { ...row } : null;
   }
 
-  function event(kind, now, caseData = null, reason = null) {
+  function event(kind, now, caseData = null, reason = null, authorizationDigest = null) {
     db.prepare(`
       INSERT INTO lifecycle_events
-        (kind, at, itemId, version, stage, leaseEpoch, sessionId, aiResultId, documentId, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (kind, at, itemId, version, stage, leaseEpoch, sessionId, aiResultId, documentId, reason,
+         reviewedTypeId, reviewedTypeCode, authorizationDigest)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(kind, now, caseData?.itemId ?? null, caseData?.version ?? null, caseData?.stage ?? null,
       caseData?.leaseEpoch ?? null, caseData?.sessionId ?? null, caseData?.aiResultId ?? null,
-      caseData?.documentId ?? null, reason);
+      caseData?.documentId ?? null, reason, caseData?.reviewedTypeId ?? null, caseData?.reviewedTypeCode ?? null,
+      authorizationDigest);
   }
 
   function currentLease(claim, now) {
@@ -143,9 +168,13 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
     const update = db.prepare(`
       UPDATE lifecycle_cases SET stage = $stage, reason = $reason, sha256 = $sha256,
         admissionOperationId = $admissionOperationId, sessionId = $sessionId, sessionCode = $sessionCode,
-        aiResultId = $aiResultId, approvalOperationId = $approvalOperationId, approvalRunId = $approvalRunId,
+        aiResultId = $aiResultId, reviewedTypeId = $reviewedTypeId, reviewedTypeCode = $reviewedTypeCode,
+        verificationPolicyDigest = $verificationPolicyDigest,
+        approvalOperationId = $approvalOperationId, approvalReleaseDigest = $approvalReleaseDigest,
+        approvalRunId = $approvalRunId,
         documentId = $documentId, documentNo = $documentNo, fileId = $fileId,
         renewalRequestId = $renewalRequestId, renewalRevision = $renewalRevision,
+        submittedRenewalRevision = $submittedRenewalRevision,
         attempts = $attempts, nextAttemptAt = $nextAttemptAt, leaseToken = $leaseToken,
         leaseUntil = $leaseUntil, updatedAt = $updatedAt
       WHERE itemId = $itemId AND version = $version
@@ -166,7 +195,9 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
           expiresAt INTEGER NOT NULL,
           paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
           revision INTEGER NOT NULL DEFAULT 0,
-          reason TEXT
+          reason TEXT,
+          policyGeneration INTEGER,
+          policyDigest TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS lifecycle_cases (
           itemId TEXT NOT NULL,
@@ -181,13 +212,18 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
           sessionId INTEGER UNIQUE,
           sessionCode TEXT,
           aiResultId INTEGER,
+          reviewedTypeId INTEGER,
+          reviewedTypeCode TEXT,
+          verificationPolicyDigest TEXT,
           approvalOperationId TEXT UNIQUE,
+          approvalReleaseDigest TEXT,
           approvalRunId INTEGER,
           documentId INTEGER,
           documentNo TEXT,
           fileId INTEGER,
           renewalRequestId INTEGER,
           renewalRevision INTEGER,
+          submittedRenewalRevision INTEGER,
           attempts INTEGER NOT NULL DEFAULT 0,
           nextAttemptAt INTEGER NOT NULL,
           leaseToken TEXT,
@@ -211,9 +247,15 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
           aiResultId INTEGER,
           documentId INTEGER,
           reason TEXT,
+          reviewedTypeId INTEGER,
+          reviewedTypeCode TEXT,
+          authorizationDigest TEXT,
           FOREIGN KEY (itemId, version) REFERENCES lifecycle_cases (itemId, version)
         ) STRICT;
       `);
+      const controlColumns = new Set(db.prepare('PRAGMA table_info(lifecycle_control)').all().map(row => row.name));
+      if (!controlColumns.has('policyGeneration')) db.exec('ALTER TABLE lifecycle_control ADD COLUMN policyGeneration INTEGER');
+      if (!controlColumns.has('policyDigest')) db.exec('ALTER TABLE lifecycle_control ADD COLUMN policyDigest TEXT');
       db.prepare(`
         INSERT INTO lifecycle_control (singleton, campaignId, folderId, companyId, expiresAt)
         VALUES (1, ?, ?, ?, ?) ON CONFLICT (singleton) DO NOTHING
@@ -223,6 +265,16 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
           existing.companyId !== companyId || existing.expiresAt !== expiry) {
         throw new Error('employee_lifecycle_scope_mismatch');
       }
+      const caseColumns = new Set(db.prepare('PRAGMA table_info(lifecycle_cases)').all().map(row => row.name));
+      const eventColumns = new Set(db.prepare('PRAGMA table_info(lifecycle_events)').all().map(row => row.name));
+      if (!caseColumns.has('reviewedTypeId')) db.exec('ALTER TABLE lifecycle_cases ADD COLUMN reviewedTypeId INTEGER');
+      if (!caseColumns.has('reviewedTypeCode')) db.exec('ALTER TABLE lifecycle_cases ADD COLUMN reviewedTypeCode TEXT');
+      if (!caseColumns.has('verificationPolicyDigest')) db.exec('ALTER TABLE lifecycle_cases ADD COLUMN verificationPolicyDigest TEXT');
+      if (!caseColumns.has('approvalReleaseDigest')) db.exec('ALTER TABLE lifecycle_cases ADD COLUMN approvalReleaseDigest TEXT');
+      if (!caseColumns.has('submittedRenewalRevision')) db.exec('ALTER TABLE lifecycle_cases ADD COLUMN submittedRenewalRevision INTEGER');
+      if (!eventColumns.has('reviewedTypeId')) db.exec('ALTER TABLE lifecycle_events ADD COLUMN reviewedTypeId INTEGER');
+      if (!eventColumns.has('reviewedTypeCode')) db.exec('ALTER TABLE lifecycle_events ADD COLUMN reviewedTypeCode TEXT');
+      if (!eventColumns.has('authorizationDigest')) db.exec('ALTER TABLE lifecycle_events ADD COLUMN authorizationDigest TEXT');
     });
   } catch (error) {
     db.close();
@@ -234,10 +286,10 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
       const { itemId, version, etag, size, mime, stage = 'intake', reason = null } = input;
       if (typeof itemId !== 'string' || !identifierPattern.test(itemId) || !isShortText(version, 512) ||
           !isShortText(etag, 512) || !isTime(size) || !isShortText(mime, 127) ||
-          !['intake', 'held'].includes(stage) || !isTime(now)) {
+          !['intake', 'held', 'excluded'].includes(stage) || !isTime(now)) {
         throw new Error('invalid_employee_lifecycle_source');
       }
-      validateReason(reason, stage === 'held');
+      validateReason(reason, stage !== 'intake');
       return write(() => {
         const existing = getCase(itemId, version);
         if (existing) {
@@ -261,6 +313,41 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
     getCase,
     listCases() {
       return db.prepare('SELECT * FROM lifecycle_cases ORDER BY createdAt, itemId, version').all().map(row => ({ ...row }));
+    },
+    summarize() {
+      const rows = db.prepare(`
+        SELECT reviewedTypeId, reviewedTypeCode, stage, reason, COUNT(*) AS count
+        FROM lifecycle_cases
+        GROUP BY reviewedTypeId, reviewedTypeCode, stage, reason
+        ORDER BY reviewedTypeCode, reviewedTypeId, stage, reason
+      `).all();
+      const summary = { total: 0, byStage: {}, byReason: {}, reviewedTypes: [],
+        unknownType: { total: 0, byStage: {}, byReason: {} } };
+      const types = new Map();
+      const add = (target, row) => {
+        target.total += row.count;
+        target.byStage[row.stage] = (target.byStage[row.stage] ?? 0) + row.count;
+        if (row.reason) {
+          const previous = Object.hasOwn(target.byReason, row.reason) ? target.byReason[row.reason] : 0;
+          target.byReason[row.reason] = previous + row.count;
+        }
+      };
+      for (const row of rows) {
+        add(summary, row);
+        if (!row.reviewedTypeId || !row.reviewedTypeCode) {
+          add(summary.unknownType, row);
+          continue;
+        }
+        const key = `${row.reviewedTypeId}:${row.reviewedTypeCode}`;
+        if (!types.has(key)) {
+          const group = { reviewedTypeId: row.reviewedTypeId, reviewedTypeCode: row.reviewedTypeCode,
+            total: 0, byStage: {}, byReason: {} };
+          types.set(key, group);
+          summary.reviewedTypes.push(group);
+        }
+        add(types.get(key), row);
+      }
+      return summary;
     },
     claim(stage, { limit = 1, leaseMs = 300_000, now = Date.now() } = {}) {
       if (!activeStages.has(stage) || !isPositiveInteger(limit) || limit > 16 ||
@@ -327,6 +414,21 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
         return row;
       });
     },
+    bindPolicy(generation, digest, { now = Date.now() } = {}) {
+      if (!isPositiveInteger(generation) || !shaPattern.test(digest)) throw Error('employee_lifecycle_policy_binding_invalid');
+      return write(() => {
+        const scope = control();
+        if (scope.policyGeneration === generation && scope.policyDigest === digest) return scope;
+        if (scope.expiresAt <= now || generation <= (scope.policyGeneration ?? 0) ||
+            scope.policyDigest === digest) throw Error('employee_lifecycle_policy_generation_stale');
+        db.prepare('UPDATE lifecycle_control SET policyGeneration = ?, policyDigest = ?, revision = revision + 1 WHERE singleton = 1')
+          .run(generation, digest);
+        db.prepare('UPDATE lifecycle_cases SET leaseToken = NULL, leaseUntil = NULL, updatedAt = ? WHERE leaseToken IS NOT NULL')
+          .run(now);
+        event('policy_bound', now, null, null, digest);
+        return control();
+      });
+    },
     setPaused(paused, { reason, now = Date.now() } = {}) {
       if (typeof paused !== 'boolean' || !isTime(now)) throw new Error('invalid_employee_lifecycle_control');
       validateReason(reason, true);
@@ -346,20 +448,55 @@ export function openEmployeeLifecycleStore(file, { campaignId, folderId, company
         return control();
       });
     },
-    requeueVerification(itemId, version, { reason, now = Date.now() } = {}) {
+    requeueAdmission(itemId, version, { admission, policyDigest, now = Date.now() } = {}) {
+      if (!admission || !isTime(now) || typeof policyDigest !== 'string' || !shaPattern.test(policyDigest)) return null;
+      return write(() => {
+        const scope = control();
+        const current = getCase(itemId, version);
+        if (scope.paused || scope.expiresAt <= now || scope.policyDigest !== policyDigest ||
+            current?.stage !== 'held' || !['image_verified_subject_required', 'source_admission_not_released'].includes(current.reason) ||
+            current.leaseToken || current.admissionOperationId || current.sessionId ||
+            admission.itemId !== itemId || admission.version !== version ||
+            (admission.mime ?? 'application/pdf') !== current.mime || !shaPattern.test(admission.sha256) ||
+            (current.mime !== 'application/pdf' && admission.imagePurpose !== 'document_scan')) return null;
+        const row = save({ ...current, stage: 'intake', reason: null, nextAttemptAt: now, updatedAt: now, attempts: 0 });
+        event('admission_requeued', now, row, null, policyDigest);
+        return row;
+      });
+    },
+    requeueVerification(itemId, version, { reason, release, policyDigest, now = Date.now() } = {}) {
       validateReason(reason, true);
       if (!isTime(now)) throw new Error('invalid_employee_lifecycle_time');
+      if (!release || typeof policyDigest !== 'string' || !shaPattern.test(policyDigest)) return null;
       return write(() => {
         const scope = control();
         if (scope.paused || scope.expiresAt <= now) return null;
         const current = getCase(itemId, version);
-        if (current?.stage !== 'held' || current.reason !== 'approval_policy_unreleased' ||
-            !current.sessionId || !current.aiResultId || current.leaseToken) return null;
+        if (current?.stage !== 'held' || !policyHolds.has(current.reason) ||
+            !current.sessionId || !current.aiResultId || current.leaseToken ||
+            current.approvalOperationId || current.documentId) return null;
+        if (current.verificationPolicyDigest === policyDigest ||
+            (current.reason === nativeAuthorityHold && !current.verificationPolicyDigest)) return null;
+        // The caller verifies the signed policy. Reopen only its exact retained
+        // case and record which accepted policy permitted this transition.
+        if (release.campaignId !== scope.campaignId || release.companyId !== scope.companyId ||
+            release.sourceItemId !== current.itemId || release.sourceVersion !== current.version ||
+            release.sourceSha256 !== current.sha256 || release.sessionId !== current.sessionId ||
+            release.aiResultId !== current.aiResultId || !isPositiveInteger(release.typeId) ||
+            (current.reviewedTypeId && release.typeId !== current.reviewedTypeId) ||
+            (current.reviewedTypeCode && release.typeCode !== current.reviewedTypeCode) ||
+            !isShortText(release.policyRevision, 64)) return null;
+        const used = db.prepare(`
+          SELECT 1 FROM lifecycle_events
+          WHERE kind = 'verification_requeued' AND itemId = ? AND version = ? AND authorizationDigest = ?
+        `).get(itemId, version, policyDigest);
+        if (used) return null;
         const next = { ...current, stage: 'verification', reason: null, nextAttemptAt: now,
+          verificationPolicyDigest: policyDigest,
           updatedAt: now, attempts: 0 };
         validateStage(next);
         const row = save(next);
-        event('verification_requeued', now, row, reason);
+        event('verification_requeued', now, row, reason, policyDigest);
         return row;
       });
     },

@@ -2,6 +2,11 @@ const graphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+const maxApprovedBytes = 3 * 1024 * 1024;
+const imageSignatures = new Map([
+  ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
+  ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
+]);
 
 export class ConnectionError extends Error {}
 
@@ -157,7 +162,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return { cursor: continuation, more: next != null, changes };
   }
 
-  async function resolveAncestry(item, parents, signal) {
+  async function resolveAncestry(item, parents, signal, rejectRemote = false) {
     const visited = new Set([item.id]);
     const ancestors = [];
     let current = item;
@@ -172,7 +177,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       visited.add(parent);
       if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal));
       current = parents.get(parent);
-      if (!current?.folder) return null;
+      if (!current?.folder || (rejectRemote && current.remoteItem)) return null;
     }
     return null;
   }
@@ -307,22 +312,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return records;
   }
 
-  async function readApprovedPdf(id, etag, shutdown, version, requiredFolder) {
-    if (!itemId.test(id)) throw new ConnectionError('pilot_item_invalid');
-    if (version === undefined && !etag) throw new ConnectionError('pilot_source_unverified');
-    const deadline = AbortSignal.timeout(45_000);
-    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
-    const first = await readItem(id, signal);
-    const observedVersion = first && (first.cTag ? `c:${first.cTag}` : `e:${first.eTag}`);
-    const ancestry = first && await resolveAncestry(first, new Map(), signal);
-    if (first?.file?.mimeType !== 'application/pdf' || typeof first.eTag !== 'string' || !first.eTag ||
-        (version !== undefined && observedVersion !== version) ||
-        (etag !== undefined && first.eTag !== etag) ||
-        !Number.isSafeInteger(first.size) || first.size < 1 || first.size > 3 * 1024 * 1024 ||
-        (!ancestry || (requiredFolder && !ancestry.includes(requiredFolder)))) {
-      throw new ConnectionError('pilot_source_unverified');
-    }
-
+  async function downloadApprovedBytes(id, expectedSize, signal, requireFullResponse = false) {
     let response;
     try {
       const token = await acquireToken(signal);
@@ -342,7 +332,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       if (error instanceof ConnectionError) throw error;
       throw new ConnectionError('pilot_download_unavailable');
     }
-    if (!response.ok || !response.body) {
+    if (!response.ok || !response.body || (requireFullResponse && (response.status !== 200 || response.redirected))) {
       await response.body?.cancel().catch(() => {});
       throw new ConnectionError('pilot_download_unavailable');
     }
@@ -350,17 +340,74 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     let size = 0;
     for await (const chunk of response.body) {
       size += chunk.length;
-      if (size > first.size) throw new ConnectionError('pilot_size_changed');
+      if (size > expectedSize) throw new ConnectionError('pilot_size_changed');
       chunks.push(chunk);
     }
+    return Buffer.concat(chunks, size);
+  }
+
+  async function readApprovedPdf(id, etag, shutdown, version, requiredFolder) {
+    if (!itemId.test(id)) throw new ConnectionError('pilot_item_invalid');
+    if (version === undefined && !etag) throw new ConnectionError('pilot_source_unverified');
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+    const first = await readItem(id, signal);
+    const observedVersion = first && (first.cTag ? `c:${first.cTag}` : `e:${first.eTag}`);
+    const ancestry = first && await resolveAncestry(first, new Map(), signal);
+    if (first?.file?.mimeType !== 'application/pdf' || typeof first.eTag !== 'string' || !first.eTag ||
+        (version !== undefined && observedVersion !== version) ||
+        (etag !== undefined && first.eTag !== etag) ||
+        !Number.isSafeInteger(first.size) || first.size < 1 || first.size > maxApprovedBytes ||
+        (!ancestry || (requiredFolder && !ancestry.includes(requiredFolder)))) {
+      throw new ConnectionError('pilot_source_unverified');
+    }
+
+    const bytes = await downloadApprovedBytes(id, first.size, signal);
     const last = await readItem(id, signal);
     const currentAncestry = last && await resolveAncestry(last, new Map(), signal);
-    if (size !== first.size || last?.size !== first.size || last.eTag !== first.eTag || last.cTag !== first.cTag || last.name !== first.name ||
+    if (bytes.length !== first.size || last?.size !== first.size || last.eTag !== first.eTag || last.cTag !== first.cTag || last.name !== first.name ||
         last.parentReference?.id !== first.parentReference.id || !currentAncestry ||
         (requiredFolder && !currentAncestry.includes(requiredFolder))) {
       throw new ConnectionError('pilot_source_changed');
     }
-    return { name: first.name, bytes: Buffer.concat(chunks) };
+    return { name: first.name, bytes };
+  }
+
+  // The employee lifecycle checks the signed authorization and the original hash.
+  async function readReconciliationFile(record, folderId, shutdown) {
+    const { id, version, etag, mime, size } = record ?? {};
+    if (typeof id !== 'string' || !itemId.test(id) || id === config.sourceId || id === config.indexId ||
+        typeof folderId !== 'string' || !itemId.test(folderId) || folderId === config.indexId || id === folderId ||
+        typeof version !== 'string' || !/^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u.test(version) ||
+        typeof etag !== 'string' || !etag.trim() || etag === '*' || etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(etag) ||
+        !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > maxApprovedBytes) {
+      throw new ConnectionError('reconciliation_file_binding_invalid');
+    }
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+
+    async function readBoundFile() {
+      const item = await readItem(id, signal);
+      if (item?.file?.mimeType !== mime || item.folder || item.remoteItem || item.eTag !== etag || item.size !== size) return null;
+      const ancestors = await resolveAncestry(item, new Map(), signal, true);
+      if (!ancestors?.includes(folderId)) return null;
+      const file = reconciliationFile(item, ancestors);
+      return file.version === version ? file : null;
+    }
+
+    const first = await readBoundFile();
+    if (!first) throw new ConnectionError('reconciliation_file_unverified');
+    const bytes = await downloadApprovedBytes(id, size, signal, true);
+    const last = await readBoundFile();
+    if (bytes.length !== size || !last || last.name !== first.name || last.ancestors.length !== first.ancestors.length ||
+        last.ancestors.some((ancestor, index) => ancestor !== first.ancestors[index])) {
+      throw new ConnectionError('reconciliation_file_changed');
+    }
+    const signature = imageSignatures.get(mime);
+    const matchesSignature = signature ? bytes.subarray(0, signature.length).equals(signature)
+      : /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) && bytes.subarray(-8192).includes('%%EOF');
+    if (!matchesSignature) throw new ConnectionError('reconciliation_file_signature_invalid');
+    return { name: first.name, bytes };
   }
 
   return {
@@ -369,6 +416,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     readReconciliationFolder,
     readReconciliationPage,
     readReconciliationMetadata,
+    readReconciliationFile,
     readReconciliationPdf: (record, folderId, signal) => readApprovedPdf(record.id, record.etag, signal, record.version, folderId),
     async reconciliationSubfolders(folderId, signal) {
       await folderAncestry(folderId, signal);

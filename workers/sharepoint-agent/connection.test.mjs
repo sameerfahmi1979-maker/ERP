@@ -128,3 +128,129 @@ test('enumerates a verified subfolder, its paginated children and no private ind
   assert.deepEqual(seen, [source, source, 'SUB']);
   await assert.rejects(graph.readReconciliationFolder('OUTSIDE', { maxItems: 20 }), /reconciliation_folder_out_of_scope/);
 });
+
+const reconciliationFolder = 'employee-folder';
+const reconciliationId = 'source-item';
+const contentURL = `${root}/items/${reconciliationId}/content`;
+const privateURL = 'https://algtnet.sharepoint.com/private-download?token=fixture';
+const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
+
+function reconciliationFixture({
+  mime = 'image/png', bytes = pngBytes, after = {}, before = {}, redirect = privateURL,
+  nested = {}, downloaded = bytes, downloadStatus = 200, cTag = '"bytes"',
+} = {}) {
+  const config = readConnectionConfig(env);
+  const record = { id: reconciliationId, version: cTag ? `c:${cTag}` : 'e:"metadata"', etag: '"metadata"', mime, size: bytes.length };
+  const parent = id => ({ driveId: config.driveId, id });
+  const itemMetadata = { id: record.id, name: 'original', file: { mimeType: mime },
+    eTag: record.etag, cTag, size: record.size, parentReference: parent('nested') };
+  const remoteCalls = [];
+  let metadataReads = 0;
+  const connection = createSharePointConnection(config, { fetch: async (input, options) => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') return Response.json({
+      access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600,
+    });
+    remoteCalls.push({ url: url.href, ...options });
+    if (url.href === contentURL && redirect) return new Response(null, { status: 302, headers: { location: redirect } });
+    if (url.href === privateURL || url.href === contentURL) return new Response(downloaded, { status: downloadStatus });
+    const id = url.pathname.split('/').at(-1);
+    if (id === reconciliationId) return Response.json({ ...itemMetadata, ...(++metadataReads === 1 ? before : after) });
+    if (id === 'nested') return Response.json({ id, folder: {}, parentReference: parent(reconciliationFolder), ...nested });
+    if (id === reconciliationFolder || id === 'other-folder') return Response.json({ id, folder: {}, parentReference: parent(config.sourceId) });
+    return new Response(null, { status: 404 });
+  } });
+  return { connection, record, remoteCalls, read: () => connection.readReconciliationFile(record, reconciliationFolder) };
+}
+
+test('reads exact JPEG, PNG and PDF reconciliation bytes with two metadata proofs', async () => {
+  for (const [mime, bytes, cTag] of [
+    ['image/jpeg', jpegBytes, '"content-version"'],
+    ['image/png', pngBytes, null],
+    ['application/pdf', Buffer.from('%PDF-1.7\nfixture\n%%EOF'), '"content-version"'],
+  ]) {
+    const f = reconciliationFixture({ mime, bytes, cTag });
+    assert.deepEqual(await f.read(), { name: 'original', bytes });
+    assert.deepEqual(f.remoteCalls.map(({ url }) => new URL(url).pathname.split('/').at(-1)),
+      [reconciliationId, 'nested', reconciliationFolder, 'content', 'private-download', reconciliationId, 'nested', reconciliationFolder]);
+    const content = f.remoteCalls.find(call => call.url === contentURL);
+    const privateRead = f.remoteCalls.find(call => call.url === privateURL);
+    assert.equal(content.headers.Authorization, 'Bearer fixture-token');
+    assert.equal(content.redirect, 'manual');
+    assert.equal(privateRead.headers, undefined);
+    assert.equal(privateRead.redirect, 'error');
+  }
+});
+
+test('rejects changes in reconciliation metadata before issuing a content request', async () => {
+  for (const before of [
+    { eTag: 'other-etag' }, { cTag: 'other-content-version' }, { file: { mimeType: 'image/jpeg' } },
+    { size: pngBytes.length + 1 }, { remoteItem: {} }, { folder: {} },
+    { parentReference: { id: 'other-folder', driveId: env.GRAPH_DRIVE_ID } },
+    { parentReference: { id: env.GRAPH_INDEX_FOLDER_ID, driveId: env.GRAPH_DRIVE_ID } },
+    { parentReference: { id: reconciliationFolder, driveId: 'sibling-drive' } },
+  ]) {
+    const f = reconciliationFixture({ before });
+    await assert.rejects(f.read(), /reconciliation_file_unverified/);
+    assert.ok(f.remoteCalls.every(call => call.url !== contentURL));
+  }
+  const remoteFolder = reconciliationFixture({ nested: { remoteItem: {} } });
+  await assert.rejects(remoteFolder.read(), /reconciliation_file_unverified/);
+  assert.ok(remoteFolder.remoteCalls.every(call => call.url !== contentURL));
+});
+
+test('rejects reconciliation metadata and ancestry changes after private download', async () => {
+  for (const after of [
+    { eTag: 'other-etag' }, { cTag: 'other-content-version' }, { file: { mimeType: 'image/jpeg' } },
+    { size: pngBytes.length + 1 }, { name: 'renamed' }, { remoteItem: {} }, { folder: {} },
+    { parentReference: { id: reconciliationFolder, driveId: env.GRAPH_DRIVE_ID } },
+    { parentReference: { id: 'other-folder', driveId: env.GRAPH_DRIVE_ID } },
+    { parentReference: { id: env.GRAPH_INDEX_FOLDER_ID, driveId: env.GRAPH_DRIVE_ID } },
+  ]) {
+    const f = reconciliationFixture({ after });
+    await assert.rejects(f.read(), /reconciliation_file_changed/);
+    assert.equal(f.remoteCalls.filter(call => call.url === privateURL).length, 1);
+  }
+});
+
+test('fails closed for malformed reconciliation bindings and never widens ordinary PDF reads', async () => {
+  const f = reconciliationFixture();
+  for (const binding of [
+    { id: '../another-item' }, { version: undefined }, { version: 'c:\n' }, { etag: undefined }, { etag: '*' },
+    { mime: 'image/webp' }, { size: undefined }, { size: 0 }, { size: 3 * 1024 * 1024 + 1 },
+  ]) {
+    await assert.rejects(f.connection.readReconciliationFile({ ...f.record, ...binding }, reconciliationFolder),
+      /reconciliation_file_binding_invalid/);
+  }
+  await assert.rejects(f.connection.readReconciliationFile(f.record, null), /reconciliation_file_binding_invalid/);
+  assert.equal(f.remoteCalls.length, 0);
+  await assert.rejects(f.connection.readReconciliationPdf(f.record, reconciliationFolder), /pilot_source_unverified/);
+  await assert.rejects(f.connection.readDiscoveredPdf(f.record.id, f.record.version, undefined, f.record.etag), /pilot_source_unverified/);
+  assert.ok(f.remoteCalls.every(call => call.url !== contentURL));
+});
+
+test('rejects incomplete, oversized and mislabeled reconciliation bytes', async () => {
+  for (const [options, error] of [
+    [{ downloaded: pngBytes.subarray(0, pngBytes.length - 1) }, /reconciliation_file_changed/],
+    [{ downloaded: Buffer.concat([pngBytes, Buffer.from([0])]) }, /pilot_size_changed/],
+    [{ downloadStatus: 206 }, /pilot_download_unavailable/],
+    [{ mime: 'image/jpeg', bytes: pngBytes }, /reconciliation_file_signature_invalid/],
+    [{ mime: 'image/png', bytes: jpegBytes }, /reconciliation_file_signature_invalid/],
+  ]) {
+    await assert.rejects(reconciliationFixture(options).read(), error);
+  }
+  const maximum = Buffer.alloc(3 * 1024 * 1024);
+  pngBytes.copy(maximum);
+  const f = reconciliationFixture({ bytes: maximum, redirect: null });
+  assert.ok((await f.read()).bytes.equals(maximum));
+});
+
+test('refuses to follow reconciliation redirects outside the approved private origin', async () => {
+  for (const redirect of ['http://algtnet.sharepoint.com/private', 'https://sibling.sharepoint.com/private',
+    'https://user@algtnet.sharepoint.com/private', 'https://algtnet.sharepoint.com/private#token']) {
+    const f = reconciliationFixture({ redirect });
+    await assert.rejects(f.read(), /pilot_download_destination_invalid/);
+    assert.ok(f.remoteCalls.every(call => call.url !== redirect));
+  }
+});

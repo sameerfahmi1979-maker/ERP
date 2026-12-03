@@ -19,6 +19,7 @@ function fixture() {
   let state = {
     id: 5, code, status: 'uploaded', canStart: false, canPreview: true, ai: null,
     documentId: null, duplicate: false, mime: caseRow.mime, name: source.name,
+    companyId: config.companyId, branchId: null, entityType: null, entityId: null,
   };
   const client = {
     profile: async () => ({
@@ -30,9 +31,10 @@ function fixture() {
       calls.push(['admit', request]);
       return { id: 5, code, duplicate: false, uploadUrl: 'signed-url' };
     },
-    upload: async (receipt, bytes) => {
+    upload: async (receipt, bytes, mime) => {
       assert.equal(receipt.id, 5);
       assert.deepEqual(bytes, source.bytes);
+      assert.equal(mime, caseRow.mime);
       calls.push(['upload']);
     },
     complete: async (request, id) => {
@@ -159,4 +161,81 @@ test('a pause during transfer leaves completion and extraction for the same inta
   client.admit = async () => ({ id: 5, code, duplicate: false, uploadUrl: null });
   assert.equal((await adapter.stage(retained, allow)).canStart, true);
   assert.deepEqual(calls.map(call => call[0]), ['admit', 'upload', 'complete']);
+});
+
+for (const original of [
+  { mime: 'image/jpeg', name: 'employee.jpeg', bytes: Buffer.from([0xff, 0xd8, 0xff, 0xee]), entityType: 'employee' },
+  { mime: 'image/png', name: 'dependent.png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), entityType: 'employee_dependent' },
+]) {
+  test(`admits and stages exact ${original.mime} bytes for a signed ${original.entityType} context`, async () => {
+    const { adapter, client, graph, calls, setState } = fixture();
+    const subjectBinding = { entityType: original.entityType, entityId: 37 };
+    const image = { ...caseRow, mime: original.mime, size: original.bytes.length, subjectBinding,
+      sha256: createHash('sha256').update(original.bytes).digest('hex') };
+    graph.readReconciliationFile = async (record, folderId) => {
+      assert.deepEqual(record, {
+        id: image.itemId, version: image.version, etag: image.etag, mime: image.mime, size: image.size,
+      });
+      assert.equal(folderId, config.folderId);
+      return original;
+    };
+    client.upload = async (receipt, bytes, mime) => {
+      assert.equal(receipt.id, 5);
+      assert.equal(mime, original.mime);
+      assert.deepEqual(bytes, original.bytes);
+      calls.push(['upload']);
+    };
+    setState({ ...subjectBinding, mime: original.mime, name: original.name });
+
+    const result = await adapter.admit(image, allow);
+    assert.deepEqual(calls[0][1].context, subjectBinding);
+    assert.equal('scope' in calls[0][1], false);
+    assert.deepEqual(calls[0][1].metadata, { original_filename: original.name, mime_type: image.mime,
+      file_size_bytes: image.size, sha256_hash: image.sha256 });
+    assert.deepEqual(calls.map(call => call[0]), ['admit']);
+    assert.equal((await adapter.stage({ ...image, ...result }, allow)).canStart, true);
+    assert.equal((await adapter.start({ ...image, ...result }, allow)).status, 'review_pending');
+    assert.deepEqual(calls[0][1], calls[1][1]);
+    assert.deepEqual(calls.map(call => call[0]), ['admit', 'admit', 'upload', 'complete', 'start']);
+  });
+}
+
+test('a PDF can carry the same signed subject binding and inherits its native scope', async () => {
+  const { adapter, calls } = fixture();
+  const subjectBinding = { entityType: 'employee', entityId: 37 };
+  assert.equal((await adapter.admit({ ...caseRow, subjectBinding }, allow)).status, 'admitted');
+  assert.deepEqual(calls[0][1].context, subjectBinding);
+  assert.equal('scope' in calls[0][1], false);
+});
+
+test('rejects an unsigned image, wrong filename extension, or wrong image signature before any admission', async () => {
+  const { adapter, graph, calls } = fixture();
+  const image = { ...caseRow, mime: 'image/jpeg' };
+  const subjectBinding = { entityType: 'employee', entityId: 37 };
+  await assert.rejects(adapter.admit(image, allow), /subject_binding_required/);
+  await assert.rejects(adapter.admit({ ...image, subjectBinding: { ...subjectBinding, entityType: 'party' } }, allow),
+    /subject_binding_invalid/);
+  graph.readReconciliationFile = async () => ({ name: 'photo.jpg', bytes: source.bytes });
+  await assert.rejects(adapter.admit({ ...image, subjectBinding }, allow), /source_changed/);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xee]);
+  graph.readReconciliationFile = async () => ({ name: 'photo.png', bytes: jpeg });
+  await assert.rejects(adapter.admit({ ...image, subjectBinding, size: jpeg.length,
+    sha256: createHash('sha256').update(jpeg).digest('hex') }, allow), /source_changed/);
+  assert.deepEqual(calls, []);
+});
+
+test('scope or origin mismatch prevents transfer and AI start even when the intake claims it is ready', async () => {
+  const { adapter, calls, setState } = fixture();
+  const subjectBinding = { entityType: 'employee_dependent', entityId: 37 };
+  const caseWithBinding = { ...retained, subjectBinding };
+  setState({ companyId: 2, ...subjectBinding });
+  await assert.rejects(adapter.stage(caseWithBinding, allow), /read_scope_or_subject_mismatch/);
+  setState({ companyId: config.companyId, branchId: 5 });
+  await assert.rejects(adapter.stage(caseWithBinding, allow), /read_scope_or_subject_mismatch/);
+  setState({ branchId: null, entityType: 'employee', canStart: true });
+  await assert.rejects(adapter.start(caseWithBinding, allow), /read_scope_or_subject_mismatch/);
+  setState({ entityType: 'employee_dependent', entityId: 38 });
+  await assert.rejects(adapter.start(caseWithBinding, allow), /read_scope_or_subject_mismatch/);
+  await assert.rejects(adapter.start(retained, allow), /read_scope_or_subject_mismatch/);
+  assert.deepEqual(calls, []);
 });

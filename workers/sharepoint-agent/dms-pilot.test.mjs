@@ -104,12 +104,70 @@ test('uses the declared ERP actor and sends PDF bytes only to its original signe
   const storage = `https://mmiefuieduzdiiwnqpie.supabase.co/storage/v1/object/upload/sign/dms-temp/sessions/${code}/verified.pdf?token=mock`;
   await client.upload({ code, uploadUrl: storage }, bytes);
   assert.equal(calls[2].options.headers.Authorization, undefined);
+  assert.equal(calls[2].options.headers['Content-Type'], 'application/pdf');
   assert.equal(calls[2].options.headers['x-upsert'], 'false');
   assert.equal(calls[2].options.redirect, 'error');
   for (const url of [storage.replace('mmiefuieduzdiiwnqpie.supabase.co', 'example.net'), storage.replace(code, 'OTHER')]) {
     await assert.rejects(client.upload({ code, uploadUrl: url }, bytes), /pilot_invalid_storage_destination/);
   }
   assert.equal(calls.length, 3);
+});
+
+test('sends explicit JPEG and PNG bytes with their declared MIME and rejects mismatched or out-of-bound uploads', async () => {
+  const calls = [];
+  const client = createDmsPilotClient({ ...config, oneFileSession: 'mock.payload.signature' }, {
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      return new Response(null, { status: 200 });
+    },
+  });
+  const base = `/storage/v1/object/upload/sign/dms-temp/sessions/${code}`;
+  const jpgSlot = { code, uploadUrl: `${base}/photo.jpg?token=mock` };
+  const pngSlot = { code, uploadUrl: `${base}/scan.png?token=mock` };
+  const jpeg = Buffer.from('ffd8ffe00000ffd9', 'hex');
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+
+  await client.upload(jpgSlot, jpeg, 'image/jpeg');
+  await client.upload(pngSlot, png, 'image/png');
+  assert.deepEqual(calls.map(({ url }) => url.pathname), [`${base}/photo.jpg`, `${base}/scan.png`]);
+  assert.deepEqual(calls.map(({ options }) => options.body), [jpeg, png]);
+  assert.deepEqual(calls.map(({ options }) => options.headers), [
+    { 'Content-Type': 'image/jpeg', 'x-upsert': 'false' },
+    { 'Content-Type': 'image/png', 'x-upsert': 'false' },
+  ]);
+
+  const oversized = Buffer.alloc(3 * 1024 * 1024 + 1);
+  png.copy(oversized);
+  for (const [body, mime] of [
+    [jpeg, undefined], [jpeg, 'image/png'], [Buffer.alloc(0), 'image/jpeg'], [jpeg.subarray(0, 2), 'image/jpeg'],
+    [png.subarray(0, 7), 'image/png'], [oversized, 'image/png'], [bytes, 'text/plain'],
+    [jpeg, 'image/jpeg; charset=utf-8'], [Buffer.from('%PDF-1.7'), 'application/pdf'],
+  ]) {
+    await assert.rejects(client.upload(pngSlot, body, mime), /pilot_invalid_upload_content/);
+  }
+  await assert.rejects(client.upload({ ...pngSlot, uploadUrl: 'https://example.invalid' + pngSlot.uploadUrl }, png, 'image/png'),
+    /pilot_invalid_storage_destination/);
+  assert.equal(calls.length, 2);
+});
+
+test('reads filing types and intake field definitions from the native DMS catalog', async () => {
+  const types = [{ id: 84, label: 'Training Certificate', expiryRequired: true, confidentiality: 'internal' }];
+  const fields = [{ id: 141, code: 'certificate_no', type: 'text', required: true }];
+  const calls = [];
+  const client = createDmsPilotClient({ ...config, oneFileSession: 'mock.payload.signature' }, {
+    fetch: async (url, options) => {
+      assert.equal(String(url), 'https://erp.algt.net/api/mobile/dms/v1');
+      assert.equal(options.method, 'POST');
+      assert.equal(options.headers.Authorization, 'Bearer mock.payload.signature');
+      const command = JSON.parse(options.body);
+      calls.push(command);
+      return Response.json({ success: true, data: command.op === 'types' ? types : fields });
+    },
+  });
+
+  assert.deepEqual(await client.filingTypes(), types);
+  assert.deepEqual(await client.filingFields(84), fields);
+  assert.deepEqual(calls, [{ op: 'types' }, { op: 'fields', typeId: 84 }]);
 });
 
 test('a one-file session can use the approved company without reusing a broader password', async () => {

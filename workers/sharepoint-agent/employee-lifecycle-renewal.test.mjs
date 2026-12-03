@@ -7,8 +7,9 @@ const original = {
   id: 1973,
   companyId: 1,
   branchId: 2,
-  documentTypeId: 16,
-  credentialFamily: 'MOHRE_WORK_PERMIT',
+  documentTypeId: 122,
+  typeCode: 'TEMPORARY_WORK_PERMIT',
+  credentialFamily: 'temporary-work-permit',
   subject: { entityType: 'employee', entityId: 45 },
   subjectVerified: true,
   status: 'active',
@@ -17,6 +18,7 @@ const original = {
   expiryDate: '2026-12-20',
   expiryVerified: true,
   currentVersionId: 2021,
+  mimeType: 'application/pdf',
   originalSha256: 'a'.repeat(64),
   currentOriginalVerified: true,
   sourceHash: 'd'.repeat(64),
@@ -29,11 +31,17 @@ const candidate = {
   expiryDate: '2027-04-10',
   currentVersionId: 2022,
   originalSha256: 'b'.repeat(64),
+  sourceHash: 'e'.repeat(64),
 };
 
-const evaluate = (candidateChanges = {}, predecessorChanges = {}) => evaluateEmployeeRenewal({
+const allowedRenewalFamilies = [
+  { credentialFamily: 'temporary-work-permit', documentTypeId: 122 },
+  { credentialFamily: 'passport', documentTypeId: 8 },
+];
+const evaluate = (candidateChanges = {}, predecessorChanges = {}, policy = allowedRenewalFamilies) => evaluateEmployeeRenewal({
   candidate: { ...candidate, ...candidateChanges },
   predecessor: { ...original, ...predecessorChanges },
+  allowedRenewalFamilies: policy,
 });
 
 test('a verified later replacement yields native request and evidence submission only', () => {
@@ -54,14 +62,15 @@ test('a verified later replacement yields native request and evidence submission
   assert.match(result.native.submitReplacement.operationId, /^[0-9a-f-]{36}$/);
   assert.notEqual(result.native.createRequest.operationId, result.native.submitReplacement.operationId);
   assert.deepEqual(result, evaluate());
-  const anotherVersion = evaluate({ currentVersionId: 2023, originalSha256: 'c'.repeat(64) });
+  const anotherVersion = evaluate({ currentVersionId: 2023, originalSha256: 'c'.repeat(64), sourceHash: 'f'.repeat(64) });
   assert.equal(anotherVersion.native.createRequest.operationId, result.native.createRequest.operationId);
   assert.notEqual(anotherVersion.native.submitReplacement.operationId, result.native.submitReplacement.operationId);
 });
 
 test('company-wide scope is exact, and cannot inherit a sibling branch or company', () => {
   assert.equal(evaluate({ branchId: null }, { branchId: null }).status, 'renewal_candidate');
-  for (const changes of [{ companyId: 2 }, { branchId: 3 }, { branchId: null }, { branchId: undefined }, { documentTypeId: 17 }]) {
+  for (const changes of [{ companyId: 2 }, { branchId: 3 }, { branchId: null }, { branchId: undefined },
+    { documentTypeId: 17 }, { typeCode: 'LABOUR_CARD' }]) {
     assert.deepEqual(evaluate(changes), { status: 'hold', reason: 'renewal_scope_or_type_mismatch' });
   }
 });
@@ -73,7 +82,26 @@ test('candidate identity and credential family require exact verified matches', 
   assert.equal(evaluate({ credentialFamily: '' }).reason, 'renewal_credential_family_mismatch');
   assert.equal(evaluate({ credentialFamily: 'PASSPORT' }).reason, 'renewal_credential_family_mismatch');
   const dependent = { subject: { entityType: 'employee_dependent', entityId: 45 } };
-  assert.equal(evaluate(dependent, dependent).reason, 'renewal_subject_type_not_supported');
+  const dependentRenewal = evaluate(dependent, dependent);
+  assert.deepEqual(dependentRenewal, { status: 'hold', reason: 'renewal_native_dependent_subject_unsupported' });
+  const site = { subject: { entityType: 'site', entityId: 45 } };
+  assert.equal(evaluate(site, site).reason, 'renewal_subject_type_not_supported');
+});
+
+test('only configured native PDF renewal profiles enter review', () => {
+  const passport = { documentTypeId: 8, typeCode: 'PASSPORT_COPY', credentialFamily: 'passport' };
+  assert.equal(evaluate(passport, passport).status, 'renewal_candidate');
+  assert.equal(evaluate({ mimeType: 'image/png' }).reason, 'renewal_source_mime_not_supported');
+  assert.equal(evaluate({}, { mimeType: undefined }).reason, 'renewal_source_mime_not_supported');
+  for (const rules of [null, [], [passport], [allowedRenewalFamilies[0], allowedRenewalFamilies[0]],
+    [allowedRenewalFamilies[0], { credentialFamily: 'unrelated-family', documentTypeId: 122 }]]) {
+    assert.deepEqual(evaluate({}, {}, rules), { status: 'hold', reason: 'renewal_profile_not_enabled' });
+  }
+  const photo = { documentTypeId: 83, typeCode: 'EMPLOYEE_PHOTO', credentialFamily: 'employee-photo' };
+  assert.equal(evaluate(photo, photo, [photo]).reason, 'renewal_profile_not_enabled');
+  const wrongFamily = { ...passport, credentialFamily: 'residence-permit' };
+  assert.equal(evaluate(wrongFamily, wrongFamily, [wrongFamily]).reason, 'renewal_profile_not_enabled');
+  assert.equal(evaluate({ typeCode: undefined }, { typeCode: undefined }).reason, 'renewal_profile_not_enabled');
 });
 
 test('only current originals of approved documents can participate', () => {
@@ -82,11 +110,14 @@ test('only current originals of approved documents can participate', () => {
   assert.equal(evaluate({}, { approvalVerified: false }).reason, 'renewal_predecessor_not_active_and_verified');
   assert.equal(evaluate({}, { currentOriginalVerified: false }).reason, 'renewal_predecessor_original_unverified');
   assert.equal(evaluate({}, { sourceHash: 'missing' }).reason, 'renewal_predecessor_original_unverified');
+  assert.equal(evaluate({}, { sourceHash: original.originalSha256 }).reason, 'renewal_predecessor_original_unverified');
   for (const changes of [{ approvalVerified: false }, { currentOriginalVerified: false }, { archived: true },
-    { currentVersionId: null }, { originalSha256: 'invalid' }, { status: 'pending_approval' }]) {
+    { currentVersionId: null }, { originalSha256: 'invalid' }, { status: 'pending_approval' },
+    { sourceHash: candidate.originalSha256 }, { sourceHash: null }]) {
     assert.equal(evaluate(changes).reason, 'renewal_replacement_not_approved_and_verified');
   }
-  for (const changes of [{ originalSha256: original.originalSha256 }, { id: original.id }, { currentVersionId: original.currentVersionId }]) {
+  for (const changes of [{ originalSha256: original.originalSha256 }, { id: original.id },
+    { currentVersionId: original.currentVersionId }, { sourceHash: original.sourceHash }]) {
     assert.equal(evaluate(changes).reason, 'renewal_replacement_matches_predecessor');
   }
 });

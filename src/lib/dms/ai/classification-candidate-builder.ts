@@ -160,8 +160,11 @@ export async function loadClassificationCandidateData(
   const typeIds = types.map((t) => t.id);
   const definitionsByType = new Map<number, DmsMetadataDefinitionBase[]>();
 
-  for (let offset = 0; offset < typeIds.length; offset += 100) {
-    const batch = typeIds.slice(offset, offset + 100);
+  // Count metadata under the caller's scope in bounded batches to keep
+  // each visibility check within the database statement timeout.
+  const typeBatchSize = 20;
+  for (let offset = 0; offset < typeIds.length; offset += typeBatchSize) {
+    const batch = typeIds.slice(offset, offset + typeBatchSize);
     const defRows = await collectCompletePages((from, to) => supabase
       .from("dms_metadata_definitions")
       .select(DMS_METADATA_DEFINITION_SELECT, { count: "exact" })
@@ -170,7 +173,7 @@ export async function loadClassificationCandidateData(
       .is("deleted_at", null)
       .order("sort_order")
       .order("id")
-      .range(from, to), { identity: (row) => row.id });
+      .range(from, to), { batchSize: 120, identity: (row) => row.id });
 
     for (const row of defRows) {
       const mapped = mapMetadataDefinitionRow(row as Record<string, unknown>);

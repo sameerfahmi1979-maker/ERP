@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { resolveSuggestedDocumentType } from "./classification-resolver";
 import { mohreEmploymentOwnershipWarning, readMohreEmploymentEmployer } from "./mohre-employment-contract";
+import { resolveStandardFileName } from "@/lib/dms/resolve-standard-file-name";
 
 const catalog = [
   { id: 13, type_code: "CONTRACT", name_en: "Contract" },
   { id: 67, type_code: "EMPLOYMENT_CONTRACT", name_en: "Employment Contract" },
   { id: 16, type_code: "LABOUR_CARD", name_en: "Labour Card" },
+  { id: 122, type_code: "TEMPORARY_WORK_PERMIT", name_en: "Temporary Electronic Work Permit" },
 ];
 
 const employmentForm = [
@@ -34,6 +36,24 @@ describe("MOHRE employment contract classification", () => {
   it("preserves a Labour Card with the separate card labels", () => {
     const labourCard = "Electronic Work Permit Information\nMinistry of Human Resources\nCard Number\nCard Issuance Date\nCard Expiry Date";
     expect(resolveSuggestedDocumentType("VISA", catalog, labourCard, 0.99).typeCode).toBe("LABOUR_CARD");
+  });
+
+  it("routes the issued temporary permit by its printed heading and card labels", () => {
+    const permit = "TEMPORARY ELECTRONIC\nWORK PERMIT\nEstablishment Name\nCard Number\nCard Issuance Date\nCard Expiry Date";
+    expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog, permit, 0.99)).toMatchObject({
+      typeCode: "TEMPORARY_WORK_PERMIT", typeId: 122, source: "heuristic",
+    });
+    expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog.slice(0, -1), permit, 0.99).typeId).toBeNull();
+    expect(resolveSuggestedDocumentType("CONTRACT", catalog, "Attach a Temporary Electronic Work Permit.", 0.99).typeCode).toBe("CONTRACT");
+  });
+
+  it("uses only the permit reference for the permit filename", () => {
+    const context = { typeCode: "TEMPORARY_WORK_PERMIT", originalFilename: "input.pdf", ownerName: "Synthetic Person",
+      extractedFields: { passport_number: "TESTPASSPORT", work_permit_number: "000123" } };
+    expect(resolveStandardFileName(context)).toContain("Temporary_Electronic_Work_Permit");
+    expect(resolveStandardFileName(context)).toContain("000123");
+    const noReference = resolveStandardFileName({ ...context, extractedFields: { passport_number: "TESTPASSPORT" } });
+    expect(noReference).not.toContain("TESTPASSPORT");
   });
 
   it("does not treat a reference to an employment contract in an ordinary agreement as the MOHRE form", () => {
@@ -80,5 +100,33 @@ describe("MOHRE employer routing evidence", () => {
       .toEqual({ kind: "unresolved" });
     expect(readMohreEmploymentEmployer("Labour Card\nEstablishment Name: Test Oryx"))
       .toEqual({ kind: "not_applicable" });
+  });
+});
+
+describe("specific source layouts versus generic AI suggestions", () => {
+  const qatar = "State of Qatar\nResidency Permit\nID.No: 12345678901\nReverse\nSerial No: 001234567890\nPassport Expiry: 01/02/2028";
+  const cicpa = "NATIONAL GUARD\nتصريح دخول بري\nالشركة\nالرقم\nالجنسية";
+  const training = "Certificate\nDate of Issue\nDate of Expiry\nH2S Training Level 2\nTrainee ID 784-1995-1234567-1";
+  const types = [...catalog,
+    { id: 107, type_code: "FOREIGN_IMMIGRATION_CREDENTIAL" },
+    { id: 23, type_code: "CICPA_PASS" },
+    { id: 64, type_code: "H2S_TRAINING_CERTIFICATE" },
+  ];
+
+  it.each([
+    [qatar, "VISA", 107],
+    [cicpa, "VISA", 23],
+    [cicpa.replace("بري", "بحري"), "VISA", 23],
+    [training, "EMIRATES_ID", 64],
+  ])("chooses the printed layout over a high-confidence generic suggestion", (source, suggestion, id) => {
+    expect(resolveSuggestedDocumentType(suggestion, types, source, 0.99)).toMatchObject({
+      typeId: id, source: "heuristic",
+    });
+  });
+
+  it("leaves conflicting layouts at review and ignores incidental mentions", () => {
+    expect(resolveSuggestedDocumentType("VISA", types, qatar + "\n" + cicpa, 0.99).typeId).toBeNull();
+    expect(resolveSuggestedDocumentType("CONTRACT", types, "Attach the Qatar Residency Permit and the H2S training certificate.", 0.99).typeCode).toBe("CONTRACT");
+    expect(resolveSuggestedDocumentType("CONTRACT", types, training + "\nCertificate of Attendance", 0.99).typeCode).toBe("CONTRACT");
   });
 });

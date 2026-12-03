@@ -17,7 +17,7 @@ import {
   type DocumentTypeScoreInput,
   type ScoredDocumentType,
 } from "./classification-score";
-import { TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
+import { detectIntakeSourceLayout, TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
 import type { DmsAiDocumentTypeCandidate, DmsClassificationCandidatePacket } from "./types";
 
 export type ClassificationCandidateBuildResult = {
@@ -207,7 +207,12 @@ export async function buildClassificationCandidates(
   // SPEED.2F: 6 ranked candidates classify as accurately as 12 with a meaningfully
   // smaller prompt (mandatory common types are still force-injected by the selector).
   const selected = selectRankedCandidateTypes(scored, 6);
-  const packets = selected.map((s) => toPacket(s, definitionsByType.get(s.id) ?? []));
+  const layout = detectIntakeSourceLayout(ocrText);
+  const sourceType = layout.state === "verified"
+    ? scored.find(type => type.type_code === layout.code)
+    : undefined;
+  const ranked = sourceType ? [sourceType, ...selected.filter(type => type.id !== sourceType.id)] : selected;
+  const packets = ranked.map((s) => toPacket(s, definitionsByType.get(s.id) ?? []));
 
   const typeCandidates: DmsAiDocumentTypeCandidate[] = packets.map((p) => ({
     typeCode: p.typeCode,
@@ -216,5 +221,5 @@ export async function buildClassificationCandidates(
     categoryName: p.categoryCode,
   }));
 
-  return { packets, typeCandidates, scoredTypes: selected };
+  return { packets, typeCandidates, scoredTypes: ranked };
 }

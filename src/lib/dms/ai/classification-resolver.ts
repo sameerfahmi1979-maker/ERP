@@ -77,6 +77,52 @@ const MOHRE_WORK_PERMIT_SIGNALS = [
   /\bcard\s+expiry\s+date\b/i,
 ];
 
+export const TEMPORARY_WORK_PERMIT_TYPE = "TEMPORARY_WORK_PERMIT";
+
+export function hasTemporaryWorkPermitEvidence(text: string): boolean {
+  return /\btemporary\s+electronic\s+work\s+permit\b/i.test(text)
+    && /\bestablishment\s+name\b/i.test(text)
+    && MOHRE_WORK_PERMIT_SIGNALS.slice(2).every(signal => signal.test(text));
+}
+
+const verifiedLayouts = [
+  {
+    code: TEMPORARY_WORK_PERMIT_TYPE,
+    matches: hasTemporaryWorkPermitEvidence,
+    reason: "The original shows the Temporary Electronic Work Permit heading and labelled establishment and card fields.",
+  },
+  {
+    code: "FOREIGN_IMMIGRATION_CREDENTIAL",
+    matches: (text: string) => /\bstate\s+of\s+qatar\b/i.test(text) && /\bresidency\s+permit\b/i.test(text)
+      && /\bID\s*\.?\s*No\.?\s*[:#]/i.test(text) && /\bserial\s+no\b/i.test(text)
+      && /\bpassport\s+expiry\b/i.test(text),
+    reason: "The original shows a State of Qatar Residency Permit with separate personal ID, card serial and passport expiry.",
+  },
+  {
+    code: "CICPA_PASS",
+    matches: (text: string) => /\bnational\s+guard\b|الحرس\s+الوطني/iu.test(text)
+      && /تصريح\s+دخول\s+(?:بري|بحري)/u.test(text)
+      && /الشركة/u.test(text) && /الرقم/u.test(text) && /الجنسية/u.test(text),
+    reason: "The National Guard entry strip and the labelled company, permit and nationality fields establish a CICPA pass.",
+  },
+  {
+    code: "H2S_TRAINING_CERTIFICATE",
+    matches: (text: string) => /\bH[2₂]S\s+Training\s+Level\s*2\b/iu.test(text)
+      && /\bcertificate\b/i.test(text) && /\b(?:date\s+of\s+issue|issue\s+date)\b/i.test(text)
+      && /\bexpiry\b/i.test(text)
+      && !/\b(?:certificate\s+of\s+attendance|booking\s+confirmation|does\s+not\s+certify)\b/i.test(text),
+    reason: "The printed H2S Training Level 2 title, certificate and validity labels establish the training certificate layout.",
+  },
+] as const;
+
+export function detectIntakeSourceLayout(text: string) {
+  const matches = verifiedLayouts.filter(layout => layout.matches(text));
+  if (matches.length > 1) return { state: "conflict" } as const;
+  const match = matches[0];
+  return match ? { state: "verified", code: match.code, reason: match.reason } as const
+    : { state: "unresolved" } as const;
+}
+
 export type TypeResolutionResult = {
   typeCode: string | null;
   typeId: number | null;
@@ -135,6 +181,17 @@ export function resolveSuggestedDocumentType(
 ): TypeResolutionResult {
   const text = transcription ?? "";
   const aiCode = suggestedTypeCode ? normalizeToken(suggestedTypeCode) : null;
+  const layout = detectIntakeSourceLayout(text);
+  if (layout.state === "conflict") {
+    return { typeCode: null, typeId: null, source: "none",
+      overrideReason: "More than one specific document layout is present. Confirm the source pages before selecting a type." };
+  }
+  if (layout.state === "verified") {
+    const type = findTypeRow(typeRows, layout.code);
+    return type ? { typeCode: type.type_code, typeId: type.id, source: "heuristic", overrideReason: layout.reason }
+      : { typeCode: null, typeId: null, source: "none",
+          overrideReason: "The document type established by the original is unavailable in the active catalog." };
+  }
   if (aiCode !== EMPLOYMENT_CONTRACT_TYPE && isMohreEmploymentContract(text)) {
     const contract = findTypeRow(typeRows, EMPLOYMENT_CONTRACT_TYPE);
     if (contract) {
@@ -232,6 +289,10 @@ export const TYPE_CLASSIFICATION_FINGERPRINTS: Record<string, string> = {
   VISA:
     "UAE residence visa / entry permit, UID, file number, sponsor, GDRFA/ICP — stamp or card in passport",
   LABOUR_CARD: "MOHRE labour card, work permit number, employer name, Emirates ID link",
+  TEMPORARY_WORK_PERMIT: "MOHRE Temporary Electronic Work Permit heading with Establishment Name, Card Number, Card Issuance Date and Card Expiry Date",
+  FOREIGN_IMMIGRATION_CREDENTIAL: "State of Qatar Residency Permit, front ID.No and expiry, reverse Serial No and separate Passport Expiry",
+  CICPA_PASS: "National Guard pass with land or sea entry strip, Arabic permitted locations, and reverse company and pass numbers",
+  H2S_TRAINING_CERTIFICATE: "H2S Training Level 2 certificate with certificate, issue and expiry labels; identity numbers are trainee references",
   EMPLOYMENT_CONTRACT: "MOHRE employment contract heading, work style, transaction number, establishment and employment term",
   DRIVING_LICENSE: "RTA/Traffic driving licence, licence number, vehicle classes, UAE emirate",
   MEDICAL_INSURANCE: "Health insurance card, member/card ID, insurer/TPA, network class, policy dates",

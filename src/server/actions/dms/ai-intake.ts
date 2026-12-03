@@ -27,7 +27,8 @@ import {dmsTraceId, traceOperation, traceSpan} from '@/lib/performance/trace';
 import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
 import { buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
 import { buildSanitizedClassificationPayload } from "@/lib/dms/ai/classification-output";
-import { resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { FOREIGN_IMMIGRATION_TYPE, readQatarWorkResidencyPermit } from "@/lib/dms/ai/qatar-residency-permit";
 import { EMPLOYMENT_CONTRACT_TYPE, isMohreEmploymentContract, mohreEmploymentOwnershipWarning } from "@/lib/dms/ai/mohre-employment-contract";
 import { getAzureDocumentIntelligenceProvider, getDmsAiProvider } from "@/lib/dms/ai/factory";
 import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
@@ -606,23 +607,24 @@ async function runAiIntake(
     }
 
     // ── SPEED.1 P3: combined classify + extract in Pass 1 ─────────────────
-    // Include the top-ranked candidate's metadata fields in Pass 1. When the
-    // AI confirms that type (the common case), Pass 2 is skipped entirely,
-    // saving a full GPT round trip. Pass 2 still runs when the AI resolves a
-    // different type than the heuristic top candidate.
+    // Load extraction fields only for an established layout. Otherwise the
+    // first pass selects a type before its extraction schema is loaded.
     let pass1FieldsTypeId: number | null = null;
     let metadataFields: DmsAiMetadataField[] = [];
-    const topCandidate = scoredTypes[0];
-    if (topCandidate && topCandidate.score > 0) {
+    const earlyLayout = detectIntakeSourceLayout(ocrText);
+    const earlyTypeCode = earlyLayout.state === "verified" ? earlyLayout.code
+      : earlyLayout.state === "unresolved" && earlyEmploymentEvidence ? EMPLOYMENT_CONTRACT_TYPE : null;
+    const sourceType = typeRows.find(type => type.type_code === earlyTypeCode);
+    if (sourceType) {
       try {
-        const topFields = await loadMetadataFieldsForDocumentType(supabase, topCandidate.id, "intake");
+        const topFields = await loadMetadataFieldsForDocumentType(supabase, sourceType.id, "intake");
         if (topFields.length > 0) {
           metadataFields = topFields;
-          pass1FieldsTypeId = topCandidate.id;
+          pass1FieldsTypeId = sourceType.id;
         }
       } catch (err) {
         logger.warn("[ai-intake] failed to preload top-candidate fields (non-fatal)", {
-          typeId: topCandidate.id,
+          typeId: sourceType.id,
           err: modern ? "Metadata preload unavailable" : String(err).slice(0, 200),
         });
       }
@@ -647,11 +649,13 @@ async function runAiIntake(
       aiOutput = await traceSpan('dms.model.first', () => provider.analyze({
         ocrText,
         imageFiles,
-        currentTypeCode: null,
-        typeCandidates,
+        currentTypeCode: sourceType?.type_code ?? null,
+        typeCandidates: sourceType ? typeCandidates.filter(candidate => candidate.typeCode === sourceType.type_code) : typeCandidates,
         metadataFields,
         originalFilename,
-        classificationPackets,
+        classificationPackets: sourceType
+          ? classificationPackets.filter(packet => packet.documentTypeId === sourceType.id)
+          : classificationPackets,
       }));
     } catch (err) {
       aiError = modern ? "AI analysis was not confirmed. Retain this batch for reconciliation." : String(err);
@@ -702,19 +706,32 @@ async function runAiIntake(
       aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
 
     const firstSuggestion = aiOutput.classification.suggestedTypeCode;
+    const laterLayout = detectIntakeSourceLayout(pass1Transcription);
+    const sourceConflict = earlyLayout.state === "conflict" || laterLayout.state === "conflict"
+      || (earlyLayout.state === "verified" && laterLayout.state === "verified" && earlyLayout.code !== laterLayout.code);
+    const layout = earlyLayout.state === "verified" ? earlyLayout : laterLayout;
+    const layoutSource = earlyLayout.state === "verified" ? ocrText : pass1Transcription;
+    if (layout.state === "verified" && !typeRows.some(row => row.type_code === layout.code)) {
+      const type = candidateData.types.find(row => row.type_code === layout.code);
+      if (type) typeRows.push(type);
+    }
     const employmentSource = earlyEmploymentEvidence ? ocrText
       : isMohreEmploymentContract(pass1Transcription) ? pass1Transcription : null;
     if (employmentSource && !earlyEmploymentEvidence && !typeRows.some(row => row.type_code === EMPLOYMENT_CONTRACT_TYPE)) {
       const type = await loadEmploymentContractType(supabase);
       if (type) typeRows.push(type);
     }
-    let typeResolution = resolveSuggestedDocumentType(
+    let typeResolution = sourceConflict ? {
+      typeCode: null, typeId: null, source: "none" as const,
+      overrideReason: "Conflicting document layouts were found. Confirm the original pages before selecting a type.",
+    } : resolveSuggestedDocumentType(
       firstSuggestion,
       typeRows as Array<{ id: number; type_code: string; name_en?: string }>,
-      employmentSource ?? pass1Transcription,
+      layout.state === "verified" ? layoutSource : employmentSource ?? pass1Transcription,
       aiOutput.classification.confidenceScore
     );
-    if (!typeResolution.typeCode || ["HSE_PERMIT_AR", "VISA", "VISA_RESIDENCE"].includes(typeResolution.typeCode)) {
+    if (!sourceConflict && layout.state !== "verified"
+      && (!typeResolution.typeCode || ["HSE_PERMIT_AR", "VISA", "VISA_RESIDENCE"].includes(typeResolution.typeCode))) {
       const sourceResolution = resolveSuggestedDocumentType(firstSuggestion, typeRows, `${ocrText}\n${pass1Transcription}`);
       if (sourceResolution.typeCode === "LABOUR_CARD" && sourceResolution.source === "heuristic") {
         typeResolution = sourceResolution;
@@ -723,6 +740,10 @@ async function runAiIntake(
 
     let suggestedTypeId = typeResolution.typeId;
     let suggestedTypeCode = typeResolution.typeCode;
+    if (!suggestedTypeId && typeResolution.overrideReason) {
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason = typeResolution.overrideReason;
+    }
 
     if (typeResolution.source !== "ai" && typeResolution.typeCode) {
       aiOutput.classification.suggestedTypeCode = typeResolution.typeCode;
@@ -750,7 +771,10 @@ async function runAiIntake(
       logger.info("[ai-intake] pass-2 skipped: pass-1 covered resolved type fields", {
         typeCode: suggestedTypeCode,
       });
-    } else if (suggestedTypeId) {
+    } else if (suggestedTypeId && suggestedTypeCode) {
+      const extractionTypeCode = suggestedTypeCode;
+      // A failed extraction for the chosen type cannot inherit other fields.
+      if (pass1FieldsTypeId !== suggestedTypeId) aiOutput.extraction.fields = [];
       const typeSpecificFields = await loadMetadataFieldsForDocumentType(supabase, suggestedTypeId, "intake");
       if (typeSpecificFields.length > 0) {
         try {
@@ -762,8 +786,10 @@ async function runAiIntake(
           const extractOutput = await traceSpan('dms.model.second', () => provider.analyze({
             ocrText: pass1Transcription || ocrText,
             imageFiles,
-            currentTypeCode: suggestedTypeCode,
-            typeCandidates: isLabourCard ? typeCandidates.filter(candidate => candidate.typeCode === "LABOUR_CARD") : typeCandidates,
+            currentTypeCode: extractionTypeCode,
+            typeCandidates: [{ typeCode: extractionTypeCode,
+              nameEn: typeRows.find(type => type.id === suggestedTypeId)?.name_en ?? extractionTypeCode,
+              description: null, categoryName: null }],
             metadataFields: extractionFields,
             originalFilename,
           }));
@@ -797,7 +823,7 @@ async function runAiIntake(
           if (!aiOutput.extraction.issueDateSuggestion && extractOutput.extraction.issueDateSuggestion) {
             aiOutput.extraction.issueDateSuggestion = extractOutput.extraction.issueDateSuggestion;
           }
-          if ((isLabourCard || !aiOutput.extraction.expiryDateSuggestion) && extractOutput.extraction.expiryDateSuggestion) {
+          if ((isLabourCard || layout.state === "verified" || !aiOutput.extraction.expiryDateSuggestion) && extractOutput.extraction.expiryDateSuggestion) {
             aiOutput.extraction.expiryDateSuggestion = extractOutput.extraction.expiryDateSuggestion;
           }
           if (!aiOutput.extraction.fullTextTranscription && extractOutput.extraction.fullTextTranscription) {
@@ -819,9 +845,31 @@ async function runAiIntake(
 
     aiOutput.classification.suggestedTypeCode = suggestedTypeCode;
     aiOutput.classification.suggestedTypeId = suggestedTypeId;
+    if (!suggestedTypeId) aiOutput.extraction.fields = [];
 
-    let approvedReview = verifiedSource && approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
-      ? await verifyApprovedProfile(verifiedSource.proof, firstSuggestion, null,
+    // The checked Qatar layout binds each identifier and expiry to its side.
+    if (layout.state === "verified" && suggestedTypeId && suggestedTypeCode === FOREIGN_IMMIGRATION_TYPE && verifiedSource) {
+      const permit = readQatarWorkResidencyPermit(ocrText) ?? readQatarWorkResidencyPermit(pass1Transcription);
+      const extractable = new Set(candidateData.definitionsByType.get(suggestedTypeId)
+        ?.filter(field => field.is_ai_extractable).map(field => field.field_code));
+      if (permit?.every(field => extractable.has(field.fieldCode))) {
+        const checked = new Map(permit.map(field => [field.fieldCode, field]));
+        const reported = new Map(aiOutput.extraction.fields.map(field => [field.fieldCode, field]));
+        aiOutput.extraction.fields = [
+          ...aiOutput.extraction.fields.filter(field => !checked.has(field.fieldCode)),
+          ...permit.map(({ fieldCode, value, sourceLabel }) => {
+            const model = reported.get(fieldCode);
+            const agreement = model && String(model.value ?? "") === value ? model : undefined;
+            return { fieldCode, value, confidenceScore: agreement?.confidenceScore ?? 0,
+              confidenceLabel: agreement?.confidenceLabel ?? "low", sourceSnippet: sourceLabel };
+          }),
+        ];
+        aiOutput.extraction.expiryDateSuggestion = checked.get("permit_expiry_date")?.value ?? null;
+      }
+    }
+
+    let approvedReview = verifiedSource && !sourceConflict && approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
+      ? await verifyApprovedProfile(verifiedSource.proof, suggestedTypeCode, null,
         aiOutput.extraction.fields.map(field => ({ code: field.fieldCode, value: field.value })))
       : undefined;
     let registeredProfileType: { id: number; code: string } | null = null;
@@ -903,7 +951,11 @@ async function runAiIntake(
 
     const selectedDefinitions = suggestedTypeId ? candidateData.definitionsByType.get(suggestedTypeId) : undefined;
     const heldFieldCodes = new Set(selectedDefinitions?.filter(def => def.is_ai_extractable === false).map(def => def.field_code));
-    aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field => !heldFieldCodes.has(field.fieldCode));
+    const layoutFields = layout.state === "verified" && suggestedTypeCode === layout.code
+      ? new Set(selectedDefinitions?.map(def => def.field_code))
+      : null;
+    aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field =>
+      !heldFieldCodes.has(field.fieldCode) && (!layoutFields || layoutFields.has(field.fieldCode)));
 
     // ── Build extracted fields JSON ────────────────────────────────────────
 

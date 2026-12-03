@@ -8,7 +8,11 @@ export function hasQatarResidencyPermitHeadings(text: string): boolean {
 }
 
 function labelledValue(side: string, label: RegExp): string | null {
-  const values = new Set(side.split(/\r?\n/).map(line => line.trim().match(label)?.[1]?.trim()).filter(Boolean));
+  const values = new Set(side.split(/\r?\n/).map(line => {
+    // Some readers put the empty Arabic caption after the English value.
+    const valueLine = line.replace(/[ \t]{2,}[\p{Script=Arabic}][\p{Script=Arabic} \t]*:[ \t]*$/u, "");
+    return valueLine.trim().match(label)?.[1]?.trim();
+  }).filter(Boolean));
   return values.size === 1 ? [...values][0] ?? null : null;
 }
 

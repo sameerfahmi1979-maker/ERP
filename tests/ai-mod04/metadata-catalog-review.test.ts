@@ -51,6 +51,21 @@ function mockCatalog(failedTable?: string) {
 }
 
 describe("complete AI classification catalog", () => {
+  it("keeps the exact temporary permit type in the first prompt despite competing types", async () => {
+    const competing = Array.from({ length: 8 }, (_, index) => ({
+      id: index + 1,
+      type_code: `GENERIC_${index + 1}`,
+      name_en: "Temporary Electronic Work Permit",
+    }));
+    const exact = { id: 122, type_code: "TEMPORARY_WORK_PERMIT", name_en: "Temporary Electronic Work Permit" };
+    const original = "TEMPORARY ELECTRONIC WORK PERMIT\nEstablishment Name\nCard Number\nCard Issuance Date\nCard Expiry Date";
+    const result = await buildClassificationCandidates(mockCatalog(), original, "file.pdf", {
+      types: [...competing, exact],
+      definitionsByType: new Map(),
+    });
+    expect(result.packets[0].typeCode).toBe("TEMPORARY_WORK_PERMIT");
+  });
+
   it("ranks a type after the old cap and loads its exact definitions", async () => {
     const result = await buildClassificationCandidates(mockCatalog(), "Training Award qualification reference");
     expect(result.packets[0]).toMatchObject({

@@ -140,6 +140,28 @@ test('dedicated intake binds the approved site and keeps unknown and unsupported
   await assert.rejects(wrongSite.verifySource(), { message: 'source_folder_mismatch' });
 });
 
+test('dedicated intake corroborates a bare SharePoint collection ID with the full site identity', async () => {
+  const host = 'fixture.sharepoint.com';
+  const siteId = '11111111-1111-4111-8111-111111111111';
+  const webId = '22222222-2222-4222-8222-222222222222';
+  const config = readConnectionConfig({ ...env, GRAPH_INDEX_FOLDER_ID: '', GRAPH_SITE_ID: [host, siteId, webId].join(',') }, { intakeOnly: true });
+  const validIds = { siteId, webId, siteUrl: `https://${host}/sites/document-library` };
+  let sharepointIds = validIds;
+  const graph = createSharePointConnection(config, { loopbackOrigin: 'http://127.0.0.1:24521', fetch: async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/token')) return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    assert.ok(url.searchParams.get('$select').split(',').includes('sharepointIds'));
+    return Response.json({ id: config.sourceId, folder: {}, parentReference: { driveId: config.driveId, siteId }, sharepointIds });
+  } });
+  await graph.verifySource();
+
+  for (const nonmatchingIds of [undefined, { ...validIds, webId: siteId },
+    { ...validIds, siteId: webId }, { ...validIds, siteUrl: 'https://another.sharepoint.com/sites/document-library' }]) {
+    sharepointIds = nonmatchingIds;
+    await assert.rejects(graph.verifySource(), { message: 'source_folder_mismatch' });
+  }
+});
+
 test('enumerates a verified subfolder, its paginated children and no private index subtree', async () => {
   const { createSharePointConnection } = await import('./connection.mjs');
   const drive = 'TEST-DRIVE';

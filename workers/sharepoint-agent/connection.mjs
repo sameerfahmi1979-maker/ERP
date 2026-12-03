@@ -68,6 +68,21 @@ function isDeltaCursor(value, driveId, graphOrigin) {
   }
 }
 
+function folderMatchesSite(folder, expectedSite) {
+  const reference = folder?.parentReference?.siteId?.toLowerCase();
+  if (reference === expectedSite) return true;
+
+  // SharePoint can return the collection GUID in the parent reference.
+  // In that response, the item must corroborate the entire site identity.
+  const [host, collectionId, webId] = expectedSite.split(',');
+  const ids = folder?.sharepointIds;
+  if (reference !== collectionId || ids?.siteId?.toLowerCase() !== collectionId ||
+      ids.webId?.toLowerCase() !== webId || typeof ids.siteUrl !== 'string' || !URL.canParse(ids.siteUrl)) {
+    return false;
+  }
+  return new URL(ids.siteUrl).origin === `https://${host}`;
+}
+
 export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin } = {}) {
   const fixtureOrigin = loopbackOrigin === undefined ? null : readLoopbackOrigin(loopbackOrigin);
   const graphOrigin = fixtureOrigin ?? microsoftGraphOrigin;
@@ -122,9 +137,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   }
 
   async function verifyFolder(stage, id, parent, signal) {
-    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=id,name,folder,parentReference`, signal);
+    const selection = 'id,name,folder,parentReference' + (config.siteId ? ',sharepointIds' : '');
+    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=${selection}`, signal);
     if (folder?.id !== id || !folder.folder || folder.parentReference?.driveId !== config.driveId ||
-        (config.siteId && folder.parentReference.siteId?.toLowerCase() !== config.siteId) ||
+        (config.siteId && !folderMatchesSite(folder, config.siteId)) ||
         (parent && (folder.parentReference.id !== parent || folder.name !== '_AgentIndex'))) {
       throw new ConnectionError(`${stage}_folder_mismatch`);
     }

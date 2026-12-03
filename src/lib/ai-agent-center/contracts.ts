@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentCenterMonitorSchema, monitorOutcomeSchema } from "./monitor";
 
 export const AGENT_CENTER_PERMISSIONS = ["dms.documents.view", "dms.admin"];
 export const MODULES = [
@@ -39,6 +40,7 @@ export const agentCenterQuerySchema = z.strictObject({
   branchId: id.nullable().optional(),
   search: z.string().trim().max(200).default(""),
   outcome: outcome.nullable().default(null),
+  monitorOutcome: monitorOutcomeSchema.nullable().default(null),
   caseId: z.uuid().nullable().default(null),
   offset: z.number().int().min(0).max(5000).default(0),
 }).refine(query => !query.branchId || !!query.companyId);
@@ -84,6 +86,7 @@ export const agentCenterSnapshotSchema = z.strictObject({
     .refine(progress => progress.completedUnits <= progress.totalUnits).nullable(),
   confirmedAt: timestamp,
   hasMore: z.boolean(),
+  monitor: agentCenterMonitorSchema.optional(),
 });
 
 export type AgentCenterSnapshot = z.infer<typeof agentCenterSnapshotSchema>;

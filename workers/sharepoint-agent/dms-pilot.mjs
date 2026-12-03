@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { ConnectionError } from './connection.mjs';
+import { ConnectionError, readLoopbackOrigin } from './connection.mjs';
 
 const erpEndpoint = 'https://erp.algt.net/api/mobile/dms/v1';
-const sharePointIntakeEndpoint = new URL('/api/internal/agents/sharepoint-intake', erpEndpoint);
 const storageOrigin = 'https://mmiefuieduzdiiwnqpie.supabase.co';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const bearerFormat = /^[\w-]+\.[\w-]+\.[\w-]+$/;
@@ -103,17 +102,35 @@ export function readDmsPilotConfig(env) {
   return Object.freeze(config);
 }
 
-export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdown } = {}) {
+export function createDmsPilotClient(config, {
+  fetch = globalThis.fetch, shutdown, erpOrigin, storageOrigin: boundStorageOrigin, allowCanonicalLiveOrigins = false,
+} = {}) {
+  let endpoint = erpEndpoint;
+  let uploadOrigin = storageOrigin;
+  if (erpOrigin !== undefined) {
+    const trustedOrigin = allowCanonicalLiveOrigins ? new URL(erpEndpoint).origin : readLoopbackOrigin(erpOrigin);
+    if (allowCanonicalLiveOrigins && (erpOrigin !== trustedOrigin ||
+        (boundStorageOrigin !== undefined && boundStorageOrigin !== storageOrigin))) {
+      throw new ConnectionError('pilot_origin_invalid');
+    }
+    endpoint = new URL('/api/mobile/dms/v1', trustedOrigin);
+    uploadOrigin = boundStorageOrigin === undefined ? null
+      : allowCanonicalLiveOrigins ? storageOrigin : readLoopbackOrigin(boundStorageOrigin);
+  } else if (boundStorageOrigin !== undefined || allowCanonicalLiveOrigins) {
+    throw new ConnectionError('pilot_origin_invalid');
+  }
+  const sharePointIntakeEndpoint = new URL('/api/internal/agents/sharepoint-intake', endpoint);
   let token = config.oneFileSession;
   let expiresAt = 0;
+  let loginInFlight;
   const signal = ms => shutdown
     ? AbortSignal.any([shutdown, AbortSignal.timeout(ms)])
     : AbortSignal.timeout(ms);
 
-  async function post(op, options = {}, timeout = 20_000, endpoint = erpEndpoint) {
+  async function post(op, options = {}, timeout = 20_000, destination = endpoint) {
     let response;
     try {
-      response = await fetch(endpoint, {
+      response = await fetch(destination, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify({ op, ...options }),
@@ -132,17 +149,28 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     throw new ConnectionError(`pilot_${op}_http_${response.status}`);
   }
 
+  async function login() {
+    token = undefined;
+    const auth = await post('login', { email: config.email, password: config.password });
+    if (auth?.userId !== config.authUserId || !bearerFormat.test(auth?.accessToken ?? '')) {
+      throw new ConnectionError('pilot_actor_mismatch');
+    }
+    token = auth.accessToken;
+    expiresAt = Number(auth.expiresAt) * 1000 || 0;
+  }
+
+  async function getAccessToken() {
+    if (!token || (config.continuous && expiresAt < Date.now() + 240_000)) {
+      loginInFlight ??= login().finally(() => { loginInFlight = undefined; });
+      await loginInFlight;
+    }
+    return token;
+  }
+
   return {
+    getAccessToken,
     async profile() {
-      if (!token || (config.continuous && expiresAt < Date.now() + 240_000)) {
-        token = undefined;
-        const auth = await post('login', { email: config.email, password: config.password });
-        if (auth?.userId !== config.authUserId || !bearerFormat.test(auth?.accessToken ?? '')) {
-          throw new ConnectionError('pilot_actor_mismatch');
-        }
-        token = auth.accessToken;
-        expiresAt = Number(auth.expiresAt) * 1000 || 0;
-      }
+      await getAccessToken();
       return post('profile');
     },
     async scopes() {
@@ -172,11 +200,12 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     async upload(admission, bytes, mime = 'application/pdf') {
       let target;
       try {
-        target = new URL(admission.uploadUrl, storageOrigin);
+        if (!uploadOrigin) throw new ConnectionError('pilot_invalid_storage_destination');
+        target = new URL(admission.uploadUrl, uploadOrigin);
       } catch {
         throw new ConnectionError('pilot_invalid_storage_destination');
       }
-      if (target.origin !== storageOrigin || target.username || target.password || target.hash ||
+      if (target.origin !== uploadOrigin || target.username || target.password || target.hash ||
           !target.pathname.startsWith(`/storage/v1/object/upload/sign/dms-temp/sessions/${admission.code}/`) ||
           !target.searchParams.get('token')) {
         throw new ConnectionError('pilot_invalid_storage_destination');

@@ -13,7 +13,8 @@ import { intakeReviewConfirmationSchema } from "@/lib/dms/intake-review";
 import { aiApprovalInputSchema } from "@/lib/dms/numbered-ai-approval";
 import { getAiIntakeSession } from "@/server/actions/dms/ai-intake";
 import { confirmExactIntakeReview, prepareExactIntakeReview } from "@/server/actions/dms/intake-review";
-import { verifyAndAttestIntakeSource } from "@/server/dms-intake-source-attestation";
+import { prepareIntakeSource, verifyAndAttestIntakeSource } from "@/server/dms-intake-source-attestation";
+import { readVerifiedIntakeSource } from "@/server/dms-verified-intake-source";
 import { recoverNumberedAiApproval } from "@/server/dms-ai-approval-recovery";
 import { approveNumberedAiIntake } from "@/server/numbered-ai-approval";
 import { projectLegacyTrainingFields, trainingType, verifyTrainingOriginal } from "@/server/dms-training-profile-review";
@@ -25,6 +26,23 @@ const configSchema = z.object({
   provider: envId, model: z.string().trim().min(1).max(120),
 });
 const claimSchema = z.strictObject({ id, sessionId: id, resultId: id, operationId: z.uuid().nullable() });
+const sourceHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const exactReviewTargetSchema = z.strictObject({
+  companyId: id, branchId: id.nullable(), sessionId: id, resultId: id, sourceHash: sourceHashSchema,
+  workerId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), controlVersion: z.int().nonnegative(),
+  jobId: id, fence: id, operationId: z.uuid(),
+});
+const reviewCode = z.string().regex(/^[a-z][a-z0-9_]{0,99}$/);
+const retainedReviewSchema = z.object({
+  status: z.enum(["held", "verified"]), id, exactJob: z.boolean(),
+  receipt: z.object({
+    reasons: z.array(reviewCode).max(40),
+    revision: z.literal(INTAKE_AGENT_REVIEW_REVISION).optional(),
+    sourceHash: sourceHashSchema.optional(),
+    verifiedFields: z.array(reviewCode).max(200).optional(),
+    providerId: id.optional(), model: z.string().max(120).optional(),
+  }),
+});
 const releaseSchema = z.strictObject({
   companyId: id, branchId: id.nullable(), actorId: id, providerId: id, model: z.string(),
   providerRevision: z.string().min(1).max(100),
@@ -42,6 +60,7 @@ type ReviewReceipt = {
   verifiedFields?: string[];
   providerId?: number;
   model?: string;
+  providerRevision?: string;
   sourceHash?: string;
   typeId?: number;
 };
@@ -64,8 +83,10 @@ function readFilingRelease(config: ReviewConfiguration, actorId: number) {
 
 export async function runIndependentDmsReview(
   ctx: AuthContext, scope: { companyId: number; branchId: number | null }, signal: AbortSignal,
+  exactTarget?: z.infer<typeof exactReviewTargetSchema>,
 ) {
   if (process.env.DMS_REVIEW_AGENT_ENABLED !== "1") return { status: "disabled" } as const;
+  if (!exactTarget && process.env.DMS_REVIEW_AGENT_EXACT_ONLY === "1") return { status: "refused" } as const;
   const parsed = configSchema.safeParse({
     user: process.env.DMS_REVIEW_AGENT_AUTH_USER_ID,
     company: process.env.DMS_REVIEW_AGENT_COMPANY_ID,
@@ -78,31 +99,78 @@ export async function runIndependentDmsReview(
       isGlobalAdmin(ctx) || hasPermission(ctx, "numbering.rules.generate")) return { status: "refused" } as const;
   const config = parsed.data;
   if (scope.companyId !== config.company || scope.branchId !== config.branch) return { status: "refused" } as const;
-  const allowed = (permission: string) => hasPermissionInScope(ctx, permission, config.company, config.branch);
-  if (!allowed("dms.documents.preview") || !allowed("dms.documents.review_ai") || !allowed("dms.documents.view")) {
+  const allowed = (permission: string) => exactTarget ? ctx.roleAssignments?.some(assignment =>
+    assignment.ownerCompanyId === config.company && assignment.branchId === config.branch &&
+    assignment.permissionCodes.includes(permission)) === true
+    : hasPermissionInScope(ctx, permission, config.company, config.branch);
+  if (!allowed("dms.documents.preview") || !allowed("dms.documents.review_ai") || !allowed("dms.documents.view") ||
+      (exactTarget && !allowed("dms.documents.upload"))) {
     return { status: "refused" } as const;
   }
   if (signal.aborted) return { status: "unconfirmed" } as const;
   const admin = createAdminClient();
   const client = await createClient();
+  const sourcePlan = exactTarget ? await prepareIntakeSource(client, exactTarget.sessionId).catch(() => null) : null;
+  if (exactTarget && (!sourcePlan || sourcePlan.actorId !== actor.id || sourcePlan.source.company !== config.company ||
+      sourcePlan.source.branch !== config.branch || sourcePlan.source.owner === actor.id)) {
+    return { status: "refused" } as const;
+  }
+  if (signal.aborted) return { status: "unconfirmed" } as const;
   const token = randomUUID();
-  const taken = await admin.rpc("dms_intake_agent_claim", {
+  const claimParams = {
     p_actor: actor.id, p_company: config.company, p_branch: config.branch, p_claim: token,
-  });
+  };
+  const lease = exactTarget && {
+    p_worker: exactTarget.workerId, p_control_version: exactTarget.controlVersion, p_job: exactTarget.jobId,
+    p_fence: exactTarget.fence, p_operation: exactTarget.operationId, p_auth_session: sourcePlan?.authSessionId,
+  };
+  const taken = exactTarget
+    ? await admin.rpc("dms_intake_agent_claim_exact", {
+      ...claimParams, ...lease, p_intake: exactTarget.sessionId, p_result: exactTarget.resultId, p_hash: exactTarget.sourceHash,
+    })
+    : await admin.rpc("dms_intake_agent_claim", claimParams);
   if (taken.error) return { status: "unconfirmed" } as const;
   if (taken.data === null) return { status: "idle" } as const;
-  const claim = claimSchema.parse(taken.data);
+  if (exactTarget) {
+    if (taken.data?.status === "fenced") return { status: "unconfirmed", reasons: ["independent_review_fenced"] } as const;
+    if (taken.data?.status === "legacy_protected") return { status: "held", reasons: ["legacy_sharepoint_review_requires_owner"] } as const;
+    if (taken.data?.status === "officer_draft") return { status: "held", reasons: ["officer_draft_exists"] } as const;
+    if (taken.data?.status === "superseded") return { status: "superseded" } as const;
+    if (taken.data?.status === "held" || taken.data?.status === "verified") {
+      const retained = retainedReviewSchema.safeParse(taken.data);
+      if (!retained.success) return { status: "unconfirmed" } as const;
+      const { id: reviewId, status, receipt, exactJob } = retained.data;
+      if (status === "verified" && (!exactJob || receipt.sourceHash !== exactTarget.sourceHash ||
+          receipt.revision !== INTAKE_AGENT_REVIEW_REVISION || !receipt.verifiedFields?.length ||
+          receipt.providerId !== config.provider || receipt.model !== config.model)) {
+        return { status: "held", reasons: ["retained_review_evidence_unconfirmed"] } as const;
+      }
+      return { status, sessionId: exactTarget.sessionId, resultId: exactTarget.resultId,
+        reasons: receipt.reasons, reviewId, sourceHash: receipt.sourceHash, verifiedFields: receipt.verifiedFields };
+    }
+  }
+  const decoded = claimSchema.safeParse(taken.data);
+  if (!decoded.success) return { status: "unconfirmed" } as const;
+  const claim = decoded.data;
+  if (exactTarget && (claim.sessionId !== exactTarget.sessionId || claim.resultId !== exactTarget.resultId ||
+      claim.operationId !== null)) return { status: "unconfirmed" } as const;
   let readableCase = false;
   const record = async (
     state: "held" | "verified" | "filing" | "filed", receipt: ReviewReceipt,
     values?: { operationId: string; documentId?: number; number?: string },
   ) => {
-    const stored = await admin.rpc("dms_intake_agent_record", {
-      p_id: claim.id, p_actor: actor.id, p_claim: token, p_state: state, p_receipt: receipt,
-      p_operation: values?.operationId ?? null, p_document: values?.documentId ?? null, p_number: values?.number ?? null,
-    });
+    if (exactTarget && signal.aborted) return false;
+    const recordParams = { p_id: claim.id, p_actor: actor.id, p_claim: token, p_state: state, p_receipt: receipt };
+    const stored = exactTarget
+      ? await admin.rpc("dms_intake_agent_record_exact", {
+        ...recordParams, ...lease, p_hash: exactTarget.sourceHash, p_publish: readableCase,
+      })
+      : await admin.rpc("dms_intake_agent_record", {
+        ...recordParams, p_operation: values?.operationId ?? null,
+        p_document: values?.documentId ?? null, p_number: values?.number ?? null,
+      });
     if (stored.error || stored.data !== true) return false;
-    if ((state === "held" || state === "verified") && readableCase) {
+    if (!exactTarget && (state === "held" || state === "verified") && readableCase) {
       await upsertDmsReviewQueueItem({
         idempotencyKey: `independent_review:${claim.sessionId}:${claim.resultId}`,
         reviewType: "intake_metadata_review", sourceType: "intake", sourceId: String(claim.sessionId),
@@ -114,7 +182,8 @@ export async function runIndependentDmsReview(
     return true;
   };
   const outcome = (status: "held" | "verified" | "filed" | "unconfirmed", receipt: ReviewReceipt, documentNo?: string) =>
-    ({ status, sessionId: claim.sessionId, resultId: claim.resultId, reasons: receipt.reasons, ...(documentNo && { documentNo }) });
+    ({ status, sessionId: claim.sessionId, resultId: claim.resultId, reasons: receipt.reasons, ...(documentNo && { documentNo }),
+      ...(exactTarget && { reviewId: claim.id, sourceHash: receipt.sourceHash, verifiedFields: receipt.verifiedFields }) });
   const hold = async (reason: string) => {
     const receipt = { reasons: [reason] };
     return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
@@ -168,9 +237,12 @@ export async function runIndependentDmsReview(
     const definitions = await client.from("dms_metadata_definitions").select("id,field_code,field_type,is_required")
       .eq("document_type_id", type.id).eq("is_active", true).is("deleted_at", null);
     if (definitions.error || !definitions.data) return hold("required_metadata_catalog_unavailable");
-    const original = await verifyAndAttestIntakeSource(client, admin, claim.sessionId);
+    const original = sourcePlan
+      ? { ...await readVerifiedIntakeSource(admin.storage.from("dms-temp"), sourcePlan.source), plan: sourcePlan }
+      : await verifyAndAttestIntakeSource(client, admin, claim.sessionId);
     if (original.plan.actorId !== actor.id || original.plan.source.company !== config.company ||
         original.plan.source.branch !== config.branch) return hold("original_scope_changed");
+    if (exactTarget && original.proof.sha256 !== exactTarget.sourceHash) return hold("intake_or_original_changed");
     const content = await extractFileContent(original.bytes, original.proof.mime, "original");
     if (!content.hasContent || content.text.length > 60_000 || content.images.length > 4 ||
         (content.images.length > 0 && original.proof.mime === "application/pdf" &&
@@ -180,6 +252,15 @@ export async function runIndependentDmsReview(
     if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
         !selected.provider.isConfigured()) return hold("approved_review_provider_unavailable");
     if (signal.aborted) return hold("review_interrupted");
+    if (exactTarget) {
+      const admitted = await admin.rpc("dms_intake_agent_begin_exact", {
+        p_id: claim.id, p_actor: actor.id, p_claim: token, ...lease, p_hash: exactTarget.sourceHash,
+      });
+      if (admitted.error || admitted.data !== true || signal.aborted) {
+        if (!admitted.error && !signal.aborted && (await readCurrent())?.draft_values?.length) return hold("officer_draft_exists");
+        return outcome("unconfirmed", { reasons: ["independent_review_fenced"] });
+      }
+    }
     // A fresh original is classified independently of the earlier AI Fill
     // answer. The retained values are only used in the comparison below.
     const observed = await selected.provider.analyze({
@@ -189,18 +270,22 @@ export async function runIndependentDmsReview(
       })),
       metadataFields: fields, dateEvidenceMode: "source_roles",
     });
+    if (exactTarget && signal.aborted) return outcome("unconfirmed", { reasons: ["review_interrupted"] });
     const trainingCode = trainingType(config.company, type.type_code);
     const training = trainingCode ? await verifyTrainingOriginal(trainingCode, [{
       bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
     }], observed) : null;
     const fresh = await readCurrent();
     const info = await admin.storage.from("dms-temp").info(original.plan.source.path);
+    if (exactTarget && JSON.stringify(await prepareIntakeSource(client, claim.sessionId)) !== JSON.stringify(original.plan)) {
+      return hold("original_scope_changed");
+    }
     if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
         info.error || info.data?.id !== original.object.id || info.data?.version !== original.object.version ||
         info.data?.lastModified !== original.object.lastModified) return hold("intake_or_original_changed");
 
     const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
-    const release = readFilingRelease(config, actor.id);
+    const release = exactTarget ? undefined : readFilingRelease(config, actor.id);
     const exact = release && release.providerRevision === selected.configUpdatedAt ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
       item.input.uploadSessionId === claim.sessionId && item.input.aiResultId === claim.resultId) : undefined;
     const fieldById = new Map(definitions.data.map(item => [item.id, item]));
@@ -213,7 +298,8 @@ export async function runIndependentDmsReview(
     }, observed, content.text, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
-      providerId: config.provider, model: config.model, revision: INTAKE_AGENT_REVIEW_REVISION };
+      providerId: config.provider, model: config.model, providerRevision: selected.configUpdatedAt ?? undefined,
+      revision: INTAKE_AGENT_REVIEW_REVISION };
     if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
     if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
       receipt.reasons.push("automatic_filing_release_required");
@@ -254,6 +340,7 @@ export async function runIndependentDmsReview(
     }
     return reconcileFiling(operationId);
   } catch {
+    if (exactTarget && signal.aborted) return outcome("unconfirmed", { reasons: ["review_interrupted"] });
     return filingOperation ? reconcileFiling(filingOperation) : hold("independent_review_unavailable");
   }
 }

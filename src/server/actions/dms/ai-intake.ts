@@ -1,6 +1,7 @@
 "use server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {discardRetainedIntake} from '@/server/dms-intake-discard';
+import { currentDmsFourFillAuthority, hasDmsFourFillAuthority, matchesDmsFourFillSource } from "@/server/dms-four-ai-fill-authority";
 import {recoverNumberedAiApproval} from '@/server/dms-ai-approval-recovery';
 import {prepareIntakeSource,verifyAndAttestIntakeSource} from '@/server/dms-intake-source-attestation';
 import {reviewedCall} from '@/server/dms-reviewed-updates';
@@ -261,6 +262,7 @@ async function runAiIntake(
   });
   try {
     const { uploadSessionId, allowDuplicate, onlyIfUploaded } = input;
+    const worker = currentDmsFourFillAuthority();
     const supabase = await createClient();
     const adminClient = createAdminClient();
     const ctx = await getAuthContext();
@@ -280,6 +282,9 @@ async function runAiIntake(
     if (sessionError || !session) return reset ? attemptUnconfirmed() : { success: false, error: "Upload session not found" };
 
     const typedSession = session as Record<string, unknown>;
+    if (worker && (!hasDmsFourFillAuthority(worker, ctx) || !matchesDmsFourFillSource(worker, uploadSessionId, typedSession) ||
+      typedSession.intake_status !== "uploaded" || typedSession.is_duplicate !== false ||
+      typedSession.ai_result_id !== null || allowDuplicate || !await worker.fenceActive())) return attemptUnconfirmed();
     if (reset && (session.session_code !== reset.sessionCode || session.updated_at !== reset.updatedAt ||
       session.intake_status !== "uploaded" || session.batch_draft_operation_id !== null)) {
       return attemptUnconfirmed();
@@ -387,6 +392,7 @@ async function runAiIntake(
     // Retain Postgres's returned precision when sending the next comparison.
     const transitionAttempt = async (from: string, revision: string, to: string): Promise<string | null> => {
       if (typeof revision !== "string" || !Number.isFinite(Date.parse(revision))) return null;
+      if (worker) return worker.transition({ sessionCode, status: session.status, from, to, revision });
       const nextRevision = new Date(Math.max(Date.now(), Date.parse(revision) + 1)).toISOString();
       let update = supabase.from("dms_upload_sessions")
         .update({ intake_status: to, updated_at: nextRevision })
@@ -415,10 +421,10 @@ async function runAiIntake(
 
     // ── Check AI provider ───────────────────────────────────────────────────
 
-    const { provider, configId } = await getDmsAiProvider();
+    const { provider, configId, configUpdatedAt } = await getDmsAiProvider();
 
     if (!provider.isConfigured()) {
-      if(modern || onlyIfUploaded)return {success:false,data:{sessionCode,status:"provider_not_configured",message:"No AI provider configured. Please configure one in Administration → Settings → AI Settings."},error:"No AI provider configured"};
+      if(modern || onlyIfUploaded || worker)return {success:false,data:{sessionCode,status:"provider_not_configured",message:"No AI provider configured. Please configure one in Administration → Settings → AI Settings."},error:"No AI provider configured"};
       // Mark as failed but return sessionCode so user can proceed manually
       if (!(await transitionAttempt(intakeStatusNow, session.updated_at, "failed"))) return attemptUnconfirmed();
 
@@ -457,6 +463,7 @@ async function runAiIntake(
       staleJobIds = (previousJobs.data ?? []).map(job => job.id as number);
     }
 
+    if (worker && !await worker.fenceActive()) return attemptUnconfirmed();
     const ocrRevision = await transitionAttempt(intakeStatusNow, session.updated_at, "ocr_processing").catch(() => null);
     if (!ocrRevision) return modern ? claimFailure() : attemptUnconfirmed();
     attemptClaimed = true;
@@ -502,6 +509,8 @@ async function runAiIntake(
       verifiedSource = await traceSpan('dms.verify', () => verifyAndAttestIntakeSource(supabase,adminClient,uploadSessionId));
       if(verifiedSource.plan.actorId!==ctx.profile.id||verifiedSource.plan.source.path!==tempPath||verifiedSource.plan.source.name!==originalFilename||verifiedSource.plan.source.mime!==mimeType)
         throw Error('Intake source changed before extraction.');
+      if (worker && (verifiedSource.plan.source.company !== worker.companyId || verifiedSource.plan.source.branch !== worker.branchId ||
+        verifiedSource.proof.sha256 !== worker.sourceSha256 || !await worker.fenceActive())) return attemptUnconfirmed();
       const buffer = verifiedSource.bytes;
 
       // Content extraction — Phase 10A: router-aware.
@@ -516,6 +525,7 @@ async function runAiIntake(
         const { provider: azureAdapter } = await getAzureDocumentIntelligenceProvider();
         const azureProvider = azureAdapter ? new AzureOcrProvider(azureAdapter) : null;
 
+        if (worker && !await worker.reserveDispatch("ocr", ocrRevision)) return attemptUnconfirmed();
         const routerResult = await traceSpan('dms.ocr', () => routeOcr({
           buffer,
           mimeType,
@@ -543,7 +553,7 @@ async function runAiIntake(
       if (!ocrText.trim() && imageFiles.length === 0) throw new Error("No readable document content");
       contentExtracted = true;
     } catch (err) {
-      if(modern)logger.warn("[ai-intake] content extraction unavailable",{uploadSessionId});
+      if(modern || worker)logger.warn("[ai-intake] content extraction unavailable",{uploadSessionId});
       else logger.error("[ai-intake] file content extraction error:", err);
       contentExtracted = false;
     }
@@ -612,11 +622,21 @@ async function runAiIntake(
     // first pass selects a type before its extraction schema is loaded.
     let pass1FieldsTypeId: number | null = null;
     let metadataFields: DmsAiMetadataField[] = [];
+    let workerProfileTypeId: number | null = null;
+    let workerProfileRevision: string | null = null;
+    const modelInputDigest = (fields: DmsAiMetadataField[]) => createHash("sha256").update(JSON.stringify({
+      provider: provider.providerCode, model: provider.modelId, configId, configUpdatedAt,
+      promptVersion: PROMPT_VERSION, fields,
+    })).digest("hex");
     const earlyLayout = detectIntakeSourceLayout(ocrText);
     const earlyTypeCode = earlyLayout.state === "verified" ? earlyLayout.code
       : earlyLayout.state === "unresolved" && earlyEmploymentEvidence ? EMPLOYMENT_CONTRACT_TYPE : null;
     const sourceType = typeRows.find(type => type.type_code === earlyTypeCode);
     if (sourceType) {
+      if (worker) {
+        workerProfileTypeId = sourceType.id;
+        workerProfileRevision = await worker.readProfileRevision(sourceType.id);
+      }
       try {
         const topFields = await loadMetadataFieldsForDocumentType(supabase, sourceType.id, "intake");
         if (topFields.length > 0) {
@@ -642,6 +662,9 @@ async function runAiIntake(
 
     // ── Run AI ────────────────────────────────────────────────────────────
 
+    const workerFirstInputDigest = worker ? modelInputDigest(metadataFields) : null;
+    let workerSecondInputDigest: string | null = null;
+    if (worker && !await worker.reserveDispatch("analysis_first", aiRevision, workerFirstInputDigest ?? undefined)) return attemptUnconfirmed();
     const startMs = Date.now();
     let aiOutput: DmsAiOutput | null = null;
     let aiError: string | null = null;
@@ -659,7 +682,8 @@ async function runAiIntake(
           : classificationPackets,
       }));
     } catch (err) {
-      aiError = modern ? "AI analysis was not confirmed. Retain this batch for reconciliation." : String(err);
+      aiError = worker ? "AI analysis was not confirmed. Retain this intake for reconciliation."
+        : modern ? "AI analysis was not confirmed. Retain this batch for reconciliation." : String(err);
     }
 
     const durationMs = Date.now() - startMs;
@@ -776,14 +800,27 @@ async function runAiIntake(
       const extractionTypeCode = suggestedTypeCode;
       // A failed extraction for the chosen type cannot inherit other fields.
       if (pass1FieldsTypeId !== suggestedTypeId) aiOutput.extraction.fields = [];
-      const typeSpecificFields = await loadMetadataFieldsForDocumentType(supabase, suggestedTypeId, "intake");
+      if (worker) {
+        const revision = await worker.readProfileRevision(suggestedTypeId);
+        workerProfileRevision = workerProfileTypeId === suggestedTypeId && workerProfileRevision !== revision ? null : revision;
+        workerProfileTypeId = suggestedTypeId;
+      }
+      const typeSpecificFields = await loadMetadataFieldsForDocumentType(supabase, suggestedTypeId, "intake").catch(error => {
+        if (!worker) throw error;
+        workerProfileRevision = null;
+        return [];
+      });
       if (typeSpecificFields.length > 0) {
+        const extractionFields = isLabourCard ? typeSpecificFields.map(field => {
+          const hint = labourFieldHints[field.fieldCode];
+          return hint ? { ...field, isRequired: true, aiFieldHint: [field.aiFieldHint, hint].filter(Boolean).join(" ") } : field;
+        }) : typeSpecificFields;
+        if (worker) {
+          workerSecondInputDigest = modelInputDigest(extractionFields);
+          if (!await worker.reserveDispatch("analysis_second", aiRevision, workerSecondInputDigest)) return attemptUnconfirmed();
+        }
         try {
           const pass2StartMs = Date.now();
-          const extractionFields = isLabourCard ? typeSpecificFields.map(field => {
-            const hint = labourFieldHints[field.fieldCode];
-            return hint ? { ...field, isRequired: true, aiFieldHint: [field.aiFieldHint, hint].filter(Boolean).join(" ") } : field;
-          }) : typeSpecificFields;
           const extractOutput = await traceSpan('dms.model.second', () => provider.analyze({
             ocrText: pass1Transcription || ocrText,
             imageFiles,
@@ -962,6 +999,7 @@ async function runAiIntake(
     if (outcomeDefinition && verifiedSource && mimeType === "application/pdf"
       && !(existingOutcome?.value && readPrintedH2sCompletion(existingOutcome.sourceSnippet ?? ""))) {
       const sourceBytes = verifiedSource.bytes;
+      if (worker && !await worker.reserveDispatch("completion_image", aiRevision)) return attemptUnconfirmed();
       const visualStarted = Date.now();
       try {
         const visual = await readH2sImageOutcome(provider, sourceBytes, {
@@ -1135,6 +1173,10 @@ async function runAiIntake(
             : approvedReview }),
           ...(trainingReview && { warnings: aiOutput.warnings, trainingProfile: { profileId: trainingReview.profileId, state: trainingReview.prepared ? "verified" : "held", reasons: trainingReview.reasons } }),
           ...(employerWarning && { warnings: aiOutput.warnings }),
+          ...(worker && { dmsFourFill: {
+            profileRevision: suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
+            firstInputDigest: workerFirstInputDigest, secondInputDigest: workerSecondInputDigest,
+          } }),
         },
         // For image-based docs (passports, Emirates IDs, certificates, scanned PDFs)
         // local OCR produces no text — use the AI's full_text_transcription instead.
@@ -1189,6 +1231,7 @@ async function runAiIntake(
     const publication = { p_session: uploadSessionId, p_code: sessionCode, p_claim_at: aiRevision, p_job: jobId, p_result: resultId };
     const publish = async () => {
       try {
+        if (worker) return await worker.publish(publication);
         const { data, error } = await traceSpan("dms.publish.receipt", () =>
           supabase.rpc("dms_publish_intake_classification", publication).retry(false));
         return !error && data?.id === uploadSessionId && data.session_code === sessionCode &&
@@ -1212,7 +1255,7 @@ async function runAiIntake(
     // Creates review queue items for low-confidence or missing-field classifications.
     // NEVER blocks the intake workflow.
     try {
-      const reviewEnabled = await isDmsAiReviewEnabled();
+      const reviewEnabled = !worker && await isDmsAiReviewEnabled();
       if (reviewEnabled) {
         const classificationScore = aiOutput.classification.confidenceScore ?? 1;
         const needsReview = aiOutput.classification.needsHumanReview || classificationScore < 0.6;
@@ -1513,6 +1556,7 @@ export async function retryAiIntake(
   try {
     const supabase = await createClient();
     const ctx = await getAuthContext();
+    const worker = currentDmsFourFillAuthority();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
     if (!canStartIntake(ctx)) return { success: false, error: "Permission denied" };
 
@@ -1524,6 +1568,8 @@ export async function retryAiIntake(
       return {success:false,error:"Use the retained batch recovery workflow. This analysis cannot be reset."};
 
     const intake = source.data;
+    if (worker && (!hasDmsFourFillAuthority(worker, ctx) || !matchesDmsFourFillSource(worker, uploadSessionId, intake) ||
+      intake.intake_status !== "failed" || !await worker.fenceActive())) return unconfirmed;
     if (!["failed", "review_pending", "review_in_progress"].includes(intake.intake_status) ||
         !["uploaded", "processing", "ocr_queued", "ai_queued", "review_pending", "failed"].includes(intake.status) ||
         ["approved", "discarded"].includes(intake.review_status) || intake.document_id !== null ||
@@ -1557,7 +1603,7 @@ export async function retryAiIntake(
 
     const request = {
       p_session: uploadSessionId,
-      p_operation: randomUUID(),
+      p_operation: worker?.operationId ?? randomUUID(),
       p_expected_updated_at: intake.updated_at,
       p_expected_source: admitted,
       p_expected_state: {
@@ -1577,7 +1623,10 @@ export async function retryAiIntake(
     resetDispatched = true;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await (async () => {
-        try { return await supabase.rpc("dms_reset_intake_retry", request).retry(false); }
+        try {
+          if (worker) return { data: await worker.reset(request), error: null };
+          return await supabase.rpc("dms_reset_intake_retry", request).retry(false);
+        }
         catch { return null; }
       })();
       if (!response) continue;

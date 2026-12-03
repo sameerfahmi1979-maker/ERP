@@ -3,6 +3,7 @@ import { jsPDF } from "jspdf";
 import { describe, expect, it, vi } from "vitest";
 import type { DmsAiOutput, DmsExtractedField } from "@/lib/dms/ai/types";
 import { startAiIntakeFromUploadSession } from "@/server/actions/dms/ai-intake";
+import { withDmsFourFillAuthority, type DmsFourFillAuthority } from "@/server/dms-four-ai-fill-authority";
 
 const mocks = vi.hoisted(() => ({
   client: vi.fn(),
@@ -14,7 +15,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.client }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mocks.admin }));
 vi.mock("@/lib/rbac/check", () => ({
-  getAuthContext: async () => ({ profile: { id: 5, auth_user_id: "00000000-0000-4000-8000-000000000005" } }),
+  getAuthContext: async () => ({
+    profile: { id: 5, auth_user_id: "00000000-0000-4000-8000-000000000005" },
+    roleAssignments: [{ ownerCompanyId: 100, branchId: 83, permissionCodes: ["dms.documents.upload", "dms.documents.preview", "dms.documents.review_ai"] }],
+  }),
+  canUseApplication: () => true,
+  isGlobalAdmin: () => false,
   hasPermission: () => true,
   hasPermissionInScope: () => true,
 }));
@@ -115,10 +121,10 @@ function setupIntakeFixture() {
   const session = {
     id: 17, session_code: "D".repeat(32), status: "uploaded", intake_status: "uploaded",
     batch_draft_operation_id: null, uploaded_by: 5, owning_company_id: 100,
-    owning_branch_id: null, updated_at: "2026-12-03T07:00:00.000Z",
+    owning_branch_id: 83, updated_at: "2026-12-03T07:00:00.000Z",
     temp_storage_path: "sessions/fixture/statement.pdf", mime_type: "application/pdf",
     original_filename: "fixture permit application.pdf", sha256_hash: sha256,
-    document_id: null, ai_result_id: null,
+    document_id: null, ai_result_id: null, is_duplicate: false,
   };
   let stored: Record<string, unknown> | undefined;
   const from = vi.fn((table: string) => {
@@ -203,7 +209,23 @@ function setupIntakeFixture() {
     }) },
     rpc: adminRpc,
   });
-  return { from, result: () => stored };
+  const fillAuthority = {
+    uploadSessionId: session.id, actorId: 5, companyId: 100, branchId: 83, sourceSha256: sha256,
+    operationId: "00000000-0000-4000-8000-000000000008",
+    fenceActive: vi.fn(async () => true),
+    transition: vi.fn(async ({ from, to, revision }) => {
+      expect(from).toBe(session.intake_status);
+      expect(revision).toBe(session.updated_at);
+      session.intake_status = to;
+      session.updated_at = new Date(Date.parse(revision) + 1).toISOString();
+      return session.updated_at;
+    }),
+    reserveDispatch: vi.fn<DmsFourFillAuthority["reserveDispatch"]>().mockResolvedValue(true),
+    readProfileRevision: vi.fn(async () => "a".repeat(64)),
+    reset: vi.fn(),
+    publish: vi.fn<DmsFourFillAuthority["publish"]>().mockResolvedValue(false),
+  } satisfies DmsFourFillAuthority;
+  return { from, result: () => stored, fillAuthority };
 }
 
 describe("CICPA Introduction Statement native intake", () => {
@@ -248,5 +270,34 @@ describe("CICPA Introduction Statement native intake", () => {
     expect(mocks.reviewQueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       uploadSessionId: 17, aiResultId: 72, reviewType: "intake_classification_review",
     }));
+  });
+
+  it("stops before the configured provider when the dispatch fence closes", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority } = setupIntakeFixture();
+    fillAuthority.reserveDispatch.mockResolvedValueOnce(false);
+
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+
+    expect(outcome).toMatchObject({ success: false, uncertain: true });
+    expect(fillAuthority.reserveDispatch).toHaveBeenCalledExactlyOnceWith("analysis_first", expect.any(String), expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(mocks.analyze).not.toHaveBeenCalled();
+    expect(fillAuthority.publish).not.toHaveBeenCalled();
+  });
+
+  it("keeps a completed native result when the worker loses publication authority", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority, result } = setupIntakeFixture();
+    mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
+
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+
+    expect(outcome).toMatchObject({ success: false, uncertain: true });
+    expect(mocks.analyze).toHaveBeenCalledTimes(1);
+    expect(fillAuthority.publish).toHaveBeenCalledTimes(2);
+    expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: {
+      profileRevision: "a".repeat(64), firstInputDigest: expect.stringMatching(/^[a-f0-9]{64}$/), secondInputDigest: null,
+    } });
+    expect(mocks.reviewQueue).not.toHaveBeenCalled();
   });
 });

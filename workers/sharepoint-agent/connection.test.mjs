@@ -97,6 +97,49 @@ test('requires a distinct source and index with validated config identifiers', (
   assert.throws(() => readConnectionConfig({ ...env, GRAPH_CLIENT_SECRET: '' }), /missing_GRAPH_CLIENT_SECRET/);
 });
 
+test('dedicated intake binds the approved site and keeps unknown and unsupported delta items distinct', async () => {
+  const origin = 'http://127.0.0.1:24521';
+  const siteId = 'fixture.sharepoint.com,11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222';
+  const config = readConnectionConfig({ ...env, GRAPH_INDEX_FOLDER_ID: '', GRAPH_SITE_ID: siteId }, { intakeOnly: true });
+  const parent = { id: config.sourceId, driveId: config.driveId, siteId };
+  const next = `${origin}/v1.0/drives/${config.driveId}/root/delta(token=next)`;
+  const baseline = next.replace('token=next', 'token=baseline');
+  const file = { id: 'notes', file: { mimeType: 'text/plain' }, name: 'notes.txt', size: 9,
+    eTag: 'meta-1', cTag: 'content-1', parentReference: parent };
+  const graph = createSharePointConnection(config, { loopbackOrigin: origin, fetch: async input => {
+    const url = new URL(input);
+    assert.equal(url.origin, origin);
+    if (url.pathname.endsWith('/token')) return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    if (String(url) === baseline) return Response.json({ '@odata.deltaLink': next,
+      value: [{ id: 'notes' }, { id: 'moved-in' }, { id: 'denied' }, { id: 'unknown-format' }, { id: 'removed', deleted: {} }] });
+    const id = url.pathname.split('/').at(-1);
+    if (id === config.sourceId) return Response.json({ id, folder: {}, parentReference: parent });
+    if (id === 'notes') return Response.json(file);
+    if (id === 'moved-in') return Response.json({ id, folder: {}, parentReference: parent });
+    if (id === 'denied') return new Response(null, { status: 403 });
+    if (id === 'unknown-format') return Response.json({ ...file, id, file: {} });
+    assert.fail(`Unexpected URL ${url}`);
+  } });
+  assert.equal(config.indexId, null);
+  await graph.verifySource();
+  assert.deepEqual(await graph.readChangePage(baseline, undefined, { includeAllFiles: true }), { cursor: next, more: false,
+    changes: [
+      { id: 'notes', kind: 'file', name: file.name, version: 'c:content-1', etag: 'meta-1', mime: 'text/plain', size: 9, ancestors: [config.sourceId] },
+      { id: 'moved-in', kind: 'folder' },
+      { id: 'denied', kind: 'unavailable', reason: 'access_unconfirmed' },
+      { id: 'unknown-format', kind: 'unavailable', reason: 'source_metadata_unconfirmed' },
+      { id: 'removed', kind: 'unavailable', reason: 'source_removed' },
+    ],
+  });
+  await assert.rejects(graph.readChangePage(cursor, undefined, { includeAllFiles: true }), { message: 'delta_cursor_invalid' });
+
+  const wrongSite = createSharePointConnection(config, { loopbackOrigin: origin, fetch: async input => {
+    if (new URL(input).pathname.endsWith('/token')) return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    return Response.json({ id: config.sourceId, folder: {}, parentReference: { ...parent, siteId: 'unknown' } });
+  } });
+  await assert.rejects(wrongSite.verifySource(), { message: 'source_folder_mismatch' });
+});
+
 test('enumerates a verified subfolder, its paginated children and no private index subtree', async () => {
   const { createSharePointConnection } = await import('./connection.mjs');
   const drive = 'TEST-DRIVE';

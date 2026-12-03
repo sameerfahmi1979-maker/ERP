@@ -1,0 +1,304 @@
+import { createHash } from 'node:crypto';
+import { ConnectionError, createSharePointConnection, readConnectionConfig } from './connection.mjs';
+
+const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const sessionCode = /^[A-F0-9]{32}$/;
+const sourceVersion = /^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u;
+const sha256 = /^[a-f0-9]{64}$/;
+const validId = value => Number.isSafeInteger(value) && value > 0;
+const validName = value => typeof value === 'string' && value.length > 0 && [...value].length <= 500 &&
+  !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+const formats = new Map([
+  ['application/pdf', /\.pdf$/i],
+  ['image/jpeg', /\.jpe?g$/i],
+  ['image/png', /\.png$/i],
+]);
+const maxBytes = 3 * 1024 * 1024;
+const maxPendingFolders = 5000;
+const reconcileIntervalMs = 24 * 60 * 60 * 1000;
+
+function supported(file) {
+  return formats.get(file.mime)?.test(file.name) && validId(file.size) && file.size <= maxBytes;
+}
+
+function readDiscoveryFile(file, sourceId) {
+  if (!itemId.test(file?.id ?? '') || file.id === sourceId || !validName(file.name) ||
+      !sourceVersion.test(file.version ?? '') || typeof file.etag !== 'string' ||
+      !file.etag.trim() || file.etag === '*' || file.etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(file.etag) ||
+      typeof file.mime !== 'string' || !file.mime || file.mime.length > 255 ||
+      !Number.isSafeInteger(file.size) || file.size < 0 || !Array.isArray(file.ancestors) ||
+      file.ancestors.length > 32 || file.ancestors.at(-1) !== sourceId ||
+      new Set(file.ancestors).size !== file.ancestors.length ||
+      file.ancestors.some(id => !itemId.test(id ?? '') || id === file.id)) {
+    throw new ConnectionError('dms_intake_discovery_binding_invalid');
+  }
+  const { id, name, version, etag, mime, size, ancestors } = file;
+  return { kind: supported(file) ? 'file' : 'unsupported', id, name, version, etag, mime, size, ancestors };
+}
+
+function readCheckpoint(checkpoint) {
+  if (!['inventory', 'delta'].includes(checkpoint?.mode) || typeof checkpoint.deltaCursor !== 'string' ||
+      !checkpoint.deltaCursor || checkpoint.deltaCursor.length > 32768 || !Array.isArray(checkpoint.folders) ||
+      checkpoint.folders.length > maxPendingFolders || (checkpoint.mode === 'inventory') !== Boolean(checkpoint.folders.length) ||
+      (checkpoint.fullInventory !== undefined && typeof checkpoint.fullInventory !== 'boolean') ||
+      (checkpoint.fullInventoryIncomplete !== undefined && typeof checkpoint.fullInventoryIncomplete !== 'boolean') ||
+      (checkpoint.fullInventory === true && checkpoint.mode !== 'inventory') ||
+      (checkpoint.lastReconciledAt !== undefined &&
+        (!Number.isSafeInteger(checkpoint.lastReconciledAt) || checkpoint.lastReconciledAt < 0)) ||
+      checkpoint.folders.some(folder => !itemId.test(folder?.id ?? '') ||
+        folder.cursor !== null && (typeof folder.cursor !== 'string' || !folder.cursor || folder.cursor.length > 8192)) ||
+      new Set(checkpoint.folders.map(folder => folder.id)).size !== checkpoint.folders.length) {
+    throw new ConnectionError('dms_intake_checkpoint_invalid');
+  }
+  return checkpoint;
+}
+
+function nextCheckpoint(deltaCursor, folders, lastReconciledAt, fullInventory = false, fullInventoryIncomplete = false) {
+  return readCheckpoint({ mode: folders.length ? 'inventory' : 'delta', deltaCursor, folders,
+    lastReconciledAt, fullInventory, fullInventoryIncomplete });
+}
+
+function enqueueFolders(existing, ids) {
+  const alreadyQueued = new Set(existing.map(folder => folder.id));
+  const children = [...new Set(ids)].filter(id => !alreadyQueued.has(id));
+  return [...children.map(id => ({ id, cursor: null })), ...existing];
+}
+
+export function createDmsFourIntakeAdapter({ graph, client, config, signal, now = Date.now }) {
+  const { sourceId, authUserId, companyId, branchId } = config;
+  if (!itemId.test(sourceId ?? '') || !uuid.test(authUserId ?? '') || !validId(companyId) ||
+      (branchId !== null && !validId(branchId))) throw new ConnectionError('dms_intake_configuration_invalid');
+
+  async function ensureCurrent(fence) {
+    if (signal?.aborted || typeof fence !== 'function' || await fence() !== true || signal?.aborted) {
+      throw new ConnectionError('dms_intake_claim_unavailable');
+    }
+  }
+
+  async function scan({ checkpoint, fence, reconcile = false }) {
+    let current = checkpoint == null ? null : readCheckpoint(checkpoint);
+    await ensureCurrent(fence);
+    await graph.verifySource(signal);
+
+    async function anchorInventory() {
+      await ensureCurrent(fence);
+      const initial = await graph.readChangePage(null, signal, { includeAllFiles: true });
+      if (initial.more !== false || initial.changes?.length !== 0) {
+        throw new ConnectionError('dms_intake_delta_anchor_invalid');
+      }
+      return nextCheckpoint(initial.cursor, [{ id: sourceId, cursor: null }], current?.lastReconciledAt ?? 0, true);
+    }
+
+    if (current === null) current = await anchorInventory();
+    if (current.mode === 'delta' && (reconcile || !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs)) {
+      current = nextCheckpoint(current.deltaCursor, [{ id: sourceId, cursor: null }], current.lastReconciledAt ?? 0, true);
+    }
+
+    if (current.mode === 'inventory') {
+      const [folder, ...rest] = current.folders;
+      function inventoryCheckpoint(pending, incomplete = false) {
+        const finishedFullWalk = current.fullInventory && !pending.length;
+        return nextCheckpoint(current.deltaCursor, pending,
+          finishedFullWalk ? now() : current.lastReconciledAt ?? 0, Boolean(current.fullInventory && pending.length),
+          Boolean(current.fullInventory && (current.fullInventoryIncomplete || incomplete)));
+      }
+      await ensureCurrent(fence);
+      let page;
+      try {
+        page = await graph.readReconciliationPage(sourceId, folder.id, folder.cursor, signal, { includeUnavailable: true });
+      } catch (error) {
+        if (folder.id === sourceId || !(error instanceof ConnectionError) || ![
+          'reconciliation_folder_out_of_scope', 'reconciliation_children_http_404', 'reconciliation_children_http_403',
+          'delta_item_http_403',
+        ].includes(error.message)) throw error;
+        await ensureCurrent(fence);
+        return {
+          checkpoint: inventoryCheckpoint(rest, true), more: rest.length > 0 || !reconcile,
+          changes: [{ kind: 'unavailable', id: folder.id,
+            reason: error.message.endsWith('_403') ? 'access_unconfirmed' : 'source_location_unconfirmed' }],
+        };
+      }
+      if (!Array.isArray(page?.entries) || page.entries.length > 100 ||
+          (page.next !== null && (typeof page.next !== 'string' || page.next === folder.cursor))) {
+        throw new ConnectionError('dms_intake_inventory_page_invalid');
+      }
+      const changes = [];
+      const children = [];
+      for (const entry of page.entries) {
+        if (entry.file) changes.push(readDiscoveryFile(entry.file, sourceId));
+        else if (itemId.test(entry.unavailable ?? '') && entry.unavailable !== folder.id && entry.unavailable !== sourceId) {
+          changes.push({ kind: 'unavailable', id: entry.unavailable, reason: entry.reason });
+        } else if (itemId.test(entry.folder ?? '') && entry.folder !== folder.id && entry.folder !== sourceId) {
+          children.push(entry.folder);
+        } else throw new ConnectionError('dms_intake_inventory_entry_invalid');
+      }
+      const pending = page.next === null ? rest : [{ id: folder.id, cursor: page.next }, ...rest];
+      await ensureCurrent(fence);
+      const next = inventoryCheckpoint(enqueueFolders(pending, children));
+      return { checkpoint: next, changes, more: next.mode === 'inventory' || !reconcile };
+    }
+
+    await ensureCurrent(fence);
+    let page;
+    try {
+      page = await graph.readChangePage(current.deltaCursor, signal, { includeAllFiles: true });
+    } catch (error) {
+      if (!(error instanceof ConnectionError) || error.message !== 'delta_page_http_410') throw error;
+      const replacement = await anchorInventory();
+      await ensureCurrent(fence);
+      return { checkpoint: replacement, changes: [], more: true };
+    }
+    if (!Array.isArray(page?.changes) || page.changes.length > 512 || typeof page.more !== 'boolean') {
+      throw new ConnectionError('dms_intake_delta_page_invalid');
+    }
+    const folders = [];
+    const changes = [];
+    for (const change of page.changes) {
+      if (!itemId.test(change?.id ?? '') || change.id === sourceId) throw new ConnectionError('dms_intake_delta_entry_invalid');
+      if (change.kind === 'folder') folders.push(change.id);
+      else if (change.kind === 'unavailable') changes.push({ kind: 'unavailable', id: change.id, ...(change.reason ? { reason: change.reason } : {}) });
+      else if (change.kind === 'file') changes.push(readDiscoveryFile(change, sourceId));
+      else throw new ConnectionError('dms_intake_delta_entry_invalid');
+    }
+    await ensureCurrent(fence);
+    return { checkpoint: nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt),
+      changes, more: page.more || folders.length > 0 };
+  }
+
+  async function intake({ item, operationId, fence, beginEffect, reconcile, effectReceipt, recoverIntake,
+    admitIntake, ackIntake, sourceAvailable = true,
+  }) {
+    const file = readDiscoveryFile(item, sourceId);
+    if (!uuid.test(operationId ?? '')) throw new ConnectionError('dms_intake_operation_invalid');
+    const sourceUnavailable = { outcome: 'held', receipt: { reason: 'native_intake_source_unavailable' } };
+    if (reconcile) {
+      await ensureCurrent(fence);
+      if (typeof recoverIntake !== 'function' || !sha256.test(effectReceipt?.originalHash ?? '') ||
+          effectReceipt.byteCount !== file.size || effectReceipt.mime !== file.mime) {
+        return sourceAvailable ? { outcome: 'reconcile', receipt: { reason: 'native_intake_outcome_unconfirmed' } } : sourceUnavailable;
+      }
+      const result = await recoverIntake();
+      if (result?.status === 'uploaded') {
+        if (!validId(result.intakeId) || result.originalHash !== effectReceipt.originalHash ||
+            result.byteCount !== effectReceipt.byteCount || result.mime !== effectReceipt.mime) {
+          return sourceAvailable ? { outcome: 'reconcile', receipt: { reason: 'native_intake_receipt_mismatch' } } : sourceUnavailable;
+        }
+        await ensureCurrent(fence);
+        return { outcome: 'uploaded', intakeId: result.intakeId,
+          receipt: { originalHash: result.originalHash, byteCount: result.byteCount, mime: result.mime } };
+      }
+      if (result?.status !== 'unconfirmed') throw new ConnectionError('dms_intake_recovery_response_invalid');
+    }
+    if (!sourceAvailable) return sourceUnavailable;
+    if (file.kind !== 'file') return { outcome: 'held', receipt: { reason: 'source_file_unsupported' } };
+
+    await ensureCurrent(fence);
+    await graph.verifySource(signal);
+    await ensureCurrent(fence);
+    let source;
+    try {
+      source = await graph.readReconciliationFile(file, sourceId, signal);
+    } catch (error) {
+      if (!(error instanceof ConnectionError) || ![
+        'reconciliation_file_unverified', 'reconciliation_file_changed', 'reconciliation_file_signature_invalid',
+        'pilot_size_changed',
+      ].includes(error.message)) throw error;
+      return { outcome: 'held', receipt: { reason: error.message } };
+    }
+    if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== file.name) {
+      return { outcome: 'held', receipt: { reason: 'source_binding_changed' } };
+    }
+    const originalHash = createHash('sha256').update(source.bytes).digest('hex');
+    if (reconcile && originalHash !== effectReceipt.originalHash) {
+      return { outcome: 'held', receipt: { reason: 'native_intake_recovery_source_changed' } };
+    }
+
+    await ensureCurrent(fence);
+    const profile = await client.profile();
+    if (profile?.userId !== authUserId || profile.capabilities?.upload !== true ||
+        profile.capabilities?.preview !== true || profile.capabilities?.numbering !== false) {
+      return { outcome: 'held', receipt: { reason: 'native_intake_actor_refused' } };
+    }
+    await ensureCurrent(fence);
+    const scopes = await client.scopes();
+    if (!Array.isArray(scopes) || scopes.length !== 1 || scopes[0]?.companyId !== companyId || scopes[0].branchId !== branchId) {
+      return { outcome: 'held', receipt: { reason: 'native_intake_scope_refused' } };
+    }
+    const request = {
+      version: 1, operationId, authUserId, context: null, scope: { companyId, branchId },
+      metadata: { original_filename: file.name, mime_type: file.mime, file_size_bytes: file.size, sha256_hash: originalHash },
+    };
+
+    await ensureCurrent(fence);
+    if (typeof admitIntake !== 'function' || typeof ackIntake !== 'function' || (!reconcile && typeof beginEffect !== 'function')) {
+      throw new ConnectionError('dms_intake_effect_unavailable');
+    }
+    if (!reconcile) await beginEffect({ originalHash, byteCount: file.size, mime: file.mime });
+    const receipt = await admitIntake(request);
+    if (!validId(receipt?.id) || !sessionCode.test(receipt.code ?? '') ||
+        typeof receipt.duplicate !== 'boolean' ||
+        (receipt.uploadUrl !== null && (typeof receipt.uploadUrl !== 'string' || !receipt.uploadUrl))) {
+      throw new ConnectionError('dms_intake_admission_unconfirmed');
+    }
+    if (receipt.uploadUrl !== null) {
+      await ensureCurrent(fence);
+      await client.upload(receipt, source.bytes, file.mime);
+    }
+    // The native acknowledgment binds this operation and session to the current
+    // storage object, exact size and SHA-256. Retry preserves this operation ID.
+    await ensureCurrent(fence);
+    const acknowledgment = await ackIntake(request, receipt.id);
+    if (acknowledgment?.status !== 'uploaded') throw new ConnectionError('dms_intake_acknowledgment_unconfirmed');
+    await ensureCurrent(fence);
+    const retained = await client.intake(receipt.code);
+    if (retained?.id !== receipt.id || retained.code !== receipt.code || retained.canPreview !== true ||
+        retained.companyId !== companyId || retained.branchId !== branchId || retained.entityType !== null ||
+        retained.entityId !== null || retained.name !== file.name || retained.mime !== file.mime) {
+      throw new ConnectionError('dms_intake_receipt_scope_or_source_mismatch');
+    }
+    if (retained.status !== 'uploaded' || retained.documentId !== null || retained.ai !== null || retained.duplicate !== false) {
+      return { outcome: 'held', receipt: { reason: 'native_intake_already_progressed' } };
+    }
+    await ensureCurrent(fence);
+    return {
+      outcome: 'uploaded', intakeId: receipt.id,
+      receipt: { originalHash, byteCount: file.size, mime: file.mime },
+    };
+  }
+
+  return { scan, intake };
+}
+
+export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, authUserId, client,
+  allowCanonicalLiveOrigins = false,
+}) {
+  const graphConfig = readConnectionConfig(env, { intakeOnly: true });
+  const graphOrigin = env.DMS_FOUR_WORKER_GRAPH_ORIGIN;
+  if (allowCanonicalLiveOrigins ? graphOrigin && graphOrigin !== 'https://graph.microsoft.com' : !graphOrigin) {
+    throw new ConnectionError('dms_intake_graph_origin_invalid');
+  }
+  const graph = createSharePointConnection(graphConfig, { loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
+  const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
+    config: { sourceId: graphConfig.sourceId, companyId, branchId, authUserId } });
+  const fence = assertCurrent => async () => {
+    await assertCurrent();
+    return true;
+  };
+  return {
+    source: Object.freeze({ tenantId: graphConfig.tenantId, siteId: graphConfig.siteId,
+      driveId: graphConfig.driveId, rootItemId: graphConfig.sourceId }),
+    scan: ({ job, assertCurrent }) => adapter.scan({
+      checkpoint: job.checkpoint, fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
+    }),
+    intake: ({ job, assertCurrent, beginEffect, recoverIntake, admitIntake, ackIntake }) => {
+      if (job.companyId !== companyId || job.branchId !== branchId || job.stage !== 'intake' ||
+          job.sourceItem?.version !== job.sourceVersion) throw new ConnectionError('dms_intake_job_scope_mismatch');
+      return adapter.intake({
+        item: job.sourceItem, operationId: job.operationId, fence: fence(assertCurrent),
+        beginEffect, reconcile: job.reconcile === true, sourceAvailable: job.sourceAvailable !== false,
+        effectReceipt: job.effectReceipt, recoverIntake, admitIntake, ackIntake,
+      });
+    },
+  };
+}

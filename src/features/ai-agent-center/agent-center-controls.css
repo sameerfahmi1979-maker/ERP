@@ -1,0 +1,141 @@
+.ac-worker-control.ac-controls {
+  display: grid;
+  align-items: start;
+  gap: 0.65rem;
+  min-inline-size: 0;
+  padding: 0.75rem;
+}
+
+.ac-worker-control > .ac-worker-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.65rem;
+}
+
+.ac-worker-summary .ac-worker-select {
+  display: inline-flex;
+  justify-content: flex-start;
+  min-block-size: 2rem;
+  margin-block: -0.25rem;
+  padding: 0.15rem 0.35rem;
+  color: var(--ac-text);
+  cursor: pointer;
+  text-align: start;
+}
+
+.ac-worker-summary .ac-worker-select strong,
+.ac-worker-control-form strong {
+  color: inherit;
+  font-size: inherit;
+}
+
+.ac-worker-summary .ac-worker-select[aria-pressed="true"] {
+  color: var(--ac-brand);
+}
+
+.ac-worker-control :is(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--ac-brand);
+  outline-offset: 2px;
+}
+
+.ac-worker-control > .ac-worker-control-detail {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.ac-worker-control .ac-control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.ac-worker-control .ac-control-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-block-size: 2rem;
+}
+
+.ac-worker-control .ac-control-actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ac-worker-control .ac-control-actions button[role="switch"][aria-checked="false"] {
+  background: var(--ac-surface);
+  color: var(--ac-text);
+}
+
+.ac-worker-settings {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0;
+  font-size: 0.8125rem;
+}
+
+.ac-worker-settings > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.5rem;
+}
+
+.ac-worker-settings dt {
+  color: var(--ac-muted);
+}
+
+.ac-worker-settings dd {
+  min-inline-size: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ac-worker-control-form {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.65rem;
+  border: 1px solid var(--ac-divider);
+  border-radius: 0.4rem;
+}
+
+.ac-worker-control-form p,
+.ac-worker-control-detail > p {
+  margin: 0;
+}
+
+.ac-worker-control-form label {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.ac-worker-control-form :is(input, textarea, select) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 0.3rem 0.45rem;
+  border: 1px solid var(--ac-divider);
+  border-radius: 0.3rem;
+  background: var(--ac-panel);
+  color: var(--ac-text);
+}
+
+.ac-worker-schedule-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+
+.ac-worker-schedule-fields legend {
+  margin-block-end: 0.35rem;
+  font-weight: 600;
+}
+
+.ac-worker-receipt > summary {
+  cursor: pointer;
+}
+
+.ac-worker-receipt[open] > summary {
+  margin-block-end: 0.3rem;
+}

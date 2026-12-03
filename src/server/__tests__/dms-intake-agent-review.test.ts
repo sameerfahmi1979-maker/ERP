@@ -6,6 +6,7 @@ import type { DmsAiOutput } from "@/lib/dms/ai/types";
 const mock = vi.hoisted(() => ({
   claim: vi.fn(), record: vi.fn(), intake: vi.fn(), analyze: vi.fn(), prepare: vi.fn(), confirm: vi.fn(),
   approve: vi.fn(), recover: vi.fn(), notify: vi.fn(), info: vi.fn(), type: vi.fn(), from: vi.fn(),
+  exactClaim: vi.fn(), exactBegin: vi.fn(), exactRecord: vi.fn(), readOriginal: vi.fn(), sourcePlan: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -17,9 +18,16 @@ vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ from: moc
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
     from: mock.from, storage: { from: () => ({ info: mock.info }) },
-    rpc: (name: string, input: unknown) => name === "dms_intake_agent_claim" ? mock.claim(input) : mock.record(input),
+    rpc: (name: keyof typeof rpcs, input: unknown) => rpcs[name](input),
   }),
 }));
+const rpcs = {
+  dms_intake_agent_claim: mock.claim,
+  dms_intake_agent_record: mock.record,
+  dms_intake_agent_claim_exact: mock.exactClaim,
+  dms_intake_agent_begin_exact: mock.exactBegin,
+  dms_intake_agent_record_exact: mock.exactRecord,
+};
 vi.mock("@/lib/dms/ai/factory", () => ({
   getDmsAiProvider: async () => ({
     configId: 3, configUpdatedAt: "provider-revision",
@@ -38,6 +46,7 @@ vi.mock("@/server/actions/dms/intake-review", () => ({
   prepareExactIntakeReview: mock.prepare, confirmExactIntakeReview: mock.confirm,
 }));
 vi.mock("@/server/dms-intake-source-attestation", () => ({
+  prepareIntakeSource: mock.sourcePlan,
   verifyAndAttestIntakeSource: async () => ({
     bytes: Buffer.from("synthetic PDF"),
     proof: { sha256: "a".repeat(64), mime: "application/pdf" },
@@ -45,14 +54,23 @@ vi.mock("@/server/dms-intake-source-attestation", () => ({
     object: { id: "fixture", version: "1", lastModified: "2026-12-03" },
   }),
 }));
+vi.mock("@/server/dms-verified-intake-source", () => ({ readVerifiedIntakeSource: mock.readOriginal }));
 vi.mock("@/server/dms-ai-approval-recovery", () => ({ recoverNumberedAiApproval: mock.recover }));
 vi.mock("@/server/numbered-ai-approval", () => ({ approveNumberedAiIntake: mock.approve }));
 
 import { runIndependentDmsReview } from "@/server/dms-intake-agent-review";
+import { runDmsFourReview } from "@/server/dms-four-review";
 
 const userId = "11111111-1111-4111-8111-111111111111";
 const operationId = "22222222-2222-4222-8222-222222222222";
 const actor = { profile: { auth_user_id: userId, id: 55 } } as AuthContext;
+const scope = { companyId: 1, branchId: null };
+const exactActor: AuthContext = { ...actor, roleAssignments: [{
+  roleCode: "dms_reviewer", roleId: 89, ownerCompanyId: 1, branchId: null,
+  permissionCodes: ["dms.documents.view", "dms.documents.preview", "dms.documents.review_ai", "dms.documents.upload"],
+}] };
+const target = { ...scope, sessionId: 7, resultId: 8, sourceHash: "a".repeat(64),
+  workerId: "33333333-3333-4333-8333-333333333333", controlVersion: 11, jobId: 51, fence: 2, operationId };
 const claim = { id: 1, sessionId: 7, resultId: 8, operationId: null };
 const originalType = { id: 9, type_code: "CERTIFICATE", name_en: "Certificate", requires_approval: false };
 const row = {
@@ -85,16 +103,24 @@ function fakeRead(data: unknown) {
 }
 
 const run = () => runIndependentDmsReview(actor, { companyId: 1, branchId: null }, new AbortController().signal);
+const runExact = (signal = new AbortController().signal) => runDmsFourReview(exactActor, target, signal);
 
 beforeEach(() => {
   vi.resetAllMocks();
   for (const [name, value] of Object.entries({
     DMS_REVIEW_AGENT_ENABLED: "1", DMS_REVIEW_AGENT_AUTH_USER_ID: userId, DMS_REVIEW_AGENT_COMPANY_ID: "1",
     DMS_REVIEW_AGENT_BRANCH_ID: "company", DMS_REVIEW_AGENT_PROVIDER_ID: "3", DMS_REVIEW_AGENT_MODEL: "review-test",
-    DMS_REVIEW_AGENT_FILE_ENABLED: "0",
+    DMS_REVIEW_AGENT_FILE_ENABLED: "0", DMS_REVIEW_AGENT_EXACT_ONLY: "0",
   })) vi.stubEnv(name, value);
   mock.claim.mockResolvedValue({ data: claim });
   mock.record.mockResolvedValue({ data: true });
+  mock.exactClaim.mockResolvedValue({ data: claim });
+  mock.exactBegin.mockResolvedValue({ data: true });
+  mock.exactRecord.mockResolvedValue({ data: true });
+  mock.sourcePlan.mockResolvedValue({ actorId: 55, authSessionId: "44444444-4444-4444-8444-444444444444",
+    source: { company: 1, branch: null, path: "fixture.pdf" } });
+  mock.readOriginal.mockResolvedValue({ bytes: Buffer.from("synthetic PDF"), proof: { sha256: target.sourceHash, mime: "application/pdf" },
+    object: { id: "fixture", version: "1", lastModified: "2026-12-03" } });
   mock.intake.mockResolvedValue({ success: true, data: row });
   mock.analyze.mockResolvedValue(observed);
   mock.info.mockResolvedValue({ data: { id: "fixture", version: "1", lastModified: "2026-12-03" } });
@@ -153,7 +179,7 @@ describe("independent intake review", () => {
     expect(mock.claim).not.toHaveBeenCalled();
   });
 
-  it("uses the native filing operation only after an exact signed release and a second original review", async () => {
+  it.each([true, false])("uses a correctly signed release only on the legacy review entry point (%s)", async legacy => {
     const review = {
       actorId: 55, sessionId: 7, typeId: 9, expiryDate: null, fingerprint: "b".repeat(64),
       confirmed: true, override: false, requiresOverride: false, reason: null, canOverride: false, reasonText: null,
@@ -180,6 +206,22 @@ describe("independent intake review", () => {
     mock.recover.mockResolvedValue({ success: true, data: { receipt: {
       upload_session_id: 7, operation_id: operationId, documentId: 80, documentNo: "TEST-80",
     } } });
+    if (!legacy) {
+      expect(await runExact()).toMatchObject({ status: "verified", reviewId: 1, sourceHash: target.sourceHash,
+        verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"] });
+      expect(mock.exactBegin).toHaveBeenCalledWith(expect.objectContaining({ p_job: 51, p_fence: 2, p_control_version: 11,
+        p_auth_session: "44444444-4444-4444-8444-444444444444" }));
+      expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_operation: operationId, p_publish: true,
+        p_state: "verified", p_hash: target.sourceHash }));
+      expect(mock.claim).not.toHaveBeenCalled();
+      expect(mock.record).not.toHaveBeenCalled();
+      expect(mock.notify).not.toHaveBeenCalled();
+      expect(mock.prepare).not.toHaveBeenCalled();
+      expect(mock.confirm).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+      expect(mock.recover).not.toHaveBeenCalled();
+      return;
+    }
     expect(await run()).toMatchObject({ status: "filed", documentNo: "TEST-80" });
     expect(mock.approve).toHaveBeenCalledTimes(2);
     expect(mock.approve).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -199,5 +241,80 @@ describe("independent intake review", () => {
     expect(mock.recover).toHaveBeenCalledWith(7, operationId);
     expect(mock.approve).not.toHaveBeenCalled();
     expect(mock.analyze).not.toHaveBeenCalled();
+  });
+});
+
+describe("four-agent independent review", () => {
+  it("requires an explicitly scoped reviewer assignment", async () => {
+    expect(await runDmsFourReview(actor, target, new AbortController().signal)).toMatchObject({ status: "refused" });
+    expect(mock.exactClaim).not.toHaveBeenCalled();
+  });
+
+  it("enforces an explicitly enabled reviewer", async () => {
+    vi.stubEnv("DMS_REVIEW_AGENT_ENABLED", "0");
+    expect(await runExact()).toMatchObject({ status: "disabled" });
+    expect(mock.exactClaim).not.toHaveBeenCalled();
+  });
+
+  it("lets a four-agent release disable the legacy tick without disabling exact review", async () => {
+    vi.stubEnv("DMS_REVIEW_AGENT_EXACT_ONLY", "1");
+    expect(await run()).toEqual({ status: "refused" });
+    expect(mock.claim).not.toHaveBeenCalled();
+    expect(await runExact()).toMatchObject({ status: "verified" });
+  });
+
+  it("does not spend on a case with an officer draft", async () => {
+    mock.exactClaim.mockResolvedValue({ data: { status: "officer_draft" } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["officer_draft_exists"] });
+    expect(mock.exactBegin).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("does not send a source to the provider after losing the current lease", async () => {
+    mock.exactBegin.mockResolvedValue({ data: false });
+    expect(await runExact()).toMatchObject({ status: "unconfirmed", reasons: ["independent_review_fenced"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+
+  it("does not return a positive review after losing the completion fence", async () => {
+    mock.exactRecord.mockResolvedValue({ data: false });
+    expect(await runExact()).toMatchObject({ status: "unconfirmed" });
+    expect(mock.analyze).toHaveBeenCalledOnce();
+    expect(mock.notify).not.toHaveBeenCalled();
+  });
+
+  it("preserves a retained exact receipt without repeating the provider call", async () => {
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: {
+      sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
+      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
+    } } });
+    expect(await runExact()).toMatchObject({ status: "verified", reviewId: 1, verifiedFields: ["holder_name"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("keeps legacy evidence outside a positive four-agent decision", async () => {
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: false, receipt: {
+      sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
+      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
+    } } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("holds a formal approval type and requests one scoped officer review", async () => {
+    mock.type.mockReturnValue({ ...originalType, requires_approval: true });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["formal_approval_required"] });
+    expect(mock.exactRecord).toHaveBeenCalledOnce();
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held", p_publish: true }));
+    expect(mock.confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("does not persist evidence for an aborted provider response", async () => {
+    const abort = new AbortController();
+    mock.analyze.mockImplementationOnce(async () => { abort.abort(); return observed; });
+    expect(await runExact(abort.signal)).toMatchObject({ status: "unconfirmed", reasons: ["review_interrupted"] });
+    expect(mock.exactRecord).not.toHaveBeenCalled();
   });
 });

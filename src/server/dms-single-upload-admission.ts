@@ -24,14 +24,33 @@ const unknown='Upload admission is unconfirmed. Reselect the same file to recove
 const denied='Your current access does not allow this upload or its original request. Check the selected company and your upload access.';
 export type SingleUploadContract=z.infer<typeof contractSchema>;
 export type SingleUploadAdmissionResult=ActionResult<CreateUploadSessionResult>&{recovery?:SingleUploadRequest;cancelled?:z.infer<typeof cancellationSchema>['cancelled']};
+export type SingleUploadFence = {
+  companyId: number;
+  branchId: number;
+  worker: string;
+  controlVersion: number;
+  jobId: number;
+  fence: number;
+};
+
+function fencedUpload(
+  client: Awaited<ReturnType<typeof createClient>>, fence: SingleUploadFence,
+  mode: 'admit' | 'verify' | 'ack', request: SingleUploadRequest, intakeId: number | null,
+) {
+  return client.rpc('dms_four_upload_native', {
+    p_mode: mode, p_company: fence.companyId, p_branch: fence.branchId, p_worker: fence.worker,
+    p_control_version: fence.controlVersion, p_job: fence.jobId, p_fence: fence.fence,
+    p_request: request, p_intake: intakeId,
+  }).retry(false);
+}
 
 /** Retains one admission before issuing any short-lived Storage capability.
  * A timeout/throw/invalid reply is never permission to mint another operation. */
-export async function admitSingleUpload(input:CreateUploadSessionInput,contract?:SingleUploadContract):Promise<SingleUploadAdmissionResult>{
- return traceOperation('dms.intake.admit', () => admitRetainedSingleUpload(input,contract), contract?.operationId);
+export async function admitSingleUpload(input:CreateUploadSessionInput,contract?:SingleUploadContract,fence?:SingleUploadFence):Promise<SingleUploadAdmissionResult>{
+ return traceOperation('dms.intake.admit', () => admitRetainedSingleUpload(input,contract,fence), contract?.operationId);
 }
 
-async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract?:SingleUploadContract):Promise<SingleUploadAdmissionResult>{
+async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract?:SingleUploadContract,fence?:SingleUploadFence):Promise<SingleUploadAdmissionResult>{
   let dispatched=false;
   try{
     const {context,scope,...metadata}=input;
@@ -39,6 +58,7 @@ async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract
     const subject=context===undefined?{success:true as const,data:null}:singleUploadContextSchema.safeParse(context);
     if(!m.success||!subject.success||!c.success)return {success:false,error:'Invalid file, upload subject or retained operation identity.'};
     const {resumeSessionCode,...identity}=c.data;
+    if(fence&&resumeSessionCode)return {success:false,error:'Resume the original agent upload with its retained operation.'};
     const request=singleUploadRequestSchema.parse({version:1,...identity,metadata:m.data,context:subject.data,...(scope===undefined?{}:{scope})});
     const active=async()=>{
       const ctx=await getAuthContext();
@@ -48,8 +68,13 @@ async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract
     const profile=await active();
     if(!profile)return {success:false,error:denied};
     const client=await createClient();
+    const verify=async(sessionId:number)=>fence
+      ? verifyTemporaryUpload(sessionId, undefined, id => fencedUpload(client,fence,'verify',request,id))
+      : verifyTemporaryUpload(sessionId);
     const read=async()=>{
-      const result=await traceSpan('dms.admit', () => resumeSessionCode
+      const result=await traceSpan('dms.admit', () => fence
+        ? fencedUpload(client,fence,'admit',request,null)
+        : resumeSessionCode
         ? client.rpc('f07_resume_single_upload',{p_request:request,p_session_code:resumeSessionCode})
         : client.rpc('f07_admit_single_upload',{p_request:request}));
       if(result.error)throw result.error;
@@ -82,7 +107,7 @@ async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract
     const absent=existing.error&&[existing.error.status,existing.error.statusCode].some(v=>String(v)==='404');
     let uploadRequired=true;
     if(!existing.error&&existing.data){
-      const verified=await verifyTemporaryUpload(session.id);
+      const verified=await verify(session.id);
       if(!verified.success||!verified.data)return {success:false,uncertain:true,error:verified.error??unknown};
       session=sessionSchema.parse(verified.data);uploadRequired=false;
     }else if(!absent||session.status!=='uploading')return {success:false,uncertain:true,error:unknown};
@@ -92,7 +117,7 @@ async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract
     if('recovery' in refreshed||'cancelled' in refreshed||refreshed.session.id!==session.id||refreshed.session.temp_storage_path!==session.temp_storage_path||
       refreshed.session.document_id!==null||!['uploading','uploaded'].includes(refreshed.session.status))throw Error('Upload changed');
     if(uploadRequired&&refreshed.session.status==='uploaded'){
-      const verified=await verifyTemporaryUpload(session.id);
+      const verified=await verify(session.id);
       if(!verified.success||!verified.data)return {success:false,uncertain:true,error:verified.error??unknown};
       session=sessionSchema.parse(verified.data);uploadRequired=false;
     }
@@ -119,11 +144,13 @@ async function admitRetainedSingleUpload(input:CreateUploadSessionInput,contract
   }
 }
 
-export async function acknowledgeSingleUpload(input:SingleUploadRequest,sessionId:number):Promise<ActionResult>{
+export async function acknowledgeSingleUpload(input:SingleUploadRequest,sessionId:number,fence?:SingleUploadFence):Promise<ActionResult>{
  try{
   const request=singleUploadRequestSchema.parse(input);
   if(!Number.isSafeInteger(sessionId)||sessionId<1)return {success:false,error:'Invalid upload acknowledgment.'};
-  const client=await createClient(),r=await client.rpc('f07_acknowledge_single_upload',{p_request:request,p_session:sessionId});
+  const client=await createClient(),r=await (fence
+    ? fencedUpload(client,fence,'ack',request,sessionId)
+    : client.rpc('f07_acknowledge_single_upload',{p_request:request,p_session:sessionId}));
   const receipt=z.object({operationId:batchUuid,sessionId:z.number().int().positive(),acknowledged:z.literal(true)}).strict().safeParse(r.data);
   if(r.error||!receipt.success||receipt.data.operationId!==request.operationId||receipt.data.sessionId!==sessionId)return {success:false,uncertain:true,error:unknown};
   return {success:true};

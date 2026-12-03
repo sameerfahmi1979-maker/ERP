@@ -1,4 +1,4 @@
-const graphOrigin = 'https://graph.microsoft.com';
+const microsoftGraphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
@@ -10,7 +10,21 @@ const imageSignatures = new Map([
 
 export class ConnectionError extends Error {}
 
-export function readConnectionConfig(env) {
+export function readLoopbackOrigin(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ConnectionError('loopback_origin_invalid');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new ConnectionError('loopback_origin_invalid');
+  }
+  return url.origin;
+}
+
+export function readConnectionConfig(env, { intakeOnly = false } = {}) {
   function id(name, pattern) {
     const value = env[name];
     if (typeof value !== 'string' || !pattern.test(value)) {
@@ -24,14 +38,21 @@ export function readConnectionConfig(env) {
     clientId: id('GRAPH_CLIENT_ID', uuid),
     driveId: id('GRAPH_DRIVE_ID', itemId),
     sourceId: id('GRAPH_SOURCE_FOLDER_ID', itemId),
-    indexId: id('GRAPH_INDEX_FOLDER_ID', itemId),
+    indexId: env.GRAPH_INDEX_FOLDER_ID || !intakeOnly ? id('GRAPH_INDEX_FOLDER_ID', itemId) : null,
   };
+  if (intakeOnly) {
+    const parts = env.GRAPH_SITE_ID?.split(',') ?? [];
+    if (parts.length !== 3 || !/^[a-z0-9.-]+$/i.test(parts[0]) || !parts.slice(1).every(part => uuid.test(part))) {
+      throw new ConnectionError('invalid_GRAPH_SITE_ID');
+    }
+    config.siteId = parts.join(',').toLowerCase();
+  }
   if (config.sourceId === config.indexId) throw new ConnectionError('distinct_folders_required');
   if (!env.GRAPH_CLIENT_SECRET?.trim()) throw new ConnectionError('missing_GRAPH_CLIENT_SECRET');
   return Object.freeze({ ...config, clientSecret: env.GRAPH_CLIENT_SECRET });
 }
 
-function isDeltaCursor(value, driveId) {
+function isDeltaCursor(value, driveId, graphOrigin) {
   if (typeof value !== 'string' || value.length > 32768) return false;
   try {
     const url = new URL(value);
@@ -47,9 +68,12 @@ function isDeltaCursor(value, driveId) {
   }
 }
 
-export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now } = {}) {
+export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin } = {}) {
+  const fixtureOrigin = loopbackOrigin === undefined ? null : readLoopbackOrigin(loopbackOrigin);
+  const graphOrigin = fixtureOrigin ?? microsoftGraphOrigin;
+  const downloadOrigin = fixtureOrigin ?? 'https://algtnet.sharepoint.com';
   let cachedToken;
-  const tokenURL = `https://login.microsoftonline.com/${config.tenantId}/oauth2/v2.0/token`;
+  const tokenURL = `${fixtureOrigin ?? 'https://login.microsoftonline.com'}/${config.tenantId}/oauth2/v2.0/token`;
   const driveURL = `${graphOrigin}/v1.0/drives/${config.driveId}`;
 
   async function request(stage, url, options) {
@@ -78,7 +102,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const startedAt = now();
     const body = new URLSearchParams({
       grant_type: 'client_credentials',
-      scope: `${graphOrigin}/.default`,
+      scope: `${microsoftGraphOrigin}/.default`,
       client_id: config.clientId,
       client_secret: config.clientSecret,
     });
@@ -97,9 +121,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return request(stage, url, { method: 'GET', headers: { Authorization: `Bearer ${token}` }, signal });
   }
 
-  async function verifyFolder(stage, id, parent) {
-    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=id,name,folder,parentReference`);
+  async function verifyFolder(stage, id, parent, signal) {
+    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=id,name,folder,parentReference`, signal);
     if (folder?.id !== id || !folder.folder || folder.parentReference?.driveId !== config.driveId ||
+        (config.siteId && folder.parentReference.siteId?.toLowerCase() !== config.siteId) ||
         (parent && (folder.parentReference.id !== parent || folder.name !== '_AgentIndex'))) {
       throw new ConnectionError(`${stage}_folder_mismatch`);
     }
@@ -110,19 +135,20 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     await verifyFolder('index', config.indexId, config.sourceId);
   }
 
-  async function readItem(id, signal) {
+  async function readItem(id, signal, strictPermission = false) {
     try {
       const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,remoteItem,parentReference,eTag,cTag,size`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
       return item;
     } catch (error) {
-      if (error instanceof ConnectionError && ['delta_item_http_404', 'delta_item_http_403'].includes(error.message)) return null;
+      if (error instanceof ConnectionError && (error.message === 'delta_item_http_404' ||
+          (!strictPermission && error.message === 'delta_item_http_403'))) return null;
       throw error;
     }
   }
 
-  async function readChangePage(cursor, shutdown) {
-    if (cursor !== null && !isDeltaCursor(cursor, config.driveId)) throw new ConnectionError('delta_cursor_invalid');
+  async function readChangePage(cursor, shutdown, { includeAllFiles = false } = {}) {
+    if (cursor !== null && !isDeltaCursor(cursor, config.driveId, graphOrigin)) throw new ConnectionError('delta_cursor_invalid');
     const deadline = AbortSignal.timeout(90_000);
     const signal = shutdown ? AbortSignal.any([deadline, shutdown]) : deadline;
     const initial = new URLSearchParams({ token: 'latest', $top: '50', $select: 'id,parentReference,deleted' });
@@ -131,7 +157,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const final = result?.['@odata.deltaLink'];
     const continuation = next ?? final;
     if (!Array.isArray(result?.value) || result.value.length > 512 ||
-        (next != null && (final != null || continuation === cursor)) || !isDeltaCursor(continuation, config.driveId) ||
+        (next != null && (final != null || continuation === cursor)) || !isDeltaCursor(continuation, config.driveId, graphOrigin) ||
         (cursor === null && (result.value.length !== 0 || next != null))) {
       throw new ConnectionError('delta_page_invalid');
     }
@@ -145,11 +171,27 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const parents = new Map();
     for (const [id, entry] of latest) {
       if (id === config.sourceId || id === config.indexId) continue;
-      const item = entry.deleted ? null : await readItem(id, signal);
-      const ancestors = item ? await resolveAncestry(item, parents, signal) : null;
+      let item;
+      let ancestors;
+      try {
+        item = entry.deleted ? null : await readItem(id, signal, includeAllFiles);
+        ancestors = item && !(includeAllFiles && item.remoteItem)
+          ? await resolveAncestry(item, parents, signal, includeAllFiles, includeAllFiles) : null;
+      } catch (error) {
+        if (!includeAllFiles || !(error instanceof ConnectionError) || error.message !== 'delta_item_http_403') throw error;
+        changes.push({ id, kind: 'unavailable', reason: 'access_unconfirmed' });
+        continue;
+      }
       if (!ancestors) {
         // SQL applies this only to already-known items and descendants.
-        changes.push({ id, kind: 'unavailable' });
+        changes.push({ id, kind: 'unavailable', ...(includeAllFiles ? {
+          reason: entry.deleted ? 'source_removed' : 'source_location_unconfirmed',
+        } : {}) });
+        continue;
+      }
+      if (includeAllFiles) {
+        if (item.folder) changes.push({ id, kind: 'folder' });
+        else if (item.file) changes.push(reconciliationChange(item, ancestors));
         continue;
       }
       if (!supportedMime.has(item.file?.mimeType)) continue;
@@ -162,7 +204,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return { cursor: continuation, more: next != null, changes };
   }
 
-  async function resolveAncestry(item, parents, signal, rejectRemote = false) {
+  async function resolveAncestry(item, parents, signal, rejectRemote = false, strictPermission = false) {
     const visited = new Set([item.id]);
     const ancestors = [];
     let current = item;
@@ -175,7 +217,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       ancestors.push(parent);
       if (parent === config.sourceId) return ancestors;
       visited.add(parent);
-      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal));
+      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal, strictPermission));
       current = parents.get(parent);
       if (!current?.folder || (rejectRemote && current.remoteItem)) return null;
     }
@@ -209,10 +251,11 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return children;
   }
 
-  async function folderAncestry(folderId, signal) {
+  async function folderAncestry(folderId, signal, exact = false) {
     if (!itemId.test(folderId ?? '') || folderId === config.indexId) throw new ConnectionError('reconciliation_folder_out_of_scope');
-    const folder = await readItem(folderId, signal);
-    const ancestors = folder?.folder && (folderId === config.sourceId ? [] : await resolveAncestry(folder, new Map(), signal));
+    const folder = await readItem(folderId, signal, exact);
+    const ancestors = folder?.folder && !(exact && folder.remoteItem) &&
+      (folderId === config.sourceId ? [] : await resolveAncestry(folder, new Map(), signal, exact, exact));
     if (!ancestors) throw new ConnectionError('reconciliation_folder_out_of_scope');
     return [folderId, ...ancestors];
   }
@@ -226,6 +269,15 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     }
     return { id: item.id, name: item.name, version: `${item.cTag ? 'c' : 'e'}:${tag}`,
       etag: item.eTag, mime: item.file.mimeType, size: item.size, ancestors };
+  }
+
+  function reconciliationChange(item, ancestors) {
+    try {
+      return { kind: 'file', ...reconciliationFile(item, ancestors) };
+    } catch (error) {
+      if (!(error instanceof ConnectionError) || error.message !== 'reconciliation_file_metadata_invalid') throw error;
+      return { id: item.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' };
+    }
   }
 
   async function readReconciliationMetadata(rootId, id, version, shutdown) {
@@ -244,8 +296,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return file.version === version ? file : null;
   }
 
-  async function readReconciliationPage(rootId, folderId, cursor, signal) {
-    const ancestors = await folderAncestry(folderId, signal);
+  async function readReconciliationPage(rootId, folderId, cursor, signal, { includeUnavailable = false } = {}) {
+    const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
     if (!ancestors.includes(rootId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const base = new URL(`${driveURL}/items/${folderId}/children`);
     const selection = new URLSearchParams({ $top: '25', $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' });
@@ -274,12 +326,17 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
           child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
         throw new ConnectionError('reconciliation_child_out_of_scope');
       }
-      if (child.id === config.indexId || child.remoteItem || !(child.folder || child.file)) continue;
+      if (child.id === config.indexId || !(child.folder || child.file || child.remoteItem)) continue;
+      if (child.remoteItem) {
+        if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
+        continue;
+      }
       if (child.folder) {
         entries.push({ folder: child.id });
         continue;
       }
-      entries.push({ file: reconciliationFile(child, ancestors) });
+      const file = includeUnavailable ? reconciliationChange(child, ancestors) : reconciliationFile(child, ancestors);
+      entries.push(file.kind === 'unavailable' ? { unavailable: file.id, reason: file.reason } : { file });
     }
     return { entries, next };
   }
@@ -323,7 +380,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         const location = response.headers.get('location');
         await response.body?.cancel().catch(() => {});
         const target = new URL(location);
-        if (target.origin !== 'https://algtnet.sharepoint.com' || target.username || target.password || target.hash) {
+        if (target.origin !== downloadOrigin || target.username || target.password || target.hash) {
           throw new ConnectionError('pilot_download_destination_invalid');
         }
         response = await fetch(target, { method: 'GET', redirect: 'error', signal });
@@ -412,6 +469,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   return {
     verifyFolders,
+    verifySource: signal => verifyFolder('source', config.sourceId, null, signal),
     readChangePage,
     readReconciliationFolder,
     readReconciliationPage,
@@ -435,7 +493,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       const query = new URLSearchParams({ token: 'latest', $select: 'id,parentReference,deleted' });
       const delta = await get('delta_cursor', `${driveURL}/root/delta?${query}`);
       if (!Array.isArray(delta?.value) || delta.value.length !== 0 || delta['@odata.nextLink'] ||
-          !isDeltaCursor(delta['@odata.deltaLink'], config.driveId)) {
+          !isDeltaCursor(delta['@odata.deltaLink'], config.driveId, graphOrigin)) {
         throw new ConnectionError('delta_cursor_invalid');
       }
       return { source: 'verified', index: 'verified', delta: 'verified' };

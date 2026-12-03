@@ -28,6 +28,7 @@ import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
 import { buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
 import { buildSanitizedClassificationPayload } from "@/lib/dms/ai/classification-output";
 import { detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { H2S_CERTIFICATE_TYPE, H2S_IMAGE_EVIDENCE_METHOD, H2S_OUTCOME_FIELD, readH2sImageOutcome, readPrintedH2sCompletion } from "@/lib/dms/ai/h2s-image-outcome";
 import { FOREIGN_IMMIGRATION_TYPE, readQatarWorkResidencyPermit } from "@/lib/dms/ai/qatar-residency-permit";
 import { EMPLOYMENT_CONTRACT_TYPE, isMohreEmploymentContract, mohreEmploymentOwnershipWarning } from "@/lib/dms/ai/mohre-employment-contract";
 import { getAzureDocumentIntelligenceProvider, getDmsAiProvider } from "@/lib/dms/ai/factory";
@@ -950,6 +951,44 @@ async function runAiIntake(
     }
 
     const selectedDefinitions = suggestedTypeId ? candidateData.definitionsByType.get(suggestedTypeId) : undefined;
+    const outcomeDefinition = suggestedTypeCode === H2S_CERTIFICATE_TYPE
+      ? selectedDefinitions?.find(def => def.field_code === H2S_OUTCOME_FIELD
+        && def.is_ai_extractable && def.show_in_upload_review !== false)
+      : undefined;
+    const existingOutcome = aiOutput.extraction.fields.find(field => field.fieldCode === H2S_OUTCOME_FIELD);
+    let h2sOutcomeFromImage = false;
+    if (outcomeDefinition && verifiedSource && mimeType === "application/pdf"
+      && !(existingOutcome?.value && readPrintedH2sCompletion(existingOutcome.sourceSnippet ?? ""))) {
+      const sourceBytes = verifiedSource.bytes;
+      const visualStarted = Date.now();
+      try {
+        const visual = await readH2sImageOutcome(provider, sourceBytes, {
+          labelEn: outcomeDefinition.field_label_en,
+          fieldType: outcomeDefinition.field_type,
+          optionsJson: outcomeDefinition.options_json,
+        });
+        if (visual) {
+          await logDmsAiUsage({
+            providerConfigId: configId ?? null, featureArea: "dms_intake", operationType: "intake_h2s_outcome_image",
+            modelId: provider.modelId ?? null, status: "success", inputTokenCount: visual.promptTokens,
+            outputTokenCount: visual.completionTokens, durationMs: Date.now() - visualStarted,
+            aiJobId: jobId, uploadSessionId, createdBy: ctx.profile.id,
+          });
+        }
+        if (visual?.field) {
+          aiOutput.extraction.fields = [
+            ...aiOutput.extraction.fields.filter(field => field.fieldCode !== H2S_OUTCOME_FIELD),
+            visual.field,
+          ];
+          h2sOutcomeFromImage = true;
+        }
+      } catch {
+        logger.warn("[ai-intake] H2S completion image read was unavailable", { uploadSessionId });
+      }
+      if (!h2sOutcomeFromImage) {
+        aiOutput.warnings = [...(aiOutput.warnings ?? []), "Check the printed H2S completion statement on the original PDF."];
+      }
+    }
     const heldFieldCodes = new Set(selectedDefinitions?.filter(def => def.is_ai_extractable === false).map(def => def.field_code));
     const layoutFields = layout.state === "verified" && suggestedTypeCode === layout.code
       ? new Set(selectedDefinitions?.map(def => def.field_code))
@@ -969,6 +1008,9 @@ async function runAiIntake(
         label: field.confidenceLabel,
         source_snippet: field.sourceSnippet ?? null,
         ...(proof && { source_page: proof.page, source_region: proof.region ?? null, source_bounds: proof.bounds ?? null, source_method: proof.method ?? null }),
+        ...(field.fieldCode === H2S_OUTCOME_FIELD && h2sOutcomeFromImage && {
+          source_page: 1, source_region: "printed completion statement", source_method: H2S_IMAGE_EVIDENCE_METHOD,
+        }),
       };
     }
     // Preserve everything else the AI read, so no information is lost.

@@ -154,11 +154,24 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
         typeof intake.duplicate !== 'boolean' || (intake.documentId !== null && !validId(intake.documentId))) {
       throw new ConnectionError('employee_admission_read_mismatch');
     }
-    if (intake.companyId !== config.companyId || intake.branchId !== branchId ||
+    // Older intake readers omit both scope keys. Only unbound company-wide
+    // PDFs can use the exact native admission replay for scope proof.
+    const legacyScope = !Object.hasOwn(intake, 'companyId') && !Object.hasOwn(intake, 'branchId') &&
+      context === null && branchId === null && caseRow.mime === 'application/pdf';
+    if ((!legacyScope && (intake.companyId !== config.companyId || intake.branchId !== branchId)) ||
         intake.entityType !== (context?.entityType ?? null) || intake.entityId !== (context?.entityId ?? null)) {
       throw new ConnectionError('employee_admission_read_scope_or_subject_mismatch');
     }
-    return intake;
+    return { ...intake, legacyScope };
+  }
+
+  async function replayExactAdmission(caseRow, request, fence) {
+    await checkFence(fence);
+    const receipt = await enforceAdmission(request);
+    if (receipt.id !== caseRow.sessionId || receipt.code !== caseRow.sessionCode) {
+      throw new ConnectionError('employee_admission_replay_mismatch');
+    }
+    return receipt;
   }
 
   return {
@@ -184,11 +197,7 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
       if (current.name !== source.name) {
         throw new ConnectionError('employee_admission_source_changed');
       }
-      await checkFence(fence);
-      const receipt = await enforceAdmission(request);
-      if (receipt.id !== caseRow.sessionId || receipt.code !== caseRow.sessionCode) {
-        throw new ConnectionError('employee_admission_replay_mismatch');
-      }
+      const receipt = await replayExactAdmission(caseRow, request, fence);
       if (receipt.duplicate) return { ...current, duplicate: true, canStart: false };
       if (receipt.uploadUrl !== null) {
         await checkFence(fence);
@@ -219,6 +228,13 @@ export function createEmployeeAdmissionAdapter({ config, client, graph, signal }
         return current;
       }
       if (!current.canStart) throw new ConnectionError('employee_extraction_start_unavailable');
+      if (current.legacyScope) {
+        const { source, request } = await requestFor(caseRow);
+        if (current.name !== source.name) throw new ConnectionError('employee_admission_source_changed');
+        const receipt = await replayExactAdmission(caseRow, request, fence);
+        if (receipt.duplicate) return { ...current, duplicate: true, canStart: false };
+        if (receipt.uploadUrl !== null) throw new ConnectionError('employee_admission_completion_unconfirmed');
+      }
       await checkFence(fence);
       let refused = false;
       try {

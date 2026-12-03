@@ -239,3 +239,39 @@ test('scope or origin mismatch prevents transfer and AI start even when the inta
   await assert.rejects(adapter.start(retained, allow), /read_scope_or_subject_mismatch/);
   assert.deepEqual(calls, []);
 });
+
+test('the legacy unbound intake uses an exact scoped replay before bytes and before AI Fill', async () => {
+  const { adapter, client, calls } = fixture();
+  const read = client.intake;
+  client.intake = async sessionCode => {
+    const { companyId, branchId, ...legacy } = await read(sessionCode);
+    return legacy;
+  };
+  const admit = client.admit;
+  client.admit = async request => {
+    const receipt = await admit(request);
+    return { ...receipt, uploadUrl: calls.some(([action]) => action === 'complete') ? null : receipt.uploadUrl };
+  };
+  assert.equal((await adapter.stage(retained, allow)).canStart, true);
+  assert.equal((await adapter.start(retained, allow)).status, 'review_pending');
+  assert.deepEqual(calls.map(([action]) => action), ['admit', 'upload', 'complete', 'admit', 'start']);
+  assert.deepEqual(calls[0][1], calls[3][1]);
+  assert.deepEqual(calls[3][1].scope, { companyId: config.companyId, branchId: null });
+});
+
+test('legacy reads cannot issue AI Fill with a changed retained handle, missing transfer or bound subject', async () => {
+  const { adapter, client, calls, setState } = fixture();
+  const read = client.intake;
+  client.intake = async sessionCode => {
+    const { companyId, branchId, ...legacy } = await read(sessionCode);
+    return legacy;
+  };
+  setState({ canStart: true });
+  await assert.rejects(adapter.start(retained, allow), /completion_unconfirmed/);
+  client.admit = async () => ({ id: 6, code, duplicate: false, uploadUrl: null });
+  await assert.rejects(adapter.start(retained, allow), /replay_mismatch/);
+  const subjectBinding = { entityType: 'employee', entityId: 37 };
+  setState(subjectBinding);
+  await assert.rejects(adapter.start({ ...retained, subjectBinding }, allow), /read_scope_or_subject_mismatch/);
+  assert.deepEqual(calls.map(([action]) => action), ['admit']);
+});

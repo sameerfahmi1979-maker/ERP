@@ -107,7 +107,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   async function readItem(id, signal) {
     try {
-      const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,parentReference,eTag,cTag,size`, signal);
+      const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,remoteItem,parentReference,eTag,cTag,size`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
       return item;
     } catch (error) {
@@ -177,18 +177,149 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return null;
   }
 
-  async function readApprovedPdf(id, etag, shutdown, version) {
+  async function readChildren(folderId, signal, pageBudget) {
+    const url = `${driveURL}/items/${folderId}/children`;
+    const selection = new URLSearchParams({ $top: '100', $select: 'id,name,folder,file,parentReference,eTag,cTag,size' });
+    let next = `${url}?${selection}`;
+    const seen = new Set();
+    const children = [];
+    while (next) {
+      const parsed = new URL(next);
+      if (parsed.origin !== graphOrigin || parsed.pathname !== new URL(url).pathname ||
+          parsed.username || parsed.password || parsed.hash || seen.has(next) || --pageBudget.remaining < 0) {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+      seen.add(next);
+      const page = await get('reconciliation_children', next, signal);
+      if (!Array.isArray(page?.value) || page.value.length > 512) throw new ConnectionError('reconciliation_children_invalid');
+      for (const child of page.value) {
+        if (!itemId.test(child?.id ?? '') || typeof child.name !== 'string' || !child.name ||
+            child.parentReference?.id !== folderId || child.parentReference.driveId !== config.driveId) {
+          throw new ConnectionError('reconciliation_child_out_of_scope');
+        }
+        if (child.id !== config.indexId) children.push(child);
+      }
+      next = page['@odata.nextLink'] ?? null;
+    }
+    return children;
+  }
+
+  async function folderAncestry(folderId, signal) {
+    if (!itemId.test(folderId ?? '') || folderId === config.indexId) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    const folder = await readItem(folderId, signal);
+    const ancestors = folder?.folder && (folderId === config.sourceId ? [] : await resolveAncestry(folder, new Map(), signal));
+    if (!ancestors) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    return [folderId, ...ancestors];
+  }
+
+  function reconciliationFile(item, ancestors) {
+    const tag = item.cTag || item.eTag;
+    if (typeof item.name !== 'string' || !item.name || typeof item.file.mimeType !== 'string' ||
+        typeof tag !== 'string' || !tag || typeof item.eTag !== 'string' || !item.eTag ||
+        !Number.isSafeInteger(item.size) || item.size < 0) {
+      throw new ConnectionError('reconciliation_file_metadata_invalid');
+    }
+    return { id: item.id, name: item.name, version: `${item.cTag ? 'c' : 'e'}:${tag}`,
+      etag: item.eTag, mime: item.file.mimeType, size: item.size, ancestors };
+  }
+
+  async function readReconciliationMetadata(rootId, id, version, shutdown) {
+    if (!itemId.test(id ?? '') || id === config.sourceId || id === config.indexId ||
+        typeof version !== 'string' || !/^[ce]:.+$/.test(version) || version.length > 512 ||
+        rootId !== config.sourceId) {
+      throw new ConnectionError('reconciliation_delta_metadata_invalid');
+    }
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+    const item = await readItem(id, signal);
+    if (item?.file?.mimeType !== 'application/pdf' || item.folder || item.remoteItem) return null;
+    const ancestors = await resolveAncestry(item, new Map(), signal);
+    if (!ancestors?.includes(rootId)) return null;
+    const file = reconciliationFile(item, ancestors);
+    return file.version === version ? file : null;
+  }
+
+  async function readReconciliationPage(rootId, folderId, cursor, signal) {
+    const ancestors = await folderAncestry(folderId, signal);
+    if (!ancestors.includes(rootId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    const base = new URL(`${driveURL}/items/${folderId}/children`);
+    const selection = new URLSearchParams({ $top: '25', $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' });
+    function verifyCursor(value) {
+      let url;
+      try {
+        url = new URL(value);
+      } catch {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+      if (url.origin !== graphOrigin || url.pathname !== base.pathname || url.username || url.password ||
+          url.hash || value.length > 8192 || !url.searchParams.has('$skiptoken')) {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+    }
+    if (cursor !== null) verifyCursor(cursor);
+    const data = await get('reconciliation_children', cursor ?? `${base}?${selection}`, signal);
+    const next = data?.['@odata.nextLink'] ?? null;
+    if (next !== null) verifyCursor(next);
+    if (next !== null && next === cursor || !Array.isArray(data?.value) || data.value.length > 100) {
+      throw new ConnectionError('reconciliation_children_invalid');
+    }
+    const entries = [];
+    for (const child of data.value) {
+      if (!itemId.test(child?.id ?? '') || child.parentReference?.id !== folderId ||
+          child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
+        throw new ConnectionError('reconciliation_child_out_of_scope');
+      }
+      if (child.id === config.indexId || child.remoteItem || !(child.folder || child.file)) continue;
+      if (child.folder) {
+        entries.push({ folder: child.id });
+        continue;
+      }
+      entries.push({ file: reconciliationFile(child, ancestors) });
+    }
+    return { entries, next };
+  }
+
+  async function readReconciliationFolder(folderId, { maxItems = 200, signal } = {}) {
+    if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > 5000) throw new ConnectionError('reconciliation_item_limit_invalid');
+    const queue = [await folderAncestry(folderId, signal)];
+    const pageBudget = { remaining: 512 };
+    const visited = new Set([folderId]);
+    const records = [];
+    for (const ancestors of queue) {
+      for (const child of await readChildren(ancestors[0], signal, pageBudget)) {
+        if (visited.has(child.id) || visited.size > maxItems || ancestors.length > 32) {
+          throw new ConnectionError('reconciliation_inventory_bound_or_repeated_item');
+        }
+        visited.add(child.id);
+        if (child.folder) {
+          queue.push([child.id, ...ancestors]);
+        } else if (child.file) {
+          const tag = child.cTag || child.eTag;
+          if (typeof child.file.mimeType !== 'string' || typeof tag !== 'string' || !tag ||
+              typeof child.eTag !== 'string' || !child.eTag || !Number.isSafeInteger(child.size) || child.size < 0) {
+            throw new ConnectionError('reconciliation_file_metadata_invalid');
+          }
+          records.push({ id: child.id, name: child.name, version: `${child.cTag ? 'c' : 'e'}:${tag}`,
+            etag: child.eTag, mime: child.file.mimeType, size: child.size, ancestors });
+        }
+      }
+    }
+    return records;
+  }
+
+  async function readApprovedPdf(id, etag, shutdown, version, requiredFolder) {
     if (!itemId.test(id)) throw new ConnectionError('pilot_item_invalid');
     if (version === undefined && !etag) throw new ConnectionError('pilot_source_unverified');
     const deadline = AbortSignal.timeout(45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
     const first = await readItem(id, signal);
     const observedVersion = first && (first.cTag ? `c:${first.cTag}` : `e:${first.eTag}`);
+    const ancestry = first && await resolveAncestry(first, new Map(), signal);
     if (first?.file?.mimeType !== 'application/pdf' || typeof first.eTag !== 'string' || !first.eTag ||
         (version !== undefined && observedVersion !== version) ||
         (etag !== undefined && first.eTag !== etag) ||
         !Number.isSafeInteger(first.size) || first.size < 1 || first.size > 3 * 1024 * 1024 ||
-        !await resolveAncestry(first, new Map(), signal)) {
+        (!ancestry || (requiredFolder && !ancestry.includes(requiredFolder)))) {
       throw new ConnectionError('pilot_source_unverified');
     }
 
@@ -223,8 +354,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       chunks.push(chunk);
     }
     const last = await readItem(id, signal);
+    const currentAncestry = last && await resolveAncestry(last, new Map(), signal);
     if (size !== first.size || last?.size !== first.size || last.eTag !== first.eTag || last.cTag !== first.cTag || last.name !== first.name ||
-        last.parentReference?.id !== first.parentReference.id || !await resolveAncestry(last, new Map(), signal)) {
+        last.parentReference?.id !== first.parentReference.id || !currentAncestry ||
+        (requiredFolder && !currentAncestry.includes(requiredFolder))) {
       throw new ConnectionError('pilot_source_changed');
     }
     return { name: first.name, bytes: Buffer.concat(chunks) };
@@ -233,6 +366,15 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   return {
     verifyFolders,
     readChangePage,
+    readReconciliationFolder,
+    readReconciliationPage,
+    readReconciliationMetadata,
+    readReconciliationPdf: (record, folderId, signal) => readApprovedPdf(record.id, record.etag, signal, record.version, folderId),
+    async reconciliationSubfolders(folderId, signal) {
+      await folderAncestry(folderId, signal);
+      return (await readChildren(folderId, signal, { remaining: 20 }))
+        .filter(child => child.folder).map(({ id, name }) => ({ id, name }));
+    },
     readApprovedPdf,
     readDiscoveredPdf: (id, version, signal, etag) => {
       if (typeof version !== 'string' || !/^[ce]:.+$/.test(version)) {

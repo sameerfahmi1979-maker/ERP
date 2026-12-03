@@ -78,11 +78,51 @@ const MOHRE_WORK_PERMIT_SIGNALS = [
 ];
 
 export const TEMPORARY_WORK_PERMIT_TYPE = "TEMPORARY_WORK_PERMIT";
+export const CICPA_INTRODUCTION_STATEMENT_TYPE = "CICPA_INTRODUCTION_STATEMENT";
 
 export function hasTemporaryWorkPermitEvidence(text: string): boolean {
   return /\btemporary\s+electronic\s+work\s+permit\b/i.test(text)
     && /\bestablishment\s+name\b/i.test(text)
     && MOHRE_WORK_PERMIT_SIGNALS.slice(2).every(signal => signal.test(text));
+}
+
+const introductionHeadingEn = "(?:CICPA[ \\t]+)?Introduction[ \\t]+Statement";
+const introductionHeadingAr = "وثيقة[ \\t]+تعارف";
+const englishIntroductionLine = new RegExp(
+  `^(?:${introductionHeadingEn})(?:[ \\t|/-]+${introductionHeadingAr})?$`, "iu",
+);
+const arabicIntroductionLine = new RegExp(
+  `^(?:${introductionHeadingAr})(?:[ \\t|/-]+${introductionHeadingEn})?$`, "iu",
+);
+const introductionIdentityLabels = [
+  /\bunified\s+(?:no\b|number\b)|رقم\s+الموحد/iu,
+  /\bemirates\s+id\s+(?:no\b|number\b)|رقم\s+الهوية/iu,
+  /\bfull\s+name\b|الاسم\s+الكامل/iu,
+  /\bpresent\s+sponsor\b|الكفيل\s+الحالي/iu,
+];
+
+function introductionStatementLayout(text: string): "absent" | "incomplete" | "verified" | "conflict" {
+  const normalized = text.normalize("NFKC").replace(/[\u0640\u064B-\u065F\u0670\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, "");
+  const lines = normalized.split(/[\r\n\f]+/).map(line => line.trim());
+  const english = lines.filter(line => englishIntroductionLine.test(line)).length;
+  const arabic = lines.filter(line => arabicIntroductionLine.test(line)).length;
+  if (!english && !arabic) return "absent";
+  if (english > 1 || arabic > 1) return "conflict";
+
+  const otherDocumentHeading = lines.some(line =>
+    /^(?:(?:personnel )?security permit application|application form for persons'? security permit|طلب تصريح أمني|resident identity card|بطاقة هوية مقيم)$/iu.test(line));
+  const passportHeading = lines.some(line =>
+    /^(?:passport|passeport|reisepass|جواز السفر)$/iu.test(line));
+  if (otherDocumentHeading || (passportHeading && /\bP<[A-Z]{3}[A-Z<]{10,}/u.test(normalized))
+    || isMohreEmploymentContract(normalized)) return "conflict";
+
+  // The official PDF's text layer may place its physical page header after the
+  // applicant rows. Require a standalone heading and both printed sections.
+  const applicantSection = /\bapplicant\s+details\b|بيانات\s+الشخص/iu.test(normalized);
+  const passportSection = /\bpassport\s*(?:&|and)\s*residence\s+details\b|بيانات\s+الجواز\s+و\s*ال[اإ]قامة/iu.test(normalized);
+  const identityLabelCount = introductionIdentityLabels.filter(label => label.test(normalized)).length;
+  return applicantSection && passportSection && identityLabelCount >= 2
+    ? "verified" : "incomplete";
 }
 
 const verifiedLayouts = [
@@ -117,7 +157,14 @@ const verifiedLayouts = [
 
 export function detectIntakeSourceLayout(text: string) {
   const matches = verifiedLayouts.filter(layout => layout.matches(text));
-  if (matches.length > 1) return { state: "conflict" } as const;
+  const introduction = introductionStatementLayout(text);
+  if (matches.length > 1 || introduction === "conflict" || (introduction !== "absent" && matches.length)) {
+    return { state: "conflict" } as const;
+  }
+  if (introduction === "verified") {
+    return { state: "verified", code: CICPA_INTRODUCTION_STATEMENT_TYPE,
+      reason: "The Introduction Statement heading and separate applicant and passport/residence sections identify this declaration." } as const;
+  }
   const match = matches[0];
   return match ? { state: "verified", code: match.code, reason: match.reason } as const
     : { state: "unresolved" } as const;
@@ -192,6 +239,11 @@ export function resolveSuggestedDocumentType(
       : { typeCode: null, typeId: null, source: "none",
           overrideReason: "The document type established by the original is unavailable in the active catalog." };
   }
+  if (aiCode === CICPA_INTRODUCTION_STATEMENT_TYPE || aiCode === "INTRODUCTION_STATEMENT"
+    || introductionStatementLayout(text) === "incomplete") {
+    return { typeCode: null, typeId: null, source: "none",
+      overrideReason: "The Introduction Statement layout could not be verified from the original form." };
+  }
   if (aiCode !== EMPLOYMENT_CONTRACT_TYPE && isMohreEmploymentContract(text)) {
     const contract = findTypeRow(typeRows, EMPLOYMENT_CONTRACT_TYPE);
     if (contract) {
@@ -260,6 +312,10 @@ export function resolveSuggestedDocumentType(
       return name.includes(sug) || sug.includes(name);
     });
     if (fuzzy) {
+      if (normalizeToken(fuzzy.type_code) === CICPA_INTRODUCTION_STATEMENT_TYPE) {
+        return { typeCode: null, typeId: null, source: "none",
+          overrideReason: "The Introduction Statement layout could not be verified from the original form." };
+      }
       return { typeCode: fuzzy.type_code, typeId: fuzzy.id, source: "alias" };
     }
   }
@@ -292,6 +348,7 @@ export const TYPE_CLASSIFICATION_FINGERPRINTS: Record<string, string> = {
   TEMPORARY_WORK_PERMIT: "MOHRE Temporary Electronic Work Permit heading with Establishment Name, Card Number, Card Issuance Date and Card Expiry Date",
   FOREIGN_IMMIGRATION_CREDENTIAL: "State of Qatar Residency Permit, front ID.No and expiry, reverse Serial No and separate Passport Expiry",
   CICPA_PASS: "National Guard pass with land or sea entry strip, Arabic permitted locations, and reverse company and pass numbers",
+  CICPA_INTRODUCTION_STATEMENT: "Introduction Statement or وثيقة تعارف heading, Applicant Details and Passport & Residence Details sections; IDs and expiries are supporting references, not a pass",
   H2S_TRAINING_CERTIFICATE: "H2S Training Level 2 certificate with certificate, issue and expiry labels; identity numbers are trainee references",
   EMPLOYMENT_CONTRACT: "MOHRE employment contract heading, work style, transaction number, establishment and employment term",
   DRIVING_LICENSE: "RTA/Traffic driving licence, licence number, vehicle classes, UAE emirate",

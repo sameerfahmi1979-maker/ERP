@@ -34,6 +34,23 @@ describe("HTTP compatibility",()=>{
  it("keeps capability and workflow fields in the versioned profile",async()=>{const response=await POST(request({op:"profile"}));expect(response.status).toBe(200);expect(await response.json()).toMatchObject({success:true,data:{apiVersion:2,name:"Sameer",employee:null,capabilities:{view:false,upload:false,review:false,personal:false,offline:false}}});});
  it("surfaces an intake parent read failure",async()=>{mocks.auth.mockResolvedValue(ctx(["dms.documents.view"]));mocks.createClient.mockResolvedValue({from:vi.fn((table:string)=>query(table==="dms_upload_sessions"?{data:{id:1,uploaded_by:7,origin_entity_type:"employee",origin_entity_id:4},error:null}:{data:null,error:{message:"unavailable"}}))});const r=await POST(request({op:"intake",code:"UP-1"}));expect(r.status).toBe(503);expect(await r.json()).toMatchObject({success:false});});
  it("surfaces an authorized intake review failure",async()=>{const actor=ctx(["dms.documents.view","dms.documents.preview","dms.documents.review_ai"]);actor.roleAssignments=[{roleId:1,roleCode:"reviewer",ownerCompanyId:1,branchId:null,permissionCodes:actor.permissionCodes}];mocks.auth.mockResolvedValue(actor);mocks.intake.mockResolvedValue({success:false,error:"Review source unavailable"});mocks.createClient.mockResolvedValue({from:vi.fn(()=>query({data:{id:1,uploaded_by:7,owning_company_id:1,owning_branch_id:null,intake_status:"review_pending",document_id:null},error:null}))});const r=await POST(request({op:"intake",code:"UP-1"}));expect(r.status).toBe(503);expect(await r.json()).toMatchObject({success:false,error:"Review source unavailable"});});
+ it("reports numbered review readiness for the exact scoped DMS role without a general numbering grant", async () => {
+   const permissions = ["dms.documents.view", "dms.documents.preview", "dms.documents.review_ai",
+     "dms.documents.edit", "dms.documents.upload"];
+   const actor = ctx(permissions);
+   actor.roleAssignments = [{ roleId: 1, roleCode: "reviewer", ownerCompanyId: 1, branchId: 3,
+     permissionCodes: permissions }];
+   mocks.auth.mockResolvedValue(actor);
+   mocks.intake.mockResolvedValue({ success: true, data: { ai_result: { id: 22 } } });
+   const row = { id: 1, uploaded_by: 7, owning_company_id: 1, owning_branch_id: 3,
+     intake_status: "review_pending", document_id: null };
+   mocks.createClient.mockResolvedValue({ from: vi.fn(() => query({ data: row, error: null })) });
+   const allowed = await POST(request({ op: "intake", code: "UP-1" }));
+   expect(await allowed.json()).toMatchObject({ success: true, data: { companyId: 1, branchId: 3, canReview: true } });
+   row.owning_branch_id = 4;
+   const denied = await POST(request({ op: "intake", code: "UP-1" }));
+   expect(await denied.json()).toMatchObject({ success: true, data: { companyId: 1, branchId: 4, canReview: false } });
+ });
 });
 describe("folder checklist API",()=>{
  const missing=[{ruleId:2,label:"Emirates ID",typeCode:"EMIRATES_ID",documentTypeId:2}];

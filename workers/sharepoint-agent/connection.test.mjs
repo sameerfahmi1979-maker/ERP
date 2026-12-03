@@ -96,3 +96,35 @@ test('requires a distinct source and index with validated config identifiers', (
   assert.throws(() => readConnectionConfig({ ...env, GRAPH_DRIVE_ID: '../another-drive' }), /invalid_GRAPH_DRIVE_ID/);
   assert.throws(() => readConnectionConfig({ ...env, GRAPH_CLIENT_SECRET: '' }), /missing_GRAPH_CLIENT_SECRET/);
 });
+
+test('enumerates a verified subfolder, its paginated children and no private index subtree', async () => {
+  const { createSharePointConnection } = await import('./connection.mjs');
+  const drive = 'TEST-DRIVE';
+  const root = 'ROOT';
+  const source = 'PERSON-01';
+  const base = 'https://graph.microsoft.com/v1.0/drives/' + drive;
+  const parent = id => ({ driveId: drive, id });
+  const folder = (id, owner) => ({ id, name: id, folder: {}, parentReference: parent(owner) });
+  const file = (id, owner) => ({ id, name: id + '.pdf', file: { mimeType: 'application/pdf' }, size: 20,
+    eTag: '"etag"', cTag: '"content"', parentReference: parent(owner) });
+  const seen = [];
+  const config = { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture', driveId: drive, sourceId: root, indexId: 'INDEX' };
+  const graph = createSharePointConnection(config, { fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    const id = url.pathname.split('/')[5];
+    if (!url.pathname.endsWith('/children')) return Response.json({ ROOT: folder(root, 'DRIVE'), 'PERSON-01': folder(source, root),
+      SUB: folder('SUB', source), OUTSIDE: folder('OUTSIDE', 'DRIVE') }[id] ?? {}, { status: id === 'DRIVE' ? 404 : 200 });
+    seen.push(id);
+    if (id === source && !url.searchParams.has('$skiptoken')) {
+      return Response.json({ value: [file('FIRST', source), folder('SUB', source), folder('INDEX', source)],
+        '@odata.nextLink': base + '/items/' + source + '/children?$skiptoken=next' });
+    }
+    return Response.json({ value: [file(id === 'SUB' ? 'THIRD' : 'SECOND', id)] });
+  } });
+  const records = await graph.readReconciliationFolder(source, { maxItems: 20 });
+  assert.deepEqual(records.map(row => row.id), ['FIRST', 'SECOND', 'THIRD']);
+  assert.deepEqual(records[2].ancestors, ['SUB', source, root]);
+  assert.deepEqual(seen, [source, source, 'SUB']);
+  await assert.rejects(graph.readReconciliationFolder('OUTSIDE', { maxItems: 20 }), /reconciliation_folder_out_of_scope/);
+});

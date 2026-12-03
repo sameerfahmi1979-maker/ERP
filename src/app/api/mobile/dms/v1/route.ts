@@ -242,10 +242,13 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       }
       const ai = detail?.success ? detail.data?.ai_result : null;
       const canUpload = scoped("dms.documents.upload");
-      const canApprove = mayReview && canUpload && scoped("dms.documents.edit") && scoped("dms.documents.view") && capabilities.numbering;
+      // Native numbered intake uses the exact destination permissions and its
+      // own reservation checks. General numbering authority is unrelated here.
+      const canApprove = mayReview && canUpload && scoped("dms.documents.edit") && scoped("dms.documents.view");
       const canStart = mayReview && canUpload && row.uploaded_by === ctx.profile.id && row.status === "uploaded" && row.intake_status === "uploaded" && !row.is_duplicate && !row.document_id && !row.ai_result_id && !row.batch_draft_operation_id;
       return ok({ id: row.id, code: row.session_code, status: row.intake_status, name: row.original_filename, mime: row.mime_type,
         documentId: row.document_id, entityType, entityId, entityLabel,
+        companyId: row.owning_company_id, branchId: row.owning_branch_id,
         canPreview, canStart, duplicate: row.is_duplicate, confidentialityLevels: DMS_CONFIDENTIALITY_LEVELS,
         canReview: canApprove && !!detail?.success && !row.document_id,
         ai: ai ? { id: ai.id, title: ai.suggested_title, description: ai.suggested_description, issue: ai.issue_date_suggestion,

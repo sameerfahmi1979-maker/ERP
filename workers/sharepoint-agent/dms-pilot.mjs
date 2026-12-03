@@ -182,6 +182,15 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     complete: (request, sessionId) => post('complete', { request, sessionId }),
     intake: code => post('intake', { code }),
     start: sessionId => post('start', { sessionId }, 180_000),
+    verifyForFiling: context => post('verify', context, 60_000),
+    fileExactIntake: request => post('approve', request, 120_000),
+    documentDetails: documentId => post('documentDetails', { documentId }),
+    originalFiles: (documentId, versionId) => post('documentSources', {
+      documentId, versionId, kind: 'files', page: 1,
+    }),
+    documentsByNumber: number => post('documents', { search: number, page: 1 }),
+    createReviewedRenewal: ({ op, ...request }) => post('documentRequestCreate', request),
+    submitRenewalReplacement: ({ op, ...request }) => post('documentRequestAct', request),
   };
 }
 

@@ -27,7 +27,7 @@ import {dmsTraceId, traceOperation, traceSpan} from '@/lib/performance/trace';
 import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
 import { buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
 import { buildSanitizedClassificationPayload } from "@/lib/dms/ai/classification-output";
-import { detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { CICPA_INTRODUCTION_STATEMENT_TYPE, detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
 import { H2S_CERTIFICATE_TYPE, H2S_IMAGE_EVIDENCE_METHOD, H2S_OUTCOME_FIELD, readH2sImageOutcome, readPrintedH2sCompletion } from "@/lib/dms/ai/h2s-image-outcome";
 import { FOREIGN_IMMIGRATION_TYPE, readQatarWorkResidencyPermit } from "@/lib/dms/ai/qatar-residency-permit";
 import { EMPLOYMENT_CONTRACT_TYPE, isMohreEmploymentContract, mohreEmploymentOwnershipWarning } from "@/lib/dms/ai/mohre-employment-contract";
@@ -869,7 +869,9 @@ async function runAiIntake(
       }
     }
 
-    let approvedReview = verifiedSource && !sourceConflict && approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
+    const introductionLayout = layout.state === "verified" && layout.code === CICPA_INTRODUCTION_STATEMENT_TYPE;
+    let approvedReview = verifiedSource && !sourceConflict && !introductionLayout &&
+      approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
       ? await verifyApprovedProfile(verifiedSource.proof, suggestedTypeCode, null,
         aiOutput.extraction.fields.map(field => ({ code: field.fieldCode, value: field.value })))
       : undefined;
@@ -996,6 +998,21 @@ async function runAiIntake(
     aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field =>
       !heldFieldCodes.has(field.fieldCode) && (!layoutFields || layoutFields.has(field.fieldCode)));
 
+    const introduction = suggestedTypeCode === CICPA_INTRODUCTION_STATEMENT_TYPE;
+    if (introduction) {
+      // Other dates and demographics on the declaration refer to supporting
+      // credentials or contacts. Preserve the original and index approved fields.
+      aiOutput.extraction.issueDateSuggestion = null;
+      aiOutput.extraction.expiryDateSuggestion = null;
+      aiOutput.extraction.suggestedDescription = "CICPA Introduction Statement. Review the declaration signature and date on the original.";
+      if (aiOutput.preparation) {
+        aiOutput.preparation.summary = aiOutput.extraction.suggestedDescription;
+        aiOutput.preparation.tagNames = [];
+      }
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason = "Verify the applicant declaration and supporting references on the original.";
+    }
+    const restrictIntroduction = introductionLayout || introduction;
     // ── Build extracted fields JSON ────────────────────────────────────────
 
     const extractedFieldsJson: Record<string, unknown> = {};
@@ -1014,7 +1031,7 @@ async function runAiIntake(
       };
     }
     // Preserve everything else the AI read, so no information is lost.
-    if (aiOutput.extraction.additionalFields.length > 0) {
+    if (!restrictIntroduction && aiOutput.extraction.additionalFields.length > 0) {
       extractedFieldsJson.__additional_fields = aiOutput.extraction.additionalFields.map((a) => ({
         label: a.label,
         value: a.value,
@@ -1023,15 +1040,15 @@ async function runAiIntake(
     }
 
     // ── Match detected entities against the parties database ───────────────
-    const partyMatches = await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
-    const suggestedLinks = [
+    const partyMatches = restrictIntroduction ? [] : await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
+    const suggestedLinks = restrictIntroduction ? [] : [
       ...(aiOutput.suggestedLinks ?? []),
       ...partyMatches,
     ];
 
     // ── Sanitize raw response (never log large text) ───────────────────────
 
-    const sanitizedResponse = aiOutput.rawResponse
+    const sanitizedResponse = aiOutput.rawResponse && !restrictIntroduction
       ? {
           classification: buildSanitizedClassificationPayload(
             aiOutput.rawResponse.classification as Record<string, unknown> | undefined,
@@ -1123,6 +1140,7 @@ async function runAiIntake(
         // local OCR produces no text — use the AI's full_text_transcription instead.
         // For digital PDFs/DOCX, use the locally extracted text (more reliable).
         raw_ocr_text: (() => {
+          if (restrictIntroduction) return null;
           const localText = ocrText && ocrText.trim().length > 0 ? ocrText.trim() : null;
           const aiTranscription = aiOutput.extraction.fullTextTranscription ?? null;
           const best = localText ?? aiTranscription;
@@ -1345,12 +1363,18 @@ export async function suggestIntakeEntityLinks(
 
     const { data: aiResult } = await supabase
       .from("dms_ai_extraction_results")
-      .select("extracted_fields_json, suggested_links_json")
+      .select("extracted_fields_json, suggested_links_json, suggested_document_type_id")
       .eq("id", aiResultId)
       .eq("upload_session_id", session.id)
       .single();
 
     if (!aiResult) return { success: true, data: [] };
+    if (aiResult.suggested_document_type_id) {
+      const { data: type, error } = await supabase.from("dms_document_types").select("type_code")
+        .eq("id", aiResult.suggested_document_type_id).maybeSingle();
+      if (error || !type) return { success: false, error: "The intake document type could not be verified" };
+      if (type.type_code === CICPA_INTRODUCTION_STATEMENT_TYPE) return { success: true, data: [] };
+    }
 
     const { buildIntakeLinkSuggestions } = await import(
       "@/lib/dms/entity-matching/intake-link-suggester"

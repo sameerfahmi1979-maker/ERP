@@ -37,8 +37,16 @@ async function runAgentCenterHeartbeat() {
 
 async function run() {
   if (mode === 'agent_center_heartbeat') return runAgentCenterHeartbeat();
+  if (mode === 'employee_lifecycle' && process.env.EMPLOYEE_LIFECYCLE_ENABLED !== '1') {
+    return report('employee_lifecycle_disabled');
+  }
   const config = readConnectionConfig(process.env);
   const connection = createSharePointConnection(config);
+  if (mode === 'employee_lifecycle') {
+    const { startEmployeeLifecycle } = await import('./employee-lifecycle-start.mjs');
+    return startEmployeeLifecycle({ env: process.env, graphConfig: config, graph: connection,
+      pilot: readDmsPilotConfig(process.env), shutdown: shutdown.signal, report });
+  }
   if (!['connection_probe', 'discovery'].includes(mode)) throw new ConnectionError('invalid_AGENT_MODE');
   const pilot = mode === 'discovery' ? readDmsPilotConfig(process.env) : null;
   const ledger = mode === 'discovery'

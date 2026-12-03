@@ -130,3 +130,58 @@ describe("specific source layouts versus generic AI suggestions", () => {
     expect(resolveSuggestedDocumentType("CONTRACT", types, training + "\nCertificate of Attendance", 0.99).typeCode).toBe("CONTRACT");
   });
 });
+
+describe("CICPA Introduction Statement source classification", () => {
+  const introduction = [
+    "Applicant Details",
+    "Unified No.",
+    "Emirates ID No. 784-1995-1234567-1",
+    "Full Name: Synthetic Applicant",
+    "Introduction Statement",
+    "Passport & Residence Details",
+    "Passport Number: EXAMPLE0",
+    "Passport Expiry: 22/05/2028",
+  ].join("\n");
+  const types = [
+    ...catalog,
+    { id: 10, type_code: "EMIRATES_ID" },
+    { id: 23, type_code: "CICPA_PASS" },
+    { id: 118, type_code: "PERSONNEL_PERMIT_APPLICATION" },
+    { id: 123, type_code: "CICPA_INTRODUCTION_STATEMENT", name_en: "Introduction Statement" },
+  ];
+
+  it.each(["CICPA_PASS", "PERSONNEL_PERMIT_APPLICATION", "EMIRATES_ID"])(
+    "uses the exact Statement layout against a high-confidence %s suggestion",
+    (suggestion) => {
+      expect(resolveSuggestedDocumentType(suggestion, types, introduction, 0.99)).toMatchObject({
+        typeCode: "CICPA_INTRODUCTION_STATEMENT", typeId: 123, source: "heuristic",
+      });
+    },
+  );
+
+  it("recognizes the Arabic heading and form labels independently", () => {
+    const arabic = "وثيقة تعــارف\nبيانات الشخص\nرقم الموحد\nرقم الهوية\nالاسم الكامل\nبيانات الجواز والإقامة";
+    expect(resolveSuggestedDocumentType(null, types, arabic, 0.99).typeId).toBe(123);
+  });
+
+  it("holds an unavailable exact type or an unsupported heading-only suggestion", () => {
+    expect(resolveSuggestedDocumentType("PERSONNEL_PERMIT_APPLICATION", types.slice(0, -1), introduction, 0.99).typeId).toBeNull();
+    expect(resolveSuggestedDocumentType("PERSONNEL_PERMIT_APPLICATION", types, "Introduction Statement\nApplicant Details", 0.99).typeId).toBeNull();
+    expect(resolveSuggestedDocumentType("CICPA_INTRODUCTION_STATEMENT", types, "OCR unavailable", 0.99).typeId).toBeNull();
+  });
+
+  it("ignores incidental mentions in ordinary form instructions", () => {
+    const notice = "Please attach an Introduction Statement.\nApplicant Details\nUnified No.\nFull Name\nPassport & Residence Details";
+    expect(resolveSuggestedDocumentType("PERSONNEL_PERMIT_APPLICATION", types, notice, 0.99).typeId).toBe(118);
+  });
+
+  it.each([
+    "National Guard\nتصريح دخول بري\nالشركة\nالرقم\nالجنسية",
+    "Security Permit Application",
+    "Resident Identity Card\nرقم الهوية",
+    "Passport\nP<AAASYNTETIC<<DOCUMENT",
+    introduction,
+  ])("holds a separate or repeated original in the same packet", (other) => {
+    expect(resolveSuggestedDocumentType("CICPA_INTRODUCTION_STATEMENT", types, introduction + "\n\n" + other, 0.99).typeId).toBeNull();
+  });
+});

@@ -2,14 +2,18 @@ import "server-only";
 import { z } from "zod";
 import { canUseApplication, hasPermissionInScope, type AuthContext } from "@/lib/rbac/check";
 import { createClient } from "@/lib/supabase/server";
-import { getAiIntakeSession, type IntakeAiResultRow } from "@/server/actions/dms/ai-intake";
 import { admitMobileDmsSource, DmsError, rpc } from "@/server/mobile/dms-v5/access";
 import { metadataSchema } from "@/server/mobile/dms-v5/documents";
 import { hash, id } from "@/server/mobile/dms-v5/contracts";
 
 type LifecycleInput = {
   companyId: number;
-  branchId: number | null;
+  branchId: number;
+  workerId: string;
+  controlVersion: number;
+  jobId: number;
+  fence: number;
+  operationId: string;
   intakeId: number;
   resultId: number;
   originalHash: string;
@@ -33,6 +37,17 @@ const documentSchema = z.object({
 const originalSchema = z.object({ id, document_id: id, version_id: id.nullable(), sha256_hash: hash.nullable(), integrity_status: z.string() });
 const subjectLink = z.object({ document_id: id, entity_type: z.enum(["employee", "employee_dependent"]), entity_id: id });
 const preparationSchema = z.object({ sourceHash: hash, typeCode: z.string(), bundle: z.string() });
+const snapshotSchema = z.object({
+  intakeId: id, resultId: id, originalHash: hash, fileSize: id,
+  hasOfficerDraft: z.boolean(), duplicateDocumentId: id.nullable(),
+  originType: z.string().nullable(), originId: id.nullable(),
+  matchKind: z.enum(["existing_intake", "company_document"]).nullable(),
+  typeId: id.nullable(), typeCode: z.string().nullable(),
+  issueDate: z.iso.date().nullable(), expiryDate: z.iso.date().nullable(),
+  fields: z.record(z.string(), z.unknown()).nullable(),
+  fieldConfidence: z.record(z.string(), z.unknown()).nullable(),
+  preparation: z.unknown(),
+});
 const evidence = z.object({ source_page: id });
 const certificateProfiles = {
   PASSPORT_COPY: { reference: "passport_number", issuance: "passport_number", holders: ["holder_name", "full_name"] },
@@ -87,9 +102,9 @@ function referenceSpellings(reference: string, original: unknown, type: ProfileC
   return [...versions];
 }
 
-function sourceFields(result: IntakeAiResultRow) {
-  return Object.fromEntries(Object.entries(result.extracted_fields_json ?? {}).filter(([code]) =>
-    evidence.safeParse(result.field_confidence_json?.[code]).success));
+function sourceFields(snapshot: z.infer<typeof snapshotSchema>) {
+  return Object.fromEntries(Object.entries(snapshot.fields ?? {}).filter(([code]) =>
+    evidence.safeParse(snapshot.fieldConfidence?.[code]).success));
 }
 
 function isCurrent(document: z.infer<typeof documentSchema>) {
@@ -116,33 +131,36 @@ export async function evaluateDmsFourLifecycle(
       !hasPermissionInScope(ctx, "dms.documents.preview", companyId, branchId)) return hold("lifecycle_scope_unavailable");
   signal?.throwIfAborted();
   const db = await createClient();
-  const owner = await db.from("dms_upload_sessions").select("session_code,sha256_hash,owning_branch_id")
-    .eq("id", intakeId).eq("owning_company_id", companyId).is("deleted_at", null).maybeSingle();
-  if (owner.error) return unavailable();
-  if (!owner.data || owner.data.owning_branch_id !== branchId || owner.data.sha256_hash !== originalHash) return hold("lifecycle_intake_changed");
-  const fetched = await getAiIntakeSession(owner.data.session_code);
-  if (!fetched.success || !fetched.data) return unavailable();
-  const intake = fetched.data;
-  const result = intake.ai_result;
-  if (intake.id !== intakeId || intake.owning_company_id !== companyId || intake.owning_branch_id !== branchId ||
-      intake.status !== "uploaded" || intake.intake_status !== "review_pending" || intake.document_id !== null ||
-      intake.ai_result_id !== resultId || result?.id !== resultId || result.upload_session_id !== intakeId ||
-      result.document_id !== null) return hold("lifecycle_intake_changed");
-  if (intake.draft_values?.length) return hold("lifecycle_officer_draft_exists");
-  const preparation = preparationSchema.safeParse(result.raw_response_json?.preparation);
-  const typeId = result.suggested_document_type_id;
+  const read = db.rpc("dms_four_lifecycle_claim_snapshot", {
+    p_company: companyId, p_branch: branchId, p_worker: input.workerId, p_control_version: input.controlVersion,
+    p_job: input.jobId, p_fence: input.fence, p_operation: input.operationId,
+  }).retry(false);
+  const fetched = await (signal ? read.abortSignal(signal) : read);
+  if (fetched.error) return unavailable();
+  if (fetched.data === null) return hold("lifecycle_intake_changed");
+  const snapshot = snapshotSchema.parse(fetched.data);
+  if (snapshot.intakeId !== intakeId || snapshot.resultId !== resultId || snapshot.originalHash !== originalHash) {
+    return hold("lifecycle_intake_changed");
+  }
+  if (snapshot.matchKind) {
+    return { outcome: "exact_duplicate", reason: snapshot.matchKind === "existing_intake"
+      ? "lifecycle_existing_intake_matches" : "lifecycle_company_original_matches" };
+  }
+  if (snapshot.hasOfficerDraft) return hold("lifecycle_officer_draft_exists");
+  const preparation = preparationSchema.safeParse(snapshot.preparation);
+  const typeId = snapshot.typeId;
   if (!typeId || !preparation.success || preparation.data.sourceHash !== originalHash) return hold("lifecycle_extraction_unverified");
   const typeCode = preparation.data.typeCode;
   const profile = (typeCode === "PASSPORT_COPY" || typeCode === "EMIRATES_ID") && preparation.data.bundle === "single" &&
-    result.suggested_type?.type_code === typeCode ? typeCode : null;
-  const fields = sourceFields(result);
+    snapshot.typeCode === typeCode ? typeCode : null;
+  const fields = sourceFields(snapshot);
   const candidate = profile ? credential(fields, profile) : null;
-  const credentialVerified = candidate && (!candidate.issue || result.issue_date_suggestion === candidate.issue) &&
-    result.expiry_date_suggestion === candidate.expiry;
+  const credentialVerified = candidate && (!candidate.issue || snapshot.issueDate === candidate.issue) &&
+    snapshot.expiryDate === candidate.expiry;
   const former = profile === "PASSPORT_COPY" ? identifier(fields.former_passport_number) : null;
-  let subjectId = id.safeParse(intake.origin_entity_id).data;
-  let subjectType = intake.origin_entity_type;
-  if (intake.origin_entity_id == null && subjectType == null && profile && candidate && credentialVerified) {
+  let subjectId = id.safeParse(snapshot.originId).data;
+  let subjectType = snapshot.originType;
+  if (snapshot.originId === null && subjectType === null && profile && candidate && credentialVerified) {
     const references = referenceSpellings(candidate.ref, fields[certificateProfiles[profile].reference], profile);
     if (former) references.push(...referenceSpellings(former, fields.former_passport_number, profile));
     const identities = db.from("employee_identity_documents")
@@ -174,7 +192,7 @@ export async function evaluateDmsFourLifecycle(
   // Filter the file hash lookup to the exact scope before a candidate ID can leave the database.
   const matches = db.from("dms_document_files")
     .select("id,document_id,version_id,integrity_status,sha256_hash,document:dms_documents!inner(owning_company_id,owning_branch_id)")
-    .eq("sha256_hash", originalHash).eq("file_size_bytes", intake.file_size_bytes).eq("file_role", "original")
+    .eq("sha256_hash", originalHash).eq("file_size_bytes", snapshot.fileSize).eq("file_role", "original")
     .eq("document.owning_company_id", companyId).is("document.deleted_at", null).is("deleted_at", null);
   const exact = await (branchId === null ? matches.is("document.owning_branch_id", null) : matches.eq("document.owning_branch_id", branchId))
     .limit(2);
@@ -222,15 +240,13 @@ export async function evaluateDmsFourLifecycle(
     const matched = exactRows[0];
     const document = await readDocument(matched.document_id);
     if (!document || !isCurrent(document) || document.document_type_id !== typeId || document.current_version_id === null ||
-        (intake.duplicate_document_id !== null && intake.duplicate_document_id !== document.id)) return hold("lifecycle_exact_original_unconfirmed");
+        (snapshot.duplicateDocumentId !== null && snapshot.duplicateDocumentId !== document.id)) return hold("lifecycle_exact_original_unconfirmed");
     const current = await readOriginal(document.id, document.current_version_id);
     if (current?.id !== matched.id || current.sha256_hash !== originalHash || !await confirmCurrentOriginal(document, current)) {
       return hold("lifecycle_exact_original_unconfirmed");
     }
     return { outcome: "exact_duplicate", reason: "lifecycle_current_original_matches", documentId: document.id };
   }
-  if (intake.is_duplicate) return hold("lifecycle_native_duplicate_unreconciled");
-
   if (subjectType !== "employee" || !profile) return hold("lifecycle_comparison_profile_unavailable");
   if (!candidate || !credentialVerified) return hold("lifecycle_credential_evidence_unverified");
 

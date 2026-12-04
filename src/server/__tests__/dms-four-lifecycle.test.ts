@@ -2,10 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
 
-const mocks = vi.hoisted(() => ({ createClient: vi.fn(), getIntake: vi.fn(), source: vi.fn(), nativeRpc: vi.fn(), canUse: vi.fn(), inScope: vi.fn() }));
+const mocks = vi.hoisted(() => ({ createClient: vi.fn(), readClaim: vi.fn(), source: vi.fn(), nativeRpc: vi.fn(), canUse: vi.fn(), inScope: vi.fn() }));
 vi.mock("@/lib/rbac/check", () => ({ canUseApplication: mocks.canUse, hasPermissionInScope: mocks.inScope }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
-vi.mock("@/server/actions/dms/ai-intake", () => ({ getAiIntakeSession: mocks.getIntake }));
 vi.mock("@/server/mobile/dms-v5/access", () => ({
   admitMobileDmsSource: mocks.source, rpc: mocks.nativeRpc, DmsError: class extends Error {},
 }));
@@ -13,7 +12,8 @@ vi.mock("@/server/mobile/dms-v5/access", () => ({
 const scope = { companyId: 10, branchId: 4 };
 const originalHash = "a".repeat(64);
 const priorHash = "b".repeat(64);
-const input = { ...scope, intakeId: 100, resultId: 200, originalHash };
+const input = { ...scope, intakeId: 100, resultId: 200, originalHash,
+  workerId: "lifecycle-worker", controlVersion: 4, jobId: 300, fence: 1, operationId: "018b734e-2229-7000-9287-d4fc34b15b7a" };
 const ctx = {} as AuthContext;
 const priorFields = {
   passport_number: "P001234", issuer_country: "IN", date_of_birth: "1980-08-10",
@@ -34,7 +34,7 @@ function fixture(options: {
   match?: boolean;
   subject?: number;
   otherOwner?: boolean;
-  nativeDuplicate?: boolean;
+  matchKind?: "existing_intake" | "company_document";
   documentBranch?: number;
   currentVersion?: number;
   evidence?: boolean;
@@ -53,19 +53,15 @@ function fixture(options: {
   const match = options.match !== false;
   const file = { ...original, sha256_hash: options.exact ? originalHash : priorHash };
   const calls: Array<[string, ...unknown[]]> = [];
-  mocks.getIntake.mockResolvedValue({ success: true, data: {
-    id: input.intakeId, owning_company_id: 10, owning_branch_id: 4, is_duplicate: options.nativeDuplicate === true,
-    duplicate_document_id: null, ai_result_id: options.resultId ?? input.resultId, document_id: null,
-    file_size_bytes: 1050, status: "uploaded", intake_status: "review_pending", draft_values: [],
-    origin_entity_type: options.unbound ? null : "employee", origin_entity_id: options.unbound ? null : 7,
-    ai_result: { id: input.resultId, upload_session_id: input.intakeId, document_id: null,
-      suggested_document_type_id: 26, suggested_type: { type_code: typeCode },
-      issue_date_suggestion: fields.issue_date, expiry_date_suggestion: fields.expiry_date,
-      extracted_fields_json: fields, field_confidence_json: options.evidence === false ? {} :
-        Object.fromEntries(Object.keys(fields).map(code => [code, { source_page: 1 }])),
-      raw_response_json: { preparation: { sourceHash: originalHash, typeCode, bundle: "single" } },
-    },
-  } });
+  mocks.readClaim.mockResolvedValue(success({
+    intakeId: input.intakeId, resultId: options.resultId ?? input.resultId, originalHash, fileSize: 1050,
+    hasOfficerDraft: false, duplicateDocumentId: null, matchKind: options.matchKind ?? null,
+    originType: options.unbound ? null : "employee", originId: options.unbound ? null : 7,
+    typeId: 26, typeCode, issueDate: fields.issue_date, expiryDate: fields.expiry_date, fields,
+    fieldConfidence: options.evidence === false ? {} :
+      Object.fromEntries(Object.keys(fields).map(code => [code, { source_page: 1 }])),
+    preparation: { sourceHash: originalHash, typeCode, bundle: "single" },
+  }));
   mocks.source.mockResolvedValue({ fileSha256: file.sha256_hash });
   mocks.nativeRpc.mockResolvedValue({ documentTypeId: 26, source: { documentId: 8, documentVersionId: 80, sourceHash: "c".repeat(64) },
     snapshot: "d".repeat(64), fields: Object.entries(nativeFields).map(([code, value]) => ({ code, value })) });
@@ -74,7 +70,6 @@ function fixture(options: {
     const filters = new Map<string, unknown>();
     const run = () => {
       switch (table) {
-        case "dms_upload_sessions": return success({ session_code: "S-100", sha256_hash: originalHash, owning_branch_id: 4 });
         case "dms_document_files": return success(options.exact ? [file] : []);
         case "dms_documents": return success({ ...sourceDocument, owning_branch_id: options.documentBranch ?? 4,
           current_version_id: options.currentVersion ?? 80 });
@@ -99,7 +94,12 @@ function fixture(options: {
     };
     return builder;
   };
-  mocks.createClient.mockResolvedValue({ from: query, rpc: query });
+  mocks.createClient.mockResolvedValue({
+    from: query,
+    rpc: (name: string, args: unknown) => name === "dms_four_lifecycle_claim_snapshot"
+      ? { retry: () => mocks.readClaim(args) }
+      : query(name),
+  });
   return calls;
 }
 
@@ -110,6 +110,26 @@ beforeEach(() => {
 });
 
 describe("scoped lifecycle comparison", () => {
+  it.each([
+    ["existing_intake", "lifecycle_existing_intake_matches"],
+    ["company_document", "lifecycle_company_original_matches"],
+  ] as const)("holds a verified byte match from %s without exposing a record ID", async (matchKind, reason) => {
+    const calls = fixture({ matchKind, unbound: true, evidence: false });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "exact_duplicate", reason });
+    expect(mocks.readClaim).toHaveBeenCalledExactlyOnceWith({
+      p_company: 10, p_branch: 4, p_worker: input.workerId, p_control_version: 4,
+      p_job: 300, p_fence: 1, p_operation: input.operationId,
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("holds when the worker does not own the current lease", async () => {
+    const calls = fixture();
+    mocks.readClaim.mockResolvedValueOnce(success(null));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_intake_changed" });
+    expect(calls).toEqual([]);
+  });
+
   it("confirms an identical approved original through the exact scoped current file", async () => {
     const calls = fixture({ exact: true });
     await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "exact_duplicate", documentId: 8 });

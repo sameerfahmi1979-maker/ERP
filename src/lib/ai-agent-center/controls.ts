@@ -18,7 +18,7 @@ export const AGENT_CONTROL_VIEW_PERMISSIONS = [
 
 export const agentScopeSchema = z.strictObject({
   companyId: z.int().positive(),
-  branchId: z.int().positive(),
+  branchId: z.int().positive().nullable(),
   agent: z.enum(Object.keys(AGENT_CONTROL_STAGES) as (keyof typeof AGENT_CONTROL_STAGES)[]),
 });
 

@@ -25,7 +25,7 @@ export type MonitorLane = {
 type MonitorHandoff = { caseId: string; eventId: string; from: MonitorLaneKey; to: MonitorLaneKey };
 type MonitorCase = Pick<AgentCenterCase, "id" | "title" | "updatedAt"> & {
   stage: AgentCenterCase["stage"] | "renewal" | null;
-  status: AgentCenterCase["status"] | "renewed" | "closed";
+  status: AgentCenterCase["status"] | "duplicate_skipped" | "held" | "renewed" | "closed";
 };
 type Props = {
   lanes: readonly MonitorLane[];
@@ -46,7 +46,10 @@ const INITIAL_ANGLE = 0.18;
 const TILT = 0.34;
 const HANDOFF_DURATION = 720;
 const MOTION_QUERY = "(prefers-reduced-motion: reduce)";
-const MONITOR_CASE_STATUS = { ...CASE_STATUS, renewed: "Renewed", closed: "Closed" };
+const MONITOR_CASE_STATUS = {
+  ...CASE_STATUS, duplicate_skipped: "Duplicate skipped before upload", held: "Held for review",
+  renewed: "Renewed", closed: "Closed in ERP",
+};
 
 const mesh = Array.from({ length: 19 }, (_, line) => Array.from({ length: 49 }, (_, point) => {
   const fraction = point / 48;
@@ -90,17 +93,14 @@ function svgCurve([start, first, second, end]: Curve) {
   return `M${start.join(" ")}C${first.join(" ")} ${second.join(" ")} ${end.join(" ")}`;
 }
 
-function moveAlong(element: SVGCircleElement | null | undefined, curve: Curve, position: number) {
-  if (!element) return;
+function positionOnCurve(curve: Curve, position: number): Point {
   const [start, first, second, end] = curve;
   const inverse = 1 - position;
   const coordinate = (axis: 0 | 1) =>
     inverse ** 3 * start[axis] + 3 * position * inverse ** 2 * first[axis] +
     3 * position ** 2 * inverse * second[axis] + position ** 3 * end[axis];
 
-  element.setAttribute("cx", String(coordinate(0)));
-  element.setAttribute("cy", String(coordinate(1)));
-  element.setAttribute("visibility", "visible");
+  return [coordinate(0), coordinate(1)];
 }
 
 function subscribeMotionPreference(listener: () => void) {
@@ -131,7 +131,7 @@ export function AgentCenterLiveMonitor({
   const rearMesh = useRef<SVGPathElement>(null);
   const frontMesh = useRef<SVGPathElement>(null);
   const laneSignals = useRef<Array<SVGCircleElement | null>>([]);
-  const transferSignal = useRef<SVGCircleElement>(null);
+  const transferSignal = useRef<SVGGElement>(null);
   const angle = useRef(INITIAL_ANGLE);
   const previous = useRef({ live: false, caseId: "", seenEvents: new Set<string>() });
   const motionEnabled = useSyncExternalStore(subscribeMotionPreference, motionPreferred, () => false) && isLive;
@@ -145,16 +145,58 @@ export function AgentCenterLiveMonitor({
   const caseId = selectedCase?.id ?? "";
   const caseRoute = orderedLanes.find(lane => lane.key === selectedCase?.stage);
   const caseStatus = selectedCase?.status;
-  const isHeld = caseStatus === "review" || caseStatus === "exception";
-  const showCaseMarker = !!caseRoute && (isHeld || caseStatus === "running" || caseStatus === "queued");
+  const isHeld = caseStatus === "held" || caseStatus === "review" || caseStatus === "exception";
+  const isDuplicate = caseStatus === "duplicate" || caseStatus === "duplicate_skipped";
+  const inProgress = caseStatus === "running" || caseStatus === "queued";
+  const showCaseMarker = !!caseRoute && (isHeld || inProgress || isDuplicate);
   const fromLane = orderedLanes.find(lane => lane.key === handoff?.from);
   const toLane = orderedLanes.find(lane => lane.key === handoff?.to);
   const handoffEventId = handoff?.caseId === caseId ? handoff.eventId : "";
   const transferFrom = fromLane?.key;
   const transferTo = toLane?.key;
   const transferEligible = !!handoffEventId && transferFrom !== transferTo && transferTo === caseRoute?.key &&
-    (caseStatus === "queued" || caseStatus === "running") &&
+    inProgress &&
     !isSuspended(fromLane?.state?.status) && !isSuspended(toLane?.state?.status);
+
+  useEffect(() => {
+    if (!motionEnabled || !running) return;
+
+    const signals = [...laneSignals.current];
+    let frame = 0;
+    let startedAt: number | undefined;
+    let meshUpdatedAt: number | undefined;
+
+    function draw(now: number) {
+      startedAt ??= now;
+      const elapsed = now - startedAt;
+      meshUpdatedAt ??= now;
+
+      if (now - meshUpdatedAt >= 40) {
+        angle.current = (angle.current + Math.min(now - meshUpdatedAt, 100) * 0.0003) % (Math.PI * 2);
+        const sphere = projectSphere(angle.current);
+        rearMesh.current?.setAttribute("d", sphere.rear);
+        frontMesh.current?.setAttribute("d", sphere.front);
+        meshUpdatedAt = now;
+      }
+
+      ROUTES.forEach(({ shape }, index) => {
+        const signal = signals[index];
+        if (!(running & 1 << index) || !signal) return;
+        const [x, y] = positionOnCurve(shape, (elapsed / 1800 + index * 0.23) % 1);
+        signal.setAttribute("cx", String(x));
+        signal.setAttribute("cy", String(y));
+        signal.setAttribute("visibility", "visible");
+      });
+
+      frame = window.requestAnimationFrame(draw);
+    }
+
+    frame = window.requestAnimationFrame(draw);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      signals.forEach(signal => signal?.setAttribute("visibility", "hidden"));
+    };
+  }, [motionEnabled, running]);
 
   useEffect(() => {
     const last = previous.current;
@@ -165,49 +207,31 @@ export function AgentCenterLiveMonitor({
     last.live = motionEnabled;
     last.caseId = caseId;
 
-    if (!motionEnabled || (!running && !transfer)) return;
-
-    const signals = [...laneSignals.current];
-    const transferElement = transferSignal.current;
+    const element = transferSignal.current;
     const from = ROUTES.find(route => route.key === transferFrom)?.shape[0];
     const to = ROUTES.find(route => route.key === transferTo)?.shape[0];
-    const transferCurve: Curve | null = transfer && from && to ? [from, CENTER, CENTER, to] : null;
-    let frame = 0;
-    let startedAt: number | undefined;
-    let meshUpdatedAt = 0;
+    if (!motionEnabled || !transfer || !element || !from || !to) return;
 
-    function draw(now: number) {
+    const curve: Curve = [from, CENTER, CENTER, to];
+    let startedAt: number | undefined;
+    let frame = window.requestAnimationFrame(function draw(now) {
       startedAt ??= now;
       const elapsed = now - startedAt;
-
-      if (running && now - meshUpdatedAt >= 40) {
-        angle.current = (angle.current + 0.012) % (Math.PI * 2);
-        const sphere = projectSphere(angle.current);
-        rearMesh.current?.setAttribute("d", sphere.rear);
-        frontMesh.current?.setAttribute("d", sphere.front);
-        meshUpdatedAt = now;
+      if (elapsed >= HANDOFF_DURATION) {
+        element.setAttribute("visibility", "hidden");
+        return;
       }
+      const [x, y] = positionOnCurve(curve, elapsed / HANDOFF_DURATION);
+      element.setAttribute("transform", `translate(${x} ${y})`);
+      element.setAttribute("visibility", "visible");
+      frame = window.requestAnimationFrame(draw);
+    });
 
-      ROUTES.forEach(({ shape }, index) => {
-        if (running & 1 << index) moveAlong(signals[index], shape, (elapsed / 1800 + index * 0.23) % 1);
-      });
-
-      if (transferCurve && elapsed < HANDOFF_DURATION) {
-        moveAlong(transferElement, transferCurve, elapsed / HANDOFF_DURATION);
-      } else {
-        transferElement?.setAttribute("visibility", "hidden");
-      }
-
-      if (running || (transferCurve && elapsed < HANDOFF_DURATION)) frame = window.requestAnimationFrame(draw);
-    }
-
-    frame = window.requestAnimationFrame(draw);
     return () => {
       window.cancelAnimationFrame(frame);
-      signals.forEach(signal => signal?.setAttribute("visibility", "hidden"));
-      transferElement?.setAttribute("visibility", "hidden");
+      element.setAttribute("visibility", "hidden");
     };
-  }, [caseId, handoffEventId, motionEnabled, running, transferEligible, transferFrom, transferTo]);
+  }, [caseId, handoffEventId, motionEnabled, transferEligible, transferFrom, transferTo]);
 
   return (
     <section className="ac-live-monitor" aria-labelledby={headingId} data-live={isLive}>
@@ -249,10 +273,13 @@ export function AgentCenterLiveMonitor({
             </g>
           ))}
           {showCaseMarker && (
-            <circle className="ac-live-monitor-case-marker" data-held={isHeld}
+            <circle className="ac-live-monitor-case-marker" data-held={isHeld} data-duplicate={isDuplicate}
               cx={caseRoute.shape[0][0]} cy={caseRoute.shape[0][1]} r="12" />
           )}
-          <circle className="ac-live-monitor-signal ac-live-monitor-transfer" ref={transferSignal} r="6" visibility="hidden" />
+          <g className="ac-live-monitor-signal ac-live-monitor-transfer" ref={transferSignal} visibility="hidden">
+            <path d="M-5.5-8H1.5L5.5-4V7A1 1 0 0 1 4.5 8H-4.5A1 1 0 0 1-5.5 7Z" />
+            <path d="M1.5-8V-4H5.5M-2.5 0H2.5M-2.5 3H2.5" />
+          </g>
         </svg>
         <ul className="ac-live-monitor-lanes" aria-label="DMS agent states" role="list">
           {orderedLanes.map(({ key, name, state }) => {
@@ -275,6 +302,7 @@ export function AgentCenterLiveMonitor({
             <p role="status">
               {MONITOR_CASE_STATUS[selectedCase.status]} · <time dateTime={selectedCase.updatedAt}>{dubaiTime(selectedCase.updatedAt)} GST</time>
             </p>
+            {caseRoute && (inProgress || isHeld) && <p>Current step · {caseRoute.name}</p>}
           </div> : <p>Select a case to follow its progress.</p>}
         </div>
         {progress && <div className="ac-live-monitor-progress">

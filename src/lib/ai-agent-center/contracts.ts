@@ -38,12 +38,14 @@ const outcome = z.enum(["filed", "duplicate", "review", "failed"]);
 export const agentCenterQuerySchema = z.strictObject({
   companyId: id.optional(),
   branchId: id.nullable().optional(),
+  companyOnly: z.boolean().default(false),
   search: z.string().trim().max(200).default(""),
   outcome: outcome.nullable().default(null),
   monitorOutcome: monitorOutcomeSchema.nullable().default(null),
   caseId: z.uuid().nullable().default(null),
   offset: z.number().int().min(0).max(5000).default(0),
-}).refine(query => !query.branchId || !!query.companyId);
+}).refine(query => (!query.branchId || !!query.companyId)
+  && (!query.companyOnly || (query.companyId !== undefined && query.branchId === null)));
 
 export type AgentCenterQuery = z.input<typeof agentCenterQuerySchema>;
 export type Outcome = z.infer<typeof outcome>;
@@ -68,7 +70,13 @@ export const agentCenterCaseSchema = z.strictObject({
 export type AgentCenterCase = z.infer<typeof agentCenterCaseSchema>;
 
 export const agentCenterSnapshotSchema = z.strictObject({
-  scope: z.strictObject({ companyId: id, branchId: id.nullable(), company: z.string(), branch: z.string() }),
+  scope: z.strictObject({
+    companyId: id,
+    branchId: id.nullable(),
+    company: z.string(),
+    branch: z.string(),
+    companyOnly: z.literal(true).optional(),
+  }),
   choices: z.array(z.strictObject({ id, label: z.string(), branches: z.array(z.strictObject({ id, label: z.string() })) })),
   totals: z.strictObject({
     filed: z.number().int().nonnegative().nullable(),

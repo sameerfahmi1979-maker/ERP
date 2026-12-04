@@ -18,6 +18,7 @@ const confirmedOutcomes: Readonly<Record<string, string>> = {
   correction_needed: "Correction needed", reconcile: "Reconciliation required", held: "Held",
   filed: "Filed", duplicate: "Duplicate confirmed", renewed: "Renewal filed", failed: "Failed", closed: "Closed in ERP",
 };
+const preUploadDuplicateLabel = "Duplicate skipped before upload";
 const caseStateLabels = {
   waiting: "Waiting", running: "Running", held: "Held for review", filed: "Filed", duplicate: "Duplicate confirmed",
   renewed: "Renewal filed", failed: "Failed", closed: "Closed in ERP",
@@ -29,7 +30,13 @@ function nativeLink(item: Pick<AgentCenterCase, "documentId" | "sessionCode">) {
   return null;
 }
 
+export function isMonitorDuplicateSkip(event: AgentCenterMonitorEvent) {
+  return event.stage === "intake" && event.kind === "completed" && event.outcome === "duplicate" &&
+    event.terminal && event.sessionCode === null && event.documentId === null;
+}
+
 function eventLabel(event: AgentCenterMonitorEvent) {
+  if (isMonitorDuplicateSkip(event)) return preUploadDuplicateLabel;
   return (event.outcome && Object.hasOwn(confirmedOutcomes, event.outcome) ? confirmedOutcomes[event.outcome] : null)
     ?? eventLabels[event.kind];
 }
@@ -68,9 +75,13 @@ export function AgentCenterMonitorInspector({ monitor, selectedCase, selectedEve
   const timeline = distinctEvents(selectedEvents).filter(event => event.caseId === chosenId);
   const nativeTimeline = item && "status" in item ? caseTimeline(item) : [];
   const selectedLink = item && nativeLink(item);
-  const details = item && ("state" in item ? caseStateLabels[item.state] : CASE_STATUS[item.status]);
-  const attention = distinctEvents(monitor?.attention ?? []).filter(event => (event.caseId !== chosenId && event.legacyCaseId !== chosenId)
-    || !(item && ("state" in item ? ["filed", "duplicate", "renewed", "closed"].includes(item.state) : item.status === "filed")));
+  const outcome = item && ("state" in item ? item.state : item.status);
+  const skippedDuplicate = outcome === "duplicate" && timeline.some(isMonitorDuplicateSkip);
+  const details = skippedDuplicate ? preUploadDuplicateLabel
+    : item && ("state" in item ? caseStateLabels[item.state] : CASE_STATUS[item.status]);
+  const resolved = outcome !== null && ["filed", "duplicate", "renewed", "closed"].includes(outcome);
+  const attention = distinctEvents(monitor?.attention ?? []).filter(event => !resolved ||
+    (event.caseId !== chosenId && event.legacyCaseId !== chosenId));
 
   function rows(events: AgentCenterMonitorEvent[]) {
     return <ul className="ac-case-list ac-monitor-event-list">

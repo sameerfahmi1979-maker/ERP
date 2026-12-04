@@ -42,6 +42,7 @@ const graph = {
 
 beforeEach(() => {
   vi.stubEnv("DMS_AGENT_CENTER_CONTROL_API_ENABLED", "true");
+  vi.stubEnv("DMS_FOUR_WORKER_COMPANY_SCOPE_ENABLED", "0");
   mocks.user.mockResolvedValue({ data: { user: { id: authUserId } } });
   mocks.authGraph.mockResolvedValue({ data: graph });
   mocks.rpc.mockResolvedValueOnce({ data: true });
@@ -62,10 +63,36 @@ describe("DMS agent control authority", () => {
     expect(mocks.rpc.mock.calls).toEqual([["f03_current_session_valid"]]);
   });
 
-  it("requires a branch for every control command", async () => {
-    expect(await changeAgentControl({ ...command, branchId: null })).toEqual({ ok: false, reason: "invalid" });
+  it("requires an explicit scope and keeps company controls disabled by default", async () => {
+    expect(await changeAgentControl({ ...command, branchId: undefined })).toEqual({ ok: false, reason: "invalid" });
+    expect(await changeAgentControl({ ...command, branchId: null })).toEqual({ ok: false, reason: "unavailable" });
     expect(mocks.user).not.toHaveBeenCalled();
     expect(mocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { owner_company_id: 12, branch_id: 34 },
+    { owner_company_id: 56, branch_id: null },
+    { owner_company_id: null, branch_id: null },
+  ])("requires an exact company capability before a company command", async assignment => {
+    vi.stubEnv("DMS_FOUR_WORKER_COMPANY_SCOPE_ENABLED", "1");
+    vi.stubEnv("DMS_FOUR_WORKER_COMPANY_SCOPE_ID", "12");
+    mocks.authGraph.mockResolvedValue({ data: { ...graph, assignments: [{ role_id: 1, ...assignment }] } });
+    expect(await changeAgentControl({ ...command, branchId: null })).toEqual({ ok: false, reason: "denied" });
+    expect(mocks.rpc.mock.calls).toEqual([["f03_current_session_valid"]]);
+  });
+
+  it("dispatches an explicitly granted company command with an exact null branch", async () => {
+    vi.stubEnv("DMS_FOUR_WORKER_COMPANY_SCOPE_ENABLED", "1");
+    vi.stubEnv("DMS_FOUR_WORKER_COMPANY_SCOPE_ID", "12");
+    mocks.authGraph.mockResolvedValue({ data: {
+      ...graph, assignments: [{ role_id: 1, owner_company_id: 12, branch_id: null }],
+    } });
+    mocks.rpc.mockResolvedValueOnce({ error: { code: "55000" } });
+    expect(await changeAgentControl({ ...command, branchId: null, action: "on" })).toEqual({ ok: false, reason: "conflict" });
+    expect(mocks.rpc).toHaveBeenLastCalledWith("dms_pipeline_agent_control", expect.objectContaining({
+      p_company: scope.companyId, p_branch: null, p_stage: "intake", p_action: "on",
+    }));
   });
 
   it("stops before loading the auth graph or operating when the ERP session is revoked", async () => {

@@ -45,6 +45,7 @@ const runtime = z.strictObject({
   lastRunAt: timestamp.nullable(),
   lastRunStatus: z.enum(["completed", "failed"]).nullable(),
   heartbeatAt: timestamp.nullable(),
+  discoveryActive: z.boolean().optional(),
   heartbeatStatus: z.enum(["unbound", "online", "stale", "offline"]),
   queue: z.strictObject({ waiting: count, running: count, held: count, retryScheduled: count }),
   schedule: z.strictObject({
@@ -54,21 +55,34 @@ const runtime = z.strictObject({
   }).nullable(),
 });
 
+const runtimes = z.tuple([
+  runtime.extend({ stage: z.literal("intake") }),
+  runtime.extend({ stage: z.literal("ai_fill") }),
+  runtime.extend({ stage: z.literal("review") }),
+  runtime.extend({ stage: z.literal("lifecycle") }),
+]);
+
 export const agentCenterMonitorSchema = z.strictObject({
   confirmedAt: timestamp,
   canControl: z.boolean(),
-  runtimes: z.tuple([
-    runtime.extend({ stage: z.literal("intake") }),
-    runtime.extend({ stage: z.literal("ai_fill") }),
-    runtime.extend({ stage: z.literal("review") }),
-    runtime.extend({ stage: z.literal("lifecycle") }),
-  ]),
+  runtimes,
+  scopeCoverage: z.strictObject({ scoped: count, observed: count }).optional(),
+  scopeRuntimes: z.array(z.strictObject({
+    branchId: z.int().positive().nullable(),
+    branchLabel: z.string().min(1).max(200),
+    runtimes,
+  })).optional(),
   counts: z.record(monitorOutcomeSchema, count),
   events: z.array(event).max(50),
   attention: z.array(event).max(10),
   selectedCase: monitorCase.nullable(),
   selectedEvents: z.array(event).max(100),
   hasMore: z.boolean(),
+}).refine(({ scopeCoverage, scopeRuntimes }) => {
+  if (!scopeCoverage || !scopeRuntimes) return !scopeCoverage && !scopeRuntimes;
+  return scopeCoverage.scoped === scopeRuntimes.length
+    && scopeCoverage.observed === scopeRuntimes.filter(scope => scope.runtimes.some(runtime => runtime.heartbeatAt !== null)).length
+    && new Set(scopeRuntimes.map(scope => scope.branchId)).size === scopeRuntimes.length;
 });
 
 export type AgentCenterMonitor = z.infer<typeof agentCenterMonitorSchema>;

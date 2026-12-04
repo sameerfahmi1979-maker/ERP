@@ -22,6 +22,13 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
   }
 
   const query = result.data;
+  const canViewScope = (companyId: number, branchId: number | null) =>
+    AGENT_CENTER_PERMISSIONS.some(permission => hasPermissionInScope(context, permission, companyId, branchId));
+
+  if (query.companyOnly && (query.companyId === undefined || !canViewScope(query.companyId, null))) {
+    return { success: false, error: "Permission denied" };
+  }
+
   const supabase = await createClient();
   const { data, error } = await supabase.rpc("dms_agent_center_read", {
     p_company: query.companyId ?? null,
@@ -41,24 +48,67 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
     (query.branchId !== undefined && branchId !== query.branchId)) {
     return { success: false, error: "Permission denied" };
   }
-  if (branchId === null || query.branchId === undefined) return { success: true, data: snapshot.data };
-  if (!AGENT_CENTER_PERMISSIONS.some(permission => hasPermissionInScope(context, permission, companyId, branchId))) {
+  if (branchId !== null && !canViewScope(companyId, branchId)) {
     return { success: false, error: "Permission denied" };
   }
 
-  const monitor = await supabase.rpc("dms_agent_center_monitor", {
+  const monitorArgs = {
     p_company: companyId,
     p_branch: branchId,
     p_search: query.search,
     p_outcome: query.monitorOutcome,
     p_case: query.caseId,
     p_offset: query.offset,
+  };
+  let monitor = await supabase.rpc("dms_agent_center_monitor", {
+    ...monitorArgs,
+    p_company_only: query.companyOnly,
   });
+  if (monitor.error?.code === "PGRST202" && branchId !== null) {
+    monitor = await supabase.rpc("dms_agent_center_monitor", monitorArgs);
+  }
   if (monitor.error?.code === "42501") return { success: false, error: "Permission denied" };
   // The legacy Workflow Map remains available during additive schema rollout.
-  if (monitor.error?.code === "PGRST202") return { success: true, data: snapshot.data };
+  if (monitor.error?.code === "PGRST202" && !query.companyOnly) return { success: true, data: snapshot.data };
 
   const telemetry = agentCenterMonitorSchema.safeParse(monitor.data);
-  if (monitor.error || !telemetry.success) return { success: false, error: "Agent center records are unavailable." };
-  return { success: true, data: { ...snapshot.data, monitor: telemetry.data } };
+  if (monitor.error || !telemetry.success || (branchId === null && !telemetry.data.scopeCoverage)) {
+    return { success: false, error: "Agent center records are unavailable." };
+  }
+  if (telemetry.data.scopeRuntimes?.some(scope =>
+    !canViewScope(companyId, scope.branchId)
+      || ((query.companyOnly || branchId !== null) && scope.branchId !== branchId)
+  )) {
+    return { success: false, error: "Permission denied" };
+  }
+
+  const companyControlsEnabled = query.companyOnly
+    && process.env.DMS_AGENT_CENTER_CONTROL_API_ENABLED === "true"
+    && process.env.DMS_FOUR_WORKER_COMPANY_SCOPE_ENABLED === "1"
+    && process.env.DMS_FOUR_WORKER_COMPANY_SCOPE_ID === String(companyId);
+  const monitorData = {
+    ...telemetry.data,
+    canControl: (branchId !== null || companyControlsEnabled) && telemetry.data.canControl,
+  };
+  if (!query.companyOnly) return { success: true, data: { ...snapshot.data, monitor: monitorData } };
+
+  // The legacy map RPC has no exact company-only selector. Keep its aggregate
+  // cases and source heartbeat out of an explicitly company-only response.
+  return {
+    success: true,
+    data: {
+      scope: { ...snapshot.data.scope, branch: "Company only", companyOnly: true },
+      choices: snapshot.data.choices,
+      totals: { filed: null, duplicate: null, review: null, failed: null },
+      cases: [],
+      selectedCase: null,
+      attention: null,
+      checkpoint: null,
+      laneActivity: { intakeRunning: false, extractionRunning: false, reviewWaiting: false },
+      intakeProgress: null,
+      confirmedAt: monitorData.confirmedAt,
+      hasMore: false,
+      monitor: monitorData,
+    },
+  };
 }

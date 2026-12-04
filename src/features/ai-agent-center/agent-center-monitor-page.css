@@ -8,6 +8,14 @@
   border-block-end: 1px solid var(--ac-divider);
 }
 
+.ac-monitor-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  color: var(--ac-muted);
+  font-size: 0.81rem;
+}
+
 .ac-totals.ac-monitor-totals {
   grid-template-columns: minmax(0, 0.6fr) repeat(8, minmax(0, 1fr));
   gap: 0.25rem;

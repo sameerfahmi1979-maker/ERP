@@ -13,7 +13,7 @@ import { AgentCenterInspector, type InspectorTab } from "./agent-center-inspecto
 import { AgentCenterWorkflow, type AgentState } from "./agent-center-workflow";
 import { AgentCenterControls, AgentCenterWorkerControls } from "./agent-center-controls";
 import { AgentCenterLiveMonitor, type MonitorLane, type MonitorLaneKey } from "./agent-center-live-monitor";
-import { AgentCenterMonitorInspector } from "./agent-center-monitor-inspector";
+import { AgentCenterMonitorInspector, isMonitorDuplicateSkip } from "./agent-center-monitor-inspector";
 import "./agent-center-monitor-page.css";
 
 const outcomes = [
@@ -37,6 +37,7 @@ const monitorWorkers = [
 
 type MonitorHandoff = { caseId: string; eventId: string; from: MonitorLaneKey; to: MonitorLaneKey };
 type MonitorCase = ComponentProps<typeof AgentCenterLiveMonitor>["selectedCase"];
+type ScopeSelection = number | "company" | null;
 type CaseReadData = CaseReadSnapshot & {
   handoff: ReturnType<typeof getConfirmedHandoff>;
   monitor: Pick<Monitor, "selectedCase" | "selectedEvents"> | null;
@@ -63,11 +64,38 @@ function monitorState(runtime: Monitor["runtimes"][number] | undefined): Omit<Mo
   if (runtime.paused) return { label: "Paused", status: "paused" };
   if (runtime.heartbeatStatus === "offline") return { label: "Offline", status: "offline" };
   if (runtime.heartbeatStatus === "stale") return { label: "Stale heartbeat", status: "stale" };
+  if (runtime.discoveryActive) return { label: "Scanning SharePoint", status: "running" };
   if (runtime.queue.running > 0) return { label: "Running", status: "running" };
   if (runtime.queue.waiting > 0) return { label: "Waiting", status: "waiting" };
   if (runtime.queue.held > 0) return { label: "Attention required", status: "review" };
   if (runtime.schedule?.nextRunAt) return { label: "Scheduled", status: "scheduled" };
   return { label: "Idle", status: "idle" };
+}
+
+function aggregateMonitorState(runtimes: Monitor["runtimes"][number][]): Omit<MonitorLane, "key"> {
+  const states = runtimes.filter(runtime => runtime.heartbeatStatus !== "unbound").map(monitorState);
+  const running = states.filter(state => state.status === "running").length;
+  if (running > 0) return { label: `${running} ${running === 1 ? "scope" : "scopes"} running`, status: "running" };
+  if (!states.length) return monitorState(undefined);
+  return states.every(state => state.label === states[0].label)
+    ? states[0]
+    : { label: "Mixed worker states", status: "degraded" };
+}
+
+function WorkerScopeNavigation({ boundBranches, canChooseBranch, hasCompanyScope, onSelect, onChooseBranch }: {
+  boundBranches: AgentCenterSnapshot["choices"][number]["branches"];
+  canChooseBranch: boolean;
+  hasCompanyScope: boolean;
+  onSelect: (scope: ScopeSelection) => void;
+  onChooseBranch: () => void;
+}) {
+  const branch = boundBranches.length === 1 ? boundBranches[0] : null;
+  return <>
+    {canChooseBranch && (branch
+      ? <button type="button" onClick={() => onSelect(branch.id)}>Open controls for {branch.label}</button>
+      : <button type="button" onClick={onChooseBranch}>Choose branch for controls</button>)}
+    {hasCompanyScope && <button type="button" onClick={() => onSelect("company")}>Open company-only scope</button>}
+  </>;
 }
 
 function getMonitorHandoff(previous: CaseReadData, current: CaseReadData): MonitorHandoff | null {
@@ -81,7 +109,7 @@ function getMonitorHandoff(previous: CaseReadData, current: CaseReadData): Monit
 }
 
 const monitorCaseStatuses = {
-  waiting: "queued", running: "running", held: "review", filed: "filed", duplicate: "duplicate",
+  waiting: "queued", running: "running", held: "held", filed: "filed", duplicate: "duplicate",
   renewed: "renewed", failed: "failed", closed: "closed",
 } as const;
 
@@ -104,8 +132,11 @@ function agentStates(snapshot: AgentCenterSnapshot): Partial<Record<Agent["key"]
 export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }: {
   initial: AgentCenterSnapshot; seedOwner: ReadCacheIdentity; canInspectControls: boolean;
 }) {
+  const initialScopeSelection = initial.scope.companyOnly ? "company" : initial.scope.branchId;
   const [companyId, setCompanyId] = useState(initial.scope.companyId);
-  const [branchId, setBranchId] = useState<number | null>(initial.scope.branchId);
+  const [scopeSelection, setScopeSelection] = useState<ScopeSelection>(initialScopeSelection);
+  const companyOnly = scopeSelection === "company";
+  const branchId = typeof scopeSelection === "number" ? scopeSelection : null;
   const [module, setModule] = useState<AgentModule>("all");
   const [view, setView] = useState<"monitor" | "map">("monitor");
   const [searchInput, setSearchInput] = useState("");
@@ -122,6 +153,7 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const [foreground, setForeground] = useState(true);
   const [motionEpoch, setMotionEpoch] = useState(0);
   const motionVersion = useRef(0);
+  const branchPicker = useRef<HTMLSelectElement>(null);
   const cache = useReadCacheOwner();
   const queryClient = useQueryClient();
   const queryCache = queryClient.getQueryCache();
@@ -129,23 +161,26 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const getDenialVersion = () => cache?.readDenialVersion(NAMESPACE) ?? 0;
   const denialVersion = useSyncExternalStore(cache?.subscribe ?? noSubscription, getDenialVersion, getDenialVersion);
   const seedAllowed = ownerMatches && denialVersion === 0;
-  const home = companyId === initial.scope.companyId && branchId === initial.scope.branchId &&
+  const home = companyId === initial.scope.companyId && scopeSelection === initialScopeSelection &&
     !search && !outcome && !monitorOutcome && offset === 0;
-  const activityKey = [NAMESPACE, cache?.generation, companyId, branchId, "activity", search, outcome, monitorOutcome, offset] as const;
-  const caseKey = [NAMESPACE, cache?.generation, companyId, branchId, "case", caseId] as const;
+  const activityKey = [NAMESPACE, cache?.generation, companyId, scopeSelection, "activity", search, outcome, monitorOutcome, offset] as const;
+  const caseKey = [NAMESPACE, cache?.generation, companyId, scopeSelection, "case", caseId] as const;
 
   function currentRead<T>(key: readonly unknown[]) {
     const entry = queryCache.find<T>({ queryKey: key, exact: true });
     return cache?.readDataIsCurrent(NAMESPACE, entry) ? entry?.state.data : undefined;
   }
 
-  async function readSnapshot(criteria: Omit<AgentCenterQuery, "companyId" | "branchId">, signal: AbortSignal) {
+  async function readSnapshot(criteria: Omit<AgentCenterQuery, "companyId" | "branchId" | "companyOnly">, signal: AbortSignal) {
     if (!cache) throw new DOMException("Read scope was retired.", "AbortError");
     const result = await readWithinAuthority({
       active: () => cache.admits(seedOwner) && !signal.aborted,
       denialVersion: getDenialVersion,
       revoke: () => cache.denyReadNamespace(NAMESPACE, queryClient.getQueryCache().findAll({ queryKey: [NAMESPACE] })),
-    }, () => readJson<{ data: AgentCenterSnapshot }>(NAMESPACE, { companyId, branchId, ...criteria }, signal), deniedRead);
+    }, () => readJson<{ data: AgentCenterSnapshot }>(NAMESPACE, {
+      companyId, branchId, ...(companyOnly ? { companyOnly: true } : {}), ...criteria,
+    }, signal), deniedRead);
+    if (Boolean(result.data.scope.companyOnly) !== companyOnly) throw new Error("Agent Center scope mismatch.");
     return result.data;
   }
 
@@ -200,19 +235,29 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const caseData = !denied && ownerMatches && caseCurrent ? caseQuery.data ?? null : null;
   const choices = denied || !ownerMatches ? [] : snapshot?.choices ?? (seedAllowed ? initial.choices : []);
   const monitor = snapshot?.monitor;
-  const canInspectScopeControls = canInspectControls && monitor?.canControl !== false;
+  const aggregate = scopeSelection === null;
+  const canInspectScopeControls = canInspectControls && (companyOnly
+    ? monitor?.canControl === true
+    : !aggregate && monitor?.canControl !== false);
   const confirmedAt = view === "monitor" && monitor ? monitor.confirmedAt : snapshot?.confirmedAt;
   const feed = classifyFeed(confirmedAt ?? null, now, activityQuery.isError);
   const branches = choices.find(choice => choice.id === companyId)?.branches ?? [];
+  const companyRuntime = monitor?.scopeRuntimes?.find(scope => scope.branchId === null);
+  const canSelectCompanyOnly = companyOnly || !!companyRuntime;
+  const canChooseBranch = canInspectControls && branches.length > 0;
+  const showScopeNavigation = aggregate && (canChooseBranch || !!companyRuntime);
   const selectedCase = caseData?.selectedCase?.id === caseId ? caseData.selectedCase : null;
   const projectedCase = caseData?.monitor?.selectedCase;
   const monitorCase = projectedCase && (projectedCase.caseId === caseId || projectedCase.legacyCaseId === caseId)
     ? projectedCase : null;
   const caseReference = selectedCase?.dmsNumber ?? monitorCase?.title
     ?? (caseData && !selectedCase ? null : selection?.title ?? null);
+  const latestMonitorEvent = caseData?.monitor?.selectedEvents.at(-1);
   const monitorVisualCase: MonitorCase = monitorCase && caseData ? {
     id: monitorCase.caseId, title: caseReference ?? monitorCase.title, stage: monitorLane(monitorCase.stage),
-    status: monitorCaseStatuses[monitorCase.state], updatedAt: caseData.monitor?.selectedEvents.at(-1)?.occurredAt ?? caseData.confirmedAt,
+    status: monitorCase.state === "duplicate" && latestMonitorEvent && isMonitorDuplicateSkip(latestMonitorEvent)
+      ? "duplicate_skipped" : monitorCaseStatuses[monitorCase.state],
+    updatedAt: latestMonitorEvent?.occurredAt ?? caseData.confirmedAt,
   } : selectedCase ? { ...selectedCase, title: caseReference ?? selectedCase.title } : null;
   const activeAgent = selectedCase?.stage ?? agent;
   const lane = AGENTS.find(item => item.key === activeAgent)!;
@@ -220,8 +265,20 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const moduleAgents = agentsInModule(module, AGENTS);
   const runtimeLanes = monitorWorkers.map(worker => {
     const runtime = monitor?.runtimes.find(item => item.stage === worker.stage);
-    const lane: MonitorLane = { key: worker.key, ...monitorState(runtime) };
-    return { ...worker, runtime, lane };
+    const scopedRuntimes = (monitor?.scopeRuntimes ?? []).flatMap(scope => {
+      const entry = scope.runtimes.find(item => item.stage === worker.stage);
+      return entry ? [{ branchId: scope.branchId, runtime: entry }] : [];
+    });
+    const lane: MonitorLane = {
+      key: worker.key,
+      ...(aggregate && monitor?.scopeRuntimes
+        ? aggregateMonitorState(scopedRuntimes.map(scope => scope.runtime))
+        : monitorState(runtime)),
+    };
+    const boundBranches = branches.filter(branch => scopedRuntimes.some(
+      scope => scope.branchId === branch.id && scope.runtime.heartbeatStatus !== "unbound",
+    ));
+    return { ...worker, runtime, lane, boundBranches };
   });
   const mapRuntime = runtimeLanes.find(worker => worker.key === lane.key);
   const motionAllowed = foreground && feed === "live";
@@ -250,6 +307,11 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
     setOutcome(null);
     setMonitorOutcome(null);
     setOffset(0);
+  }
+
+  function selectScope(value: ScopeSelection) {
+    setScopeSelection(value);
+    clearScopeSelection();
   }
 
   function clearCaseSelection() {
@@ -285,7 +347,7 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   }
 
   function refreshActivity() {
-    void queryClient.invalidateQueries({ queryKey: [NAMESPACE, cache?.generation, companyId, branchId] });
+    void queryClient.invalidateQueries({ queryKey: [NAMESPACE, cache?.generation, companyId] });
   }
 
   return <div className="agent-center">
@@ -299,16 +361,15 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
         {choices.length > 0 && <>
           <select className="ac-select" aria-label="Company" value={companyId} onChange={event => {
             setCompanyId(Number(event.target.value));
-            setBranchId(null);
+            setScopeSelection(null);
             clearScopeSelection();
           }}>
             {choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
           </select>
-          <select className="ac-select" aria-label="Branch" value={branchId ?? ""} onChange={event => {
-            setBranchId(event.target.value ? Number(event.target.value) : null);
-            clearScopeSelection();
-          }}>
+          <select ref={branchPicker} className="ac-select" aria-label="Branch" value={scopeSelection ?? ""}
+            onChange={event => selectScope(event.target.value === "company" ? "company" : Number(event.target.value) || null)}>
             <option value="">All branches</option>
+            {canSelectCompanyOnly && <option value="company">Company only</option>}
             {branches.map(branch => <option key={branch.id} value={branch.id}>{branch.label}</option>)}
           </select>
         </>}
@@ -338,9 +399,14 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
         <button type="button" aria-pressed={view === "monitor"} onClick={() => setView("monitor")}>Live Monitor</button>
         <button type="button" aria-pressed={view === "map"} onClick={() => setView("map")}>Workflow Map</button>
       </div>
-      {view === "monitor" && snapshot && !monitor && <span className="ac-status">
-        {branchId === null ? "Select a branch for worker telemetry." : "Worker telemetry unavailable."}
-      </span>}
+      {view === "monitor" && snapshot && <div className="ac-monitor-scope">
+        {aggregate && <span>All authorized branches · View only</span>}
+        {companyOnly && <span>{canInspectScopeControls ? "Company only" : "Company only · View only"}</span>}
+        {monitor?.scopeCoverage && <span className="ac-status">
+          Heartbeat recorded in {monitor.scopeCoverage.observed} of {monitor.scopeCoverage.scoped} authorized scopes
+        </span>}
+        {!monitor && <span className="ac-status">Worker telemetry unavailable.</span>}
+      </div>}
     </div>
     {snapshot && moduleAgents.length > 0 ? <>
       {view === "monitor" ? <div className="ac-totals ac-monitor-totals" aria-label="All monitored results in this scope">
@@ -364,30 +430,42 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
               setAgent(key);
               if (key !== selectedCase?.stage) clearCaseSelection();
             }} onSelectCase={() => setTab("case")} />
-          <AgentCenterControls key={`${companyId}:${branchId}:${lane.id}`} lane={lane} companyId={companyId}
-            branchId={branchId} scopeLabel={`${snapshot.scope.company} · ${snapshot.scope.branch}`}
+          <AgentCenterControls key={`${companyId}:${scopeSelection}:${lane.id}`} lane={lane} companyId={companyId}
+            branchId={branchId} companyOnly={companyOnly} scopeLabel={`${snapshot.scope.company} · ${snapshot.scope.branch}`}
             runtimeLabel={(mapRuntime?.runtime ? mapRuntime.lane.label : states[lane.key]?.label) ?? "Status unavailable"}
-            canInspect={canInspectScopeControls && view === "map"} projectedState={mapRuntime?.runtime}
+            canInspect={canInspectScopeControls && view === "map"} projectedState={aggregate ? undefined : mapRuntime?.runtime}
+            scopeNavigation={showScopeNavigation && <WorkerScopeNavigation boundBranches={mapRuntime?.boundBranches ?? []}
+              canChooseBranch={canChooseBranch} hasCompanyScope={!!companyRuntime}
+              onSelect={selectScope} onChooseBranch={() => branchPicker.current?.focus()} />}
             projectionConfirmedAt={monitor?.confirmedAt}
             onControlChanged={refreshActivity} />
         </div>
         <section className="ac-monitor-rail" aria-label="DMS agents" hidden={view !== "monitor"}>
           <h2>DMS agents</h2>
-          {runtimeLanes.map(({ agent: workerId, key, label, runtime, lane: laneState }) => <AgentCenterWorkerControls
-            key={`${companyId}:${branchId}:${workerId}`} agent={workerId} label={label} companyId={companyId}
-            branchId={branchId} scopeLabel={`${snapshot.scope.company} · ${snapshot.scope.branch}`}
+          {runtimeLanes.map(({ agent: workerId, key, label, runtime, lane: laneState, boundBranches }) => <AgentCenterWorkerControls
+            key={`${companyId}:${scopeSelection}:${workerId}`} agent={workerId} label={label} companyId={companyId}
+            branchId={branchId} companyOnly={companyOnly} scopeLabel={`${snapshot.scope.company} · ${snapshot.scope.branch}`}
             runtimeLabel={laneState.label} canInspect={canInspectScopeControls && view === "monitor"}
-            selected={monitorAgent === key} onSelect={() => setMonitorAgent(key)} projectedState={runtime}
+            selected={monitorAgent === key} onSelect={() => setMonitorAgent(key)} projectedState={aggregate ? undefined : runtime}
             projectionConfirmedAt={monitor?.confirmedAt}
-            onControlChanged={refreshActivity}>
+            onControlChanged={refreshActivity}
+            scopeNavigation={showScopeNavigation && <WorkerScopeNavigation boundBranches={boundBranches}
+              canChooseBranch={canChooseBranch} hasCompanyScope={!!companyRuntime}
+              onSelect={selectScope} onChooseBranch={() => branchPicker.current?.focus()} />}>
             {runtime && <dl className="ac-runtime-metrics">
-              <div><dt>Heartbeat</dt><dd>{runtime.heartbeatAt
-                ? <>{runtime.heartbeatStatus === "offline" ? "Offline · " : runtime.heartbeatStatus === "stale" ? "Stale · " : null}
-                  <time dateTime={runtime.heartbeatAt}>{dateTime.format(new Date(runtime.heartbeatAt))} GST</time></>
-                : runtime.heartbeatStatus === "offline" ? "Offline" : "Unavailable"}</dd></div>
-              <div><dt>Next run</dt><dd>{runtime.schedule?.nextRunAt
-                ? <time dateTime={runtime.schedule.nextRunAt}>{dateTime.format(new Date(runtime.schedule.nextRunAt))} GST</time>
-                : runtime.schedule ? "No run scheduled" : "Unavailable"}</dd></div>
+              {!aggregate && <>
+                <div><dt>Heartbeat</dt><dd>{runtime.heartbeatAt
+                  ? <>{runtime.heartbeatStatus === "offline" ? "Offline · " : runtime.heartbeatStatus === "stale" ? "Stale · " : null}
+                    <time dateTime={runtime.heartbeatAt}>{dateTime.format(new Date(runtime.heartbeatAt))} GST</time></>
+                  : runtime.heartbeatStatus === "offline" ? "Offline" : "Unavailable"}</dd></div>
+                <div><dt>Last run</dt><dd>{runtime.lastRunAt
+                  ? <><time dateTime={runtime.lastRunAt}>{dateTime.format(new Date(runtime.lastRunAt))} GST</time>
+                    {runtime.lastRunStatus === "completed" ? " · Completed" : runtime.lastRunStatus === "failed" ? " · Failed" : ""}</>
+                  : "Unavailable"}</dd></div>
+                <div><dt>Next run</dt><dd>{runtime.schedule?.nextRunAt
+                  ? <time dateTime={runtime.schedule.nextRunAt}>{dateTime.format(new Date(runtime.schedule.nextRunAt))} GST</time>
+                  : runtime.schedule ? "No run scheduled" : "Unavailable"}</dd></div>
+              </>}
               <div><dt>Waiting</dt><dd>{runtime.queue.waiting}</dd></div>
               <div><dt>In flight</dt><dd>{runtime.queue.running}</dd></div>
               {runtime.queue.held > 0 && <div><dt>Held</dt><dd>{runtime.queue.held}</dd></div>}
@@ -397,8 +475,8 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
         </section>
         <div className="ac-monitor-network" hidden={view !== "monitor"}>
           <AgentCenterLiveMonitor lanes={runtimeLanes.map(item => item.lane)} selectedAgent={monitorAgent}
-            selectedCase={monitorVisualCase} measurement={snapshot.intakeProgress} onSelectLane={setMonitorAgent}
-            handoff={view === "monitor" && caseMotionAllowed ? caseData?.monitorHandoff ?? null : null}
+            selectedCase={monitorVisualCase} measurement={aggregate ? null : snapshot.intakeProgress} onSelectLane={setMonitorAgent}
+            handoff={view === "monitor" && !aggregate && caseMotionAllowed ? caseData?.monitorHandoff ?? null : null}
             isLive={view === "monitor" && !!monitor && motionAllowed} onSelectCase={() => setTab("case")} />
         </div>
         {(view === "monitor" && monitor) || (tab === "case" && monitorCase && !selectedCase) ?

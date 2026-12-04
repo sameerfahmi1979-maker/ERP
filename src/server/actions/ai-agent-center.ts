@@ -1,8 +1,9 @@
 "use server";
 
-import { getAuthContext } from "@/lib/rbac/check";
-import { hasPermissionInScope } from "@/lib/rbac/scope";
+import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
+import { canUseApplication, hasPermissionInScope } from "@/lib/rbac/scope";
 import { createClient } from "@/lib/supabase/server";
+import { isDmsFourCompanyScopeEnabled } from "@/server/dms-four-company-scope";
 import {
   AGENT_CONTROL_STAGES,
   AGENT_CONTROL_VIEW_PERMISSIONS,
@@ -16,11 +17,21 @@ import {
   type AgentControlState,
 } from "@/lib/ai-agent-center/controls";
 
+function canManageAgent(
+  context: AuthContext, permission: string, companyId: number, branchId: number | null,
+) {
+  if (branchId !== null) return hasPermissionInScope(context, permission, companyId, branchId);
+  return canUseApplication(context) && !!context.roleAssignments?.some(assignment =>
+    assignment.ownerCompanyId === companyId && assignment.branchId === null &&
+    assignment.permissionCodes.includes(permission));
+}
+
 export async function inspectAgentControl(input: unknown): Promise<AgentControlState | null> {
   if (process.env.DMS_AGENT_CENTER_CONTROL_API_ENABLED !== "true") return null;
   const parsed = agentScopeSchema.safeParse(input);
   if (!parsed.success) return null;
   const { companyId, branchId, agent } = parsed.data;
+  if (branchId === null && !isDmsFourCompanyScopeEnabled(companyId)) return null;
   const context = await getAuthContext();
   if (!AGENT_CONTROL_VIEW_PERMISSIONS.some(permission => hasPermissionInScope(context, permission, companyId, branchId))) {
     return null;
@@ -40,9 +51,10 @@ export async function changeAgentControl(input: unknown): Promise<AgentControlRe
   const parsed = controlRequestSchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: "invalid" };
   const { companyId, branchId, agent, action, expectedRevision, requestId, reason } = parsed.data;
+  if (branchId === null && !isDmsFourCompanyScopeEnabled(companyId)) return { ok: false, reason: "unavailable" };
   const context = await getAuthContext();
   const permission = action === "configure" ? AGENT_SCHEDULE_PERMISSION : AGENT_OPERATE_PERMISSION;
-  if (!hasPermissionInScope(context, permission, companyId, branchId)) return { ok: false, reason: "denied" };
+  if (!canManageAgent(context, permission, companyId, branchId)) return { ok: false, reason: "denied" };
 
   const supabase = await createClient();
   const schedule = parsed.data.action === "configure" ? {

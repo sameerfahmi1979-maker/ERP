@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReadCacheBoundary } from "@/components/layout/read-cache-boundary";
 import { AgentCenterPageClient } from "@/features/ai-agent-center/agent-center-page-client";
 import { readJson } from "@/lib/reads/client";
+import { changeAgentControl, inspectAgentControl } from "@/server/actions/ai-agent-center";
 import type { AgentCenterCase, AgentCenterSnapshot } from "../contracts";
 import type { AgentCenterMonitor, AgentCenterMonitorEvent, AgentCenterMonitorRuntime } from "../monitor";
 
@@ -58,18 +59,31 @@ function monitoredSnapshot() {
   return { initial: { ...initial, monitor }, event };
 }
 
-function renderPage(initial: AgentCenterSnapshot) {
+function renderPage(initial: AgentCenterSnapshot, canInspectControls = false) {
   return render(jsx(ReadCacheBoundary, {
     ...seedOwner,
-    children: createElement(AgentCenterPageClient, { initial, seedOwner, canInspectControls: false }),
+    children: createElement(AgentCenterPageClient, { initial, seedOwner, canInspectControls }),
   }));
+}
+
+function inspectControlsAt(confirmedAt: string) {
+  vi.mocked(inspectAgentControl).mockResolvedValue({
+    enabled: true, paused: false, revision: 1, mode: "observe", workerBound: true, canOperate: true, canConfigure: true,
+    intervalMinutes: 5, timeZone: "Asia/Dubai", dailyTime: null, windowStart: null, windowEnd: null,
+    nextRunAt: null, runNowAt: null, maxConcurrency: 1, batchLimit: 10, lastRunAt: null, lastRunStatus: null,
+    acknowledgedRevision: 1, acknowledgedAt: confirmedAt, workerSeenAt: confirmedAt, workerBuild: "fixture",
+  });
 }
 
 const showWorkflow = () => fireEvent.click(screen.getByRole("button", { name: "Workflow Map" }));
 const inspector = () => within(screen.getByRole("complementary", { name: "Agent details" }));
 const selectCase = () => fireEvent.click(inspector().getByRole("button", { name: /Branch 10 permit\.pdf/ }));
 
-beforeEach(() => { vi.mocked(readJson).mockReset(); });
+beforeEach(() => {
+  vi.mocked(readJson).mockReset();
+  vi.mocked(inspectAgentControl).mockReset();
+  vi.mocked(changeAgentControl).mockReset();
+});
 afterEach(cleanup);
 
 it("keeps the same case and single detail query across the Live Monitor and Workflow Map", async () => {
@@ -150,4 +164,107 @@ it("marks old worker telemetry stale while retaining its confirmed counts and ac
   expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
   expect(inspector().getByText(oldCase.title)).toBeTruthy();
   expect(readJson).not.toHaveBeenCalled();
+});
+
+it("shows partial authorized telemetry in All branches and switches to the exact branch for controls", async () => {
+  const { initial } = monitoredSnapshot();
+  const unbound = {
+    enabled: null, paused: null, mode: null, controlVersion: null, acknowledgedVersion: null,
+    acknowledgedAt: null, runNowAt: null, lastRunAt: null, lastRunStatus: null, heartbeatAt: null,
+    heartbeatStatus: "unbound", queue: { waiting: 0, running: 0, held: 0, retryScheduled: 0 }, schedule: null,
+  } as const;
+  const branchMonitor = { ...initial.monitor, canControl: true };
+  vi.mocked(readJson).mockResolvedValue({ data: { ...initial, monitor: branchMonitor } });
+  inspectControlsAt(initial.confirmedAt);
+  const aggregate: AgentCenterSnapshot = {
+    ...initial, scope: { ...initial.scope, branchId: null, branch: "All branches" },
+    intakeProgress: { completedUnits: 1, totalUnits: 4 },
+    monitor: {
+      ...initial.monitor,
+      scopeCoverage: { observed: 1, scoped: 2 },
+      scopeRuntimes: [
+        { branchId: 10, branchLabel: "Branch 10", runtimes: initial.monitor.runtimes },
+        { branchId: 20, branchLabel: "Branch 20", runtimes: [
+          { ...unbound, stage: "intake" }, { ...unbound, stage: "ai_fill" },
+          { ...unbound, stage: "review" }, { ...unbound, stage: "lifecycle" },
+        ] },
+      ],
+    },
+  };
+
+  renderPage(aggregate, true);
+  expect(screen.getByText("All authorized branches · View only")).toBeTruthy();
+  expect(screen.getByText("Heartbeat recorded in 1 of 2 authorized scopes")).toBeTruthy();
+  const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
+  expect(workflow.getByText("1 scope running")).toBeTruthy();
+  expect(workflow.queryByRole("progressbar")).toBeNull();
+  expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(inspectAgentControl).not.toHaveBeenCalled();
+  expect(changeAgentControl).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Open controls for Branch 10" }));
+
+  expect(await screen.findByRole("switch", { name: "Intake enabled" })).toBeTruthy();
+  expect(readJson).toHaveBeenCalledWith("ai-agent-center", {
+    companyId: 1, branchId: 10, search: "", outcome: null, monitorOutcome: null, offset: 0,
+  }, expect.any(AbortSignal));
+  expect(inspectAgentControl).toHaveBeenCalledExactlyOnceWith({ agent: "dms.intake", companyId: 1, branchId: 10 });
+  expect(changeAgentControl).not.toHaveBeenCalled();
+});
+
+it("keeps exact Company only controls and activity isolated from All branches", async () => {
+  const { initial } = monitoredSnapshot();
+  const companyScope = { ...initial.scope, branchId: null, branch: "Company only", companyOnly: true as const };
+  const aggregate: AgentCenterSnapshot = {
+    ...initial, scope: { ...initial.scope, branchId: null, branch: "All branches" },
+    monitor: {
+      ...initial.monitor,
+      scopeCoverage: { observed: 2, scoped: 2 },
+      scopeRuntimes: [
+        { branchId: 10, branchLabel: "Branch 10", runtimes: initial.monitor.runtimes },
+        { branchId: null, branchLabel: "Company only", runtimes: initial.monitor.runtimes },
+      ],
+    },
+  };
+  vi.mocked(readJson).mockResolvedValue({
+    data: { ...initial, scope: companyScope, monitor: { ...initial.monitor, canControl: true, events: [] } },
+  });
+  inspectControlsAt(initial.confirmedAt);
+  renderPage(aggregate, true);
+
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(inspectAgentControl).not.toHaveBeenCalled();
+  expect(inspector().getByText(oldCase.title)).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Open company-only scope" }));
+
+  expect(await screen.findByRole("switch", { name: "Intake enabled" })).toBeTruthy();
+  expect(readJson).toHaveBeenCalledWith("ai-agent-center", {
+    companyId: 1, branchId: null, companyOnly: true, search: "", outcome: null, monitorOutcome: null, offset: 0,
+  }, expect.any(AbortSignal));
+  expect(inspectAgentControl).toHaveBeenCalledExactlyOnceWith({ agent: "dms.intake", companyId: 1, branchId: null });
+  expect(inspector().queryByText(oldCase.title)).toBeNull();
+  expect(changeAgentControl).not.toHaveBeenCalled();
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Branch" }), { target: { value: "" } });
+
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(inspector().getByText(oldCase.title)).toBeTruthy();
+  expect(inspectAgentControl).toHaveBeenCalledOnce();
+});
+
+it("shows a confirmed SharePoint scan before any intake is uploaded", () => {
+  const { initial } = monitoredSnapshot();
+  const [intake, ...otherStages] = initial.monitor.runtimes;
+  const monitor: AgentCenterMonitor = {
+    ...initial.monitor, runtimes: [{ ...intake, discoveryActive: true }, ...otherStages],
+    counts: { ...initial.monitor.counts, uploaded: 0 },
+  };
+
+  renderPage({ ...initial, monitor });
+  const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
+  expect(workflow.getByText("Scanning SharePoint")).toBeTruthy();
+  expect(workflow.queryByRole("progressbar")).toBeNull();
+  expect(screen.getByRole("button", { name: "0 Uploaded" })).toBeTruthy();
 });

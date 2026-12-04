@@ -32,7 +32,7 @@ const actionDetails = {
   pause: "Stops new claims and preserves queued work. Already dispatched operations may still return.",
   resume: "Resumes eligible work using the current schedule and policy.",
   run_now: "Queues one run using the current scope, limits, and release policy.",
-  configure: "Applies to future scheduled runs and eligible work in this branch.",
+  configure: "Applies to future scheduled runs and eligible work in the selected scope.",
 } satisfies Record<ControlAction, string>;
 
 const modeLabels = { observe: "Observe", recommend: "Recommend" };
@@ -70,12 +70,14 @@ type Draft = {
 type ScopedProps = {
   companyId: number;
   branchId: number | null;
+  companyOnly?: boolean;
   scopeLabel: string;
   runtimeLabel: string;
   canInspect: boolean;
   onControlChanged?: () => void;
   projectedState?: AgentCenterMonitorRuntime | null;
   projectionConfirmedAt?: string;
+  scopeNavigation?: ReactNode;
 };
 
 type WorkerProps = ScopedProps & {
@@ -177,8 +179,8 @@ function GulfTime({ value }: { value: string | null }) {
 }
 
 function WorkerControlCard({
-  agent, label, companyId, branchId, scopeLabel, runtimeLabel, canInspect, selected, onSelect,
-  onControlChanged, children, projectedState, projectionConfirmedAt,
+  agent, label, companyId, branchId, companyOnly, scopeLabel, runtimeLabel, canInspect, selected, onSelect,
+  onControlChanged, children, projectedState, projectionConfirmedAt, scopeNavigation,
 }: WorkerProps) {
   const [inspection, setInspection] = useState<{ state: AgentControlState | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -190,7 +192,7 @@ function WorkerControlCard({
   const inspectionVersion = useRef(0);
   const form = useRef<HTMLFormElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const eligible = canInspect && branchId !== null;
+  const eligible = canInspect && (branchId !== null || companyOnly === true);
   const state = selected && eligible ? inspection?.state : null;
   const projectedRevision = projectedState?.controlVersion;
   const settingsCurrent = !!state && (projectedRevision == null || state.revision >= projectedRevision);
@@ -218,7 +220,7 @@ function WorkerControlCard({
   const draftId = draft?.requestId;
 
   useEffect(() => {
-    if (!selected || !eligible || branchId === null) return;
+    if (!selected || !eligible) return;
     const version = ++inspectionVersion.current;
     let current = true;
     function finish(next: AgentControlState | null) {
@@ -246,7 +248,7 @@ function WorkerControlCard({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || !eligible || !selected || branchId === null || flight.current) return;
+    if (!draft || !eligible || !selected || flight.current) return;
     if (!draftAllowed || staleDraft) return;
     const schedule = draft.schedule ? schedulePayload(draft.schedule) : {};
     if (!draft.submitted && typeof schedule === "string") {
@@ -356,7 +358,7 @@ function WorkerControlCard({
           <div><dt>Limits</dt><dd>{state.maxConcurrency} concurrent · {state.batchLimit} per batch</dd></div>
           {!children && <div><dt>Next run</dt><dd>{nextRunAt ? <GulfTime value={nextRunAt} /> : "No run scheduled"}</dd></div>}
           {runRequestedAt && <div><dt>Manual run requested</dt><dd><GulfTime value={runRequestedAt} /></dd></div>}
-          {lastRun.at && <div><dt>Last run</dt><dd><GulfTime value={lastRun.at} />
+          {!children && lastRun.at && <div><dt>Last run</dt><dd><GulfTime value={lastRun.at} />
             {lastRun.status === "completed" ? " · Completed" : lastRun.status === "failed" ? " · Failed" : ""}</dd></div>}
           <div><dt>Revision {state.revision}</dt><dd>{acknowledged
             ? <>Acknowledged {acknowledgedAt && <GulfTime value={acknowledgedAt} />}</>
@@ -365,8 +367,9 @@ function WorkerControlCard({
         {!projectedState && (runRequestedAt || !acknowledged) && !draft &&
           <div className="ac-control-actions"><button type="button" onClick={retryInspection}>Refresh controls</button></div>}
       </> : <div className="ac-control-actions">
-        <span className="ac-status">{branchId === null ? "Select a branch to manage this worker."
-          : !eligible ? "View only" : inspection === null ? "Checking controls…" : "Controls unavailable"}</span>
+        {scopeNavigation || <span className="ac-status">{branchId === null && canInspect ? "Select a branch to manage this worker."
+          : !eligible ? "View only"
+          : inspection === null ? "Checking controls…" : "Controls unavailable"}</span>}
         {eligible && inspection !== null && !state && !draft && <button type="button" onClick={retryInspection}>Retry controls</button>}
       </div>}
       {eligible && draft && <form ref={form} className="ac-worker-control-form" onSubmit={submit} aria-busy={pending || undefined}>
@@ -401,7 +404,7 @@ function WorkerControlCard({
 }
 
 export function AgentCenterWorkerControls(props: WorkerProps) {
-  return <WorkerControlCard key={`${props.companyId}:${props.branchId}:${props.agent}`} {...props} />;
+  return <WorkerControlCard key={`${props.companyId}:${props.companyOnly ? "company" : props.branchId}:${props.agent}`} {...props} />;
 }
 
 export function AgentCenterControls({ lane, ...scope }: ScopedProps & { lane: Agent }) {

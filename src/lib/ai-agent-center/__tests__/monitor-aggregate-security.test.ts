@@ -1,0 +1,263 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AGENT_RUNTIME_STAGES } from "@/lib/ai-agent-center/monitor";
+import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
+import { readAgentCenterSnapshot } from "@/server/reads/ai-agent-center";
+
+const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
+vi.mock("@/lib/rbac/check", () => ({ getAuthContext: vi.fn() }));
+vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ rpc }) }));
+
+const confirmedAt = "2026-12-04T08:00:00Z";
+const scope = { companyId: 1, branchId: null };
+const view = "dms.documents.view";
+const context: AuthContext = {
+  profile: { must_change_password: false } as AuthContext["profile"],
+  email: null,
+  roleCodes: ["dms_viewer"],
+  permissionCodes: [view],
+  accountStatus: "active",
+  isAccountActive: true,
+  roleAssignments: [{ roleId: 1, roleCode: "dms_viewer", ownerCompanyId: 1, branchId: 11, permissionCodes: [view] }],
+};
+
+function workflowSnapshot(companyId = 1, branchId: number | null = null) {
+  return {
+    scope: {
+      companyId, branchId, company: "Fixture Company",
+      branch: branchId === null ? "All authorized branches" : "Fixture Branch",
+    },
+    choices: [{ id: companyId, label: "Fixture Company", branches: [{ id: 11, label: "Fixture Branch" }] }],
+    totals: { filed: 0, duplicate: 0, review: 0, failed: 0 },
+    cases: [],
+    selectedCase: null,
+    attention: null,
+    checkpoint: null,
+    laneActivity: { intakeRunning: false, extractionRunning: false, reviewWaiting: false },
+    intakeProgress: null,
+    confirmedAt,
+    hasMore: false,
+  };
+}
+
+function telemetry() {
+  const runtimes = AGENT_RUNTIME_STAGES.map(stage => ({
+    stage,
+    enabled: null,
+    paused: null,
+    mode: null,
+    controlVersion: null,
+    acknowledgedVersion: null,
+    acknowledgedAt: null,
+    runNowAt: null,
+    lastRunAt: null,
+    lastRunStatus: null,
+    heartbeatAt: null,
+    heartbeatStatus: "unbound",
+    queue: { waiting: 0, running: 0, held: 0, retryScheduled: 0 },
+    schedule: null,
+  }));
+  return {
+    confirmedAt,
+    canControl: false,
+    runtimes,
+    counts: { discovered: 0, uploaded: 0, aiFilled: 0, filed: 0, duplicates: 0, renewals: 0, held: 0, failed: 0 },
+    events: [],
+    attention: [],
+    selectedCase: null,
+    selectedEvents: [],
+    hasMore: false,
+    scopeCoverage: { scoped: 1, observed: 0 },
+    scopeRuntimes: [{ branchId: 11, branchLabel: "Fixture Branch", runtimes }],
+  };
+}
+
+function readResult(data: unknown) {
+  rpc.mockResolvedValueOnce({ data, error: null });
+}
+
+beforeEach(() => {
+  rpc.mockReset();
+  vi.mocked(getAuthContext).mockReset().mockResolvedValue(context);
+});
+
+describe("Agent Center aggregate monitor authorization", () => {
+  it("queries aggregate telemetry with a null branch and preserves the exact confirmed scope", async () => {
+    readResult(workflowSnapshot());
+    readResult(telemetry());
+
+    const result = await readAgentCenterSnapshot(scope);
+
+    expect(rpc).toHaveBeenNthCalledWith(2, "dms_agent_center_monitor", {
+      p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false,
+    });
+    expect(result).toMatchObject({
+      success: true,
+      data: { scope, monitor: { canControl: false, scopeCoverage: { scoped: 1, observed: 0 } } },
+    });
+  });
+
+  it("denies an inactive account before making an RPC", async () => {
+    vi.mocked(getAuthContext).mockResolvedValue({ ...context, accountStatus: "inactive", isAccountActive: false });
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: false, error: "Permission denied" });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { companyId: 2, branchId: null },
+    { companyId: 1, branchId: 22 },
+  ])("rejects a workflow snapshot outside the requested scope (%o)", async confirmedScope => {
+    readResult(workflowSnapshot(confirmedScope.companyId, confirmedScope.branchId));
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: false, error: "Permission denied" });
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("denies a sibling branch to a branch-scoped viewer", async () => {
+    readResult(workflowSnapshot(1, 22));
+
+    await expect(readAgentCenterSnapshot({ companyId: 1, branchId: 22 })).resolves.toEqual({
+      success: false, error: "Permission denied",
+    });
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors database denial after the workflow snapshot succeeds", async () => {
+    readResult(workflowSnapshot());
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "42501" } });
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: false, error: "Permission denied" });
+  });
+
+  it("falls back to the verified workflow only when the monitor RPC has not been deployed", async () => {
+    const snapshot = workflowSnapshot();
+    readResult(snapshot);
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: true, data: snapshot });
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it("never exposes aggregate telemetry as authority to control any worker", async () => {
+    readResult(workflowSnapshot());
+    readResult({ ...telemetry(), canControl: true });
+
+    const result = await readAgentCenterSnapshot(scope);
+
+    expect(rpc).toHaveBeenCalledTimes(2);
+    if (result.success) {
+      expect(result.data.monitor?.canControl).toBe(false);
+    } else {
+      expect(result.error).toMatch(/unavailable|denied/);
+    }
+  });
+
+  it("rejects unexpected runtime fields instead of returning private source data", async () => {
+    readResult(workflowSnapshot());
+    const data = telemetry();
+    readResult({ ...data, runtimes: data.runtimes.map(runtime => ({ ...runtime, sourcePath: "private fixture path" })) });
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({
+      success: false, error: "Agent center records are unavailable.",
+    });
+  });
+
+  it.each([22, null])("does not return telemetry for an unauthorized projected scope (%s)", async branchId => {
+    const workflow = workflowSnapshot();
+    workflow.choices[0].branches.push({ id: 22, label: "Sibling Branch" });
+    readResult(workflow);
+    const data = telemetry();
+    readResult({
+      ...data,
+      scopeCoverage: { scoped: 2, observed: 0 },
+      scopeRuntimes: [...data.scopeRuntimes, { branchId, branchLabel: "Fixture Restricted Scope", runtimes: data.runtimes }],
+    });
+
+    const result = await readAgentCenterSnapshot(scope);
+
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(result.success).toBe(false);
+  });
+
+  it("denies an explicit company-only queue to a branch-scoped viewer", async () => {
+    readResult(workflowSnapshot());
+    const result = await readAgentCenterSnapshot({ ...scope, companyOnly: true });
+
+    expect(result).toEqual({ success: false, error: "Permission denied" });
+    expect(rpc.mock.calls.every(([name]) => name !== "dms_agent_center_monitor")).toBe(true);
+  });
+
+  it("keeps aggregate Workflow Map data out of an authorized company-only view", async () => {
+    vi.mocked(getAuthContext).mockResolvedValue({
+      ...context,
+      roleAssignments: context.roleAssignments?.map(assignment => ({ ...assignment, branchId: null })),
+    });
+    const workflow = {
+      ...workflowSnapshot(),
+      totals: { filed: 4, duplicate: 0, review: 1, failed: 0 },
+      checkpoint: { lastCheckedAt: confirmedAt, policyEnabled: true, paused: false },
+      workerHeartbeatAt: confirmedAt,
+      laneActivity: { intakeRunning: true, extractionRunning: true, reviewWaiting: true },
+    };
+    readResult(workflow);
+    const data = telemetry();
+    readResult({
+      ...data,
+      scopeRuntimes: [{ branchId: null, branchLabel: "Company only", runtimes: data.runtimes }],
+    });
+
+    const result = await readAgentCenterSnapshot({ ...scope, companyOnly: true });
+
+    expect(rpc).toHaveBeenNthCalledWith(2, "dms_agent_center_monitor", expect.objectContaining({
+      p_company: 1, p_branch: null, p_company_only: true,
+    }));
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        scope: { ...scope, companyOnly: true },
+        totals: { filed: null, duplicate: null, review: null, failed: null },
+        checkpoint: null,
+        laneActivity: { intakeRunning: false, extractionRunning: false, reviewWaiting: false },
+      },
+    });
+    if (result.success) expect(result.data.workerHeartbeatAt).toBeUndefined();
+  });
+
+  it("rejects a concurrent specific branch and company-only selector before any RPC", async () => {
+    await expect(readAgentCenterSnapshot({ companyId: 1, branchId: 11, companyOnly: true })).resolves.toEqual({
+      success: false, error: "Invalid agent center criteria",
+    });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("rejects inconsistent aggregate scope coverage", async () => {
+    readResult(workflowSnapshot());
+    readResult({ ...telemetry(), scopeCoverage: { scoped: 2, observed: 1 } });
+
+    const result = await readAgentCenterSnapshot(scope);
+
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(result.success).toBe(false);
+  });
+
+  it("preserves the confirmed stale heartbeat alongside the recorded queue", async () => {
+    readResult(workflowSnapshot());
+    const data = telemetry();
+    const heartbeatAt = "2026-12-04T07:00:00Z";
+    const runtimes = data.runtimes.map(runtime => runtime.stage === "intake" ? {
+      ...runtime, heartbeatAt, heartbeatStatus: "stale", queue: { ...runtime.queue, waiting: 3 },
+    } : runtime);
+    readResult({
+      ...data, runtimes, scopeCoverage: { scoped: 1, observed: 1 },
+      scopeRuntimes: [{ ...data.scopeRuntimes[0], runtimes }],
+    });
+
+    await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({
+      success: true,
+      data: { monitor: { runtimes: [
+        expect.objectContaining({ stage: "intake", heartbeatAt, heartbeatStatus: "stale" }),
+        ...data.runtimes.slice(1),
+      ] } },
+    });
+  });
+});

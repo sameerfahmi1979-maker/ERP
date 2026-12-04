@@ -4,6 +4,8 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { act, createElement, type ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AgentCenterLiveMonitor } from "@/features/ai-agent-center/agent-center-live-monitor";
+import { AgentCenterMonitorInspector, isMonitorDuplicateSkip } from "@/features/ai-agent-center/agent-center-monitor-inspector";
+import type { AgentCenterMonitorEvent } from "@/lib/ai-agent-center/monitor";
 
 type MonitorProps = ComponentProps<typeof AgentCenterLiveMonitor>;
 
@@ -124,9 +126,10 @@ it("moves a newly confirmed same-case handoff once and does not replay on reconn
   tick(220);
   const marker = transfer(view.container);
   expect(marker).not.toBeNull();
-  const start = coordinates(marker!);
+  const start = marker?.getAttribute("transform");
+  expect(start).toBe("translate(54 266)");
   tick(460);
-  expect(coordinates(marker!)).not.toEqual(start);
+  expect(marker?.getAttribute("transform")).not.toBe(start);
   tick(20_000);
   expect(transfer(view.container)).toBeNull();
 
@@ -136,6 +139,38 @@ it("moves a newly confirmed same-case handoff once and does not replay on reconn
   view.rerender(mount({ handoff: newHandoff, selectedCase: landingCase, isLive: false }));
   view.rerender(mount({ handoff: { ...newHandoff, eventId: "confirmed-3" }, selectedCase: landingCase }));
   tick(20_400);
+  expect(transfer(view.container)).toBeNull();
+});
+
+it("keeps a case handoff moving as other lanes start and stops it when its destination pauses", () => {
+  const tick = frameClock();
+  visibility();
+  reducedMotion(false);
+  const view = render(mount());
+  const handoff = { caseId, eventId: "confirmed-2", from: "extraction", to: "validation" } as const;
+  const selectedCase = { ...props.selectedCase!, stage: "validation" } as const;
+  view.rerender(mount({ handoff, selectedCase }));
+  tick(100);
+  const start = transfer(view.container)?.getAttribute("transform");
+  expect(start).toBe("translate(54 266)");
+
+  const concurrentLanes = lanes.map(lane => lane.key === "intake" || lane.key === "validation"
+    ? { ...lane, status: "running", label: "Running" } as const : lane);
+  view.rerender(mount({ lanes: concurrentLanes, handoff, selectedCase }));
+  tick(220);
+  expect(visibleSignals(view.container)).toHaveLength(3);
+  expect(transfer(view.container)?.getAttribute("transform")).toMatch(/^translate\(/);
+  expect(transfer(view.container)?.getAttribute("transform")).not.toBe(start);
+
+  const pausedLanes = concurrentLanes.map(lane => lane.key === "validation"
+    ? { ...lane, status: "paused", label: "Paused" } as const : lane);
+  view.rerender(mount({ lanes: pausedLanes, handoff, selectedCase }));
+  tick(350);
+  expect(visibleSignals(view.container)).toHaveLength(2);
+  expect(transfer(view.container)).toBeNull();
+
+  view.rerender(mount({ lanes: concurrentLanes, handoff, selectedCase }));
+  tick(470);
   expect(transfer(view.container)).toBeNull();
 });
 
@@ -153,5 +188,53 @@ it("shows a percentage only with measured completed and total units", () => {
     view.rerender(mount({ measurement }));
     expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.queryByText(/\d+%/)).toBeNull();
+    expect(screen.getByText("Current step · AI Fill")).toBeTruthy();
   }
+});
+
+it("shows holds and verified skipped duplicates without animating either case", () => {
+  const tick = frameClock();
+  visibility();
+  reducedMotion(false);
+  const view = render(mount());
+  const selectedCase = { ...props.selectedCase!, stage: "validation", status: "held" } as const;
+  view.rerender(mount({ selectedCase, handoff: { caseId, eventId: "held-1", from: "extraction", to: "validation" } }));
+  tick(100);
+  expect(screen.getByRole("status").textContent).toContain("Held for review");
+  expect(screen.getByText("Current step · Review & Approval")).toBeTruthy();
+  expect(view.container.querySelector('.ac-live-monitor-case-marker[data-held="true"]')).toBeTruthy();
+  expect(transfer(view.container)).toBeNull();
+
+  view.rerender(mount({ selectedCase: { ...selectedCase, stage: "intake", status: "duplicate_skipped" } }));
+  tick(220);
+  expect(screen.getByRole("status").textContent).toContain("Duplicate skipped before upload");
+  expect(view.container.querySelector('.ac-live-monitor-case-marker[data-duplicate="true"]')).toBeTruthy();
+  expect(screen.queryByText(/Current step/)).toBeNull();
+  expect(transfer(view.container)).toBeNull();
+});
+
+it("labels the scoped receipt as skipped before upload only when the intake event proves it", () => {
+  const event: AgentCenterMonitorEvent = {
+    caseId, legacyCaseId: null, title: "Source duplicate skipped", sessionCode: null, documentId: null,
+    id: "22", stage: "intake", kind: "completed", outcome: "duplicate", occurredAt: at, terminal: true,
+  };
+  const inspectorProps: ComponentProps<typeof AgentCenterMonitorInspector> = {
+    selectedCase: { caseId, title: event.title, legacyCaseId: null, sessionCode: null, documentId: null,
+      stage: "intake", state: "duplicate" },
+    selectedEvents: [event], caseReference: event.title, tab: "case", onTab: vi.fn(), caseLoading: false,
+    listLabel: "Recent activity", onSelect: vi.fn(), filtered: false, offset: 0,
+    onClearList: vi.fn(), onPrevious: vi.fn(), onMore: vi.fn(),
+  };
+  const view = render(createElement(AgentCenterMonitorInspector, inspectorProps));
+  expect(screen.getByText("Intake · Duplicate skipped before upload")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("Duplicate skipped before upload");
+  expect(screen.queryByRole("link", { name: /Open intake|Open document/ })).toBeNull();
+
+  const postUpload = { ...event, id: "discard:22", stage: "lifecycle", sessionCode: "FIXTURE22" } as const;
+  expect(isMonitorDuplicateSkip(postUpload)).toBe(false);
+  expect(isMonitorDuplicateSkip({ ...event, terminal: false })).toBe(false);
+  expect(isMonitorDuplicateSkip({ ...event, documentId: 135 })).toBe(false);
+  view.rerender(createElement(AgentCenterMonitorInspector, { ...inspectorProps, selectedEvents: [postUpload] }));
+  expect(screen.getByText("Duplicates & Renewals · Duplicate confirmed")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("Duplicate confirmed");
 });

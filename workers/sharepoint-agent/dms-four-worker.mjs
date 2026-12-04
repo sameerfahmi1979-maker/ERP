@@ -153,8 +153,11 @@ export async function runDmsFourWorkerTick({ request, signal, intake }) {
   await assertCurrent();
   async function beginEffect(effect) {
     signal.throwIfAborted();
-    const result = await request('begin_effect', { ...lease, effect });
-    if (result?.status !== 'authorized') throw new ConnectionError('dms_four_worker_claim_superseded');
+    const result = await request('begin_effect', { ...lease, effect, checkDuplicate: true });
+    if (!['authorized', 'duplicate', 'retry'].includes(result?.status)) {
+      throw new ConnectionError('dms_four_worker_claim_superseded');
+    }
+    return result;
   }
 
   async function recoverIntake() {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { getAuthContext, canUseApplication, isGlobalAdmin } from "@/lib/rbac/check";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
 import { withMobileToken } from "@/lib/supabase/mobile-request";
 import { runDmsFourAiFill } from "@/server/dms-four-ai-fill";
 import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
@@ -24,6 +25,12 @@ const controlInput = z.object({
 const scheduleInput = z.object({
   runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative(),
 });
+const intakePreparation = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("authorized") }),
+  z.strictObject({ status: z.literal("duplicate"),
+    reason: z.enum(["intake_exact_existing_intake", "intake_exact_company_document", "intake_exact_branch_document"]) }),
+  z.strictObject({ status: z.literal("retry"), reason: z.literal("intake_identical_upload_in_progress") }),
+]);
 const capabilities = {
   intake: ["dms.documents.upload", "dms.documents.preview"],
   ai_fill: ["dms.documents.upload", "dms.documents.preview", "dms.documents.review_ai"],
@@ -147,6 +154,17 @@ async function advance(
     return { status: outcome };
   };
   if (cmd.action === "begin_effect") {
+    if (cmd.checkDuplicate) {
+      const client = await createClient();
+      const { data, error } = await client.rpc("dms_four_prepare_intake_upload", {
+        ...scope, p_control_version: cmd.controlVersion, p_job: cmd.jobId, p_fence: cmd.fence, p_effect: cmd.effect,
+      }).retry(false).abortSignal(signal);
+      if (error) throw new WorkerError(error.code === "42501" ? 403 : error.code === "PT409" ? 409 : 503);
+      if (data === null) throw new WorkerError(409);
+      const prepared = intakePreparation.safeParse(data);
+      if (!prepared.success) throw new WorkerError(503);
+      return prepared.data;
+    }
     if (await rpc("dms_agent_queue_begin_effect", { ...lease, p_effect: cmd.effect }) !== true) throw new WorkerError(409);
     return { status: "authorized" };
   }

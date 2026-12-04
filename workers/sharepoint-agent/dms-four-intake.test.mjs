@@ -50,10 +50,34 @@ function fixture({ graph: graphOverrides, client: clientOverrides, now = () => s
   return {
     adapter: createDmsFourIntakeAdapter({ graph, client, config, now }),
     calls,
-    intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => { calls.push(['begin', proof]); },
+    intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => {
+      calls.push(['begin', proof]);
+      return { status: 'authorized' };
+    },
       admitIntake: client.admit, ackIntake: client.complete },
   };
 }
+
+test('a verified duplicate or in-flight identical upload stops before native admission', async () => {
+  for (const [status, reason] of [
+    ['duplicate', 'intake_exact_existing_intake'],
+    ['retry', 'intake_identical_upload_in_progress'],
+  ]) {
+    const f = fixture();
+    const stopped = await f.adapter.intake({
+      ...f.intakeArgs,
+      beginEffect: async proof => {
+        assert.equal(proof.originalHash, createHash('sha256').update(bytes).digest('hex'));
+        assert.equal(proof.byteCount, bytes.length);
+        return { status, reason };
+      },
+    });
+    assert.equal(stopped.outcome, status);
+    assert.equal(stopped.receipt.reason, reason);
+    assert.equal(stopped.intakeId, undefined);
+    assert.ok(!f.calls.some(call => ['admit', 'upload', 'complete'].includes(call[0])));
+  }
+});
 
 test('anchors delta before inventory and returns discoveries and continuation together', async () => {
   const inventory = [{ file: item }, { folder: 'folder-other' }, { file: { ...item, id: 'notes', name: 'notes.txt', mime: 'text/plain' } }];

@@ -48,6 +48,7 @@ const command = z.discriminatedUnion("action", [
   z.strictObject({ ...scope, ...lease, action: z.enum(["execute", "recover_intake"]) }),
   z.strictObject({
     ...scope, ...lease, action: z.literal("begin_effect"),
+    checkDuplicate: z.literal(true).optional(),
     effect: z.strictObject({ originalHash: hash, byteCount: id, mime: z.string().min(1).max(255) }),
   }),
   z.strictObject({ ...scope, ...scanLease, action: z.literal("cycle_finish"), success: z.boolean() }),

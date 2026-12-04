@@ -234,7 +234,14 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     if (typeof admitIntake !== 'function' || typeof ackIntake !== 'function' || (!reconcile && typeof beginEffect !== 'function')) {
       throw new ConnectionError('dms_intake_effect_unavailable');
     }
-    if (!reconcile) await beginEffect({ originalHash, byteCount: file.size, mime: file.mime });
+    if (!reconcile) {
+      const effect = { originalHash, byteCount: file.size, mime: file.mime };
+      const decision = await beginEffect(effect);
+      if (decision?.status === 'duplicate' || decision?.status === 'retry') {
+        return { outcome: decision.status, receipt: { ...effect, reason: decision.reason } };
+      }
+      if (decision?.status !== 'authorized') throw new ConnectionError('dms_intake_effect_unavailable');
+    }
     const receipt = await admitIntake(request);
     if (!validId(receipt?.id) || !sessionCode.test(receipt.code ?? '') ||
         typeof receipt.duplicate !== 'boolean' ||

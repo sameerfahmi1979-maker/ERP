@@ -91,6 +91,23 @@ describe("DMS worker route authorization", () => {
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 
+  it("prepares the upload under the signed-in worker and returns only the duplicate disposition", async () => {
+    const data = { status: "duplicate", reason: "intake_exact_existing_intake" };
+    const abortSignal = vi.fn().mockResolvedValue({ data });
+    mocks.userRpc.mockImplementation(name => name === "f03_current_session_valid"
+      ? Promise.resolve({ data: true })
+      : { retry: () => ({ abortSignal }) });
+    const effect = { originalHash: "e".repeat(64), byteCount: 1200, mime: "application/pdf" };
+    const response = await post({ action: "begin_effect", checkDuplicate: true, effect, jobId: 44, fence: 2, controlVersion: 4 });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ success: true, data });
+    expect(mocks.userRpc).toHaveBeenCalledWith("dms_four_prepare_intake_upload", {
+      p_company: scope.companyId, p_branch: scope.branchId, p_worker: scope.serviceId,
+      p_control_version: 4, p_job: 44, p_fence: 2, p_effect: effect,
+    });
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+
   it("rejects a different stage token before resolving the ERP actor", async () => {
     const response = await post({ agent: "review", serviceId: review.serviceId });
     expect(response.status).toBe(401);

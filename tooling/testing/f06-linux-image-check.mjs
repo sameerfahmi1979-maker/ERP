@@ -43,10 +43,10 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  '.dockerignore':'4bd70c8da95b0898225de70f825e5f5b96908732c19d71c604967fe82889da8e',
  // Preserve the approved local UI stylesheet in the build, not the runtime tree.
  'vendor/shadcn/tailwind.css':'146941ac3ff65496fdf1cb306e697255328e4dadc7c105d66e36bb031b00f6d6',
- // DMS ZIP download declares the already locked jszip 3.10.1 directly.
- // Resolved package versions and integrity hashes stay pinned.
- 'package.json':'8f97be6ea3668e48f77338a5400bbb3010d38c37a117a4536aa556f3622bba64',
- 'package-lock.json':'cf4c62489254c74f6315950418e45b5f37a939e575a8c9a836485abf6b439679',
+ // Reviewed registry fixes for cross-spawn and DOMPurify preserve the
+ // exact resolved package versions and integrity checks.
+ 'package.json':'b34365e7f9dea99123409fc56a19e5f3b794b8067388bccbebebc1e84423ecd0',
+ 'package-lock.json':'b27d5157d2f33b6d22fec7232555b0ff33eebd353552b264250224f25038839b',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
  // The already-verified capacity changes instrument the same PDF parser and renderer.
@@ -58,7 +58,7 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',
  'tooling/dms/validate-intake.cjs':'d524803ef5049bf600ca16e37ef74229b7dd494792df677326a1e7765f1764c6'
 };
-export const LOCK_GRAPH_SHA='5078d3938cea789fd68a30d9f922315b4f807ca37eca5dc1dd2da9b64b120c68';
+export const LOCK_GRAPH_SHA='0010736e13d4d78a3864fdb3b55dbc9456cab7311706b998f63760822b6d660a';
 export const TRUST_ROOTS=['/etc/ssl/certs','/usr/local/share/ca-certificates','/etc/ca-certificates.conf','/usr/local/etc/npmrc','/etc/npmrc','/root/.npmrc','/home/node/.npmrc','/root/.npm','/home/node/.npm'];
 // F07 ships exactly one reviewed parser subprocess, not the developer tooling
 // tree. Keep strict runtime layout/hash checks and all original trust gates.

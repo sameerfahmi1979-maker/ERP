@@ -445,11 +445,10 @@ async function runAiIntake(
       };
     }
 
-    // A catalog read can fail without retaining an OCR claim or paying for extraction.
-    const candidateData = await loadClassificationCandidateData(supabase).catch(() => null);
-    if (!candidateData) {
-      return { success: false, error: "The document catalog could not be loaded. Retry AI Fill." };
-    }
+    const catalogUnavailable = { success: false, error: "The document catalog could not be loaded. Retry AI Fill." };
+    // Workers can retry a catalog outage without taking an OCR claim.
+    const workerCatalog = worker ? await loadClassificationCandidateData(supabase).catch(() => null) : null;
+    if (worker && !workerCatalog) return catalogUnavailable;
 
     // ── Update status: processing ───────────────────────────────────────────
 
@@ -483,6 +482,14 @@ async function runAiIntake(
       logger.warn("[ai-intake] stale processing session swept — starting fresh run", { uploadSessionId });
     }
 
+
+    // Ordinary requests enter the pipeline only after acquiring the native claim
+    // and confirming any modern admission.
+    const candidateData = workerCatalog ?? await loadClassificationCandidateData(supabase).catch(() => null);
+    if (!candidateData) {
+      return await transitionAttempt("ocr_processing", ocrRevision, "failed").catch(() => null)
+        ? catalogUnavailable : attemptUnconfirmed();
+    }
 
     await logAudit({
       module_code: "DMS",

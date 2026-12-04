@@ -52,7 +52,7 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  // The already-verified capacity changes instrument the same PDF parser and renderer.
  'src/lib/dms/file-content-extractor.ts':'a1434692f73309b078554424039855671f91bbd9258ad66b13b93e7b0d271c42',
  'src/lib/performance/trace.ts':'37e2ba32ae0a94f50b057a12e8bd7d03d482e741f1afa914d58673fcb3865ef6',
- 'src/lib/dms/pdf-to-images.ts':'6c6fc989c2779cad3c757fa61a246de0016a60af00e0982b7778dfe0b0af5238',
+ 'src/lib/dms/pdf-to-images.ts':'5ca4f225a24c0e2e59ddad6b4917f8baee2c4610e184d51d9e43ebd609e2b4b9',
  'src/lib/dms/pdf-text-quality.ts':'82c743f7785ab87c9a839044f46765d531bebbb75b3167fb10b8606d7438f737',
  'src/lib/logger.ts':'e7d552f81142e3bf6449694b8c14293c4353c0564e2f6c3697824e50a5226067',
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',

@@ -3,6 +3,11 @@
  */
 
 /** Columns selected for document UI / intake review (non-AI context). */
+/** Match the registered field editor's instruction limit across extraction paths. */
+export function metadataInstructionForPrompt(value: string | null | undefined): string | undefined {
+  return value ? Array.from(value.trim()).slice(0, 500).join("") || undefined : undefined;
+}
+
 export const DMS_METADATA_DEFINITION_SELECT =
   "id, document_type_id, field_code, field_label_en, field_label_ar, field_type, is_required, is_ai_extractable, ai_field_hint, sort_order, options_json, validation_json, is_active, field_group, field_section, show_in_review, show_in_detail, show_in_list, show_in_upload_review, is_searchable, is_filterable, is_unique, placeholder_en, placeholder_ar, help_text_en, help_text_ar, ai_possible_labels_en, ai_possible_labels_ar, ai_keywords, ai_negative_keywords, ai_expected_format, ai_example_values, ai_confidence_threshold, normalization_rule, review_required_if_missing, review_required_if_low_confidence, metadata_version, ai_rules_json";
 

@@ -418,6 +418,34 @@ export async function runDmsAiAnalysisForDocument(
     const { provider, configId } = await getDmsAiProvider();
     const providerNotConfigured = !provider.isConfigured();
 
+    const docTypeId = doc.document_type_id as number | null;
+    let typeCandidates: DmsAiDocumentTypeCandidate[] = [];
+    let classificationPackets: DmsClassificationCandidatePacket[] | undefined;
+    let typeRows: Array<{ id: number; type_code: string }> = [];
+
+    if (!providerNotConfigured && docTypeId) {
+      const { data: row, error } = await supabase
+        .from("dms_document_types")
+        .select("id, type_code, name_en, description")
+        .eq("id", docTypeId)
+        .eq("is_active", true)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (error || !row) return { success: false, error: "The saved document type is unavailable for AI analysis." };
+      typeRows = [row];
+      typeCandidates = [{
+        typeCode: row.type_code,
+        nameEn: row.name_en ?? row.type_code,
+        description: row.description,
+        categoryName: null,
+      }];
+    } else if (!providerNotConfigured) {
+      const built = await buildClassificationCandidates(supabase, combinedOcr);
+      typeCandidates = built.typeCandidates;
+      classificationPackets = built.packets;
+      typeRows = built.scoredTypes;
+    }
+
     // Create job record (always, even if provider not configured)
     const { data: job, error: jobErr } = await supabase
       .from("dms_ai_extraction_jobs")
@@ -454,48 +482,12 @@ export async function runDmsAiAnalysisForDocument(
       };
     }
 
-    // Load document type candidates for classification
-    const docTypeId = doc.document_type_id as number | null;
-    const useMetadataAwareClassification = !docTypeId;
-
-    let typeCandidates: DmsAiDocumentTypeCandidate[] = [];
-    let classificationPackets: DmsClassificationCandidatePacket[] | undefined;
-    let typeRows: Array<{ id: number; type_code: string; name_en?: string }> = [];
-
-    if (useMetadataAwareClassification) {
-      const built = await buildClassificationCandidates(supabase, combinedOcr);
-      typeCandidates = built.typeCandidates;
-      classificationPackets = built.packets;
-      typeRows = built.scoredTypes.map((s) => ({
-        id: s.id,
-        type_code: s.type_code,
-        name_en: s.name_en,
-      }));
-    } else {
-      const { data: rows } = await supabase
-        .from("dms_document_types")
-        .select("id, type_code, name_en, description, category_id")
-        .eq("is_active", true)
-        .is("deleted_at", null)
-        .limit(30);
-      typeRows = (rows ?? []) as Array<{ id: number; type_code: string; name_en?: string }>;
-      typeCandidates = typeRows.map((t) => ({
-        typeCode: t.type_code as string,
-        nameEn: (t.name_en as string) ?? t.type_code,
-        description: null,
-        categoryName: null,
-      }));
-    }
-
     const metadataFields: DmsAiMetadataField[] = docTypeId
       ? await loadMetadataFieldsForDocumentType(supabase, docTypeId, "analysis")
       : [];
 
     // Get current type code
-    const currentType = typeCandidates.find((t) => {
-      const docTypeId = doc.document_type_id as number | null;
-      return docTypeId && typeRows?.find((r) => r.id === docTypeId)?.type_code === t.typeCode;
-    });
+    const currentType = docTypeId ? typeCandidates[0] : undefined;
 
     // Mark processing
     const processing = await supabase

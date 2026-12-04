@@ -28,6 +28,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logger } from "@/lib/logger";
 import { callCommonAiStructuredCompletion } from "@/lib/ai/common/provider-bridge";
+import { metadataInstructionForPrompt } from "@/lib/dms/metadata/metadata-definition-shared";
 import { currentJobClaim } from "../claim-scope";
 import { runDocumentPreparationJob } from "@/server/dms-preparation-worker";
 import type { DmsAiJobHandler, DmsAiJobHandlerResult } from "@/lib/dms/ai-jobs/job-types";
@@ -132,7 +133,10 @@ export const aiReExtractionHandler: DmsAiJobHandler = {
       }
 
       const fieldList = missingDefs
-        .map((d) => `- ${d.field_code} (${d.field_type}): ${d.field_label_en}${d.ai_field_hint ? ` [hint: ${d.ai_field_hint.slice(0, 120)}]` : ""}`)
+        .map((d) => {
+          const hint = metadataInstructionForPrompt(d.ai_field_hint);
+          return `- ${d.field_code} (${d.field_type}): ${d.field_label_en}${hint ? ` [hint: ${hint}]` : ""}`;
+        })
         .join("\n");
 
       const systemPrompt =

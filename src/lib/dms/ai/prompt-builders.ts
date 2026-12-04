@@ -10,6 +10,7 @@ import type { DmsAiDateEvidenceMode, DmsAiDocumentTypeCandidate, DmsAiImageFile,
 import { TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
 import { formatClassificationPacketsForPrompt } from "./classification-candidate-builder";
 import {
+  metadataInstructionForPrompt,
   truncateStringList,
   validationJsonToPromptHint,
 } from "@/lib/dms/metadata/metadata-definition-shared";
@@ -308,7 +309,8 @@ export function buildCombinedPrompt(
     .map((f) => {
       let line = `- ${f.fieldCode} (${f.fieldType}): ${f.labelEn}`;
       if (f.labelAr) line += ` / ${f.labelAr}`;
-      if (f.aiFieldHint) line += ` [hint: ${f.aiFieldHint.slice(0, 120)}]`;
+      const instruction = metadataInstructionForPrompt(f.aiFieldHint);
+      if (instruction) line += ` [hint: ${instruction}]`;
       const aliasesEn = truncateStringList(f.aiPossibleLabelsEn);
       if (aliasesEn) line += ` [aliases EN: ${aliasesEn}]`;
       const aliasesAr = truncateStringList(f.aiPossibleLabelsAr);

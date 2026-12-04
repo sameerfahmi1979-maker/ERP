@@ -109,13 +109,16 @@ export async function readSinglePdfPageForVerification(buffer: Buffer): Promise<
  */
 export async function convertPdfPagesToImages(
   buffer: Buffer,
-  maxPages: number = DEFAULT_MAX_PAGES
+  maxPages: number = DEFAULT_MAX_PAGES,
+  options?: { requireSinglePage?: boolean },
 ): Promise<PdfPageImage[]> {
+  let loadingTask: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
   try {
     const { createCanvas } = await import("@napi-rs/canvas");
-    const loadingTask = await loadLocalPdf(buffer);
+    loadingTask = await loadLocalPdf(buffer, options?.requireSinglePage === true);
 
     const pdf = await loadingTask.promise;
+    if (options?.requireSinglePage && pdf.numPages !== 1) return [];
     const numPages = Math.min(pdf.numPages, maxPages);
     const images: PdfPageImage[] = [];
 
@@ -125,6 +128,8 @@ export async function convertPdfPagesToImages(
         const viewport = page.getViewport({ scale: RENDER_SCALE });
         const width = Math.ceil(viewport.width);
         const height = Math.ceil(viewport.height);
+        if (options?.requireSinglePage && (!Number.isFinite(width * height) || width < 1 || height < 1
+          || width * height > VERIFICATION_PIXEL_LIMIT)) return [];
 
         const canvas = createCanvas(width, height);
         // pdfjs-dist v6 RenderParameters requires `canvas` (the element itself)
@@ -151,12 +156,12 @@ export async function convertPdfPagesToImages(
       }
     }
 
-    // pdf cleanup (loadingTask has a destroy method in some versions)
-    try { loadingTask.destroy?.(); } catch { /* ignore */ }
     return images;
   } catch (err) {
     logger.error("[pdf-to-images] PDF rendering failed:", err);
     return [];
+  } finally {
+    await loadingTask?.destroy().catch(() => undefined);
   }
 }
 

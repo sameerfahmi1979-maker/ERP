@@ -28,6 +28,7 @@ const TYPE_CODE_SEGMENTS: Record<string, string> = {
   VISA_RESIDENCE: "Residence_Visa",
   QATAR_RESIDENCY_PERMIT: "Qatar_Residency_Permit",
   LABOUR_CARD: "Labour_Card",
+  TEMPORARY_WORK_PERMIT: "Temporary_Electronic_Work_Permit",
   DRIVING_LICENSE: "Driving_License",
   MEDICAL_INSURANCE: "Medical_Insurance",
   TRADE_LICENSE: "Trade_License",
@@ -50,6 +51,7 @@ const DOC_NO_FIELD_PRIORITY: Record<string, string[]> = {
   RESIDENCE_VISA: ["visa_number"],
   QATAR_RESIDENCY_PERMIT: [],
   LABOUR_CARD: ["labour_card_number", "work_permit_number", "card_number", "document_number"],
+  TEMPORARY_WORK_PERMIT: ["work_permit_number"],
   DRIVING_LICENSE: ["license_number", "driving_license_number", "licence_number", "document_number"],
   MEDICAL_INSURANCE: [
     "insurance_card_number",

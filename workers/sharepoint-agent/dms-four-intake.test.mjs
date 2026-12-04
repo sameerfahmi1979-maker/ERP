@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import { ConnectionError } from './connection.mjs';
+import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
+import { createDmsPilotClient } from './dms-pilot.mjs';
+
+const bytes = Buffer.from('%PDF-1.7\nOriginal fixture\n%%EOF');
+const originalHash = createHash('sha256').update(bytes).digest('hex');
+const config = { sourceId: 'root', companyId: 1, branchId: 2, authUserId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' };
+const item = { id: 'file-1', name: 'scan.pdf', mime: 'application/pdf', size: bytes.length,
+  version: 'c:content-1', etag: 'metadata-1', ancestors: ['folder-1', config.sourceId] };
+const operationId = '12345678-1234-4123-8123-123456789abc';
+const code = 'A'.repeat(32);
+const scanTime = 1796300000000;
+const checkpoint = { mode: 'delta', deltaCursor: 'original-cursor', folders: [],
+  lastReconciledAt: scanTime - 60_000, fullInventory: false, fullInventoryIncomplete: false };
+
+function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime } = {}) {
+  const calls = [];
+  const graph = {
+    verifySource: async () => { calls.push('verify'); },
+    readChangePage: async (cursor, _signal, options) => {
+      calls.push(['delta', cursor, options]);
+      return { cursor: cursor === null ? 'anchor' : 'delta-final', changes: [], more: false };
+    },
+    readReconciliationPage: async (root, folder, cursor) => {
+      calls.push(['inventory', root, folder, cursor]);
+      return { entries: [], next: null };
+    },
+    readReconciliationFile: async (file, root) => {
+      calls.push(['source', file.id, root]);
+      return { bytes, name: item.name };
+    },
+    ...graphOverrides,
+  };
+  const client = {
+    profile: async () => { calls.push('profile'); return { userId: config.authUserId, capabilities: { upload: true, preview: true, numbering: false } }; },
+    scopes: async () => { calls.push('scopes'); return [{ companyId: 1, branchId: 2 }]; },
+    admit: async request => { calls.push(['admit', request]); return { id: 42, code, uploadUrl: 'signed-target', duplicate: false }; },
+    upload: async (_receipt, content, mime) => { calls.push(['upload', content, mime]); },
+    complete: async (request, id) => { calls.push(['complete', request.operationId, id]); return { status: 'uploaded' }; },
+    intake: async sessionCode => {
+      calls.push(['readback', sessionCode]);
+      return { id: 42, code, canPreview: true, companyId: 1, branchId: 2, entityType: null, entityId: null,
+        name: item.name, mime: item.mime, status: 'uploaded', documentId: null, ai: null, duplicate: false };
+    },
+    ...clientOverrides,
+  };
+  return {
+    adapter: createDmsFourIntakeAdapter({ graph, client, config, now }),
+    calls,
+    intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => {
+      calls.push(['begin', proof]);
+      return { status: 'authorized' };
+    },
+      admitIntake: client.admit, ackIntake: client.complete },
+  };
+}
+
+test('a verified duplicate or in-flight identical upload stops before native admission', async () => {
+  for (const [status, reason] of [
+    ['duplicate', 'intake_exact_existing_intake'],
+    ['retry', 'intake_identical_upload_in_progress'],
+  ]) {
+    const f = fixture();
+    const stopped = await f.adapter.intake({
+      ...f.intakeArgs,
+      beginEffect: async proof => {
+        assert.equal(proof.originalHash, createHash('sha256').update(bytes).digest('hex'));
+        assert.equal(proof.byteCount, bytes.length);
+        return { status, reason };
+      },
+    });
+    assert.equal(stopped.outcome, status);
+    assert.equal(stopped.receipt.reason, reason);
+    assert.equal(stopped.intakeId, undefined);
+    assert.ok(!f.calls.some(call => ['admit', 'upload', 'complete'].includes(call[0])));
+  }
+});
+
+test('anchors delta before inventory and returns discoveries and continuation together', async () => {
+  const inventory = [{ file: item }, { folder: 'folder-other' }, { file: { ...item, id: 'notes', name: 'notes.txt', mime: 'text/plain' } }];
+  const f = fixture({ graph: { readReconciliationPage: async () => ({ entries: inventory, next: 'child-next' }) } });
+  const page = await f.adapter.scan({ checkpoint: null, fence: async () => true });
+  assert.deepEqual(f.calls, ['verify', ['delta', null, { includeAllFiles: true }]]);
+  assert.deepEqual(page, {
+    checkpoint: { mode: 'inventory', deltaCursor: 'anchor', folders: [{ id: 'folder-other', cursor: null }, { id: 'root', cursor: 'child-next' }],
+      lastReconciledAt: 0, fullInventory: true, fullInventoryIncomplete: false },
+    changes: [
+      { kind: 'file', ...item },
+      { kind: 'unsupported', ...item, id: 'notes', name: 'notes.txt', mime: 'text/plain' },
+    ],
+    more: true,
+  });
+  const again = fixture();
+  const continued = await again.adapter.scan({ checkpoint: page.checkpoint, fence: async () => true });
+  assert.deepEqual(again.calls, ['verify', ['inventory', 'root', 'folder-other', null]]);
+  assert.deepEqual(continued.checkpoint.folders, [{ id: 'root', cursor: 'child-next' }]);
+});
+
+test('resumes a rejected delta with a fresh anchor and preserves the old checkpoint on a failed page', async () => {
+  const f = fixture({ graph: { readChangePage: async cursor => {
+    if (cursor !== null) throw new ConnectionError('delta_page_http_410');
+    return { cursor: 'replacement', changes: [], more: false };
+  } } });
+  assert.deepEqual(await f.adapter.scan({ checkpoint, fence: async () => true }), {
+    checkpoint: { ...checkpoint, mode: 'inventory', deltaCursor: 'replacement', folders: [{ id: 'root', cursor: null }], fullInventory: true },
+    changes: [], more: true,
+  });
+  const failed = fixture({ graph: { readChangePage: async () => { throw new ConnectionError('delta_page_http_500'); } } });
+  await assert.rejects(failed.adapter.scan({ checkpoint, fence: async () => true }), { message: 'delta_page_http_500' });
+  assert.equal(checkpoint.deltaCursor, 'original-cursor');
+});
+
+test('retains a moved child disposition and continues the healthy sibling', async () => {
+  const f = fixture({ graph: { readReconciliationPage: async () => { throw new ConnectionError('reconciliation_folder_out_of_scope'); } } });
+  const result = await f.adapter.scan({
+    checkpoint: { ...checkpoint, mode: 'inventory', fullInventory: true,
+      folders: [{ id: 'moved', cursor: null }, { id: 'sibling', cursor: null }] },
+    fence: async () => true,
+  });
+  assert.deepEqual(result.changes, [{ kind: 'unavailable', id: 'moved', reason: 'source_location_unconfirmed' }]);
+  assert.deepEqual(result.checkpoint.folders, [{ id: 'sibling', cursor: null }]);
+  assert.equal(result.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(result.more, true);
+  const healthy = fixture();
+  const final = await healthy.adapter.scan({ checkpoint: result.checkpoint, fence: async () => true });
+  assert.equal(final.checkpoint.lastReconciledAt, scanTime);
+  assert.equal(final.checkpoint.fullInventoryIncomplete, true);
+});
+
+test('starts a daily reconciliation from a durable checkpoint without losing the live delta position', async () => {
+  const f = fixture({ now: () => scanTime + 24 * 60 * 60 * 1000 });
+  const result = await f.adapter.scan({ checkpoint, fence: async () => true });
+  assert.deepEqual(f.calls, ['verify', ['inventory', 'root', 'root', null]]);
+  assert.equal(result.checkpoint.deltaCursor, checkpoint.deltaCursor);
+  assert.equal(result.checkpoint.mode, 'delta');
+  assert.ok(result.checkpoint.lastReconciledAt > checkpoint.lastReconciledAt);
+  f.calls.length = 0;
+  await f.adapter.scan({ checkpoint: result.checkpoint, fence: async () => true });
+  assert.deepEqual(f.calls, ['verify', ['delta', checkpoint.deltaCursor, { includeAllFiles: true }]]);
+});
+
+test('publishes a single verified upload and leaves AI Fill for its own worker', async () => {
+  const f = fixture();
+  const result = await f.adapter.intake(f.intakeArgs);
+  assert.deepEqual(result, { outcome: 'uploaded', intakeId: 42, receipt: { originalHash, byteCount: bytes.length, mime: item.mime } });
+  assert.deepEqual(f.calls, [
+    'verify', ['source', item.id, 'root'], 'profile', 'scopes', ['begin', result.receipt],
+    ['admit', { version: 1, operationId, authUserId: config.authUserId, context: null, scope: { companyId: 1, branchId: 2 },
+      metadata: { original_filename: item.name, mime_type: item.mime, file_size_bytes: item.size, sha256_hash: originalHash } }],
+    ['upload', bytes, item.mime], ['complete', operationId, 42], ['readback', code],
+  ]);
+});
+
+test('holds an unreadable file or wrong native branch before writing', async () => {
+  const corrupt = fixture({ graph: { readReconciliationFile: async () => { throw new ConnectionError('reconciliation_file_signature_invalid'); } } });
+  assert.deepEqual(await corrupt.adapter.intake(corrupt.intakeArgs), {
+    outcome: 'held', receipt: { reason: 'reconciliation_file_signature_invalid' },
+  });
+  assert.deepEqual(corrupt.calls, ['verify']);
+  const wrongBranch = fixture({ client: { scopes: async () => [{ companyId: 1, branchId: 20 }] } });
+  const result = await wrongBranch.adapter.intake(wrongBranch.intakeArgs);
+  assert.deepEqual(result, { outcome: 'held', receipt: { reason: 'native_intake_scope_refused' } });
+  assert.ok(!wrongBranch.calls.some(call => call[0] === 'admit' || call[0] === 'begin'));
+});
+
+test('stops dispatch when paused after native admission and recovers read-only using the same operation', async () => {
+  let paused = false;
+  const f = fixture({ client: { admit: async () => {
+    paused = true;
+    return { id: 42, code, uploadUrl: 'signed-target', duplicate: false };
+  } } });
+  await assert.rejects(f.adapter.intake({ ...f.intakeArgs, fence: async () => !paused }), { message: 'dms_intake_claim_unavailable' });
+  assert.ok(!f.calls.some(call => call[0] === 'upload' || call[0] === 'complete'));
+  const restarted = fixture({ graph: { verifySource: async () => assert.fail('recovery must not read source again') } });
+  const effectReceipt = { originalHash, byteCount: bytes.length, mime: item.mime };
+  const recoverIntake = async () => ({ status: 'uploaded', intakeId: 42, ...effectReceipt });
+  const result = await restarted.adapter.intake({ ...restarted.intakeArgs, reconcile: true, effectReceipt, recoverIntake });
+  assert.deepEqual(result, { outcome: 'uploaded', intakeId: 42, receipt: { originalHash, byteCount: bytes.length, mime: item.mime } });
+  assert.deepEqual(await restarted.adapter.intake({ ...restarted.intakeArgs, reconcile: true, sourceAvailable: false,
+    effectReceipt, recoverIntake }), result);
+  assert.deepEqual(await restarted.adapter.intake({ ...restarted.intakeArgs, reconcile: true, sourceAvailable: false,
+    effectReceipt, recoverIntake: async () => ({ status: 'unconfirmed' }) }),
+  { outcome: 'held', receipt: { reason: 'native_intake_source_unavailable' } });
+  assert.deepEqual(restarted.calls, []);
+  assert.deepEqual(await restarted.adapter.intake({ ...restarted.intakeArgs, reconcile: true }),
+    { outcome: 'reconcile', receipt: { reason: 'native_intake_outcome_unconfirmed' } });
+  assert.deepEqual(await restarted.adapter.intake({ ...restarted.intakeArgs, reconcile: true, recoverIntake,
+    effectReceipt: { ...effectReceipt, originalHash: 'f'.repeat(64) } }),
+  { outcome: 'reconcile', receipt: { reason: 'native_intake_receipt_mismatch' } });
+});
+
+test('replays the exact native operation after interruption before admission or acknowledgment', async () => {
+  const effectReceipt = { originalHash, byteCount: bytes.length, mime: item.mime };
+  for (const interruptedAfterUpload of [false, true]) {
+    const f = fixture({ client: { admit: async request => {
+      assert.equal(request.operationId, operationId);
+      assert.equal(request.metadata.sha256_hash, originalHash);
+      return { id: 42, code, uploadUrl: interruptedAfterUpload ? null : 'signed-target', duplicate: true };
+    } } });
+    const result = await f.adapter.intake({ ...f.intakeArgs, reconcile: true, effectReceipt,
+      recoverIntake: async () => ({ status: 'unconfirmed' }), beginEffect: async () => assert.fail('already reserved') });
+    assert.equal(result.outcome, 'uploaded');
+    assert.equal(result.intakeId, 42);
+    assert.deepEqual(f.calls.filter(call => call[0] === 'complete'), [['complete', operationId, 42]]);
+    assert.equal(f.calls.some(call => call[0] === 'upload'), !interruptedAfterUpload);
+  }
+  const changed = fixture({ graph: { readReconciliationFile: async () => ({ name: item.name, bytes: Buffer.alloc(bytes.length) }) } });
+  assert.deepEqual(await changed.adapter.intake({ ...changed.intakeArgs, reconcile: true, effectReceipt,
+    recoverIntake: async () => ({ status: 'unconfirmed' }) }),
+  { outcome: 'held', receipt: { reason: 'native_intake_recovery_source_changed' } });
+  assert.deepEqual(changed.calls, ['verify']);
+});
+
+test('custom local ERP login is single-flight and refuses nonlocal upload or legacy fallback', async () => {
+  const requests = [];
+  const client = createDmsPilotClient({ ...config, continuous: true, email: 'fixture@example.test', password: 'fixture' }, {
+    erpOrigin: 'http://127.0.0.1:3000', storageOrigin: 'http://127.0.0.1:54321',
+    fetch: async (url, options) => {
+      requests.push([String(url), options.method]);
+      if (options.method === 'PUT') return new Response(null, { status: 201 });
+      const data = { userId: config.authUserId, accessToken: 'token.part.fixture', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
+      return Response.json({ success: true, data });
+    },
+  });
+  assert.deepEqual(await Promise.all([client.getAccessToken(), client.getAccessToken()]), ['token.part.fixture', 'token.part.fixture']);
+  const path = `/storage/v1/object/upload/sign/dms-temp/sessions/${code}/scan.pdf?token=fixture`;
+  await assert.rejects(client.upload({ code, uploadUrl: `https://another.example${path}` }, bytes),
+    { message: 'pilot_invalid_storage_destination' });
+  await client.upload({ code, uploadUrl: path }, bytes);
+  assert.deepEqual(requests, [
+    ['http://127.0.0.1:3000/api/mobile/dms/v1', 'POST'], ['http://127.0.0.1:54321' + path, 'PUT'],
+  ]);
+  assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://erp.algt.net' }), { message: 'loopback_origin_invalid' });
+  assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://other.example', allowCanonicalLiveOrigins: true }),
+    { message: 'pilot_origin_invalid' });
+});

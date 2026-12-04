@@ -4,6 +4,7 @@ import { ConnectionError, createSharePointConnection, readConnectionConfig } fro
 import { discoverChanges } from './discovery.mjs';
 import { createDmsPilotClient, readDmsPilotConfig, runDmsBatch, runDmsPilot } from './dms-pilot.mjs';
 import { runContinuousIntake } from './continuous.mjs';
+import { dmsFourModes, runDmsFourWorker } from './dms-four-worker.mjs';
 
 const mode = process.env.AGENT_MODE ?? 'connection_probe';
 
@@ -37,8 +38,25 @@ async function runAgentCenterHeartbeat() {
 
 async function run() {
   if (mode === 'agent_center_heartbeat') return runAgentCenterHeartbeat();
+  const legacyReview = mode === 'dms_review_legacy' ||
+    (mode === 'dms_review' && !Object.keys(process.env).some(key => key.startsWith('DMS_FOUR_WORKER_')));
+  if (legacyReview) {
+    const { runDmsReviewWorker } = await import('./dms-review-worker.mjs');
+    return runDmsReviewWorker({ env: process.env, signal: shutdown.signal, report });
+  }
+  if (Object.hasOwn(dmsFourModes, mode)) {
+    return runDmsFourWorker({ mode, env: process.env, signal: shutdown.signal, report });
+  }
+  if (mode === 'employee_lifecycle' && process.env.EMPLOYEE_LIFECYCLE_ENABLED !== '1') {
+    return report('employee_lifecycle_disabled');
+  }
   const config = readConnectionConfig(process.env);
   const connection = createSharePointConnection(config);
+  if (mode === 'employee_lifecycle') {
+    const { startEmployeeLifecycle } = await import('./employee-lifecycle-start.mjs');
+    return startEmployeeLifecycle({ env: process.env, graphConfig: config, graph: connection,
+      pilot: readDmsPilotConfig(process.env), shutdown: shutdown.signal, report });
+  }
   if (!['connection_probe', 'discovery'].includes(mode)) throw new ConnectionError('invalid_AGENT_MODE');
   const pilot = mode === 'discovery' ? readDmsPilotConfig(process.env) : null;
   const ledger = mode === 'discovery'

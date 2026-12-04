@@ -4,5 +4,7 @@
   "version": "0.1.0",
   "engines": { "node": ">=22" },
   "dependencies": { "pg": "8.23.1" },
-  "scripts": { "test": "node --test connection.test.mjs discovery.test.mjs dms-pilot.test.mjs continuous.test.mjs ledger.test.mjs packet-admission.test.mjs index-projection.test.mjs index-publisher.test.mjs index-graph-preflight.test.mjs" }
+  "scripts": {
+    "test": "node --test connection.test.mjs discovery.test.mjs dms-pilot.test.mjs continuous.test.mjs ledger.test.mjs packet-admission.test.mjs index-projection.test.mjs index-publisher.test.mjs index-graph-preflight.test.mjs dms-review-worker.test.mjs dms-four-intake.test.mjs dms-four-worker-scope.test.mjs employee-lifecycle-admission.test.mjs employee-lifecycle-credential.test.mjs employee-lifecycle-decision.test.mjs employee-lifecycle-native.test.mjs employee-lifecycle-photo.test.mjs employee-lifecycle-policy.test.mjs employee-lifecycle-profiles.test.mjs employee-lifecycle-readback.test.mjs employee-lifecycle-renewal.test.mjs employee-lifecycle-store.test.mjs employee-lifecycle-subject.test.mjs employee-lifecycle.integration.test.mjs"
+  }
 }

@@ -108,8 +108,11 @@ describe("document preparation worker adoption",()=>{
   });
 
   expect(await runDmsAiJob(job,claim)).toBe(status);
-  expect(controlAction("context")).toEqual(Array.from({length:2},()=>["ai_mod04_preparation_worker",
-   {p_action:"context",p_data:{jobId:claim.jobId,token:claim.token}}]));
+  const authority = { jobId: claim.jobId, token: claim.token };
+  expect(controlAction("context")).toEqual([
+   ["ai_mod04_preparation_worker", { p_action: "context", p_data: { ...authority, includeMetadataHints: true } }],
+   ["ai_mod04_preparation_worker", { p_action: "context", p_data: authority }],
+  ]);
   expect(readbackClaim).toBeUndefined();
   expect(controlAction("publish")).toHaveLength(1);
   expect(m.complete).toHaveBeenCalledOnce();
@@ -163,6 +166,55 @@ describe("document preparation worker adoption",()=>{
   expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.complete).toHaveBeenCalledOnce();
  });
  it("reuses retained text and prepares all supported sections in one model call",async()=>{expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.complete).toHaveBeenCalledTimes(1);expect(m.ocr).not.toHaveBeenCalled();expect(published.candidate.summary).toContain("SYNTHETIC");expect(published.candidate.sourceSnapshot).toBe(hash);});
+ it("requests registered hints for the source and a separately bound target",async()=>{
+  context.source.fields[0].aiFieldHint = "Read the source field only.";
+  const original = rpc.getMockImplementation()!;
+  rpc.mockImplementation(async (name, args) => {
+    const result = await original(name, args);
+    if (args.p_action === "bind_type") {
+      return { ...result, data: { ...result.data, fields: [{ ...context.source.fields[0], aiFieldHint: "Use the target type field." }] } };
+    }
+    return result;
+  });
+  m.complete.mockResolvedValue(response("OTHER"));
+  expect((await runDocumentPreparationJob(1))?.success).toBe(true);
+  for (const action of ["context","bind_type"]) {
+    expect(rpc).toHaveBeenCalledWith("ai_mod04_preparation_worker", expect.objectContaining({
+      p_action: action, p_data: expect.objectContaining({ includeMetadataHints: true }),
+    }));
+  }
+  expect(JSON.parse(m.complete.mock.calls[0][1]).fields[0].hint).toBe("Read the source field only.");
+  expect(JSON.parse(m.complete.mock.calls[1][1]).fields[0].hint).toBe("Use the target type field.");
+ });
+ it("recovers a hinted target stage when the retained binding omits hints", async () => {
+  const original = rpc.getMockImplementation()!;
+  let lostPublication = true;
+  rpc.mockImplementation(async (name, args) => {
+    if (args.p_action === "publish" && lostPublication) {
+      lostPublication = false;
+      return { error: { code: "XX000" }, data: null };
+    }
+    const result = await original(name, args);
+    if (args.p_action === "bind_type") {
+      return { ...result, data: { ...result.data, fields: [{ ...context.source.fields[0], aiFieldHint: "Read the target identifier." }] } };
+    }
+    return result;
+  });
+  m.complete.mockResolvedValue(response("OTHER"));
+  expect((await runDocumentPreparationJob(1))?.success).toBe(false);
+  expect(context.target.fields[0].aiFieldHint).toBeUndefined();
+  expect((await runDocumentPreparationJob(1))?.success).toBe(true);
+  expect(controlAction("bind_type")).toHaveLength(2);
+  expect(m.complete).toHaveBeenCalledTimes(2);
+ });
+ it("recovers the exact legacy prompt receipt after hint delivery is enabled",async()=>{
+  const original=rpc.getMockImplementation()!;let once=true;
+  rpc.mockImplementation(async(name,args)=>{if(args.p_action==="publish"&&once){once=false;return {error:{code:"XX000"},data:null};}return original(name,args);});
+  expect((await runDocumentPreparationJob(1))?.success).toBe(false);
+  context.source.fields[0].aiFieldHint = "Read the printed identifier as text.";
+  expect((await runDocumentPreparationJob(1))?.success).toBe(true);
+  expect(m.complete).toHaveBeenCalledOnce();
+ });
  it("re-reads attested originals into pending candidates without changing accepted source text",async()=>{context.mode="reread_files";expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.bytes).toHaveBeenCalledTimes(1);expect(m.ocr).toHaveBeenCalledTimes(1);expect(context.source.files[0].text).toBe("SYNTHETIC ABC");expect(published.candidateText).toContain("fresh text");expect(stage.get("ocr:2")).toMatchObject({fileId:2,versionId:6,sha256:hash,artifactContentHash:createHash("sha256").update("SYNTHETIC ABC fresh text").digest("hex")});expect(m.ocr.mock.calls[0][0]).toMatchObject({forceVision:false,azureProvider:null,featureFlags:{dmsOcrAzure:false}});});
  it("never OCRs or pays to infer identity from portraits",async()=>{context.mode="reread_files";context.source.typeCode="EMPLOYEE_PHOTO";context.source.typeName="Employee photo";context.source.subject={kind:"employee",id:1,name:"SYNTHETIC person"};expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.ocr).not.toHaveBeenCalled();expect(m.complete).not.toHaveBeenCalled();expect(published.candidate.applicability).toBe("portrait");});
  it("recovers a lost publication response without another model pass",async()=>{failPublication=true;expect((await runDocumentPreparationJob(1))?.success).toBe(false);expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.complete).toHaveBeenCalledTimes(1);});

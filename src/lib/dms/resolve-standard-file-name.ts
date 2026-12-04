@@ -99,7 +99,7 @@ export function resolveStandardFileNameInput(
   let docNo = resolveDocNoFromFields(typeCode, fields, ctx.documentNo ?? null);
   // Residence Visa has a dedicated visa number. Narrative and legacy filenames
   // may contain a supporting passport or personal identifier in that position.
-  if (docNo === "DMS-Unknown" && code !== "RESIDENCE_VISA" && !isQatarPermit) {
+  if (docNo === "DMS-Unknown" && code !== "RESIDENCE_VISA" && code !== "TEMPORARY_WORK_PERMIT" && !isQatarPermit) {
     docNo = resolveDocNoFromDescription(ctx.aiOwnerHints?.suggestedDescription)
       ?? resolveDocNoFromExistingFilename(ctx.originalFilename, ctx.typeCode)
       ?? docNo;

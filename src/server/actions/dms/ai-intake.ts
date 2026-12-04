@@ -1,6 +1,7 @@
 "use server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {discardRetainedIntake} from '@/server/dms-intake-discard';
+import { currentDmsFourFillAuthority, hasDmsFourFillAuthority, matchesDmsFourFillSource } from "@/server/dms-four-ai-fill-authority";
 import {recoverNumberedAiApproval} from '@/server/dms-ai-approval-recovery';
 import {prepareIntakeSource,verifyAndAttestIntakeSource} from '@/server/dms-intake-source-attestation';
 import {reviewedCall} from '@/server/dms-reviewed-updates';
@@ -27,7 +28,9 @@ import {dmsTraceId, traceOperation, traceSpan} from '@/lib/performance/trace';
 import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
 import { buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
 import { buildSanitizedClassificationPayload } from "@/lib/dms/ai/classification-output";
-import { resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { CICPA_INTRODUCTION_STATEMENT_TYPE, detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
+import { H2S_CERTIFICATE_TYPE, H2S_IMAGE_EVIDENCE_METHOD, H2S_OUTCOME_FIELD, readH2sImageOutcome, readPrintedH2sCompletion } from "@/lib/dms/ai/h2s-image-outcome";
+import { FOREIGN_IMMIGRATION_TYPE, readQatarWorkResidencyPermit } from "@/lib/dms/ai/qatar-residency-permit";
 import { EMPLOYMENT_CONTRACT_TYPE, isMohreEmploymentContract, mohreEmploymentOwnershipWarning } from "@/lib/dms/ai/mohre-employment-contract";
 import { getAzureDocumentIntelligenceProvider, getDmsAiProvider } from "@/lib/dms/ai/factory";
 import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
@@ -259,6 +262,7 @@ async function runAiIntake(
   });
   try {
     const { uploadSessionId, allowDuplicate, onlyIfUploaded } = input;
+    const worker = currentDmsFourFillAuthority();
     const supabase = await createClient();
     const adminClient = createAdminClient();
     const ctx = await getAuthContext();
@@ -278,6 +282,9 @@ async function runAiIntake(
     if (sessionError || !session) return reset ? attemptUnconfirmed() : { success: false, error: "Upload session not found" };
 
     const typedSession = session as Record<string, unknown>;
+    if (worker && (!hasDmsFourFillAuthority(worker, ctx) || !matchesDmsFourFillSource(worker, uploadSessionId, typedSession) ||
+      typedSession.intake_status !== "uploaded" || typedSession.is_duplicate !== false ||
+      typedSession.ai_result_id !== null || allowDuplicate || !await worker.fenceActive())) return attemptUnconfirmed();
     if (reset && (session.session_code !== reset.sessionCode || session.updated_at !== reset.updatedAt ||
       session.intake_status !== "uploaded" || session.batch_draft_operation_id !== null)) {
       return attemptUnconfirmed();
@@ -385,6 +392,7 @@ async function runAiIntake(
     // Retain Postgres's returned precision when sending the next comparison.
     const transitionAttempt = async (from: string, revision: string, to: string): Promise<string | null> => {
       if (typeof revision !== "string" || !Number.isFinite(Date.parse(revision))) return null;
+      if (worker) return worker.transition({ sessionCode, status: session.status, from, to, revision });
       const nextRevision = new Date(Math.max(Date.now(), Date.parse(revision) + 1)).toISOString();
       let update = supabase.from("dms_upload_sessions")
         .update({ intake_status: to, updated_at: nextRevision })
@@ -413,10 +421,10 @@ async function runAiIntake(
 
     // ── Check AI provider ───────────────────────────────────────────────────
 
-    const { provider, configId } = await getDmsAiProvider();
+    const { provider, configId, configUpdatedAt } = await getDmsAiProvider();
 
     if (!provider.isConfigured()) {
-      if(modern || onlyIfUploaded)return {success:false,data:{sessionCode,status:"provider_not_configured",message:"No AI provider configured. Please configure one in Administration → Settings → AI Settings."},error:"No AI provider configured"};
+      if(modern || onlyIfUploaded || worker)return {success:false,data:{sessionCode,status:"provider_not_configured",message:"No AI provider configured. Please configure one in Administration → Settings → AI Settings."},error:"No AI provider configured"};
       // Mark as failed but return sessionCode so user can proceed manually
       if (!(await transitionAttempt(intakeStatusNow, session.updated_at, "failed"))) return attemptUnconfirmed();
 
@@ -437,6 +445,11 @@ async function runAiIntake(
       };
     }
 
+    const catalogUnavailable = { success: false, error: "The document catalog could not be loaded. Retry AI Fill." };
+    // Workers can retry a catalog outage without taking an OCR claim.
+    const workerCatalog = worker ? await loadClassificationCandidateData(supabase).catch(() => null) : null;
+    if (worker && !workerCatalog) return catalogUnavailable;
+
     // ── Update status: processing ───────────────────────────────────────────
 
 
@@ -449,6 +462,7 @@ async function runAiIntake(
       staleJobIds = (previousJobs.data ?? []).map(job => job.id as number);
     }
 
+    if (worker && !await worker.fenceActive()) return attemptUnconfirmed();
     const ocrRevision = await transitionAttempt(intakeStatusNow, session.updated_at, "ocr_processing").catch(() => null);
     if (!ocrRevision) return modern ? claimFailure() : attemptUnconfirmed();
     attemptClaimed = true;
@@ -469,6 +483,14 @@ async function runAiIntake(
     }
 
 
+    // Ordinary requests enter the pipeline only after acquiring the native claim
+    // and confirming any modern admission.
+    const candidateData = workerCatalog ?? await loadClassificationCandidateData(supabase).catch(() => null);
+    if (!candidateData) {
+      return await transitionAttempt("ocr_processing", ocrRevision, "failed").catch(() => null)
+        ? catalogUnavailable : attemptUnconfirmed();
+    }
+
     await logAudit({
       module_code: "DMS",
       entity_name: "dms_upload_sessions",
@@ -478,11 +500,6 @@ async function runAiIntake(
       ...auditScope,
       new_values: { event: "ai_intake_started", uploaded_by: ctx.profile.id },
     });
-
-    // ── SPEED.2I: preload classification data concurrently with OCR ─────────
-    // These two DB queries (~0.5-1s) only need the OCR text at scoring time,
-    // so they run in parallel with the file download + OCR below.
-    const candidateDataPromise = loadClassificationCandidateData(supabase).catch(() => null);
 
     // ── Extract file content from dms-temp ─────────────────────────────────
 
@@ -499,6 +516,8 @@ async function runAiIntake(
       verifiedSource = await traceSpan('dms.verify', () => verifyAndAttestIntakeSource(supabase,adminClient,uploadSessionId));
       if(verifiedSource.plan.actorId!==ctx.profile.id||verifiedSource.plan.source.path!==tempPath||verifiedSource.plan.source.name!==originalFilename||verifiedSource.plan.source.mime!==mimeType)
         throw Error('Intake source changed before extraction.');
+      if (worker && (verifiedSource.plan.source.company !== worker.companyId || verifiedSource.plan.source.branch !== worker.branchId ||
+        verifiedSource.proof.sha256 !== worker.sourceSha256 || !await worker.fenceActive())) return attemptUnconfirmed();
       const buffer = verifiedSource.bytes;
 
       // Content extraction — Phase 10A: router-aware.
@@ -513,6 +532,7 @@ async function runAiIntake(
         const { provider: azureAdapter } = await getAzureDocumentIntelligenceProvider();
         const azureProvider = azureAdapter ? new AzureOcrProvider(azureAdapter) : null;
 
+        if (worker && !await worker.reserveDispatch("ocr", ocrRevision)) return attemptUnconfirmed();
         const routerResult = await traceSpan('dms.ocr', () => routeOcr({
           buffer,
           mimeType,
@@ -540,7 +560,7 @@ async function runAiIntake(
       if (!ocrText.trim() && imageFiles.length === 0) throw new Error("No readable document content");
       contentExtracted = true;
     } catch (err) {
-      if(modern)logger.warn("[ai-intake] content extraction unavailable",{uploadSessionId});
+      if(modern || worker)logger.warn("[ai-intake] content extraction unavailable",{uploadSessionId});
       else logger.error("[ai-intake] file content extraction error:", err);
       contentExtracted = false;
     }
@@ -549,6 +569,9 @@ async function runAiIntake(
       if (!(await transitionAttempt("ocr_processing", ocrRevision, "failed"))) return attemptUnconfirmed();
       return { success: false, error: "The uploaded file could not be fully read. Check the OCR provider, or split a long PDF into files of at most four pages and retry." };
     }
+
+    const { packets: classificationPackets, typeCandidates, scoredTypes } =
+      await buildClassificationCandidates(supabase, ocrText, originalFilename, candidateData);
 
     // ── Update status: AI processing ────────────────────────────────────────
 
@@ -586,14 +609,6 @@ async function runAiIntake(
 
     // ── Load metadata-aware classification candidates (Phase 3 Pass 1) ─────
 
-    const { packets: classificationPackets, typeCandidates, scoredTypes } =
-      await buildClassificationCandidates(
-        supabase,
-        ocrText,
-        originalFilename,
-        await candidateDataPromise
-      );
-
     const typeRows = scoredTypes.map((s) => ({
       id: s.id,
       type_code: s.type_code,
@@ -610,23 +625,34 @@ async function runAiIntake(
     }
 
     // ── SPEED.1 P3: combined classify + extract in Pass 1 ─────────────────
-    // Include the top-ranked candidate's metadata fields in Pass 1. When the
-    // AI confirms that type (the common case), Pass 2 is skipped entirely,
-    // saving a full GPT round trip. Pass 2 still runs when the AI resolves a
-    // different type than the heuristic top candidate.
+    // Load extraction fields only for an established layout. Otherwise the
+    // first pass selects a type before its extraction schema is loaded.
     let pass1FieldsTypeId: number | null = null;
     let metadataFields: DmsAiMetadataField[] = [];
-    const topCandidate = scoredTypes[0];
-    if (topCandidate && topCandidate.score > 0) {
+    let workerProfileTypeId: number | null = null;
+    let workerProfileRevision: string | null = null;
+    const modelInputDigest = (fields: DmsAiMetadataField[]) => createHash("sha256").update(JSON.stringify({
+      provider: provider.providerCode, model: provider.modelId, configId, configUpdatedAt,
+      promptVersion: PROMPT_VERSION, fields,
+    })).digest("hex");
+    const earlyLayout = detectIntakeSourceLayout(ocrText);
+    const earlyTypeCode = earlyLayout.state === "verified" ? earlyLayout.code
+      : earlyLayout.state === "unresolved" && earlyEmploymentEvidence ? EMPLOYMENT_CONTRACT_TYPE : null;
+    const sourceType = typeRows.find(type => type.type_code === earlyTypeCode);
+    if (sourceType) {
+      if (worker) {
+        workerProfileTypeId = sourceType.id;
+        workerProfileRevision = await worker.readProfileRevision(sourceType.id);
+      }
       try {
-        const topFields = await loadMetadataFieldsForDocumentType(supabase, topCandidate.id, "intake");
+        const topFields = await loadMetadataFieldsForDocumentType(supabase, sourceType.id, "intake");
         if (topFields.length > 0) {
           metadataFields = topFields;
-          pass1FieldsTypeId = topCandidate.id;
+          pass1FieldsTypeId = sourceType.id;
         }
       } catch (err) {
         logger.warn("[ai-intake] failed to preload top-candidate fields (non-fatal)", {
-          typeId: topCandidate.id,
+          typeId: sourceType.id,
           err: modern ? "Metadata preload unavailable" : String(err).slice(0, 200),
         });
       }
@@ -643,6 +669,9 @@ async function runAiIntake(
 
     // ── Run AI ────────────────────────────────────────────────────────────
 
+    const workerFirstInputDigest = worker ? modelInputDigest(metadataFields) : null;
+    let workerSecondInputDigest: string | null = null;
+    if (worker && !await worker.reserveDispatch("analysis_first", aiRevision, workerFirstInputDigest ?? undefined)) return attemptUnconfirmed();
     const startMs = Date.now();
     let aiOutput: DmsAiOutput | null = null;
     let aiError: string | null = null;
@@ -651,14 +680,17 @@ async function runAiIntake(
       aiOutput = await traceSpan('dms.model.first', () => provider.analyze({
         ocrText,
         imageFiles,
-        currentTypeCode: null,
-        typeCandidates,
+        currentTypeCode: sourceType?.type_code ?? null,
+        typeCandidates: sourceType ? typeCandidates.filter(candidate => candidate.typeCode === sourceType.type_code) : typeCandidates,
         metadataFields,
         originalFilename,
-        classificationPackets,
+        classificationPackets: sourceType
+          ? classificationPackets.filter(packet => packet.documentTypeId === sourceType.id)
+          : classificationPackets,
       }));
     } catch (err) {
-      aiError = modern ? "AI analysis was not confirmed. Retain this batch for reconciliation." : String(err);
+      aiError = worker ? "AI analysis was not confirmed. Retain this intake for reconciliation."
+        : modern ? "AI analysis was not confirmed. Retain this batch for reconciliation." : String(err);
     }
 
     const durationMs = Date.now() - startMs;
@@ -706,19 +738,32 @@ async function runAiIntake(
       aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
 
     const firstSuggestion = aiOutput.classification.suggestedTypeCode;
+    const laterLayout = detectIntakeSourceLayout(pass1Transcription);
+    const sourceConflict = earlyLayout.state === "conflict" || laterLayout.state === "conflict"
+      || (earlyLayout.state === "verified" && laterLayout.state === "verified" && earlyLayout.code !== laterLayout.code);
+    const layout = earlyLayout.state === "verified" ? earlyLayout : laterLayout;
+    const layoutSource = earlyLayout.state === "verified" ? ocrText : pass1Transcription;
+    if (layout.state === "verified" && !typeRows.some(row => row.type_code === layout.code)) {
+      const type = candidateData.types.find(row => row.type_code === layout.code);
+      if (type) typeRows.push(type);
+    }
     const employmentSource = earlyEmploymentEvidence ? ocrText
       : isMohreEmploymentContract(pass1Transcription) ? pass1Transcription : null;
     if (employmentSource && !earlyEmploymentEvidence && !typeRows.some(row => row.type_code === EMPLOYMENT_CONTRACT_TYPE)) {
       const type = await loadEmploymentContractType(supabase);
       if (type) typeRows.push(type);
     }
-    let typeResolution = resolveSuggestedDocumentType(
+    let typeResolution = sourceConflict ? {
+      typeCode: null, typeId: null, source: "none" as const,
+      overrideReason: "Conflicting document layouts were found. Confirm the original pages before selecting a type.",
+    } : resolveSuggestedDocumentType(
       firstSuggestion,
       typeRows as Array<{ id: number; type_code: string; name_en?: string }>,
-      employmentSource ?? pass1Transcription,
+      layout.state === "verified" ? layoutSource : employmentSource ?? pass1Transcription,
       aiOutput.classification.confidenceScore
     );
-    if (!typeResolution.typeCode || ["HSE_PERMIT_AR", "VISA", "VISA_RESIDENCE"].includes(typeResolution.typeCode)) {
+    if (!sourceConflict && layout.state !== "verified"
+      && (!typeResolution.typeCode || ["HSE_PERMIT_AR", "VISA", "VISA_RESIDENCE"].includes(typeResolution.typeCode))) {
       const sourceResolution = resolveSuggestedDocumentType(firstSuggestion, typeRows, `${ocrText}\n${pass1Transcription}`);
       if (sourceResolution.typeCode === "LABOUR_CARD" && sourceResolution.source === "heuristic") {
         typeResolution = sourceResolution;
@@ -727,6 +772,10 @@ async function runAiIntake(
 
     let suggestedTypeId = typeResolution.typeId;
     let suggestedTypeCode = typeResolution.typeCode;
+    if (!suggestedTypeId && typeResolution.overrideReason) {
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason = typeResolution.overrideReason;
+    }
 
     if (typeResolution.source !== "ai" && typeResolution.typeCode) {
       aiOutput.classification.suggestedTypeCode = typeResolution.typeCode;
@@ -754,20 +803,38 @@ async function runAiIntake(
       logger.info("[ai-intake] pass-2 skipped: pass-1 covered resolved type fields", {
         typeCode: suggestedTypeCode,
       });
-    } else if (suggestedTypeId) {
-      const typeSpecificFields = await loadMetadataFieldsForDocumentType(supabase, suggestedTypeId, "intake");
+    } else if (suggestedTypeId && suggestedTypeCode) {
+      const extractionTypeCode = suggestedTypeCode;
+      // A failed extraction for the chosen type cannot inherit other fields.
+      if (pass1FieldsTypeId !== suggestedTypeId) aiOutput.extraction.fields = [];
+      if (worker) {
+        const revision = await worker.readProfileRevision(suggestedTypeId);
+        workerProfileRevision = workerProfileTypeId === suggestedTypeId && workerProfileRevision !== revision ? null : revision;
+        workerProfileTypeId = suggestedTypeId;
+      }
+      const typeSpecificFields = await loadMetadataFieldsForDocumentType(supabase, suggestedTypeId, "intake").catch(error => {
+        if (!worker) throw error;
+        workerProfileRevision = null;
+        return [];
+      });
       if (typeSpecificFields.length > 0) {
+        const extractionFields = isLabourCard ? typeSpecificFields.map(field => {
+          const hint = labourFieldHints[field.fieldCode];
+          return hint ? { ...field, isRequired: true, aiFieldHint: [field.aiFieldHint, hint].filter(Boolean).join(" ") } : field;
+        }) : typeSpecificFields;
+        if (worker) {
+          workerSecondInputDigest = modelInputDigest(extractionFields);
+          if (!await worker.reserveDispatch("analysis_second", aiRevision, workerSecondInputDigest)) return attemptUnconfirmed();
+        }
         try {
           const pass2StartMs = Date.now();
-          const extractionFields = isLabourCard ? typeSpecificFields.map(field => {
-            const hint = labourFieldHints[field.fieldCode];
-            return hint ? { ...field, isRequired: true, aiFieldHint: [field.aiFieldHint, hint].filter(Boolean).join(" ") } : field;
-          }) : typeSpecificFields;
           const extractOutput = await traceSpan('dms.model.second', () => provider.analyze({
             ocrText: pass1Transcription || ocrText,
             imageFiles,
-            currentTypeCode: suggestedTypeCode,
-            typeCandidates: isLabourCard ? typeCandidates.filter(candidate => candidate.typeCode === "LABOUR_CARD") : typeCandidates,
+            currentTypeCode: extractionTypeCode,
+            typeCandidates: [{ typeCode: extractionTypeCode,
+              nameEn: typeRows.find(type => type.id === suggestedTypeId)?.name_en ?? extractionTypeCode,
+              description: null, categoryName: null }],
             metadataFields: extractionFields,
             originalFilename,
           }));
@@ -801,7 +868,7 @@ async function runAiIntake(
           if (!aiOutput.extraction.issueDateSuggestion && extractOutput.extraction.issueDateSuggestion) {
             aiOutput.extraction.issueDateSuggestion = extractOutput.extraction.issueDateSuggestion;
           }
-          if ((isLabourCard || !aiOutput.extraction.expiryDateSuggestion) && extractOutput.extraction.expiryDateSuggestion) {
+          if ((isLabourCard || layout.state === "verified" || !aiOutput.extraction.expiryDateSuggestion) && extractOutput.extraction.expiryDateSuggestion) {
             aiOutput.extraction.expiryDateSuggestion = extractOutput.extraction.expiryDateSuggestion;
           }
           if (!aiOutput.extraction.fullTextTranscription && extractOutput.extraction.fullTextTranscription) {
@@ -823,9 +890,33 @@ async function runAiIntake(
 
     aiOutput.classification.suggestedTypeCode = suggestedTypeCode;
     aiOutput.classification.suggestedTypeId = suggestedTypeId;
+    if (!suggestedTypeId) aiOutput.extraction.fields = [];
 
-    let approvedReview = verifiedSource && approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
-      ? await verifyApprovedProfile(verifiedSource.proof, firstSuggestion, null,
+    // The checked Qatar layout binds each identifier and expiry to its side.
+    if (layout.state === "verified" && suggestedTypeId && suggestedTypeCode === FOREIGN_IMMIGRATION_TYPE && verifiedSource) {
+      const permit = readQatarWorkResidencyPermit(ocrText) ?? readQatarWorkResidencyPermit(pass1Transcription);
+      const extractable = new Set(candidateData.definitionsByType.get(suggestedTypeId)
+        ?.filter(field => field.is_ai_extractable).map(field => field.field_code));
+      if (permit?.every(field => extractable.has(field.fieldCode))) {
+        const checked = new Map(permit.map(field => [field.fieldCode, field]));
+        const reported = new Map(aiOutput.extraction.fields.map(field => [field.fieldCode, field]));
+        aiOutput.extraction.fields = [
+          ...aiOutput.extraction.fields.filter(field => !checked.has(field.fieldCode)),
+          ...permit.map(({ fieldCode, value, sourceLabel }) => {
+            const model = reported.get(fieldCode);
+            const agreement = model && String(model.value ?? "") === value ? model : undefined;
+            return { fieldCode, value, confidenceScore: agreement?.confidenceScore ?? 0,
+              confidenceLabel: agreement?.confidenceLabel ?? "low", sourceSnippet: sourceLabel };
+          }),
+        ];
+        aiOutput.extraction.expiryDateSuggestion = checked.get("permit_expiry_date")?.value ?? null;
+      }
+    }
+
+    const introductionLayout = layout.state === "verified" && layout.code === CICPA_INTRODUCTION_STATEMENT_TYPE;
+    let approvedReview = verifiedSource && !sourceConflict && !introductionLayout &&
+      approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
+      ? await verifyApprovedProfile(verifiedSource.proof, suggestedTypeCode, null,
         aiOutput.extraction.fields.map(field => ({ code: field.fieldCode, value: field.value })))
       : undefined;
     let registeredProfileType: { id: number; code: string } | null = null;
@@ -905,6 +996,68 @@ async function runAiIntake(
       }
     }
 
+    const selectedDefinitions = suggestedTypeId ? candidateData.definitionsByType.get(suggestedTypeId) : undefined;
+    const outcomeDefinition = suggestedTypeCode === H2S_CERTIFICATE_TYPE
+      ? selectedDefinitions?.find(def => def.field_code === H2S_OUTCOME_FIELD
+        && def.is_ai_extractable && def.show_in_upload_review !== false)
+      : undefined;
+    const existingOutcome = aiOutput.extraction.fields.find(field => field.fieldCode === H2S_OUTCOME_FIELD);
+    let h2sOutcomeFromImage = false;
+    if (outcomeDefinition && verifiedSource && mimeType === "application/pdf"
+      && !(existingOutcome?.value && readPrintedH2sCompletion(existingOutcome.sourceSnippet ?? ""))) {
+      const sourceBytes = verifiedSource.bytes;
+      if (worker && !await worker.reserveDispatch("completion_image", aiRevision)) return attemptUnconfirmed();
+      const visualStarted = Date.now();
+      try {
+        const visual = await readH2sImageOutcome(provider, sourceBytes, {
+          labelEn: outcomeDefinition.field_label_en,
+          fieldType: outcomeDefinition.field_type,
+          optionsJson: outcomeDefinition.options_json,
+        });
+        if (visual) {
+          await logDmsAiUsage({
+            providerConfigId: configId ?? null, featureArea: "dms_intake", operationType: "intake_h2s_outcome_image",
+            modelId: provider.modelId ?? null, status: "success", inputTokenCount: visual.promptTokens,
+            outputTokenCount: visual.completionTokens, durationMs: Date.now() - visualStarted,
+            aiJobId: jobId, uploadSessionId, createdBy: ctx.profile.id,
+          });
+        }
+        if (visual?.field) {
+          aiOutput.extraction.fields = [
+            ...aiOutput.extraction.fields.filter(field => field.fieldCode !== H2S_OUTCOME_FIELD),
+            visual.field,
+          ];
+          h2sOutcomeFromImage = true;
+        }
+      } catch {
+        logger.warn("[ai-intake] H2S completion image read was unavailable", { uploadSessionId });
+      }
+      if (!h2sOutcomeFromImage) {
+        aiOutput.warnings = [...(aiOutput.warnings ?? []), "Check the printed H2S completion statement on the original PDF."];
+      }
+    }
+    const heldFieldCodes = new Set(selectedDefinitions?.filter(def => def.is_ai_extractable === false).map(def => def.field_code));
+    const layoutFields = layout.state === "verified" && suggestedTypeCode === layout.code
+      ? new Set(selectedDefinitions?.map(def => def.field_code))
+      : null;
+    aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field =>
+      !heldFieldCodes.has(field.fieldCode) && (!layoutFields || layoutFields.has(field.fieldCode)));
+
+    const introduction = suggestedTypeCode === CICPA_INTRODUCTION_STATEMENT_TYPE;
+    if (introduction) {
+      // Other dates and demographics on the declaration refer to supporting
+      // credentials or contacts. Preserve the original and index approved fields.
+      aiOutput.extraction.issueDateSuggestion = null;
+      aiOutput.extraction.expiryDateSuggestion = null;
+      aiOutput.extraction.suggestedDescription = "CICPA Introduction Statement. Review the declaration signature and date on the original.";
+      if (aiOutput.preparation) {
+        aiOutput.preparation.summary = aiOutput.extraction.suggestedDescription;
+        aiOutput.preparation.tagNames = [];
+      }
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason = "Verify the applicant declaration and supporting references on the original.";
+    }
+    const restrictIntroduction = introductionLayout || introduction;
     // ── Build extracted fields JSON ────────────────────────────────────────
 
     const extractedFieldsJson: Record<string, unknown> = {};
@@ -917,10 +1070,13 @@ async function runAiIntake(
         label: field.confidenceLabel,
         source_snippet: field.sourceSnippet ?? null,
         ...(proof && { source_page: proof.page, source_region: proof.region ?? null, source_bounds: proof.bounds ?? null, source_method: proof.method ?? null }),
+        ...(field.fieldCode === H2S_OUTCOME_FIELD && h2sOutcomeFromImage && {
+          source_page: 1, source_region: "printed completion statement", source_method: H2S_IMAGE_EVIDENCE_METHOD,
+        }),
       };
     }
     // Preserve everything else the AI read, so no information is lost.
-    if (aiOutput.extraction.additionalFields.length > 0) {
+    if (!restrictIntroduction && aiOutput.extraction.additionalFields.length > 0) {
       extractedFieldsJson.__additional_fields = aiOutput.extraction.additionalFields.map((a) => ({
         label: a.label,
         value: a.value,
@@ -929,15 +1085,15 @@ async function runAiIntake(
     }
 
     // ── Match detected entities against the parties database ───────────────
-    const partyMatches = await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
-    const suggestedLinks = [
+    const partyMatches = restrictIntroduction ? [] : await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
+    const suggestedLinks = restrictIntroduction ? [] : [
       ...(aiOutput.suggestedLinks ?? []),
       ...partyMatches,
     ];
 
     // ── Sanitize raw response (never log large text) ───────────────────────
 
-    const sanitizedResponse = aiOutput.rawResponse
+    const sanitizedResponse = aiOutput.rawResponse && !restrictIntroduction
       ? {
           classification: buildSanitizedClassificationPayload(
             aiOutput.rawResponse.classification as Record<string, unknown> | undefined,
@@ -1024,11 +1180,16 @@ async function runAiIntake(
             : approvedReview }),
           ...(trainingReview && { warnings: aiOutput.warnings, trainingProfile: { profileId: trainingReview.profileId, state: trainingReview.prepared ? "verified" : "held", reasons: trainingReview.reasons } }),
           ...(employerWarning && { warnings: aiOutput.warnings }),
+          ...(worker && { dmsFourFill: {
+            profileRevision: suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
+            firstInputDigest: workerFirstInputDigest, secondInputDigest: workerSecondInputDigest,
+          } }),
         },
         // For image-based docs (passports, Emirates IDs, certificates, scanned PDFs)
         // local OCR produces no text — use the AI's full_text_transcription instead.
         // For digital PDFs/DOCX, use the locally extracted text (more reliable).
         raw_ocr_text: (() => {
+          if (restrictIntroduction) return null;
           const localText = ocrText && ocrText.trim().length > 0 ? ocrText.trim() : null;
           const aiTranscription = aiOutput.extraction.fullTextTranscription ?? null;
           const best = localText ?? aiTranscription;
@@ -1077,6 +1238,7 @@ async function runAiIntake(
     const publication = { p_session: uploadSessionId, p_code: sessionCode, p_claim_at: aiRevision, p_job: jobId, p_result: resultId };
     const publish = async () => {
       try {
+        if (worker) return await worker.publish(publication);
         const { data, error } = await traceSpan("dms.publish.receipt", () =>
           supabase.rpc("dms_publish_intake_classification", publication).retry(false));
         return !error && data?.id === uploadSessionId && data.session_code === sessionCode &&
@@ -1100,7 +1262,7 @@ async function runAiIntake(
     // Creates review queue items for low-confidence or missing-field classifications.
     // NEVER blocks the intake workflow.
     try {
-      const reviewEnabled = await isDmsAiReviewEnabled();
+      const reviewEnabled = !worker && await isDmsAiReviewEnabled();
       if (reviewEnabled) {
         const classificationScore = aiOutput.classification.confidenceScore ?? 1;
         const needsReview = aiOutput.classification.needsHumanReview || classificationScore < 0.6;
@@ -1251,12 +1413,18 @@ export async function suggestIntakeEntityLinks(
 
     const { data: aiResult } = await supabase
       .from("dms_ai_extraction_results")
-      .select("extracted_fields_json, suggested_links_json")
+      .select("extracted_fields_json, suggested_links_json, suggested_document_type_id")
       .eq("id", aiResultId)
       .eq("upload_session_id", session.id)
       .single();
 
     if (!aiResult) return { success: true, data: [] };
+    if (aiResult.suggested_document_type_id) {
+      const { data: type, error } = await supabase.from("dms_document_types").select("type_code")
+        .eq("id", aiResult.suggested_document_type_id).maybeSingle();
+      if (error || !type) return { success: false, error: "The intake document type could not be verified" };
+      if (type.type_code === CICPA_INTRODUCTION_STATEMENT_TYPE) return { success: true, data: [] };
+    }
 
     const { buildIntakeLinkSuggestions } = await import(
       "@/lib/dms/entity-matching/intake-link-suggester"
@@ -1395,6 +1563,7 @@ export async function retryAiIntake(
   try {
     const supabase = await createClient();
     const ctx = await getAuthContext();
+    const worker = currentDmsFourFillAuthority();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
     if (!canStartIntake(ctx)) return { success: false, error: "Permission denied" };
 
@@ -1406,6 +1575,8 @@ export async function retryAiIntake(
       return {success:false,error:"Use the retained batch recovery workflow. This analysis cannot be reset."};
 
     const intake = source.data;
+    if (worker && (!hasDmsFourFillAuthority(worker, ctx) || !matchesDmsFourFillSource(worker, uploadSessionId, intake) ||
+      intake.intake_status !== "failed" || !await worker.fenceActive())) return unconfirmed;
     if (!["failed", "review_pending", "review_in_progress"].includes(intake.intake_status) ||
         !["uploaded", "processing", "ocr_queued", "ai_queued", "review_pending", "failed"].includes(intake.status) ||
         ["approved", "discarded"].includes(intake.review_status) || intake.document_id !== null ||
@@ -1439,7 +1610,7 @@ export async function retryAiIntake(
 
     const request = {
       p_session: uploadSessionId,
-      p_operation: randomUUID(),
+      p_operation: worker?.operationId ?? randomUUID(),
       p_expected_updated_at: intake.updated_at,
       p_expected_source: admitted,
       p_expected_state: {
@@ -1459,7 +1630,10 @@ export async function retryAiIntake(
     resetDispatched = true;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await (async () => {
-        try { return await supabase.rpc("dms_reset_intake_retry", request).retry(false); }
+        try {
+          if (worker) return { data: await worker.reset(request), error: null };
+          return await supabase.rpc("dms_reset_intake_retry", request).retry(false);
+        }
         catch { return null; }
       })();
       if (!response) continue;

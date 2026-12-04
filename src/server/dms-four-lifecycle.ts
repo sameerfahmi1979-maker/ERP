@@ -1,0 +1,332 @@
+import "server-only";
+import { z } from "zod";
+import { canUseApplication, hasPermissionInScope, type AuthContext } from "@/lib/rbac/check";
+import { createClient } from "@/lib/supabase/server";
+import { admitMobileDmsSource, DmsError, rpc } from "@/server/mobile/dms-v5/access";
+import { metadataSchema } from "@/server/mobile/dms-v5/documents";
+import { hash, id } from "@/server/mobile/dms-v5/contracts";
+
+type LifecycleInput = {
+  companyId: number;
+  branchId: number;
+  workerId: string;
+  controlVersion: number;
+  jobId: number;
+  fence: number;
+  operationId: string;
+  intakeId: number;
+  resultId: number;
+  originalHash: string;
+};
+type LifecycleDecision = {
+  outcome: "clear" | "exact_duplicate" | "likely_duplicate" | "renewal_candidate" | "held";
+  reason: string;
+  documentId?: number;
+};
+type Fields = Readonly<Record<string, unknown>>;
+const hold = (reason: string): LifecycleDecision => ({ outcome: "held", reason });
+const unavailable = (): never => { throw Error("dms_lifecycle_read_unavailable"); };
+const maximumCandidates = 20;
+const documentColumns = "id,owning_company_id,owning_branch_id,document_type_id,current_version_id,status,approval_status,is_archived,superseded_by_document_id,issue_date,expiry_date,expiry_tracking_override";
+const documentSchema = z.object({
+  id, owning_company_id: id, owning_branch_id: id.nullable(), document_type_id: id,
+  current_version_id: id.nullable(), status: z.string(), approval_status: z.string().nullable(),
+  is_archived: z.boolean(), superseded_by_document_id: id.nullable(), issue_date: z.iso.date().nullable(),
+  expiry_date: z.iso.date().nullable(), expiry_tracking_override: z.string().nullable(),
+});
+const originalSchema = z.object({ id, document_id: id, version_id: id.nullable(), sha256_hash: hash.nullable(), integrity_status: z.string() });
+const subjectLink = z.object({ document_id: id, entity_type: z.enum(["employee", "employee_dependent"]), entity_id: id });
+const preparationSchema = z.object({ sourceHash: hash, typeCode: z.string(), bundle: z.string() });
+const snapshotSchema = z.object({
+  intakeId: id, resultId: id, originalHash: hash, fileSize: id,
+  hasOfficerDraft: z.boolean(), duplicateDocumentId: id.nullable(),
+  originType: z.string().nullable(), originId: id.nullable(),
+  matchKind: z.enum(["existing_intake", "company_document"]).nullable(),
+  typeId: id.nullable(), typeCode: z.string().nullable(),
+  issueDate: z.iso.date().nullable(), expiryDate: z.iso.date().nullable(),
+  fields: z.record(z.string(), z.unknown()).nullable(),
+  fieldConfidence: z.record(z.string(), z.unknown()).nullable(),
+  preparation: z.unknown(),
+});
+const evidence = z.object({ source_page: id });
+const certificateProfiles = {
+  PASSPORT_COPY: { reference: "passport_number", issuance: "passport_number", holders: ["holder_name", "full_name"] },
+  EMIRATES_ID: { reference: "emirates_id_number", issuance: "card_number", holders: ["holder_name", "full_name_en", "full_name"] },
+} as const;
+type ProfileCode = keyof typeof certificateProfiles;
+
+function canonicalText(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 250
+    ? value.normalize("NFC").trim().replace(/\s+/gu, " ").toUpperCase() : null;
+}
+
+function singleValue(fields: Fields, codes: readonly string[]) {
+  const values = new Set(codes.map(code => canonicalText(fields[code])).filter(Boolean));
+  return values.size === 1 ? [...values][0] : null;
+}
+
+function date(value: unknown) {
+  const parsed = z.iso.date().safeParse(value);
+  return parsed.success && !parsed.data.startsWith("0000-") ? parsed.data : null;
+}
+
+function identifier(value: unknown, emiratesId = false) {
+  const text = canonicalText(value);
+  if (emiratesId) return text && /^784[- ]?\d{4}[- ]?\d{7}[- ]?\d$/u.test(text) ? text.replace(/[- ]/gu, "") : null;
+  return text && /^[A-Z0-9][A-Z0-9_.\/-]{2,63}$/u.test(text) ? text : null;
+}
+
+function credential(fields: Fields, type: ProfileCode) {
+  const { reference, issuance, holders } = certificateProfiles[type];
+  const ref = identifier(fields[reference], type === "EMIRATES_ID");
+  const instance = identifier(fields[issuance]);
+  const holder = singleValue(fields, holders);
+  const issuer = singleValue(fields, ["issuer_country", "issuing_country"]);
+  const birth = date(fields.date_of_birth);
+  const issue = date(fields.issue_date);
+  const expiry = date(fields.expiry_date);
+  if (!ref || !instance || !holder || !issuer || !birth || !expiry || birth >= expiry ||
+      (fields.issue_date != null && !issue) || (issue && (birth >= issue || issue >= expiry))) return null;
+  if (type === "EMIRATES_ID" && !["AE", "ARE", "UAE", "UNITED ARAB EMIRATES"].includes(issuer)) return null;
+  return { ref, instance, holder, issuer: type === "EMIRATES_ID" ? "AE" : issuer, birth, issue, expiry };
+}
+
+function referenceSpellings(reference: string, original: unknown, type: ProfileCode) {
+  const versions = new Set([reference, reference.toLowerCase()]);
+  if (typeof original === "string") versions.add(original.trim());
+  if (type === "EMIRATES_ID") {
+    const parts = [reference.slice(0, 3), reference.slice(3, 7), reference.slice(7, 14), reference.slice(14)];
+    versions.add(parts.join("-"));
+    versions.add(parts.join(" "));
+  }
+  return [...versions];
+}
+
+function sourceFields(snapshot: z.infer<typeof snapshotSchema>) {
+  return Object.fromEntries(Object.entries(snapshot.fields ?? {}).filter(([code]) =>
+    evidence.safeParse(snapshot.fieldConfidence?.[code]).success));
+}
+
+function isCurrent(document: z.infer<typeof documentSchema>) {
+  return document.current_version_id !== null && !document.is_archived && document.superseded_by_document_id === null &&
+    ["active", "approved", "expired"].includes(document.status) &&
+    !["pending", "pending_approval", "rejected"].includes(document.approval_status ?? "");
+}
+
+async function visible<T>(read: Promise<T>) {
+  try {
+    return await read;
+  } catch (error) {
+    if (error instanceof DmsError && [403, 404, 409].includes(error.status)) return null;
+    throw error;
+  }
+}
+
+/** Read-only pilot decision. The shared stage commit separately fences the intake and result revision. */
+export async function evaluateDmsFourLifecycle(
+  ctx: AuthContext, input: LifecycleInput, signal?: AbortSignal,
+): Promise<LifecycleDecision> {
+  const { companyId, branchId, intakeId, resultId, originalHash } = input;
+  if (!canUseApplication(ctx) || !hasPermissionInScope(ctx, "dms.documents.view", companyId, branchId) ||
+      !hasPermissionInScope(ctx, "dms.documents.preview", companyId, branchId)) return hold("lifecycle_scope_unavailable");
+  signal?.throwIfAborted();
+  const db = await createClient();
+  const read = db.rpc("dms_four_lifecycle_claim_snapshot", {
+    p_company: companyId, p_branch: branchId, p_worker: input.workerId, p_control_version: input.controlVersion,
+    p_job: input.jobId, p_fence: input.fence, p_operation: input.operationId,
+  }).retry(false);
+  const fetched = await (signal ? read.abortSignal(signal) : read);
+  if (fetched.error) return unavailable();
+  if (fetched.data === null) return hold("lifecycle_intake_changed");
+  const snapshot = snapshotSchema.parse(fetched.data);
+  if (snapshot.intakeId !== intakeId || snapshot.resultId !== resultId || snapshot.originalHash !== originalHash) {
+    return hold("lifecycle_intake_changed");
+  }
+  if (snapshot.matchKind) {
+    return { outcome: "exact_duplicate", reason: snapshot.matchKind === "existing_intake"
+      ? "lifecycle_existing_intake_matches" : "lifecycle_company_original_matches" };
+  }
+  if (snapshot.hasOfficerDraft) return hold("lifecycle_officer_draft_exists");
+  const preparation = preparationSchema.safeParse(snapshot.preparation);
+  const typeId = snapshot.typeId;
+  if (!typeId || !preparation.success || preparation.data.sourceHash !== originalHash) return hold("lifecycle_extraction_unverified");
+  const typeCode = preparation.data.typeCode;
+  const profile = (typeCode === "PASSPORT_COPY" || typeCode === "EMIRATES_ID") && preparation.data.bundle === "single" &&
+    snapshot.typeCode === typeCode ? typeCode : null;
+  const fields = sourceFields(snapshot);
+  const candidate = profile ? credential(fields, profile) : null;
+  const credentialVerified = candidate && (!candidate.issue || snapshot.issueDate === candidate.issue) &&
+    snapshot.expiryDate === candidate.expiry;
+  const former = profile === "PASSPORT_COPY" ? identifier(fields.former_passport_number) : null;
+  let subjectId = id.safeParse(snapshot.originId).data;
+  let subjectType = snapshot.originType;
+  if (snapshot.originId === null && subjectType === null && profile && candidate && credentialVerified) {
+    const references = referenceSpellings(candidate.ref, fields[certificateProfiles[profile].reference], profile);
+    if (former) references.push(...referenceSpellings(former, fields.former_passport_number, profile));
+    const identities = db.from("employee_identity_documents")
+      .select("employee_id,employee:employees!inner(owner_company_id,branch_id),type:hr_identity_document_types!inner(code)")
+      .in("document_number", [...new Set(references)]).eq("verification_status", "verified").in("status", ["active", "expired"])
+      .eq("employee.owner_company_id", companyId).is("employee.deleted_at", null).is("deleted_at", null)
+      .eq("type.code", profile === "PASSPORT_COPY" ? "PASSPORT" : "EMIRATES_ID").eq("type.is_active", true).is("type.deleted_at", null);
+    const matches = await (branchId === null ? identities.is("employee.branch_id", null) : identities.eq("employee.branch_id", branchId)).limit(3);
+    if (matches.error) return unavailable();
+    const identitiesInScope = z.array(z.object({ employee_id: id })).parse(matches.data);
+    const employeeIds = [...new Set(identitiesInScope.map(row => row.employee_id))];
+    if (identitiesInScope.length < 3 && employeeIds.length === 1) {
+      subjectId = employeeIds[0];
+      subjectType = "employee";
+    }
+  }
+  if (!subjectId || (subjectType !== "employee" && subjectType !== "employee_dependent")) return hold("lifecycle_subject_unverified");
+
+  // Intake routing alone does not establish identity. Corroborate readable employee credential evidence against HR.
+  if (credentialVerified && candidate && subjectType === "employee") {
+    const employees = db.from("employees").select("date_of_birth,full_name_en,full_name_ar").eq("id", subjectId)
+      .eq("owner_company_id", companyId).is("deleted_at", null);
+    const employee = await (branchId === null ? employees.is("branch_id", null) : employees.eq("branch_id", branchId)).maybeSingle();
+    if (employee.error) return unavailable();
+    if (!employee.data || employee.data.date_of_birth !== candidate.birth ||
+        ![employee.data.full_name_en, employee.data.full_name_ar].map(canonicalText).includes(candidate.holder)) return hold("lifecycle_subject_unverified");
+  }
+
+  // Filter the file hash lookup to the exact scope before a candidate ID can leave the database.
+  const matches = db.from("dms_document_files")
+    .select("id,document_id,version_id,integrity_status,sha256_hash,document:dms_documents!inner(owning_company_id,owning_branch_id)")
+    .eq("sha256_hash", originalHash).eq("file_size_bytes", snapshot.fileSize).eq("file_role", "original")
+    .eq("document.owning_company_id", companyId).is("document.deleted_at", null).is("deleted_at", null);
+  const exact = await (branchId === null ? matches.is("document.owning_branch_id", null) : matches.eq("document.owning_branch_id", branchId))
+    .limit(2);
+  if (exact.error) return unavailable();
+  const exactRows = z.array(originalSchema).parse(exact.data);
+  if (exactRows.length > 1) return hold("lifecycle_multiple_original_matches");
+
+  async function readDocument(documentId: number) {
+    const scoped = db.from("dms_documents").select(documentColumns).eq("id", documentId)
+      .eq("owning_company_id", companyId).is("deleted_at", null);
+    const row = await (branchId === null ? scoped.is("owning_branch_id", null) : scoped.eq("owning_branch_id", branchId)).maybeSingle();
+    if (row.error) return unavailable();
+    if (!row.data) return null;
+    const document = documentSchema.parse(row.data);
+    return document.owning_company_id === companyId && document.owning_branch_id === branchId ? document : null;
+  }
+
+  async function matchesSubject(documentId: number) {
+    const rows = await db.from("dms_document_links").select("document_id,entity_type,entity_id").eq("document_id", documentId)
+      .in("entity_type", ["employee", "employee_dependent"]).is("deleted_at", null).limit(2);
+    if (rows.error) return unavailable();
+    const links = z.array(subjectLink).parse(rows.data);
+    return links.length === 1 && links[0].document_id === documentId &&
+      links[0].entity_type === subjectType && links[0].entity_id === subjectId;
+  }
+
+  const capabilities = ["dms.documents.preview"] as const;
+  async function confirmCurrentOriginal(document: z.infer<typeof documentSchema>, expected: z.infer<typeof originalSchema>) {
+    if (expected.document_id !== document.id || expected.version_id !== document.current_version_id ||
+        expected.version_id === null || expected.integrity_status !== "verified" || !expected.sha256_hash) return false;
+    const original = await visible(admitMobileDmsSource(ctx, { documentId: document.id, versionId: expected.version_id,
+      fileId: expected.id }, [...capabilities], signal));
+    return original?.fileSha256 === expected.sha256_hash && await matchesSubject(document.id);
+  }
+
+  async function readOriginal(documentId: number, versionId: number) {
+    const rows = await db.rpc("f03_read_document_files_for_document", { p_document_id: documentId }, { get: true })
+      .select("id,document_id,version_id,sha256_hash,integrity_status").eq("version_id", versionId).eq("file_role", "original").limit(2);
+    if (rows.error) return unavailable();
+    const originals = z.array(originalSchema).parse(rows.data);
+    return originals.length === 1 ? originals[0] : null;
+  }
+
+  if (exactRows.length === 1) {
+    const matched = exactRows[0];
+    const document = await readDocument(matched.document_id);
+    if (!document || !isCurrent(document) || document.document_type_id !== typeId || document.current_version_id === null ||
+        (snapshot.duplicateDocumentId !== null && snapshot.duplicateDocumentId !== document.id)) return hold("lifecycle_exact_original_unconfirmed");
+    const current = await readOriginal(document.id, document.current_version_id);
+    if (current?.id !== matched.id || current.sha256_hash !== originalHash || !await confirmCurrentOriginal(document, current)) {
+      return hold("lifecycle_exact_original_unconfirmed");
+    }
+    return { outcome: "exact_duplicate", reason: "lifecycle_current_original_matches", documentId: document.id };
+  }
+  if (subjectType !== "employee" || !profile) return hold("lifecycle_comparison_profile_unavailable");
+  if (!candidate || !credentialVerified) return hold("lifecycle_credential_evidence_unverified");
+
+  const linked = db.from("dms_document_links")
+    .select("document_id,document:dms_documents!inner(owning_company_id,owning_branch_id,document_type_id)")
+    .eq("entity_type", "employee").eq("entity_id", subjectId).is("deleted_at", null)
+    .eq("document.document_type_id", typeId).eq("document.owning_company_id", companyId).is("document.deleted_at", null);
+  const existing = await (branchId === null ? linked.is("document.owning_branch_id", null) : linked.eq("document.owning_branch_id", branchId))
+    .order("document_id").limit(maximumCandidates + 1);
+  if (existing.error) return unavailable();
+  const ids = [...new Set(z.array(z.object({ document_id: id })).parse(existing.data).map(row => row.document_id))];
+  if (existing.data.length > maximumCandidates) return hold("lifecycle_comparison_incomplete");
+
+  // Look for the same scoped identifier on another current record, including records without an employee link.
+  const referenceCode = certificateProfiles[profile].reference;
+  const definition = await db.from("dms_metadata_definitions").select("id").eq("document_type_id", typeId)
+    .eq("field_code", referenceCode).eq("is_active", true).is("deleted_at", null).maybeSingle();
+  if (definition.error) return unavailable();
+  const referenceDefinition = id.safeParse(definition.data?.id);
+  if (!referenceDefinition.success) return hold("lifecycle_comparison_profile_unavailable");
+  const references = referenceSpellings(candidate.ref, fields[referenceCode], profile);
+  if (former) references.push(...referenceSpellings(former, fields.former_passport_number, profile));
+  const conflicting = db.from("dms_document_metadata_values")
+    .select("document_id,document:dms_documents!inner(owning_company_id,owning_branch_id,document_type_id)")
+    .eq("definition_id", referenceDefinition.data).in("value_text", [...new Set(references)]).is("deleted_at", null)
+    .eq("document.owning_company_id", companyId).eq("document.document_type_id", typeId)
+    .in("document.status", ["active", "approved", "expired"]).eq("document.is_archived", false)
+    .is("document.deleted_at", null).is("document.superseded_by_document_id", null);
+  const referencesInScope = await (branchId === null ? conflicting.is("document.owning_branch_id", null) : conflicting.eq("document.owning_branch_id", branchId))
+    .order("document_id").limit(maximumCandidates + 1);
+  if (referencesInScope.error) return unavailable();
+  const referenced = z.array(z.object({ document_id: id })).parse(referencesInScope.data);
+  if (referenced.length > maximumCandidates) return hold("lifecycle_comparison_incomplete");
+  if (referenced.some(row => !ids.includes(row.document_id))) return hold("lifecycle_credential_ownership_conflicts");
+
+  const possible: LifecycleDecision[] = [];
+  let activeDocuments = 0;
+  for (const documentId of ids) {
+    signal?.throwIfAborted();
+    const document = await readDocument(documentId);
+    if (!document || document.document_type_id !== typeId) return hold("lifecycle_comparison_incomplete");
+    if (!isCurrent(document)) {
+      if (!["superseded", "archived"].includes(document.status)) return hold("lifecycle_comparison_incomplete");
+      continue;
+    }
+    activeDocuments++;
+    const readMetadata = () => visible(rpc("mobile_dms_document", { p_action: "metadata", p_data: { documentId } }, metadataSchema, false, signal));
+    const metadata = await readMetadata();
+    if (!metadata || metadata.source.documentId !== documentId || metadata.source.documentVersionId !== document.current_version_id ||
+        metadata.documentTypeId !== typeId) return hold("lifecycle_comparison_incomplete");
+    const existingFields = Object.fromEntries(metadata.fields.map(field => [field.code, field.value]));
+    if (Object.keys(existingFields).length !== metadata.fields.length) return hold("lifecycle_existing_credential_conflicts");
+    const prior = credential(existingFields, profile);
+    if (!prior || (prior.issue && document.issue_date && prior.issue !== document.issue_date) || prior.expiry !== document.expiry_date ||
+        prior.holder !== candidate.holder || prior.birth !== candidate.birth || prior.issuer !== candidate.issuer) {
+      return hold("lifecycle_existing_credential_conflicts");
+    }
+
+    const sameIssuance = candidate.ref === prior.ref && candidate.instance === prior.instance;
+    const priorIssue = prior.issue ?? document.issue_date;
+    const samePeriod = (!candidate.issue || !priorIssue || candidate.issue === priorIssue) && candidate.expiry === prior.expiry;
+    const predecessorReference = profile === "PASSPORT_COPY"
+      ? former === prior.ref && candidate.ref !== prior.ref
+      : candidate.ref === prior.ref && candidate.instance !== prior.instance;
+    const later = (!candidate.issue || !priorIssue || candidate.issue > priorIssue) && candidate.expiry > prior.expiry;
+    const renewal = predecessorReference && later && document.expiry_tracking_override === null;
+    if (!(sameIssuance && samePeriod) && !renewal) return hold("lifecycle_credential_relationship_unresolved");
+    const original = document.current_version_id === null ? null : await readOriginal(documentId, document.current_version_id);
+    if (!original || original.sha256_hash === originalHash || !await confirmCurrentOriginal(document, original)) {
+      return hold("lifecycle_current_original_unconfirmed");
+    }
+    const refreshed = await readMetadata();
+    if (!refreshed || refreshed.source.sourceHash !== metadata.source.sourceHash || refreshed.snapshot !== metadata.snapshot) {
+      return hold("lifecycle_current_credential_changed");
+    }
+    possible.push(renewal
+      ? { outcome: "renewal_candidate", reason: "lifecycle_predecessor_officer_review_required", documentId }
+      : { outcome: "likely_duplicate", reason: "lifecycle_alternate_scan_officer_review_required", documentId });
+  }
+  if (activeDocuments > 1) return hold("lifecycle_multiple_current_candidates");
+  if (!possible.length && former && former !== candidate.ref) return hold("lifecycle_predecessor_unconfirmed");
+  return possible[0] ?? { outcome: "clear", reason: "lifecycle_no_current_scoped_comparison_match" };
+}

@@ -1,11 +1,30 @@
-const graphOrigin = 'https://graph.microsoft.com';
+const microsoftGraphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+const maxApprovedBytes = 3 * 1024 * 1024;
+const imageSignatures = new Map([
+  ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
+  ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
+]);
 
 export class ConnectionError extends Error {}
 
-export function readConnectionConfig(env) {
+export function readLoopbackOrigin(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ConnectionError('loopback_origin_invalid');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new ConnectionError('loopback_origin_invalid');
+  }
+  return url.origin;
+}
+
+export function readConnectionConfig(env, { intakeOnly = false } = {}) {
   function id(name, pattern) {
     const value = env[name];
     if (typeof value !== 'string' || !pattern.test(value)) {
@@ -19,14 +38,21 @@ export function readConnectionConfig(env) {
     clientId: id('GRAPH_CLIENT_ID', uuid),
     driveId: id('GRAPH_DRIVE_ID', itemId),
     sourceId: id('GRAPH_SOURCE_FOLDER_ID', itemId),
-    indexId: id('GRAPH_INDEX_FOLDER_ID', itemId),
+    indexId: env.GRAPH_INDEX_FOLDER_ID || !intakeOnly ? id('GRAPH_INDEX_FOLDER_ID', itemId) : null,
   };
+  if (intakeOnly) {
+    const parts = env.GRAPH_SITE_ID?.split(',') ?? [];
+    if (parts.length !== 3 || !/^[a-z0-9.-]+$/i.test(parts[0]) || !parts.slice(1).every(part => uuid.test(part))) {
+      throw new ConnectionError('invalid_GRAPH_SITE_ID');
+    }
+    config.siteId = parts.join(',').toLowerCase();
+  }
   if (config.sourceId === config.indexId) throw new ConnectionError('distinct_folders_required');
   if (!env.GRAPH_CLIENT_SECRET?.trim()) throw new ConnectionError('missing_GRAPH_CLIENT_SECRET');
   return Object.freeze({ ...config, clientSecret: env.GRAPH_CLIENT_SECRET });
 }
 
-function isDeltaCursor(value, driveId) {
+function isDeltaCursor(value, driveId, graphOrigin) {
   if (typeof value !== 'string' || value.length > 32768) return false;
   try {
     const url = new URL(value);
@@ -42,9 +68,27 @@ function isDeltaCursor(value, driveId) {
   }
 }
 
-export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now } = {}) {
+function folderMatchesSite(folder, expectedSite) {
+  const reference = folder?.parentReference?.siteId?.toLowerCase();
+  if (reference === expectedSite) return true;
+
+  // SharePoint can return the collection GUID in the parent reference.
+  // In that response, the item must corroborate the entire site identity.
+  const [host, collectionId, webId] = expectedSite.split(',');
+  const ids = folder?.sharepointIds;
+  if (reference !== collectionId || ids?.siteId?.toLowerCase() !== collectionId ||
+      ids.webId?.toLowerCase() !== webId || typeof ids.siteUrl !== 'string' || !URL.canParse(ids.siteUrl)) {
+    return false;
+  }
+  return new URL(ids.siteUrl).origin === `https://${host}`;
+}
+
+export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin } = {}) {
+  const fixtureOrigin = loopbackOrigin === undefined ? null : readLoopbackOrigin(loopbackOrigin);
+  const graphOrigin = fixtureOrigin ?? microsoftGraphOrigin;
+  const downloadOrigin = fixtureOrigin ?? 'https://algtnet.sharepoint.com';
   let cachedToken;
-  const tokenURL = `https://login.microsoftonline.com/${config.tenantId}/oauth2/v2.0/token`;
+  const tokenURL = `${fixtureOrigin ?? 'https://login.microsoftonline.com'}/${config.tenantId}/oauth2/v2.0/token`;
   const driveURL = `${graphOrigin}/v1.0/drives/${config.driveId}`;
 
   async function request(stage, url, options) {
@@ -73,7 +117,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const startedAt = now();
     const body = new URLSearchParams({
       grant_type: 'client_credentials',
-      scope: `${graphOrigin}/.default`,
+      scope: `${microsoftGraphOrigin}/.default`,
       client_id: config.clientId,
       client_secret: config.clientSecret,
     });
@@ -92,9 +136,11 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return request(stage, url, { method: 'GET', headers: { Authorization: `Bearer ${token}` }, signal });
   }
 
-  async function verifyFolder(stage, id, parent) {
-    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=id,name,folder,parentReference`);
+  async function verifyFolder(stage, id, parent, signal) {
+    const selection = 'id,name,folder,parentReference' + (config.siteId ? ',sharepointIds' : '');
+    const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=${selection}`, signal);
     if (folder?.id !== id || !folder.folder || folder.parentReference?.driveId !== config.driveId ||
+        (config.siteId && !folderMatchesSite(folder, config.siteId)) ||
         (parent && (folder.parentReference.id !== parent || folder.name !== '_AgentIndex'))) {
       throw new ConnectionError(`${stage}_folder_mismatch`);
     }
@@ -105,19 +151,20 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     await verifyFolder('index', config.indexId, config.sourceId);
   }
 
-  async function readItem(id, signal) {
+  async function readItem(id, signal, strictPermission = false) {
     try {
-      const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,parentReference,eTag,cTag,size`, signal);
+      const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,remoteItem,parentReference,eTag,cTag,size`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
       return item;
     } catch (error) {
-      if (error instanceof ConnectionError && ['delta_item_http_404', 'delta_item_http_403'].includes(error.message)) return null;
+      if (error instanceof ConnectionError && (error.message === 'delta_item_http_404' ||
+          (!strictPermission && error.message === 'delta_item_http_403'))) return null;
       throw error;
     }
   }
 
-  async function readChangePage(cursor, shutdown) {
-    if (cursor !== null && !isDeltaCursor(cursor, config.driveId)) throw new ConnectionError('delta_cursor_invalid');
+  async function readChangePage(cursor, shutdown, { includeAllFiles = false } = {}) {
+    if (cursor !== null && !isDeltaCursor(cursor, config.driveId, graphOrigin)) throw new ConnectionError('delta_cursor_invalid');
     const deadline = AbortSignal.timeout(90_000);
     const signal = shutdown ? AbortSignal.any([deadline, shutdown]) : deadline;
     const initial = new URLSearchParams({ token: 'latest', $top: '50', $select: 'id,parentReference,deleted' });
@@ -126,7 +173,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const final = result?.['@odata.deltaLink'];
     const continuation = next ?? final;
     if (!Array.isArray(result?.value) || result.value.length > 512 ||
-        (next != null && (final != null || continuation === cursor)) || !isDeltaCursor(continuation, config.driveId) ||
+        (next != null && (final != null || continuation === cursor)) || !isDeltaCursor(continuation, config.driveId, graphOrigin) ||
         (cursor === null && (result.value.length !== 0 || next != null))) {
       throw new ConnectionError('delta_page_invalid');
     }
@@ -140,11 +187,27 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const parents = new Map();
     for (const [id, entry] of latest) {
       if (id === config.sourceId || id === config.indexId) continue;
-      const item = entry.deleted ? null : await readItem(id, signal);
-      const ancestors = item ? await resolveAncestry(item, parents, signal) : null;
+      let item;
+      let ancestors;
+      try {
+        item = entry.deleted ? null : await readItem(id, signal, includeAllFiles);
+        ancestors = item && !(includeAllFiles && item.remoteItem)
+          ? await resolveAncestry(item, parents, signal, includeAllFiles, includeAllFiles) : null;
+      } catch (error) {
+        if (!includeAllFiles || !(error instanceof ConnectionError) || error.message !== 'delta_item_http_403') throw error;
+        changes.push({ id, kind: 'unavailable', reason: 'access_unconfirmed' });
+        continue;
+      }
       if (!ancestors) {
         // SQL applies this only to already-known items and descendants.
-        changes.push({ id, kind: 'unavailable' });
+        changes.push({ id, kind: 'unavailable', ...(includeAllFiles ? {
+          reason: entry.deleted ? 'source_removed' : 'source_location_unconfirmed',
+        } : {}) });
+        continue;
+      }
+      if (includeAllFiles) {
+        if (item.folder) changes.push({ id, kind: 'folder' });
+        else if (item.file) changes.push(reconciliationChange(item, ancestors));
         continue;
       }
       if (!supportedMime.has(item.file?.mimeType)) continue;
@@ -157,7 +220,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return { cursor: continuation, more: next != null, changes };
   }
 
-  async function resolveAncestry(item, parents, signal) {
+  async function resolveAncestry(item, parents, signal, rejectRemote = false, strictPermission = false) {
     const visited = new Set([item.id]);
     const ancestors = [];
     let current = item;
@@ -170,28 +233,159 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       ancestors.push(parent);
       if (parent === config.sourceId) return ancestors;
       visited.add(parent);
-      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal));
+      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal, strictPermission));
       current = parents.get(parent);
-      if (!current?.folder) return null;
+      if (!current?.folder || (rejectRemote && current.remoteItem)) return null;
     }
     return null;
   }
 
-  async function readApprovedPdf(id, etag, shutdown, version) {
-    if (!itemId.test(id)) throw new ConnectionError('pilot_item_invalid');
-    if (version === undefined && !etag) throw new ConnectionError('pilot_source_unverified');
+  async function readChildren(folderId, signal, pageBudget) {
+    const url = `${driveURL}/items/${folderId}/children`;
+    const selection = new URLSearchParams({ $top: '100', $select: 'id,name,folder,file,parentReference,eTag,cTag,size' });
+    let next = `${url}?${selection}`;
+    const seen = new Set();
+    const children = [];
+    while (next) {
+      const parsed = new URL(next);
+      if (parsed.origin !== graphOrigin || parsed.pathname !== new URL(url).pathname ||
+          parsed.username || parsed.password || parsed.hash || seen.has(next) || --pageBudget.remaining < 0) {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+      seen.add(next);
+      const page = await get('reconciliation_children', next, signal);
+      if (!Array.isArray(page?.value) || page.value.length > 512) throw new ConnectionError('reconciliation_children_invalid');
+      for (const child of page.value) {
+        if (!itemId.test(child?.id ?? '') || typeof child.name !== 'string' || !child.name ||
+            child.parentReference?.id !== folderId || child.parentReference.driveId !== config.driveId) {
+          throw new ConnectionError('reconciliation_child_out_of_scope');
+        }
+        if (child.id !== config.indexId) children.push(child);
+      }
+      next = page['@odata.nextLink'] ?? null;
+    }
+    return children;
+  }
+
+  async function folderAncestry(folderId, signal, exact = false) {
+    if (!itemId.test(folderId ?? '') || folderId === config.indexId) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    const folder = await readItem(folderId, signal, exact);
+    const ancestors = folder?.folder && !(exact && folder.remoteItem) &&
+      (folderId === config.sourceId ? [] : await resolveAncestry(folder, new Map(), signal, exact, exact));
+    if (!ancestors) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    return [folderId, ...ancestors];
+  }
+
+  function reconciliationFile(item, ancestors) {
+    const tag = item.cTag || item.eTag;
+    if (typeof item.name !== 'string' || !item.name || typeof item.file.mimeType !== 'string' ||
+        typeof tag !== 'string' || !tag || typeof item.eTag !== 'string' || !item.eTag ||
+        !Number.isSafeInteger(item.size) || item.size < 0) {
+      throw new ConnectionError('reconciliation_file_metadata_invalid');
+    }
+    return { id: item.id, name: item.name, version: `${item.cTag ? 'c' : 'e'}:${tag}`,
+      etag: item.eTag, mime: item.file.mimeType, size: item.size, ancestors };
+  }
+
+  function reconciliationChange(item, ancestors) {
+    try {
+      return { kind: 'file', ...reconciliationFile(item, ancestors) };
+    } catch (error) {
+      if (!(error instanceof ConnectionError) || error.message !== 'reconciliation_file_metadata_invalid') throw error;
+      return { id: item.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' };
+    }
+  }
+
+  async function readReconciliationMetadata(rootId, id, version, shutdown) {
+    if (!itemId.test(id ?? '') || id === config.sourceId || id === config.indexId ||
+        typeof version !== 'string' || !/^[ce]:.+$/.test(version) || version.length > 512 ||
+        rootId !== config.sourceId) {
+      throw new ConnectionError('reconciliation_delta_metadata_invalid');
+    }
     const deadline = AbortSignal.timeout(45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
-    const first = await readItem(id, signal);
-    const observedVersion = first && (first.cTag ? `c:${first.cTag}` : `e:${first.eTag}`);
-    if (first?.file?.mimeType !== 'application/pdf' || typeof first.eTag !== 'string' || !first.eTag ||
-        (version !== undefined && observedVersion !== version) ||
-        (etag !== undefined && first.eTag !== etag) ||
-        !Number.isSafeInteger(first.size) || first.size < 1 || first.size > 3 * 1024 * 1024 ||
-        !await resolveAncestry(first, new Map(), signal)) {
-      throw new ConnectionError('pilot_source_unverified');
-    }
+    const item = await readItem(id, signal);
+    if (item?.file?.mimeType !== 'application/pdf' || item.folder || item.remoteItem) return null;
+    const ancestors = await resolveAncestry(item, new Map(), signal);
+    if (!ancestors?.includes(rootId)) return null;
+    const file = reconciliationFile(item, ancestors);
+    return file.version === version ? file : null;
+  }
 
+  async function readReconciliationPage(rootId, folderId, cursor, signal, { includeUnavailable = false } = {}) {
+    const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
+    if (!ancestors.includes(rootId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
+    const base = new URL(`${driveURL}/items/${folderId}/children`);
+    const selection = new URLSearchParams({ $top: '25', $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' });
+    function verifyCursor(value) {
+      let url;
+      try {
+        url = new URL(value);
+      } catch {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+      if (url.origin !== graphOrigin || url.pathname !== base.pathname || url.username || url.password ||
+          url.hash || value.length > 8192 || !url.searchParams.has('$skiptoken')) {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
+    }
+    if (cursor !== null) verifyCursor(cursor);
+    const data = await get('reconciliation_children', cursor ?? `${base}?${selection}`, signal);
+    const next = data?.['@odata.nextLink'] ?? null;
+    if (next !== null) verifyCursor(next);
+    if (next !== null && next === cursor || !Array.isArray(data?.value) || data.value.length > 100) {
+      throw new ConnectionError('reconciliation_children_invalid');
+    }
+    const entries = [];
+    for (const child of data.value) {
+      if (!itemId.test(child?.id ?? '') || child.parentReference?.id !== folderId ||
+          child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
+        throw new ConnectionError('reconciliation_child_out_of_scope');
+      }
+      if (child.id === config.indexId || !(child.folder || child.file || child.remoteItem)) continue;
+      if (child.remoteItem) {
+        if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
+        continue;
+      }
+      if (child.folder) {
+        entries.push({ folder: child.id });
+        continue;
+      }
+      const file = includeUnavailable ? reconciliationChange(child, ancestors) : reconciliationFile(child, ancestors);
+      entries.push(file.kind === 'unavailable' ? { unavailable: file.id, reason: file.reason } : { file });
+    }
+    return { entries, next };
+  }
+
+  async function readReconciliationFolder(folderId, { maxItems = 200, signal } = {}) {
+    if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > 5000) throw new ConnectionError('reconciliation_item_limit_invalid');
+    const queue = [await folderAncestry(folderId, signal)];
+    const pageBudget = { remaining: 512 };
+    const visited = new Set([folderId]);
+    const records = [];
+    for (const ancestors of queue) {
+      for (const child of await readChildren(ancestors[0], signal, pageBudget)) {
+        if (visited.has(child.id) || visited.size > maxItems || ancestors.length > 32) {
+          throw new ConnectionError('reconciliation_inventory_bound_or_repeated_item');
+        }
+        visited.add(child.id);
+        if (child.folder) {
+          queue.push([child.id, ...ancestors]);
+        } else if (child.file) {
+          const tag = child.cTag || child.eTag;
+          if (typeof child.file.mimeType !== 'string' || typeof tag !== 'string' || !tag ||
+              typeof child.eTag !== 'string' || !child.eTag || !Number.isSafeInteger(child.size) || child.size < 0) {
+            throw new ConnectionError('reconciliation_file_metadata_invalid');
+          }
+          records.push({ id: child.id, name: child.name, version: `${child.cTag ? 'c' : 'e'}:${tag}`,
+            etag: child.eTag, mime: child.file.mimeType, size: child.size, ancestors });
+        }
+      }
+    }
+    return records;
+  }
+
+  async function downloadApprovedBytes(id, expectedSize, signal, requireFullResponse = false) {
     let response;
     try {
       const token = await acquireToken(signal);
@@ -202,7 +396,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         const location = response.headers.get('location');
         await response.body?.cancel().catch(() => {});
         const target = new URL(location);
-        if (target.origin !== 'https://algtnet.sharepoint.com' || target.username || target.password || target.hash) {
+        if (target.origin !== downloadOrigin || target.username || target.password || target.hash) {
           throw new ConnectionError('pilot_download_destination_invalid');
         }
         response = await fetch(target, { method: 'GET', redirect: 'error', signal });
@@ -211,7 +405,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       if (error instanceof ConnectionError) throw error;
       throw new ConnectionError('pilot_download_unavailable');
     }
-    if (!response.ok || !response.body) {
+    if (!response.ok || !response.body || (requireFullResponse && (response.status !== 200 || response.redirected))) {
       await response.body?.cancel().catch(() => {});
       throw new ConnectionError('pilot_download_unavailable');
     }
@@ -219,20 +413,90 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     let size = 0;
     for await (const chunk of response.body) {
       size += chunk.length;
-      if (size > first.size) throw new ConnectionError('pilot_size_changed');
+      if (size > expectedSize) throw new ConnectionError('pilot_size_changed');
       chunks.push(chunk);
     }
+    return Buffer.concat(chunks, size);
+  }
+
+  async function readApprovedPdf(id, etag, shutdown, version, requiredFolder) {
+    if (!itemId.test(id)) throw new ConnectionError('pilot_item_invalid');
+    if (version === undefined && !etag) throw new ConnectionError('pilot_source_unverified');
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+    const first = await readItem(id, signal);
+    const observedVersion = first && (first.cTag ? `c:${first.cTag}` : `e:${first.eTag}`);
+    const ancestry = first && await resolveAncestry(first, new Map(), signal);
+    if (first?.file?.mimeType !== 'application/pdf' || typeof first.eTag !== 'string' || !first.eTag ||
+        (version !== undefined && observedVersion !== version) ||
+        (etag !== undefined && first.eTag !== etag) ||
+        !Number.isSafeInteger(first.size) || first.size < 1 || first.size > maxApprovedBytes ||
+        (!ancestry || (requiredFolder && !ancestry.includes(requiredFolder)))) {
+      throw new ConnectionError('pilot_source_unverified');
+    }
+
+    const bytes = await downloadApprovedBytes(id, first.size, signal);
     const last = await readItem(id, signal);
-    if (size !== first.size || last?.size !== first.size || last.eTag !== first.eTag || last.cTag !== first.cTag || last.name !== first.name ||
-        last.parentReference?.id !== first.parentReference.id || !await resolveAncestry(last, new Map(), signal)) {
+    const currentAncestry = last && await resolveAncestry(last, new Map(), signal);
+    if (bytes.length !== first.size || last?.size !== first.size || last.eTag !== first.eTag || last.cTag !== first.cTag || last.name !== first.name ||
+        last.parentReference?.id !== first.parentReference.id || !currentAncestry ||
+        (requiredFolder && !currentAncestry.includes(requiredFolder))) {
       throw new ConnectionError('pilot_source_changed');
     }
-    return { name: first.name, bytes: Buffer.concat(chunks) };
+    return { name: first.name, bytes };
+  }
+
+  // The employee lifecycle checks the signed authorization and the original hash.
+  async function readReconciliationFile(record, folderId, shutdown) {
+    const { id, version, etag, mime, size } = record ?? {};
+    if (typeof id !== 'string' || !itemId.test(id) || id === config.sourceId || id === config.indexId ||
+        typeof folderId !== 'string' || !itemId.test(folderId) || folderId === config.indexId || id === folderId ||
+        typeof version !== 'string' || !/^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u.test(version) ||
+        typeof etag !== 'string' || !etag.trim() || etag === '*' || etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(etag) ||
+        !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > maxApprovedBytes) {
+      throw new ConnectionError('reconciliation_file_binding_invalid');
+    }
+    const deadline = AbortSignal.timeout(45_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+
+    async function readBoundFile() {
+      const item = await readItem(id, signal);
+      if (item?.file?.mimeType !== mime || item.folder || item.remoteItem || item.eTag !== etag || item.size !== size) return null;
+      const ancestors = await resolveAncestry(item, new Map(), signal, true);
+      if (!ancestors?.includes(folderId)) return null;
+      const file = reconciliationFile(item, ancestors);
+      return file.version === version ? file : null;
+    }
+
+    const first = await readBoundFile();
+    if (!first) throw new ConnectionError('reconciliation_file_unverified');
+    const bytes = await downloadApprovedBytes(id, size, signal, true);
+    const last = await readBoundFile();
+    if (bytes.length !== size || !last || last.name !== first.name || last.ancestors.length !== first.ancestors.length ||
+        last.ancestors.some((ancestor, index) => ancestor !== first.ancestors[index])) {
+      throw new ConnectionError('reconciliation_file_changed');
+    }
+    const signature = imageSignatures.get(mime);
+    const matchesSignature = signature ? bytes.subarray(0, signature.length).equals(signature)
+      : /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) && bytes.subarray(-8192).includes('%%EOF');
+    if (!matchesSignature) throw new ConnectionError('reconciliation_file_signature_invalid');
+    return { name: first.name, bytes };
   }
 
   return {
     verifyFolders,
+    verifySource: signal => verifyFolder('source', config.sourceId, null, signal),
     readChangePage,
+    readReconciliationFolder,
+    readReconciliationPage,
+    readReconciliationMetadata,
+    readReconciliationFile,
+    readReconciliationPdf: (record, folderId, signal) => readApprovedPdf(record.id, record.etag, signal, record.version, folderId),
+    async reconciliationSubfolders(folderId, signal) {
+      await folderAncestry(folderId, signal);
+      return (await readChildren(folderId, signal, { remaining: 20 }))
+        .filter(child => child.folder).map(({ id, name }) => ({ id, name }));
+    },
     readApprovedPdf,
     readDiscoveredPdf: (id, version, signal, etag) => {
       if (typeof version !== 'string' || !/^[ce]:.+$/.test(version)) {
@@ -245,7 +509,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       const query = new URLSearchParams({ token: 'latest', $select: 'id,parentReference,deleted' });
       const delta = await get('delta_cursor', `${driveURL}/root/delta?${query}`);
       if (!Array.isArray(delta?.value) || delta.value.length !== 0 || delta['@odata.nextLink'] ||
-          !isDeltaCursor(delta['@odata.deltaLink'], config.driveId)) {
+          !isDeltaCursor(delta['@odata.deltaLink'], config.driveId, graphOrigin)) {
         throw new ConnectionError('delta_cursor_invalid');
       }
       return { source: 'verified', index: 'verified', delta: 'verified' };

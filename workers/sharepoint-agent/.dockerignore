@@ -7,4 +7,9 @@
 !continuous.mjs
 !ledger.mjs
 !worker.mjs
+!dms-review-worker.mjs
+!dms-four-worker.mjs
+!dms-four-intake.mjs
+!employee-lifecycle*.mjs
+*.test.mjs
 !Dockerfile

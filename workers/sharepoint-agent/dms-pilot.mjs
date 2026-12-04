@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { ConnectionError } from './connection.mjs';
+import { ConnectionError, readLoopbackOrigin } from './connection.mjs';
 
 const erpEndpoint = 'https://erp.algt.net/api/mobile/dms/v1';
-const sharePointIntakeEndpoint = new URL('/api/internal/agents/sharepoint-intake', erpEndpoint);
 const storageOrigin = 'https://mmiefuieduzdiiwnqpie.supabase.co';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const bearerFormat = /^[\w-]+\.[\w-]+\.[\w-]+$/;
@@ -13,6 +12,20 @@ export const maxBatchSize = 3;
 const maxBytes = 3 * 1024 * 1024;
 const intakeStatuses = new Set(['uploading', 'uploaded', 'ocr_processing', 'ai_processing',
   'review_pending', 'review_in_progress', 'failed', 'ocr_failed', 'ai_failed']);
+
+function matchesUploadSignature(bytes, mime) {
+  switch (mime) {
+    case 'application/pdf':
+      return /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) &&
+        bytes.subarray(-8192).includes('%%EOF');
+    case 'image/jpeg':
+      return bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
+    case 'image/png':
+      return bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
+    default:
+      return false;
+  }
+}
 
 export function readDmsPilotConfig(env) {
   if (!env.AGENT_DMS_PILOT) return null;
@@ -89,17 +102,35 @@ export function readDmsPilotConfig(env) {
   return Object.freeze(config);
 }
 
-export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdown } = {}) {
+export function createDmsPilotClient(config, {
+  fetch = globalThis.fetch, shutdown, erpOrigin, storageOrigin: boundStorageOrigin, allowCanonicalLiveOrigins = false,
+} = {}) {
+  let endpoint = erpEndpoint;
+  let uploadOrigin = storageOrigin;
+  if (erpOrigin !== undefined) {
+    const trustedOrigin = allowCanonicalLiveOrigins ? new URL(erpEndpoint).origin : readLoopbackOrigin(erpOrigin);
+    if (allowCanonicalLiveOrigins && (erpOrigin !== trustedOrigin ||
+        (boundStorageOrigin !== undefined && boundStorageOrigin !== storageOrigin))) {
+      throw new ConnectionError('pilot_origin_invalid');
+    }
+    endpoint = new URL('/api/mobile/dms/v1', trustedOrigin);
+    uploadOrigin = boundStorageOrigin === undefined ? null
+      : allowCanonicalLiveOrigins ? storageOrigin : readLoopbackOrigin(boundStorageOrigin);
+  } else if (boundStorageOrigin !== undefined || allowCanonicalLiveOrigins) {
+    throw new ConnectionError('pilot_origin_invalid');
+  }
+  const sharePointIntakeEndpoint = new URL('/api/internal/agents/sharepoint-intake', endpoint);
   let token = config.oneFileSession;
   let expiresAt = 0;
+  let loginInFlight;
   const signal = ms => shutdown
     ? AbortSignal.any([shutdown, AbortSignal.timeout(ms)])
     : AbortSignal.timeout(ms);
 
-  async function post(op, options = {}, timeout = 20_000, endpoint = erpEndpoint) {
+  async function post(op, options = {}, timeout = 20_000, destination = endpoint) {
     let response;
     try {
-      response = await fetch(endpoint, {
+      response = await fetch(destination, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify({ op, ...options }),
@@ -118,17 +149,28 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     throw new ConnectionError(`pilot_${op}_http_${response.status}`);
   }
 
+  async function login() {
+    token = undefined;
+    const auth = await post('login', { email: config.email, password: config.password });
+    if (auth?.userId !== config.authUserId || !bearerFormat.test(auth?.accessToken ?? '')) {
+      throw new ConnectionError('pilot_actor_mismatch');
+    }
+    token = auth.accessToken;
+    expiresAt = Number(auth.expiresAt) * 1000 || 0;
+  }
+
+  async function getAccessToken() {
+    if (!token || (config.continuous && expiresAt < Date.now() + 240_000)) {
+      loginInFlight ??= login().finally(() => { loginInFlight = undefined; });
+      await loginInFlight;
+    }
+    return token;
+  }
+
   return {
+    getAccessToken,
     async profile() {
-      if (!token || (config.continuous && expiresAt < Date.now() + 240_000)) {
-        token = undefined;
-        const auth = await post('login', { email: config.email, password: config.password });
-        if (auth?.userId !== config.authUserId || !bearerFormat.test(auth?.accessToken ?? '')) {
-          throw new ConnectionError('pilot_actor_mismatch');
-        }
-        token = auth.accessToken;
-        expiresAt = Number(auth.expiresAt) * 1000 || 0;
-      }
+      await getAccessToken();
       return post('profile');
     },
     async scopes() {
@@ -155,22 +197,26 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
         return send();
       }
     },
-    async upload(admission, bytes) {
+    async upload(admission, bytes, mime = 'application/pdf') {
       let target;
       try {
-        target = new URL(admission.uploadUrl, storageOrigin);
+        if (!uploadOrigin) throw new ConnectionError('pilot_invalid_storage_destination');
+        target = new URL(admission.uploadUrl, uploadOrigin);
       } catch {
         throw new ConnectionError('pilot_invalid_storage_destination');
       }
-      if (target.origin !== storageOrigin || target.username || target.password || target.hash ||
+      if (target.origin !== uploadOrigin || target.username || target.password || target.hash ||
           !target.pathname.startsWith(`/storage/v1/object/upload/sign/dms-temp/sessions/${admission.code}/`) ||
           !target.searchParams.get('token')) {
         throw new ConnectionError('pilot_invalid_storage_destination');
       }
+      if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes || !matchesUploadSignature(bytes, mime)) {
+        throw new ConnectionError('pilot_invalid_upload_content');
+      }
       let response;
       try {
         response = await fetch(target, {
-          method: 'PUT', headers: { 'Content-Type': 'application/pdf', 'x-upsert': 'false' },
+          method: 'PUT', headers: { 'Content-Type': mime, 'x-upsert': 'false' },
           body: bytes, redirect: 'error', signal: signal(40_000),
         });
       } catch {
@@ -182,6 +228,23 @@ export function createDmsPilotClient(config, { fetch = globalThis.fetch, shutdow
     complete: (request, sessionId) => post('complete', { request, sessionId }),
     intake: code => post('intake', { code }),
     start: sessionId => post('start', { sessionId }, 180_000),
+    filingTypes: () => post('types'),
+    reviewAgentTick: scope => post('reviewAgentTick', scope, 360_000),
+    filingFields: typeId => post('fields', { typeId }),
+    verifyForFiling: context => post('verify', context, 60_000),
+    fileExactIntake: request => post('approve', request, 120_000),
+    closedApprovalReceipt: sessionId => post('recoverApproval', { sessionId, receiptOnly: true }),
+    documentDetails: (documentId, employeeId) => post('documentDetails', {
+      documentId, ...(employeeId === undefined ? {} : { employeeId }),
+    }),
+    originalFiles: (documentId, versionId) => post('documentSources', {
+      documentId, versionId, kind: 'files', page: 1,
+    }),
+    documentsByNumber: number => post('documents', { search: number, page: 1 }),
+    createReviewedRenewal: ({ op, ...request }) => post('documentRequestCreate', request),
+    renewalCreationReceipt: original => post('documentReceiptLookup', { original }),
+    submitRenewalReplacement: ({ op, ...request }) => post('documentRequestAct', request),
+    scopedRenewals: parent => post('documentRequests', { audience: 'parent', parent, page: 1 }),
   };
 }
 

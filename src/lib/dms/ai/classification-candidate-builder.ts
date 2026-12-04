@@ -9,6 +9,7 @@ import {
   truncateStringList,
   type DmsMetadataDefinitionBase,
 } from "@/lib/dms/metadata/metadata-definition-shared";
+import { collectCompletePages } from "@/lib/reads/complete-pages";
 import {
   buildMetadataRollupFromDefinitions,
   scoreDocumentTypeCandidate,
@@ -16,7 +17,7 @@ import {
   type DocumentTypeScoreInput,
   type ScoredDocumentType,
 } from "./classification-score";
-import { TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
+import { detectIntakeSourceLayout, TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
 import type { DmsAiDocumentTypeCandidate, DmsClassificationCandidatePacket } from "./types";
 
 export type ClassificationCandidateBuildResult = {
@@ -31,7 +32,8 @@ function aliasesForTypeCode(typeCode: string): string[] {
     EMIRATES_ID: ["EID", "UAE ID", "Emirates Identity"],
     PASSPORT_COPY: ["Passport", "Passport Scan"],
     PASSPORT: ["Passport"],
-    VISA: ["Residence Visa", "Residency", "Residence Permit"],
+    VISA: ["Entry Permit", "Visit Visa", "Tourist Visa"],
+    RESIDENCE_VISA: ["Residence Visa", "Residency", "Residence Permit"],
     VISA_RESIDENCE: ["Visa", "Residence"],
     TRADE_LICENSE: ["Commercial License", "Trade Licence"],
     MEDICAL_INSURANCE: ["Health Insurance", "Insurance Card"],
@@ -130,17 +132,19 @@ export interface ClassificationCandidateData {
 export async function loadClassificationCandidateData(
   supabase: SupabaseClient
 ): Promise<ClassificationCandidateData> {
-  const { data: typeRows } = await supabase
+  const typeRows = await collectCompletePages((from, to) => supabase
     .from("dms_document_types")
     .select(
       `id, type_code, name_en, name_ar, description, category_id,
-       category:dms_document_categories(category_code, name_en)`
+       category:dms_document_categories(category_code, name_en)`,
+      { count: "exact" }
     )
     .eq("is_active", true)
     .is("deleted_at", null)
-    .limit(50);
+    .order("id")
+    .range(from, to), { batchSize: 50, identity: (row) => row.id });
 
-  const types: DocumentTypeScoreInput[] = (typeRows ?? []).map((t) => {
+  const types: DocumentTypeScoreInput[] = typeRows.map((t) => {
     const row = t as Record<string, unknown>;
     const cat = row.category as Record<string, unknown> | null;
     return {
@@ -156,16 +160,22 @@ export async function loadClassificationCandidateData(
   const typeIds = types.map((t) => t.id);
   const definitionsByType = new Map<number, DmsMetadataDefinitionBase[]>();
 
-  if (typeIds.length > 0) {
-    const { data: defRows } = await supabase
+  // Count metadata under the caller's scope in bounded batches to keep
+  // each visibility check within the database statement timeout.
+  const typeBatchSize = 20;
+  for (let offset = 0; offset < typeIds.length; offset += typeBatchSize) {
+    const batch = typeIds.slice(offset, offset + typeBatchSize);
+    const defRows = await collectCompletePages((from, to) => supabase
       .from("dms_metadata_definitions")
-      .select(DMS_METADATA_DEFINITION_SELECT)
-      .in("document_type_id", typeIds)
+      .select(DMS_METADATA_DEFINITION_SELECT, { count: "exact" })
+      .in("document_type_id", batch)
       .eq("is_active", true)
       .is("deleted_at", null)
-      .order("sort_order");
+      .order("sort_order")
+      .order("id")
+      .range(from, to), { batchSize: 120, identity: (row) => row.id });
 
-    for (const row of defRows ?? []) {
+    for (const row of defRows) {
       const mapped = mapMetadataDefinitionRow(row as Record<string, unknown>);
       const list = definitionsByType.get(mapped.document_type_id) ?? [];
       list.push(mapped);
@@ -200,7 +210,12 @@ export async function buildClassificationCandidates(
   // SPEED.2F: 6 ranked candidates classify as accurately as 12 with a meaningfully
   // smaller prompt (mandatory common types are still force-injected by the selector).
   const selected = selectRankedCandidateTypes(scored, 6);
-  const packets = selected.map((s) => toPacket(s, definitionsByType.get(s.id) ?? []));
+  const layout = detectIntakeSourceLayout(ocrText);
+  const sourceType = layout.state === "verified"
+    ? scored.find(type => type.type_code === layout.code)
+    : undefined;
+  const ranked = sourceType ? [sourceType, ...selected.filter(type => type.id !== sourceType.id)] : selected;
+  const packets = ranked.map((s) => toPacket(s, definitionsByType.get(s.id) ?? []));
 
   const typeCandidates: DmsAiDocumentTypeCandidate[] = packets.map((p) => ({
     typeCode: p.typeCode,
@@ -209,5 +224,5 @@ export async function buildClassificationCandidates(
     categoryName: p.categoryCode,
   }));
 
-  return { packets, typeCandidates, scoredTypes: selected };
+  return { packets, typeCandidates, scoredTypes: ranked };
 }

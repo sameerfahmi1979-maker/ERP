@@ -941,6 +941,32 @@
       ]
     },
     {
+      "code": "dms.agents.operate",
+      "module": "dms",
+      "scope": "branch",
+      "reason": "On, Off, Pause, Resume and Run now act on one bound agent in a verified active company and branch.",
+      "acceptance": "pending_native_inheritance_and_scope_acceptance",
+      "boundary": "No schedule or mode changes, worker binding, document filing, renewal, notification or release authorization.",
+      "migration": "20261203111944_dms_four_agent_controls.sql",
+      "reviewSources": [
+        "src/server/actions/ai-agent-center.ts",
+        "supabase/migrations/20261203111944_dms_four_agent_controls.sql"
+      ]
+    },
+    {
+      "code": "dms.agents.schedule",
+      "module": "dms",
+      "scope": "branch",
+      "reason": "Schedule, limits and Observe or Recommend mode apply only to an agent within a verified active company and branch.",
+      "acceptance": "pending_native_inheritance_and_scope_acceptance",
+      "boundary": "No On, Off, pause, manual run, worker binding, automatic business effects or release authority.",
+      "migration": "20261203111944_dms_four_agent_controls.sql",
+      "reviewSources": [
+        "src/server/actions/ai-agent-center.ts",
+        "supabase/migrations/20261203111944_dms_four_agent_controls.sql"
+      ]
+    },
+    {
       "code": "dms.admin",
       "module": "DMS",
       "scope": "global",

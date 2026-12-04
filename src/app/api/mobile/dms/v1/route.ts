@@ -17,6 +17,7 @@ import { intakeReviewConfirmationSchema } from "@/lib/dms/intake-review";
 import { aiApprovalInputSchema } from "@/lib/dms/numbered-ai-approval";
 import { approveNumberedAiIntake } from "@/server/numbered-ai-approval";
 import { recoverNumberedAiApproval } from "@/server/dms-ai-approval-recovery";
+import { runIndependentDmsReview } from "@/server/dms-intake-agent-review";
 import { DMS_CONFIDENTIALITY_LEVELS } from "@/features/dms/documents/dms-document-constants";
 import {employeeDocuments} from "@/server/mobile/dms-v5/documents";
 import {mobileDmsV5Command,type MobileDmsV5Command} from "@/server/mobile/dms-v5/contracts";
@@ -59,7 +60,8 @@ const legacyCommand = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("fields"), typeId: id }),
   z.strictObject({ op: z.literal("verify"), sessionId: id, typeId: id, expiryDate: z.iso.date().nullable() }),
   z.strictObject({ op: z.literal("approve"), operationId: z.uuid(), input: aiApprovalInputSchema, review: intakeReviewConfirmationSchema }),
-  z.strictObject({ op: z.literal("recoverApproval"), sessionId: id }),
+  z.strictObject({ op: z.literal("recoverApproval"), sessionId: id, receiptOnly: z.boolean().optional() }),
+  z.strictObject({ op: z.literal("reviewAgentTick"), companyId: id, branchId: id.nullable() }),
 ]);
 type LegacyCommand = z.infer<typeof legacyCommand>;
 const command=z.discriminatedUnion("op",[legacyCommand,mobileDmsV5Command]);
@@ -141,6 +143,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
     return fail("Preview and AI review permission required.", 403);
   }
   switch (input.op) {
+    case "reviewAgentTick": return ok(await runIndependentDmsReview(ctx, input, signal));
     case "documents": return ok(await readMobileDocuments({search:input.search,typeId:input.typeId,page:input.page,personal:input.personal,entityType:input.entityType,entityId:input.entityId,validity:input.validity},ctx));
     case "folder": return input.employeeRecord?ok(await employeeDocuments(input.entityId,input.page,ctx)):ok(await readMobileFolder(input,ctx));
     case "tasks": return ok(await readMobileTasks(input,ctx));
@@ -242,10 +245,13 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       }
       const ai = detail?.success ? detail.data?.ai_result : null;
       const canUpload = scoped("dms.documents.upload");
-      const canApprove = mayReview && canUpload && scoped("dms.documents.edit") && scoped("dms.documents.view") && capabilities.numbering;
+      // Native numbered intake uses the exact destination permissions and its
+      // own reservation checks. General numbering authority is unrelated here.
+      const canApprove = mayReview && canUpload && scoped("dms.documents.edit") && scoped("dms.documents.view");
       const canStart = mayReview && canUpload && row.uploaded_by === ctx.profile.id && row.status === "uploaded" && row.intake_status === "uploaded" && !row.is_duplicate && !row.document_id && !row.ai_result_id && !row.batch_draft_operation_id;
       return ok({ id: row.id, code: row.session_code, status: row.intake_status, name: row.original_filename, mime: row.mime_type,
         documentId: row.document_id, entityType, entityId, entityLabel,
+        companyId: row.owning_company_id, branchId: row.owning_branch_id,
         canPreview, canStart, duplicate: row.is_duplicate, confidentialityLevels: DMS_CONFIDENTIALITY_LEVELS,
         canReview: canApprove && !!detail?.success && !row.document_id,
         ai: ai ? { id: ai.id, title: ai.suggested_title, description: ai.suggested_description, issue: ai.issue_date_suggestion,
@@ -257,8 +263,11 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
     case "intakeFile": return json(await getIntakeSessionSignedUrl(input.sessionId));
     case "types": {
       const result = await getDmsDocumentTypes({ is_active: true });
-      return result.success ? ok(result.data?.map(row => ({ id: row.id, label: row.name_en, expiryRequired: row.requires_expiry_tracking,
-        confidentiality: row.default_confidentiality }))) : fail("Document types unavailable.", 503);
+      return result.success ? ok(result.data?.map(row => ({
+        id: row.id, code: row.type_code, label: row.name_en, expiryRequired: row.requires_expiry_tracking,
+        confidentiality: row.default_confidentiality, requiresApproval: row.requires_approval,
+        allowedEntityTypes: row.allowed_entity_types, active: row.is_active,
+      }))) : fail("Document types unavailable.", 503);
     }
     case "fields": {
       const result = await getMetadataDefinitionsForType(input.typeId, "intake");
@@ -271,6 +280,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       if (!result.success) return fail(result.error, 403);
       if (!result.data) return ok(null);
       const retained = result.data;
+      if (input.receiptOnly && !retained.receipt) return ok(null);
       return approvalResponse(retained.receipt ? { success: true, data: retained.receipt } : await approveNumberedAiIntake(retained.input, retained.contract));
     }
     case "approve": {

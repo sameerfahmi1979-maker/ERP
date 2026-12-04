@@ -216,6 +216,7 @@ export const APPLICATION_ROUTE_PATTERNS = [
   "/api/internal/communications/supervisor-launch",
   "/api/internal/communications/worker-launch",
   "/api/internal/dms-ai-jobs/process",
+  "/api/internal/dms/agent-worker",
   "/api/internal/process-communication-push",
   "/api/internal/process-email-queue",
   "/api/internal/process-notification-events",

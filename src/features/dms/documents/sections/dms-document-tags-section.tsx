@@ -18,6 +18,7 @@ import { suggestDmsDocumentTags, applyDmsTagSuggestions, rejectDmsTagSuggestions
 
 interface DmsDocumentTagsSectionProps {
   documentId: number | null;
+  documentTypeCode: string | null;
   isViewing: boolean;
   changes: DmsTagChanges;
   onChange: (changes: DmsTagChanges) => void;
@@ -27,8 +28,11 @@ interface DmsDocumentTagsSectionProps {
 
 export type DmsTagChanges = { added: DmsCatalogueTag[]; removed: number[] };
 
-export function DmsDocumentTagsSection({ documentId, isViewing, changes, onChange, onPickerOpenChange, isSaving }: DmsDocumentTagsSectionProps) {
+const noSiteTagMessage = "The current catalogue has no controlled site tag for Emirates ID.";
+
+export function DmsDocumentTagsSection({ documentId, documentTypeCode, isViewing, changes, onChange, onPickerOpenChange, isSaving }: DmsDocumentTagsSectionProps) {
   const qc = useQueryClient();
+  const isEmiratesId = documentTypeCode === "EMIRATES_ID";
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [applyingIds, setApplyingIds] = useState<number[]>([]);
   const [rejectingIds, setRejectingIds] = useState<number[]>([]);
@@ -66,7 +70,7 @@ export function DmsDocumentTagsSection({ documentId, isViewing, changes, onChang
       if(!r.success||!r.data)throw new Error("Document tags unavailable");
       return r.data;
     },
-    enabled: !!documentId,
+    enabled: !!documentId && !isEmiratesId,
     staleTime: 30 * 1000,
     // Same async-pipeline race as docTags above: suggestions are written by the
     // background AI worker after the section may already be mounted.
@@ -81,10 +85,14 @@ export function DmsDocumentTagsSection({ documentId, isViewing, changes, onChang
   const pendingSuggestions = tagSuggestions.filter((s) => s.status === "pending");
 
   async function handleSuggestTags() {
-    if (!documentId) return;
+    if (!documentId || isEmiratesId) return;
     setSuggestLoading(true);
     try {
       const r = await suggestDmsDocumentTags(documentId);
+      if (r.reason === "no_controlled_site_tag") {
+        toast.info(noSiteTagMessage);
+        return;
+      }
       if (r.success) {
         await refetchSuggestions();
         toast.success(
@@ -219,7 +227,9 @@ export function DmsDocumentTagsSection({ documentId, isViewing, changes, onChang
           <p className="mt-2 text-xs text-muted-foreground">Tag changes will be applied when you save the document.</p>}
       </div>
 
-      {!isViewing && (
+      {isEmiratesId && <p className="text-xs text-muted-foreground">{noSiteTagMessage}</p>}
+
+      {!isViewing && !isEmiratesId && (
         <>
           {/* AI Tag Suggestions */}
           <div className="border-t border-border pt-4 space-y-3">

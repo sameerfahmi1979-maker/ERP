@@ -9,11 +9,14 @@ import {WorkspaceUiMemoryProvider} from "@/hooks/use-persistent-ui-state";
 import {DmsSectionActivity} from "@/features/dms/documents/section-activity";
 import {syntheticAuthContext} from "./fixtures/auth-context";
 const serverReads=vi.hoisted(()=>({create:vi.fn(()=>{throw Error("No server actions in client read tests");})}));
+const tagActions=vi.hoisted(()=>({suggest:vi.fn(),apply:vi.fn(),reject:vi.fn(),create:vi.fn()}));
 vi.mock("@/hooks/use-workspace",()=>({useWorkspace:()=>({openTab:vi.fn()})}));
 vi.mock("next/cache",()=>({revalidatePath:()=>{throw Error("No mutations");}}));
 vi.mock("next/navigation",()=>({usePathname:()=>"/dms/documents/record/9",useRouter:()=>({refresh:vi.fn(),push:vi.fn()})}));
 vi.mock("@/lib/supabase/server",()=>({createClient:serverReads.create}));
 vi.mock("@/lib/supabase/admin",()=>({createAdminClient:()=>{throw Error("No privileged client");}}));
+vi.mock("@/server/actions/dms/ai-tags",()=>({suggestDmsDocumentTags:tagActions.suggest,
+ applyDmsTagSuggestions:tagActions.apply,rejectDmsTagSuggestions:tagActions.reject,createAndApplyDmsTagSuggestion:tagActions.create}));
 import {DmsDocumentAiSection} from "@/features/dms/documents/sections/dms-document-ai-section";
 import {DmsDocumentAiSummarySection} from "@/features/dms/documents/sections/dms-document-ai-summary-section";
 import {DmsDocumentAuditSection} from "@/features/dms/documents/sections/dms-document-audit-section";
@@ -32,7 +35,7 @@ import {ErpMappingPreviewPanel} from "@/features/dms/documents/sections/dms-erp-
 import {DmsLinkVersionDialog} from "@/features/dms/documents/sections/dms-link-version-dialog";
 import {DmsApprovalActionPanel} from "@/features/dms/approvals/dms-approval-action-panel";
 import {DmsDocumentExpirySection} from "@/features/dms/documents/sections/dms-document-expiry-section";
-const tagsSection=<DmsDocumentTagsSection documentId={9} isViewing changes={{added:[],removed:[]}}
+const tagsSection=<DmsDocumentTagsSection documentId={9} documentTypeCode={null} isViewing changes={{added:[],removed:[]}}
  onChange={()=>{}} onPickerOpenChange={()=>{}} isSaving={false}/>;
 const cases=[
  ["expiry",<DmsDocumentExpirySection documentId={9} documentNo="SYN-9" documentTitle="Synthetic" issueDate={null} expiryDate="2026-12-01" requiresExpiryTracking/>],
@@ -127,4 +130,36 @@ it("empty tag polling stops after a denied read instead of repeating indefinitel
   await act(async()=>{await vi.advanceTimersByTimeAsync(60000);});
   expect(calls).toHaveLength(2);
  }finally{vi.useRealTimers();}
+});
+
+it("shows the Emirates ID site-tag policy and keeps the manual picker available",async()=>{
+ const reads:string[]=[];
+ vi.stubGlobal("fetch",vi.fn(async (_url,init)=>{
+  const {kind}=JSON.parse(init.body);
+  reads.push(kind);
+  return Response.json({success:true,data:[{tag_id:2,tag:{tag_name:"Synthetic registered tag"}}]});
+ }));
+ render(wrap(<DmsDocumentTagsSection documentId={9} documentTypeCode="EMIRATES_ID" isViewing={false}
+  changes={{added:[],removed:[]}} onChange={()=>{}} onPickerOpenChange={()=>{}} isSaving={false}/>));
+ expect(await screen.findByText("The current catalogue has no controlled site tag for Emirates ID.")).toBeTruthy();
+ expect(screen.getByText("Synthetic registered tag")).toBeTruthy();
+ expect(screen.getByRole("button",{name:"Add tags"})).toHaveProperty("disabled",false);
+ expect(screen.queryByRole("button",{name:"Suggest Tags"})).toBeNull();
+ expect(reads).toEqual(["getDmsDocumentTags"]);
+ expect(tagActions.suggest).not.toHaveBeenCalled();
+});
+
+it("keeps generation and manual pending review for other document types",async()=>{
+ vi.stubGlobal("fetch",vi.fn(async (_url,init)=>{
+  const {kind}=JSON.parse(init.body);
+  return Response.json({success:true,data:kind==="getDmsTagSuggestions"
+    ? [{id:1,documentId:9,tagId:2,suggestedTagName:"Synthetic site",status:"pending"}]
+    : []});
+ }));
+ render(wrap(<DmsDocumentTagsSection documentId={9} documentTypeCode="TRAINING_CERTIFICATE" isViewing={false}
+  changes={{added:[],removed:[]}} onChange={()=>{}} onPickerOpenChange={()=>{}} isSaving={false}/>));
+ await screen.findByText("Synthetic site");
+ expect(screen.getByRole("button",{name:"Suggest Tags"})).toHaveProperty("disabled",false);
+ expect(screen.getByRole("button",{name:"Accept"})).toHaveProperty("disabled",false);
+ expect(screen.getByRole("button",{name:"Reject"})).toHaveProperty("disabled",false);
 });

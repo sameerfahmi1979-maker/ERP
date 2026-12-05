@@ -682,7 +682,7 @@ async function runTagSuggestionsStepSystem(
 
     const { data: doc } = await db
       .from("dms_documents")
-      .select("id, document_no, title, ai_summary, dms_document_types!left(name_en), dms_document_categories!left(name_en)")
+      .select("id, document_no, title, ai_summary, dms_document_types!left(name_en, type_code), dms_document_categories!left(name_en)")
       .eq("id", documentId)
       .is("deleted_at", null)
       .maybeSingle();
@@ -690,6 +690,11 @@ async function runTagSuggestionsStepSystem(
     if (!doc) return { success: false, error: "Document not found." };
 
     const d = doc as Record<string, unknown>;
+    const documentType = d.dms_document_types as { name_en?: string; type_code?: string } | null;
+    if (documentType?.type_code === "EMIRATES_ID") {
+      return { success: true, skipped: true, error: "Emirates ID requires reviewed catalog tags." };
+    }
+
     const aiSummary = (d.ai_summary as string | null) ?? null;
     if (!aiSummary?.trim()) {
       return { success: true, skipped: true, error: "No AI summary for tag suggestions." };
@@ -728,7 +733,7 @@ async function runTagSuggestionsStepSystem(
       return { success: true, skipped: true, error: "All available tags already applied." };
     }
 
-    const docTypeName = (d.dms_document_types as { name_en?: string } | null)?.name_en ?? null;
+    const docTypeName = documentType?.name_en ?? null;
     const catName     = (d.dms_document_categories as { name_en?: string } | null)?.name_en ?? null;
 
     const systemPrompt =

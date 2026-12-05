@@ -201,6 +201,8 @@ function DmsDocumentRecordFormInner({
     setSavedType({serverType: serverDocumentTypeId, value: serverDocumentTypeId});
   }
   const savedDocumentTypeId = savedType.serverType === serverDocumentTypeId ? savedType.value : serverDocumentTypeId;
+  const savedDocumentTypeCode = (savedDocumentTypeId === serverDocumentTypeId ? doc?.document_type?.type_code : undefined)
+    ?? documentTypes.find(type => type.id === savedDocumentTypeId)?.type_code ?? null;
   const [categoryId, setCategoryId] = useState<number | null>(() => {
     return creation.pending?.payload.category_id ?? getDraftNullableId("category_id", doc?.category_id);
   });
@@ -550,7 +552,7 @@ function DmsDocumentRecordFormInner({
 
         {/* ── Tags ── */}
         <ERPRecordSectionPanel id="tags" activeId={activeSection} lazyMount>
-          <DmsDocumentTagsSection documentId={effectiveDocId} isViewing={isViewing} isSaving={isSubmitting}
+          <DmsDocumentTagsSection documentId={effectiveDocId} documentTypeCode={savedDocumentTypeCode} isViewing={isViewing} isSaving={isSubmitting}
             changes={tagChanges} onChange={setTagChanges} onPickerOpenChange={setChildDialogOpen} />
         </ERPRecordSectionPanel>
 

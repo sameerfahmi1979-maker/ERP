@@ -21,6 +21,7 @@ import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { getDmsAiProvider } from "@/lib/dms/ai/factory";
+import { checkDocumentConfidentialityAccess } from "@/lib/dms/document-access";
 import { revalidatePath } from "next/cache";
 import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
 
@@ -49,6 +50,7 @@ export type DmsTagSuggestionRow = {
 const TAG_CONTENT_MAX_CHARS = 2_000;
 const TAG_PROMPT_VERSION = "v1.0";
 const MAX_TAG_SUGGESTIONS = 5;
+const NO_SITE_TAG_MESSAGE = "The current catalogue has no controlled site tag for Emirates ID.";
 
 // ── Feature flag ──────────────────────────────────────────────────────────────
 
@@ -74,6 +76,23 @@ function canEditDoc(ctx: Awaited<ReturnType<typeof getAuthContext>>) {
     hasPermission(ctx, "dms.admin") ||
     ctx.roleCodes.includes("system_admin")
   );
+}
+
+async function readTagDocumentType(
+  supabase: Awaited<ReturnType<typeof createClient>>, documentId: number,
+): Promise<string | null> {
+  const { data, error } = await supabase.from("dms_documents")
+    .select("dms_document_types!left(type_code)").eq("id", documentId).is("deleted_at", null).single();
+  const type = z.object({ type_code: z.string().min(1) }).safeParse(data?.dms_document_types);
+  return error || !type.success ? null : type.data.type_code;
+}
+
+async function readTagSuggestionAcceptanceBlocker(
+  supabase: Awaited<ReturnType<typeof createClient>>, documentId: number,
+): Promise<string | null> {
+  const typeCode = await readTagDocumentType(supabase, documentId);
+  if (!typeCode) return "The current document type could not be confirmed.";
+  return typeCode === "EMIRATES_ID" ? NO_SITE_TAG_MESSAGE : null;
 }
 
 // ── Zod schema for AI tag suggestions ─────────────────────────────────────────
@@ -142,10 +161,10 @@ function buildTagUserMessage(params: {
 
 export async function suggestDmsDocumentTags(
   documentId: number
-): Promise<ActionResult<DmsTagSuggestionRow[]>> {
+): Promise<ActionResult<DmsTagSuggestionRow[]> & { reason?: "no_controlled_site_tag" }> {
   const ctx = await getAuthContext();
   if (!canEditDoc(ctx)) {
-    return { success: false, error: "Permission denied. Requires dms.documents.edit or dms.admin." };
+    return { success: false, error: "Permission denied." };
   }
 
   const docIdParsed = z.number().int().positive().safeParse(documentId);
@@ -153,25 +172,32 @@ export async function suggestDmsDocumentTags(
     return { success: false, error: "Invalid document ID." };
   }
 
-  const enabled = await isDmsAutoTagsEnabled();
-  if (!enabled) {
-    return { success: false, error: "AI Tag Suggestions feature is currently disabled." };
-  }
-
-  const { provider, configId } = await getDmsAiProvider();
-  if (!provider.isConfigured()) {
-    return { success: false, error: "AI provider is not configured." };
-  }
-
   try {
     const supabase = await createClient();
+    const editAccess = await checkDocumentConfidentialityAccess(supabase, documentId, ctx, "dms.documents.edit");
+    if (!editAccess.allowed) return { success: false, error: "Permission denied." };
+
+    const typeCode = await readTagDocumentType(supabase, documentId);
+    if (!typeCode) {
+      return { success: false, error: "The current document type could not be confirmed." };
+    }
+    if (typeCode === "EMIRATES_ID") {
+      return { success: true, data: [], reason: "no_controlled_site_tag" };
+    }
+    if (!(await isDmsAutoTagsEnabled())) {
+      return { success: false, error: "AI Tag Suggestions feature is currently disabled." };
+    }
+    const { provider, configId } = await getDmsAiProvider();
+    if (!provider.isConfigured()) {
+      return { success: false, error: "AI provider is not configured." };
+    }
 
     // Load document
     const { data: doc, error: docError } = await supabase
       .from("dms_documents")
       .select(
         `id, document_no, title, ai_summary,
-         dms_document_types!left(name_en),
+         dms_document_types!left(name_en, type_code),
          dms_document_categories!left(name_en)`
       )
       .eq("id", documentId)
@@ -187,9 +213,13 @@ export async function suggestDmsDocumentTags(
       document_no: string;
       title: string;
       ai_summary: string | null;
-      dms_document_types: { name_en: string } | null;
+      dms_document_types: { name_en: string; type_code: string } | null;
       dms_document_categories: { name_en: string } | null;
     };
+
+    if (docRow.dms_document_types?.type_code !== typeCode) {
+      return { success: false, error: "The document type changed. Refresh before generating suggestions." };
+    }
 
     // Load existing tags on this document
     const { data: existingDocTags } = await supabase
@@ -401,6 +431,8 @@ export async function applyDmsTagSuggestions(
 
   try {
     const supabase = await createClient();
+    const blocker = await readTagSuggestionAcceptanceBlocker(supabase, documentId);
+    if (blocker) return { success: false, error: blocker };
 
     // Load suggestions to apply
     const { data: suggestions, error: loadError } = await supabase
@@ -504,6 +536,8 @@ export async function createAndApplyDmsTagSuggestion(
 
   try {
     const supabase = await createClient();
+    const blocker = await readTagSuggestionAcceptanceBlocker(supabase, documentId);
+    if (blocker) return { success: false, error: blocker };
 
     // Load the suggestion
     const { data: sugg, error: suggErr } = await supabase

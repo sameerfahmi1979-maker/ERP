@@ -64,8 +64,11 @@ describe("encrypted filesystem export staging",()=>{
       await recoverExportSpool(config);
       expect(await readdir(join(root,"slot-0"))).toContain(file);
       child.kill("SIGKILL");await exit;
-      await recoverExportSpool(config);
-      expect(await readdir(join(root,"slot-0"))).toEqual(["format-v1"]);
+      // The native lock helper can still be closing after the writer exits.
+      await expect.poll(async () => {
+        await recoverExportSpool(config);
+        return readdir(join(root,"slot-0"));
+      }, { interval:25, timeout:5000 }).toEqual(["format-v1"]);
     } finally {if(child.exitCode===null && child.signalCode===null)child.kill("SIGKILL");}
   },30000);
   it("bounds charged allocation before writing and rejects unexpected files or changed deployment layout",async()=>{

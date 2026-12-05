@@ -78,13 +78,20 @@ function canEditDoc(ctx: Awaited<ReturnType<typeof getAuthContext>>) {
   );
 }
 
-async function readTagSuggestionAcceptanceBlocker(
+async function readTagDocumentType(
   supabase: Awaited<ReturnType<typeof createClient>>, documentId: number,
 ): Promise<string | null> {
   const { data, error } = await supabase.from("dms_documents")
     .select("dms_document_types!left(type_code)").eq("id", documentId).is("deleted_at", null).single();
-  const typeCode = data?.dms_document_types?.type_code;
-  if (error || !typeCode) return "The current document type could not be confirmed.";
+  const type = z.object({ type_code: z.string().min(1) }).safeParse(data?.dms_document_types);
+  return error || !type.success ? null : type.data.type_code;
+}
+
+async function readTagSuggestionAcceptanceBlocker(
+  supabase: Awaited<ReturnType<typeof createClient>>, documentId: number,
+): Promise<string | null> {
+  const typeCode = await readTagDocumentType(supabase, documentId);
+  if (!typeCode) return "The current document type could not be confirmed.";
   return typeCode === "EMIRATES_ID" ? NO_SITE_TAG_MESSAGE : null;
 }
 
@@ -170,6 +177,21 @@ export async function suggestDmsDocumentTags(
     const editAccess = await checkDocumentConfidentialityAccess(supabase, documentId, ctx, "dms.documents.edit");
     if (!editAccess.allowed) return { success: false, error: "Permission denied." };
 
+    const typeCode = await readTagDocumentType(supabase, documentId);
+    if (!typeCode) {
+      return { success: false, error: "The current document type could not be confirmed." };
+    }
+    if (typeCode === "EMIRATES_ID") {
+      return { success: true, data: [], reason: "no_controlled_site_tag" };
+    }
+    if (!(await isDmsAutoTagsEnabled())) {
+      return { success: false, error: "AI Tag Suggestions feature is currently disabled." };
+    }
+    const { provider, configId } = await getDmsAiProvider();
+    if (!provider.isConfigured()) {
+      return { success: false, error: "AI provider is not configured." };
+    }
+
     // Load document
     const { data: doc, error: docError } = await supabase
       .from("dms_documents")
@@ -195,20 +217,8 @@ export async function suggestDmsDocumentTags(
       dms_document_categories: { name_en: string } | null;
     };
 
-    const typeCode = docRow.dms_document_types?.type_code;
-    if (!typeCode) {
-      return { success: false, error: "The current document type could not be confirmed." };
-    }
-    if (typeCode === "EMIRATES_ID") {
-      return { success: true, data: [], reason: "no_controlled_site_tag" };
-    }
-
-    if (!(await isDmsAutoTagsEnabled())) {
-      return { success: false, error: "AI Tag Suggestions feature is currently disabled." };
-    }
-    const { provider, configId } = await getDmsAiProvider();
-    if (!provider.isConfigured()) {
-      return { success: false, error: "AI provider is not configured." };
+    if (docRow.dms_document_types?.type_code !== typeCode) {
+      return { success: false, error: "The document type changed. Refresh before generating suggestions." };
     }
 
     // Load existing tags on this document

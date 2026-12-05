@@ -37,6 +37,7 @@ describe("AI tag generation authority and Emirates ID policy", () => {
       document_id: 9, permission_code: "dms.documents.edit",
     });
     expect(mocks.from).toHaveBeenCalledExactlyOnceWith("dms_documents");
+    expect(document.select).toHaveBeenCalledExactlyOnceWith("dms_document_types!left(type_code)");
     expect(document.eq).toHaveBeenCalledWith("id", 9);
     expect(document.is).toHaveBeenCalledWith("deleted_at", null);
     expect(mocks.provider).not.toHaveBeenCalled();
@@ -73,6 +74,29 @@ describe("AI tag generation authority and Emirates ID policy", () => {
       success: false, error: "The current document type could not be confirmed.",
     });
     expect(mocks.provider).not.toHaveBeenCalled();
+  });
+
+  it("returns the disabled setting for another type without reading provider inputs", async () => {
+    const document = pointRead({ dms_document_types: { type_code: "TRAINING_CERTIFICATE" } });
+    mocks.from.mockReturnValueOnce(document).mockReturnValueOnce(pointRead({ is_enabled: false }));
+    await expect(suggestDmsDocumentTags(9)).resolves.toEqual({
+      success: false, error: "AI Tag Suggestions feature is currently disabled.",
+    });
+    expect(document.select).toHaveBeenCalledExactlyOnceWith("dms_document_types!left(type_code)");
+    expect(mocks.from.mock.calls).toEqual([["dms_documents"], ["erp_ai_feature_flags"]]);
+    expect(mocks.provider).not.toHaveBeenCalled();
+  });
+
+  it("holds before dispatch when the type changes in the input read", async () => {
+    mocks.from.mockReturnValueOnce(pointRead({ dms_document_types: { type_code: "TRAINING_CERTIFICATE" } }))
+      .mockReturnValueOnce(pointRead({ is_enabled: true }))
+      .mockReturnValueOnce(pointRead({ dms_document_types: { type_code: "EMIRATES_ID" } }));
+    const callStructuredCompletion = vi.fn();
+    mocks.provider.mockResolvedValue({ provider: { isConfigured: () => true, callStructuredCompletion } });
+    await expect(suggestDmsDocumentTags(9)).resolves.toEqual({
+      success: false, error: "The document type changed. Refresh before generating suggestions.",
+    });
+    expect(callStructuredCompletion).not.toHaveBeenCalled();
   });
 
   it("retains provider selection for an authorized record of a different type when enabled", async () => {

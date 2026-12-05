@@ -45,8 +45,8 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'vendor/shadcn/tailwind.css':'146941ac3ff65496fdf1cb306e697255328e4dadc7c105d66e36bb031b00f6d6',
  // Reviewed registry fixes for cross-spawn and DOMPurify preserve the
  // exact resolved package versions and integrity checks.
- 'package.json':'b34365e7f9dea99123409fc56a19e5f3b794b8067388bccbebebc1e84423ecd0',
- 'package-lock.json':'b27d5157d2f33b6d22fec7232555b0ff33eebd353552b264250224f25038839b',
+ 'package.json':'e28ec1748a2fe57325e5750cd529cd5763a3d1295cd10b6e95408df53937f68a',
+ 'package-lock.json':'e1e0cf1beeb260d654b14ccbaa9e74d8bff41b75a70d01ba1bcb3a7b25159e2e',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
  // The already-verified capacity changes instrument the same PDF parser and renderer.
@@ -58,7 +58,7 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',
  'tooling/dms/validate-intake.cjs':'d524803ef5049bf600ca16e37ef74229b7dd494792df677326a1e7765f1764c6'
 };
-export const LOCK_GRAPH_SHA='0010736e13d4d78a3864fdb3b55dbc9456cab7311706b998f63760822b6d660a';
+export const LOCK_GRAPH_SHA='3f511e06bbb73b0afc114e2fbe6d3a1ef136490d29c85fe2a8431989128d9345';
 export const TRUST_ROOTS=['/etc/ssl/certs','/usr/local/share/ca-certificates','/etc/ca-certificates.conf','/usr/local/etc/npmrc','/etc/npmrc','/root/.npmrc','/home/node/.npmrc','/root/.npm','/home/node/.npm'];
 // F07 ships exactly one reviewed parser subprocess, not the developer tooling
 // tree. Keep strict runtime layout/hash checks and all original trust gates.

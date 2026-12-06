@@ -5,6 +5,7 @@ import {getAuthContext, hasPermission, type AuthContext} from "@/lib/rbac/check"
 import {createClient} from "@/lib/supabase/server";
 import {getAllowedConfidentialityLevels} from "@/lib/dms/confidentiality";
 import {collectCompletePages} from "@/lib/reads/complete-pages";
+import {readDmsPageTags} from "./dms-page-tags";
 import {dmsBrowserCriteriaSchema, dmsBrowserResponseSchema, type DmsBrowserResponse} from "@/lib/reads/dms-browser-schema";
 
 const id = z.number().int().positive().refine(Number.isSafeInteger), text = z.string().nullable();
@@ -96,13 +97,20 @@ export async function readDmsBrowser(input: unknown, context?: AuthContext, call
         const q = db.rpc("f03_has_document_permission", {document_id: p.documentId, permission_code: permission}); if (signal) q.abortSignal(signal);
         const r = await q; signal?.throwIfAborted(); if (r.error || typeof r.data !== "boolean") throw Error("Document capability unavailable"); return r.data;
       };
-      const [result, canPreview, canDownload] = await Promise.all([
+      const assignedTags = p.includeTags ? readDmsPageTags(db, [doc.id], signal)
+        .then(groups => (groups.get(doc.id) ?? []).map(row => ({id: row.tag_id, name: row.tag?.tag_name ?? null})))
+        .catch(() => {
+          signal.throwIfAborted();
+          return null;
+        }) : undefined;
+      const [result, canPreview, canDownload, tags] = await Promise.all([
         nativePage(head => select("dms_document_files", "id,document_id,file_name,mime_type,file_size_bytes", head).eq("document_id", p.documentId).is("deleted_at", null).order("id", {ascending: true}), p.offset, p.limit),
-        capability("dms.documents.preview"), capability("dms.documents.download"),
+        capability("dms.documents.preview"), capability("dms.documents.download"), assignedTags,
       ]);
       const rows = z.array(z.object({id, document_id: id, file_name: z.string(), mime_type: text, file_size_bytes: z.number().int().nonnegative().nullable()}).strip()).parse(result.rows);
       if (rows.some(row => row.document_id !== p.documentId)) throw Error("File membership mismatch");
       return output({criteria: p, asOf, availability: "available", totalCount: result.totalCount, document: rowDto(doc), canPreview, canDownload,
+        ...(p.includeTags ? {assignedTags: tags} : {}),
         rows: rows.map(row => ({id: row.id, fileName: row.file_name, mimeType: row.mime_type, fileSizeBytes: row.file_size_bytes}))});
     }
     const shared=await searchDocuments({query:p.query,mode:"content",offset:p.offset,pageSize:p.limit,nullsFirst:true,includeExcerpts:true,

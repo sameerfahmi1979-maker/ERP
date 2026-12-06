@@ -52,6 +52,10 @@ export function readConnectionConfig(env, { intakeOnly = false } = {}) {
   return Object.freeze({ ...config, clientSecret: env.GRAPH_CLIENT_SECRET });
 }
 
+function graphSkipToken(url) {
+  return url.searchParams.get('$skiptoken') || url.searchParams.get('$skipToken');
+}
+
 function isDeltaCursor(value, driveId, graphOrigin) {
   if (typeof value !== 'string' || value.length > 32768) return false;
   try {
@@ -61,7 +65,7 @@ function isDeltaCursor(value, driveId, graphOrigin) {
     if (version !== 'v1.0' || drives !== 'drives' || decodeURIComponent(drive) !== driveId || root !== 'root') return false;
     if (!action || url.pathname.split('/').length !== 6) return false;
     if (/^delta\(token=.+\)$/.test(action)) return true;
-    const token = url.searchParams.get('token') || url.searchParams.get('$skiptoken');
+    const token = url.searchParams.get('token') || graphSkipToken(url);
     return action === 'delta' && Boolean(token) && token !== 'latest';
   } catch {
     return false;
@@ -163,7 +167,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     }
   }
 
-  async function readChangePage(cursor, shutdown, { includeAllFiles = false } = {}) {
+  async function readDeltaPage(cursor, shutdown) {
     if (cursor !== null && !isDeltaCursor(cursor, config.driveId, graphOrigin)) throw new ConnectionError('delta_cursor_invalid');
     const deadline = AbortSignal.timeout(90_000);
     const signal = shutdown ? AbortSignal.any([deadline, shutdown]) : deadline;
@@ -177,9 +181,25 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         (cursor === null && (result.value.length !== 0 || next != null))) {
       throw new ConnectionError('delta_page_invalid');
     }
+    return { entries: result.value, cursor: continuation, more: next != null, signal };
+  }
+
+  async function inventoryWindowUnchanged(cursor, shutdown) {
+    if (cursor === null) throw new ConnectionError('delta_cursor_invalid');
+    const saved = await readDeltaPage(cursor, shutdown);
+    if (saved.more || saved.entries.length) return false;
+    // A saved nextLink can finish an older enumeration. Query its terminal deltaLink
+    // once more to cover changes through the end of this inventory walk.
+    const current = await readDeltaPage(saved.cursor, shutdown);
+    return !current.more && current.entries.length === 0;
+  }
+
+  async function readChangePage(cursor, shutdown, { includeAllFiles = false } = {}) {
+    const page = await readDeltaPage(cursor, shutdown);
+    const { signal } = page;
     // The delta feed may repeat an ID. Use its last occurrence on the page.
     const latest = new Map();
-    for (const entry of result.value) {
+    for (const entry of page.entries) {
       if (typeof entry?.id !== 'string' || !itemId.test(entry.id)) throw new ConnectionError('delta_item_invalid');
       latest.set(entry.id, entry);
     }
@@ -217,7 +237,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       changes.push({ id, kind: 'file', name: item.name, version: `${item.cTag ? 'c' : 'e'}:${tag}`,
         mime: item.file.mimeType, size: item.size, ancestors });
     }
-    return { cursor: continuation, more: next != null, changes };
+    return { cursor: page.cursor, more: page.more, changes };
   }
 
   async function resolveAncestry(item, parents, signal, rejectRemote = false, strictPermission = false) {
@@ -325,7 +345,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         throw new ConnectionError('reconciliation_children_page_invalid');
       }
       if (url.origin !== graphOrigin || url.pathname !== base.pathname || url.username || url.password ||
-          url.hash || value.length > 8192 || !url.searchParams.has('$skiptoken')) {
+          url.hash || value.length > 8192 || !graphSkipToken(url)) {
         throw new ConnectionError('reconciliation_children_page_invalid');
       }
     }
@@ -487,6 +507,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     verifyFolders,
     verifySource: signal => verifyFolder('source', config.sourceId, null, signal),
     readChangePage,
+    inventoryWindowUnchanged,
     readReconciliationFolder,
     readReconciliationPage,
     readReconciliationMetadata,

@@ -392,6 +392,7 @@ export function invalidateDmsMetadataDefinitions(queryClient: QueryClient): void
 }
 
 export function invalidateDmsTags(queryClient: QueryClient): void {
+  invalidateDmsBrowserReads(queryClient, ["files"]);
   void queryClient.invalidateQueries({ queryKey: ["dms", "admin", "tags"] });
   void queryClient.invalidateQueries({ queryKey: ["dms", "admin", "overview"] });
 }

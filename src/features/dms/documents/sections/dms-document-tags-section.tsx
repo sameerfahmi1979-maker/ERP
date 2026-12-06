@@ -14,6 +14,7 @@ import { DmsAddTagsDialog } from "./dms-add-tags-dialog";
 import type { DmsCatalogueTag } from "@/server/reads/dms-tag-catalogue";
 
 import { queryKeys } from "@/lib/query/query-keys";
+import { invalidateDmsDocumentRecord } from "@/lib/query/invalidation";
 import { suggestDmsDocumentTags, applyDmsTagSuggestions, rejectDmsTagSuggestions, createAndApplyDmsTagSuggestion } from "@/server/actions/dms/ai-tags";
 
 interface DmsDocumentTagsSectionProps {
@@ -123,8 +124,8 @@ export function DmsDocumentTagsSection({ documentId, documentTypeCode, isViewing
             ? `Tag "${suggestion.suggestedTagName}" created and applied`
             : "Tag applied"
         );
+        invalidateDmsDocumentRecord(qc, documentId);
         await refetchSuggestions();
-        qc.invalidateQueries({ queryKey: queryKeys.dms.documentTags(documentId) });
       } else {
         toast.error(r.error ?? "Failed to apply suggestion");
       }

@@ -20,6 +20,7 @@ function fixture({ graph: graphOverrides, client: clientOverrides, now = () => s
   const calls = [];
   const graph = {
     verifySource: async () => { calls.push('verify'); },
+    inventoryWindowUnchanged: async () => true,
     readChangePage: async (cursor, _signal, options) => {
       calls.push(['delta', cursor, options]);
       return { cursor: cursor === null ? 'anchor' : 'delta-final', changes: [], more: false };
@@ -140,6 +141,94 @@ test('starts a daily reconciliation from a durable checkpoint without losing the
   f.calls.length = 0;
   await f.adapter.scan({ checkpoint: result.checkpoint, fence: async () => true });
   assert.deepEqual(f.calls, ['verify', ['delta', checkpoint.deltaCursor, { includeAllFiles: true }]]);
+});
+
+test('resets only an expired folder page and preserves the delta anchor, queued sibling and source version', async () => {
+  for (const id of [config.sourceId, 'child']) {
+    const sibling = { id: 'other', cursor: null };
+    const stored = { ...checkpoint, mode: 'inventory', fullInventory: true,
+      folders: [{ id, cursor: 'expired-page' }, sibling] };
+    const seen = [];
+    const repeated = { ...item, ancestors: id === config.sourceId ? [id] : [id, config.sourceId] };
+    const f = fixture({ graph: { readReconciliationPage: async (root, folder, cursor) => {
+      assert.equal(root, config.sourceId);
+      seen.push([folder, cursor]);
+      if (cursor === 'expired-page') throw new ConnectionError('reconciliation_children_http_410');
+      return { entries: folder === id ? [{ file: repeated }] : [], next: null };
+    } } });
+    const step = checkpoint => f.adapter.scan({ checkpoint, reconcile: true, fence: async () => true });
+    const reset = await step(stored);
+    assert.deepEqual(reset, { checkpoint: { ...stored, folders: [sibling, { id, cursor: null }] }, changes: [], more: true });
+    const afterSibling = await step(reset.checkpoint);
+    const finished = await step(afterSibling.checkpoint);
+    assert.deepEqual(seen, [[id, 'expired-page'], [sibling.id, null], [id, null]]);
+    assert.equal(finished.checkpoint.deltaCursor, stored.deltaCursor);
+    assert.equal(finished.more, false);
+    assert.deepEqual(finished.changes, [{ kind: 'file', ...repeated }]);
+    assert.deepEqual(f.calls, ['verify', 'verify', 'verify']);
+  }
+});
+
+test('a first-page 410 or a transient error preserves the stored inventory checkpoint', async () => {
+  for (const [cursor, message] of [[null, 'reconciliation_children_http_410'], ['saved-page', 'reconciliation_children_http_503']]) {
+    const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor }] };
+    const original = structuredClone(stored);
+    const f = fixture({ graph: { readReconciliationPage: async () => { throw new ConnectionError(message); } } });
+    await assert.rejects(f.adapter.scan({ checkpoint: stored, fence: async () => true }), { message });
+    assert.deepEqual(stored, original);
+  }
+});
+
+test('a changing source or expired drive anchor prevents a missing-file sweep after a full walk', async () => {
+  const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor: 'last-page' }] };
+  for (const state of ['changed', 'expired', 'quiet']) {
+    const checked = [];
+    const f = fixture({ graph: {
+      readReconciliationPage: async () => ({ entries: [], next: null }),
+      inventoryWindowUnchanged: async anchor => {
+        checked.push(anchor);
+        if (state === 'expired') throw new ConnectionError('delta_page_http_410');
+        return state === 'quiet';
+      },
+    } });
+    const result = await f.adapter.scan({ checkpoint: stored, fence: async () => true });
+    assert.deepEqual(checked, [stored.deltaCursor]);
+    assert.equal(result.checkpoint.fullInventoryIncomplete, state !== 'quiet');
+    assert.equal(result.checkpoint.deltaCursor, stored.deltaCursor);
+    assert.equal(result.checkpoint.mode, 'delta');
+    assert.deepEqual(result.changes, []);
+  }
+});
+
+test('an incomplete full inventory stays incomplete across delta and moved-folder pages until a complete full walk', async () => {
+  const f = fixture({ graph: {
+    readChangePage: async () => ({ changes: [{ id: 'moved', kind: 'folder' }], cursor: 'next-delta', more: false }),
+    readReconciliationPage: async () => ({ entries: [], next: null }),
+  } });
+  const step = (checkpoint, reconcile = false) => f.adapter.scan({ checkpoint, reconcile, fence: async () => true });
+  const delta = await step({ ...checkpoint, fullInventoryIncomplete: true });
+  assert.equal(delta.checkpoint.fullInventoryIncomplete, true);
+  const folder = await step(delta.checkpoint);
+  assert.equal(folder.checkpoint.fullInventoryIncomplete, true);
+  const full = await step(folder.checkpoint, true);
+  assert.equal(full.checkpoint.fullInventoryIncomplete, false);
+  assert.equal(full.checkpoint.lastReconciledAt, scanTime);
+});
+
+test('an inconclusive transient probe or a lost lease leaves the last full inventory page available for retry', async () => {
+  const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor: 'last-page' }] };
+  for (const loseLease of [false, true]) {
+    let current = true;
+    const original = structuredClone(stored);
+    const f = fixture({ graph: { inventoryWindowUnchanged: async () => {
+      if (!loseLease) throw new ConnectionError('delta_page_http_503');
+      current = false;
+      return true;
+    } } });
+    await assert.rejects(f.adapter.scan({ checkpoint: stored, fence: async () => current }),
+      { message: loseLease ? 'dms_intake_claim_unavailable' : 'delta_page_http_503' });
+    assert.deepEqual(stored, original);
+  }
 });
 
 test('publishes a single verified upload and leaves AI Fill for its own worker', async () => {

@@ -12,6 +12,7 @@ afterEach(() => clients.splice(0).forEach(q => q.clear()));
 const cases: {name: string; run: (q: QueryClient) => void; operations: Operation[]}[] = [
   {name: "document list", run: invalidation.invalidateDmsDocuments, operations: ["search", "files"]},
   {name: "document metadata", run: q => invalidation.invalidateDmsDocument(q, 11), operations: ["search", "files"]},
+  {name: "registered tag labels", run: invalidation.invalidateDmsTags, operations: ["files"]},
   {name: "record", run: q => invalidation.invalidateDmsDocumentRecord(q, 11), operations: ["search", "files"]},
   {name: "confirmed apply metadata", run: q => invalidation.invalidateDmsApplyToErp(q, 11), operations: ["search", "files"]},
   {name: "files", run: q => invalidation.invalidateDmsDocumentFiles(q, 11), operations: ["search", "files"]},

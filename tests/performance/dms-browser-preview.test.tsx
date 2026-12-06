@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {cleanup, fireEvent, render, screen} from "@testing-library/react";
+import {cleanup, fireEvent, render, screen, within} from "@testing-library/react";
 import {afterEach, expect, it, vi} from "vitest";
 const state = vi.hoisted(() => ({openTab: vi.fn()}));
 vi.mock("@/hooks/use-workspace", () => ({useWorkspace: () => ({openTab: state.openTab})}));
@@ -10,6 +10,20 @@ import type {DmsBrowserDocument} from "@/server/actions/dms/browser";
 const doc: DmsBrowserDocument = {id: 7, documentNo: "SYN-7", title: "Synthetic document", typeNameEn: "Test", typeCode: "TEST", status: "active", issueDate: null, expiryDate: null,
   matchSource: "metadata", contentExcerpt: null, files: [{id: 71, fileName: "Synthetic.pdf", mimeType: "application/pdf", fileSizeBytes: 50}]};
 afterEach(() => {cleanup(); state.openTab.mockClear();});
+it("distinguishes an assigned label, an empty assignment and an unavailable read without blocking files", () => {
+  const retry = vi.fn();
+  const view = render(<DmsBrowserPreview document={doc} assignedTags={[{id:55,name:"Onshore"}]}/>);
+  const tags = () => within(screen.getByRole("group", {name:"Assigned tags"}));
+  expect(tags().getByText("Onshore")).toBeTruthy();
+  view.rerender(<DmsBrowserPreview document={doc} assignedTags={[]}/>);
+  expect(tags().getByText("No tags assigned")).toBeTruthy();
+  expect(screen.queryByText("Onshore")).toBeNull();
+  view.rerender(<DmsBrowserPreview document={doc} assignedTags={null} onRetryTags={retry}/>);
+  expect(tags().queryByText("No tags assigned")).toBeNull();
+  fireEvent.click(tags().getByRole("button",{name:"Retry tags"}));
+  expect(retry).toHaveBeenCalledOnce();
+  expect(screen.getByTitle("Synthetic.pdf")).toBeTruthy();
+});
 it("default caller retains the existing protected inline/download paths and full-record workspace route", () => {
   render(<DmsBrowserPreview document={doc}/>);
   expect(screen.getByTitle("Synthetic.pdf").getAttribute("src")).toBe("/api/dms/file?fileId=71&disposition=inline");

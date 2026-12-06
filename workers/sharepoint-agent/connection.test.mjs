@@ -194,6 +194,45 @@ test('enumerates a verified subfolder, its paginated children and no private ind
   await assert.rejects(graph.readReconciliationFolder('OUTSIDE', { maxItems: 20 }), /reconciliation_folder_out_of_scope/);
 });
 
+test('follows the original Graph children and delta next links with either documented skip-token spelling', async () => {
+  const parent = { id: 'drive-root', driveId: env.GRAPH_DRIVE_ID };
+  const metadata = root + '/items/' + env.GRAPH_SOURCE_FOLDER_ID + '?$select=id,name,folder,file,remoteItem,parentReference,eTag,cTag,size';
+  const list = root + '/items/' + env.GRAPH_SOURCE_FOLDER_ID + '/children';
+  for (const key of ['$skipToken', '$skiptoken']) {
+    const childLink = list + '?' + key + '=opaque%2Bpart%2Fvalue';
+    const deltaLink = root + '/root/delta?' + key + '=opaque%2Bpart%2Fvalue';
+    const f = fixture({
+      [metadata]: { id: env.GRAPH_SOURCE_FOLDER_ID, folder: {}, parentReference: parent },
+      [childLink]: { value: [] },
+      [deltaLink]: { value: [], '@odata.deltaLink': cursor },
+    });
+    assert.deepEqual(await f.connection.readReconciliationPage(env.GRAPH_SOURCE_FOLDER_ID, env.GRAPH_SOURCE_FOLDER_ID, childLink),
+      { entries: [], next: null });
+    assert.deepEqual(await f.connection.readChangePage(deltaLink), { cursor, changes: [], more: false });
+    assert.ok(f.requests.some(request => request.url === childLink));
+    assert.ok(f.requests.some(request => request.url === deltaLink));
+  }
+});
+
+test('checks raw Graph watermarks without looking up out-of-scope item metadata', async () => {
+  const terminal = root + '/root/delta?token=after-walk';
+  const fresh = root + '/root/delta?token=confirmed';
+  const next = root + '/root/delta?$skiptoken=more';
+  const emptyTerminal = { value: [], '@odata.deltaLink': terminal };
+  const change = { id: 'unrelated-drive-row' };
+  for (const [first, second, unchanged] of [
+    [{ value: [change], '@odata.deltaLink': terminal }, null, false],
+    [{ value: [], '@odata.nextLink': next }, null, false],
+    [emptyTerminal, { value: [change], '@odata.deltaLink': fresh }, false],
+    [emptyTerminal, { value: [], '@odata.deltaLink': fresh }, true],
+  ]) {
+    const f = fixture({ [cursor]: first, ...(second ? { [terminal]: second } : {}) });
+    assert.equal(await f.connection.inventoryWindowUnchanged(cursor), unchanged);
+    const graphRequests = f.requests.filter(request => request.url.startsWith(root));
+    assert.deepEqual(graphRequests.map(request => request.url), second ? [cursor, terminal] : [cursor]);
+  }
+});
+
 const reconciliationFolder = 'employee-folder';
 const reconciliationId = 'source-item';
 const contentURL = `${root}/items/${reconciliationId}/content`;

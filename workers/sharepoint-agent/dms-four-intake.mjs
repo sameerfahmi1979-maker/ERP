@@ -101,13 +101,19 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
         const finishedFullWalk = current.fullInventory && !pending.length;
         return nextCheckpoint(current.deltaCursor, pending,
           finishedFullWalk ? now() : current.lastReconciledAt ?? 0, Boolean(current.fullInventory && pending.length),
-          Boolean(current.fullInventory && (current.fullInventoryIncomplete || incomplete)));
+          Boolean(current.fullInventoryIncomplete || (current.fullInventory && incomplete)));
       }
       await ensureCurrent(fence);
       let page;
       try {
         page = await graph.readReconciliationPage(sourceId, folder.id, folder.cursor, signal, { includeUnavailable: true });
       } catch (error) {
+        if (folder.cursor !== null && error instanceof ConnectionError && error.message === 'reconciliation_children_http_410') {
+          await ensureCurrent(fence);
+          // Re-list this folder after its queued siblings. The original change-feed anchor
+          // and the native item/version keys still cover moves and repeated discoveries.
+          return { checkpoint: inventoryCheckpoint([...rest, { id: folder.id, cursor: null }]), changes: [], more: true };
+        }
         if (folder.id === sourceId || !(error instanceof ConnectionError) || ![
           'reconciliation_folder_out_of_scope', 'reconciliation_children_http_404', 'reconciliation_children_http_403',
           'delta_item_http_403',
@@ -136,6 +142,17 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       const pending = page.next === null ? rest : [{ id: folder.id, cursor: page.next }, ...rest];
       await ensureCurrent(fence);
       const next = inventoryCheckpoint(enqueueFolders(pending, children));
+      if (current.fullInventory && next.mode === 'delta' && !next.fullInventoryIncomplete) {
+        try {
+          // A concurrent move can shift a children page past an unchanged sibling.
+          // Only a quiet walk may mark an unobserved source version as missing.
+          next.fullInventoryIncomplete = await graph.inventoryWindowUnchanged(current.deltaCursor, signal) !== true;
+        } catch (error) {
+          if (!(error instanceof ConnectionError) || error.message !== 'delta_page_http_410') throw error;
+          next.fullInventoryIncomplete = true;
+        }
+        await ensureCurrent(fence);
+      }
       return { checkpoint: next, changes, more: next.mode === 'inventory' || !reconcile };
     }
 
@@ -162,7 +179,8 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       else throw new ConnectionError('dms_intake_delta_entry_invalid');
     }
     await ensureCurrent(fence);
-    return { checkpoint: nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt),
+    return { checkpoint: nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt,
+      false, current.fullInventoryIncomplete === true),
       changes, more: page.more || folders.length > 0 };
   }
 

@@ -106,7 +106,7 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
   const seen = new Set(rows.map(row => row.id));
   const additions = visible ? [...aiRows, ...semanticRows].filter(row => {if (seen.has(row.id)) return false; seen.add(row.id); return true;}) : [];
   const selected = [...rows, ...additions].find(row => row.id === selectedId);
-  const files = useDmsBrowserRead(authContext, {operation: "files", documentId: selectedId ?? 1, offset: fileOffset, limit: PAGE_SIZE}, {enabled: !!selected && visible, onDenied});
+  const files = useDmsBrowserRead(authContext, {operation: "files", documentId: selectedId ?? 1, includeTags: true, offset: fileOffset, limit: PAGE_SIZE}, {enabled: !!selected && visible, onDenied});
   const fileResponse = files.data;
   const filePage = isAvailableFilePage(fileResponse) ? fileResponse : undefined;
   const selectedDocumentId = selected?.id ?? null;
@@ -192,7 +192,8 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
         : !filePage ? <DmsLoadingStatus label="Loading selected document files…" className="p-4" />
         : fileOffset > 0 && filePage.rows.length === 0 ? <ReadNotice retry={() => setFileOffset(0)} label="First files page">This file page is no longer available. Return to the first page.</ReadNotice>
         : <>
-          <div className="flex-1 min-h-0"><DmsBrowserPreview document={selectedDoc} canPreview={filePage.canPreview} canDownload={filePage.canDownload} totalFiles={filePage.totalCount}/></div>
+          <div className="flex-1 min-h-0"><DmsBrowserPreview document={selectedDoc} canPreview={filePage.canPreview} canDownload={filePage.canDownload}
+            totalFiles={filePage.totalCount} assignedTags={filePage.assignedTags} onRetryTags={files.retry}/></div>
           {filePage.totalCount > PAGE_SIZE && <nav aria-label="Selected document file pages" className="flex items-center justify-between border-t p-2 text-sm">
             <button disabled={fileOffset === 0} onClick={() => setFileOffset(n => Math.max(0, n - PAGE_SIZE))}>Previous files</button>
             <span>{fileOffset + 1}–{fileOffset + filePage.rows.length} of {filePage.totalCount} files</span>

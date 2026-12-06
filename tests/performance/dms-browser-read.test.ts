@@ -4,7 +4,7 @@ import {withDocumentReadPolicy} from "@/lib/supabase/document-read-policy";
 import type {AuthContext} from "@/lib/rbac/check";
 import {readDmsBrowser,DMS_BROWSER_READ_TIMEOUT_MS} from "@/server/reads/dms-browser";
 import {POST} from "@/app/api/reads/dms-browser/route";
-const state=vi.hoisted(()=>({ctx:{} as AuthContext,client:null as SupabaseClient|null,shared:vi.fn(),requests:[] as URL[],types:[] as unknown[],fault:"",preview:true,download:true,parent:true}));
+const state=vi.hoisted(()=>({ctx:{} as AuthContext,client:null as SupabaseClient|null,shared:vi.fn(),requests:[] as URL[],types:[] as unknown[],tags:[] as unknown[],fault:"",preview:true,download:true,parent:true}));
 vi.mock("@/server/ai/search/documents",()=>({searchDocuments:(...args:unknown[])=>state.shared(...args)}));
 vi.mock("@/lib/rbac/check",async()=>({...await import("@/lib/rbac/scope"),getAuthContext:async()=>state.ctx}));
 vi.mock("@/lib/supabase/server",()=>({createClient:async()=>state.client}));
@@ -12,7 +12,7 @@ const document={id:1,document_no:"SYN-DMS-1",title:"Synthetic passport",status:"
 const sharedRow={...document,current_version_id:1,document_type_id:1,contentExcerpt:null,matchSource:"metadata"};
 beforeEach(()=>{
  state.ctx={profile:{id:7,must_change_password:false} as AuthContext["profile"],email:null,roleCodes:[],permissionCodes:["dms.documents.view"],accountStatus:"active",isAccountActive:true};
- Object.assign(state,{requests:[],types:[{id:1,type_code:"PASSPORT",name_en:"Passport"}],fault:"",preview:true,download:true,parent:true});
+ Object.assign(state,{requests:[],types:[{id:1,type_code:"PASSPORT",name_en:"Passport"}],tags:[],fault:"",preview:true,download:true,parent:true});
  state.shared.mockReset();state.shared.mockImplementation(async()=>({success:true,data:{outcome:"available",asOf:"2026-10-30T00:00:00Z",totalCount:1,rows:[sharedRow]}}));
  state.client=withDocumentReadPolicy(sdk("https://synthetic.example.invalid","synthetic-not-a-key",{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},global:{fetch:async(input,init)=>{
   const url=new URL(typeof input==="string"?input:input instanceof URL?input.href:input.url);state.requests.push(url);const table=url.pathname.split("/").at(-1)!;
@@ -20,6 +20,7 @@ beforeEach(()=>{
   let rows:unknown[]=[],count=0;
   if(table==="dms_document_types"){const offset=Number(url.searchParams.get("offset")??0),limit=Number(url.searchParams.get("limit")??500);rows=state.types.slice(offset,offset+limit);count=state.types.length;}
   else if(table==="f03_read_documents"){rows=state.parent?[document]:[];count=rows.length;}
+  else if(table==="dms_tag_details_for_documents"){rows=state.tags;count=rows.length;}
   else if(table==="f03_read_document_files"){rows=[{id:11,document_id:1,file_name:"synthetic.pdf",mime_type:"application/pdf",file_size_bytes:20,ocr_text:"PRIVATE_RAW_TEXT",file_url:"PRIVATE_URL"}];count=1;}
   else if(table==="f03_has_document_permission"){const body=typeof init?.body==="string"?JSON.parse(init.body):{};return new Response(JSON.stringify((url.searchParams.get("permission_code")??body.permission_code)?.endsWith("preview")?state.preview:state.download),{headers:{"Content-Type":"application/json"}});}
   else throw Error("Unexpected synthetic request "+table);
@@ -29,6 +30,38 @@ beforeEach(()=>{
 afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();});
 const search=(extra:Record<string,unknown>={})=>readDmsBrowser({operation:"search",query:"passport",...extra},state.ctx);
 describe("DMS Browser shared-query adoption (Node, no browser)",()=>{
+ it("returns only persisted tag IDs and authorized labels for the exact selected document",async()=>{
+   state.tags=[{document_id:1,tags:[{tag_id:55,tag:{tag_name:"Onshore",color_hex:null}},
+     {tag_id:56,tag:null}]}];
+   const result=await readDmsBrowser({operation:"files",documentId:1,includeTags:true},state.ctx);
+   expect(result).toMatchObject({success:true,data:{assignedTags:[{id:55,name:"Onshore"},{id:56,name:null}]}});
+   const tagReads=state.requests.filter(url=>url.pathname.endsWith("/dms_tag_details_for_documents"));
+   expect(tagReads).toHaveLength(1);
+   expect(tagReads[0].searchParams.get("document_ids")).toBe("{1}");
+   expect(state.requests.some(url=>url.pathname.includes("suggestions"))).toBe(false);
+ });
+ it("distinguishes verified zero, unavailable tag readback and a refused parent",async()=>{
+   const input={operation:"files",documentId:1,includeTags:true};
+   expect(await readDmsBrowser(input,state.ctx)).toMatchObject({success:true,data:{assignedTags:[]}});
+   state.fault="dms_tag_details_for_documents";
+   expect(await readDmsBrowser(input,state.ctx)).toMatchObject({success:true,data:{assignedTags:null,rows:[{id:11}]}});
+   state.parent=false;
+   state.requests=[];
+   expect(await readDmsBrowser(input,state.ctx)).toMatchObject({success:true,data:{availability:"unavailable"}});
+   expect(state.requests.some(url=>url.pathname.endsWith("dms_tag_details_for_documents"))).toBe(false);
+ });
+ it("rejects mismatched membership without displaying another document's tags",async()=>{
+   state.tags=[{document_id:2,tags:[{tag_id:55,tag:{tag_name:"Other document",color_hex:null}}]}];
+   const result=await readDmsBrowser({operation:"files",documentId:1,includeTags:true},state.ctx);
+   expect(result).toMatchObject({success:true,data:{assignedTags:null}});
+   expect(JSON.stringify(result)).not.toContain("Other document");
+ });
+ it("keeps the original files response for clients that did not request tags",async()=>{
+   const result=await readDmsBrowser({operation:"files",documentId:1},state.ctx);
+   expect(result.success).toBe(true);
+   expect(result.data).not.toHaveProperty("assignedTags");
+   expect(state.requests.some(url=>url.pathname.endsWith("dms_tag_details_for_documents"))).toBe(false);
+ });
  it("delegates every hard filter and arbitrary offset without downloading content/link ID sets",async()=>{
   state.shared.mockResolvedValue({success:true,data:{outcome:"available",asOf:"2026-10-30T00:00:00Z",totalCount:8,rows:[sharedRow]}});
   const r=await search({offset:7,limit:25,documentTypeIds:[2],status:"active",issueDateFrom:"2025-01-01",issueDateTo:"2026-12-31",linkedEntityType:"employee"});

@@ -19,12 +19,15 @@ import { useWorkspace } from "@/hooks/use-workspace";
 import { DmsDocumentStatusBadge } from "@/features/dms/documents/dms-document-status-badge";
 import { DmsExpiryBadge } from "@/features/dms/documents/dms-expiry-badge";
 import type { DmsBrowserDocument, DmsBrowserFile } from "@/server/actions/dms/browser";
+import type { DmsBrowserAssignedTag } from "@/lib/reads/dms-browser-schema";
 
 interface DmsBrowserPreviewProps {
   document: DmsBrowserDocument | null;
   canPreview?: boolean;
   canDownload?: boolean;
   totalFiles?: number;
+  assignedTags?: DmsBrowserAssignedTag[] | null;
+  onRetryTags?: () => void;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -41,7 +44,7 @@ function previewKind(mimeType: string | null): "pdf" | "image" | "other" {
   return "other";
 }
 
-export function DmsBrowserPreview({ document: doc, canPreview = true, canDownload = true, totalFiles }: DmsBrowserPreviewProps) {
+export function DmsBrowserPreview({ document: doc, canPreview = true, canDownload = true, totalFiles, assignedTags, onRetryTags }: DmsBrowserPreviewProps) {
   const { openTab } = useWorkspace();
   const [activeFileIndex, setActiveFileIndex] = useState(0);
 
@@ -101,6 +104,18 @@ export function DmsBrowserPreview({ document: doc, canPreview = true, canDownloa
         </div>
 
         <p className="text-sm font-semibold leading-snug">{doc.title}</p>
+
+        {assignedTags !== undefined && (
+          <div aria-label="Assigned tags" role="group" className="flex max-h-20 flex-wrap items-center gap-1.5 overflow-y-auto text-xs">
+            {assignedTags === null ? <>
+              <span className="text-muted-foreground">Assigned tags could not be loaded.</span>
+              {onRetryTags && <button type="button" className="underline" onClick={onRetryTags}>Retry tags</button>}
+            </> : assignedTags.length === 0 ? <span className="text-muted-foreground">No tags assigned</span> : <>
+              <span className="text-muted-foreground">Tags</span>
+              {assignedTags.map(tag => <Badge key={tag.id} variant="outline">{tag.name ?? "Unavailable tag"}</Badge>)}
+            </>}
+          </div>
+        )}
 
         <div className="flex items-center gap-4 text-[11px] text-muted-foreground flex-wrap">
           {doc.issueDate && <span>Issue: {formatBusinessDate(doc.issueDate)}</span>}

@@ -25,6 +25,7 @@ vi.mock("@/features/dms/browser/dms-browser-intent-banner", () => ({DmsBrowserIn
 import {DmsBrowserPageClient} from "@/features/dms/browser/dms-browser-page-client";
 import {dmsBrowserCriteriaSchema, dmsBrowserIdentity, type DmsBrowserCriteria} from "@/lib/reads/dms-browser-schema";
 import {dmsBrowserPrefix} from "@/hooks/use-dms-browser";
+import {invalidateDmsDocumentRecord} from "@/lib/query/invalidation";
 import {ReadError} from "@/lib/reads/client";
 const ctx = {profile: {id: 1, auth_user_id: "synthetic-one", must_change_password: false}, isAccountActive: true, accountStatus: "active", roleCodes: [], permissionCodes: ["dms.documents.view"], roleAssignments: []} as unknown as AuthContext;
 const doc = (id: number, title = `Document ${id}`) => ({id, documentNo: `DOC-${id}`, title, typeNameEn: null, typeCode: null, status: "active", issueDate: null, expiryDate: null, matchSource: "metadata", contentExcerpt: null, files: []});
@@ -32,7 +33,8 @@ const dto = (id: number, title?: string) => {const {files: _files, ...row} = doc
 function response(input: unknown, changes: Record<string, unknown> = {}) {
   const criteria = dmsBrowserCriteriaSchema.parse(input), common = {criteria, asOf: new Date().toISOString(), availability: "available"};
   return {success: true, data: criteria.operation === "types" ? {...common, totalCount: 0, rows: [], ...changes}
-    : criteria.operation === "files" ? {...common, totalCount: 1, rows: [{id: criteria.documentId * 10, fileName: `Synthetic ${criteria.documentId}.pdf`, mimeType: "application/pdf", fileSizeBytes: 12}], document: dto(criteria.documentId), canPreview: true, canDownload: true, ...changes}
+    : criteria.operation === "files" ? {...common, totalCount: 1, rows: [{id: criteria.documentId * 10, fileName: `Synthetic ${criteria.documentId}.pdf`, mimeType: "application/pdf", fileSizeBytes: 12}], document: dto(criteria.documentId), canPreview: true, canDownload: true,
+        ...(criteria.includeTags ? {assignedTags: []} : {}), ...changes}
     : {...common, totalCount: 1, rows: [dto(1)], ...changes}};
 }
 const clients: QueryClient[] = [];
@@ -352,6 +354,22 @@ function expectFileUrls(id: number, preview = true, download = true) {
   expect(document.querySelector("iframe")?.getAttribute("src") ?? null).toBe(preview ? `/api/dms/file?fileId=${id}&disposition=inline` : null);
   expect(screen.queryByRole("link", {name: "Download"})?.getAttribute("href") ?? null).toBe(download ? `/api/dms/file?fileId=${id}&disposition=attachment` : null);
 }
+it("reads back the saved tags for the selected record after its normal record invalidation", async () => {
+  useRealPreview();
+  let assignedTags: Array<{id: number; name: string}> = [];
+  state.read.mockImplementation((_resource, criteria: DmsBrowserCriteria) => Promise.resolve(
+    realPreviewResponse(criteria, {assignedTags}),
+  ));
+  const view = mount();
+  enter();
+  fireEvent.click(await screen.findByRole("button", {name: "Document 1"}));
+  expect(await screen.findByText("No tags assigned")).toBeTruthy();
+  expect(calls("files").at(-1)?.[1]).toMatchObject({documentId: 1, includeTags: true});
+  assignedTags = [{id: 55, name: "Onshore"}];
+  act(() => invalidateDmsDocumentRecord(view.client, 1));
+  expect(await screen.findByText("Onshore")).toBeTruthy();
+  expect(screen.queryByText("No tags assigned")).toBeNull();
+});
 function expectNoFileUrls() {
   expect(document.querySelectorAll('iframe[src*="/api/dms/file"], img[src*="/api/dms/file"], a[href*="/api/dms/file"]')).toHaveLength(0);
 }

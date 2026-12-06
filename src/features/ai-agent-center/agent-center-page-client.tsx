@@ -475,7 +475,8 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
         </section>
         <div className="ac-monitor-network" hidden={view !== "monitor"}>
           <AgentCenterLiveMonitor lanes={runtimeLanes.map(item => item.lane)} selectedAgent={monitorAgent}
-            selectedCase={monitorVisualCase} measurement={aggregate ? null : snapshot.intakeProgress} onSelectLane={setMonitorAgent}
+            selectedCase={monitorVisualCase} measurement={aggregate ? null : snapshot.intakeProgress}
+            scopeCounts={aggregate ? undefined : monitor?.counts} onSelectLane={setMonitorAgent}
             handoff={view === "monitor" && !aggregate && caseMotionAllowed ? caseData?.monitorHandoff ?? null : null}
             isLive={view === "monitor" && !!monitor && motionAllowed} onSelectCase={() => setTab("case")} />
         </div>

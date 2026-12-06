@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useSyncExternalStore } from "react";
 import { FileText } from "lucide-react";
 import { CASE_STATUS } from "@/lib/ai-agent-center/cases";
 import type { AgentCenterCase } from "@/lib/ai-agent-center/contracts";
+import type { AgentCenterMonitor } from "@/lib/ai-agent-center/monitor";
 import { dubaiTime, getMeasuredProgress, type CaseProgress } from "@/lib/ai-agent-center/progress";
 import "./agent-center-live-monitor.css";
 
@@ -32,6 +33,7 @@ type Props = {
   selectedAgent?: MonitorLaneKey;
   selectedCase: MonitorCase | null;
   measurement?: CaseProgress | null;
+  scopeCounts?: Pick<AgentCenterMonitor["counts"], "uploaded" | "aiFilled">;
   handoff?: MonitorHandoff | null;
   isLive: boolean;
   onSelectLane?: (key: MonitorLaneKey) => void;
@@ -122,7 +124,7 @@ function isSuspended(status: MonitorLane["status"] | undefined) {
 }
 
 export function AgentCenterLiveMonitor({
-  lanes, selectedAgent, selectedCase, measurement = null, handoff, isLive, onSelectLane, onSelectCase,
+  lanes, selectedAgent, selectedCase, measurement = null, scopeCounts, handoff, isLive, onSelectLane, onSelectCase,
 }: Props) {
   const instanceId = useId();
   const headingId = `${instanceId}-monitor`;
@@ -136,12 +138,15 @@ export function AgentCenterLiveMonitor({
   const previous = useRef({ live: false, caseId: "", seenEvents: new Set<string>() });
   const motionEnabled = useSyncExternalStore(subscribeMotionPreference, motionPreferred, () => false) && isLive;
   const progress = getMeasuredProgress(measurement);
+  const fillProgress = scopeCounts && getMeasuredProgress({ completedUnits: scopeCounts.aiFilled, totalUnits: scopeCounts.uploaded });
   const orderedLanes = ROUTES.map(route => ({
     ...route,
     state: lanes.find(lane => lane.key === route.key),
   }));
   const running = orderedLanes.reduce((mask, lane, index) =>
     lane.state?.status === "running" ? mask | 1 << index : mask, 0);
+  const workingWithoutMeasurement = isLive && scopeCounts && orderedLanes.some(lane =>
+    lane.state?.status === "running" && (lane.key !== "intake" || !progress));
   const caseId = selectedCase?.id ?? "";
   const caseRoute = orderedLanes.find(lane => lane.key === selectedCase?.stage);
   const caseStatus = selectedCase?.status;
@@ -308,6 +313,14 @@ export function AgentCenterLiveMonitor({
         {progress && <div className="ac-live-monitor-progress">
           <span>{progress.completed} of {progress.total} files checked · {progress.percent}%</span>
           <progress aria-label="Files checked" value={progress.completed} max={progress.total} />
+        </div>}
+        {fillProgress && <div className="ac-live-monitor-progress">
+          <span>Uploaded intakes with a current AI Fill result · {fillProgress.completed} of {fillProgress.total} ({fillProgress.percent}%)</span>
+          <progress aria-label="Current AI Fill results in this scope" value={fillProgress.completed} max={fillProgress.total} />
+        </div>}
+        {workingWithoutMeasurement && <div className="ac-live-monitor-progress">
+          <span>Worker processing · total unavailable</span>
+          <progress aria-label="Worker processing" />
         </div>}
       </div>
     </section>

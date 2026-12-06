@@ -161,6 +161,8 @@ it("marks old worker telemetry stale while retaining its confirmed counts and ac
   const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
   expect(workflow.getByText("Last confirmed state")).toBeTruthy();
   expect(workflow.getByText("Running")).toBeTruthy();
+  expect(workflow.queryByRole("progressbar", { name: "Worker processing" })).toBeNull();
+  expect(workflow.getByRole("progressbar", { name: "Current AI Fill results in this scope" }).getAttribute("value")).toBe("0");
   expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
   expect(inspector().getByText(oldCase.title)).toBeTruthy();
   expect(readJson).not.toHaveBeenCalled();
@@ -265,6 +267,54 @@ it("shows a confirmed SharePoint scan before any intake is uploaded", () => {
   renderPage({ ...initial, monitor });
   const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
   expect(workflow.getByText("Scanning SharePoint")).toBeTruthy();
-  expect(workflow.queryByRole("progressbar")).toBeNull();
+  expect(workflow.getByRole("progressbar", { name: "Worker processing" }).hasAttribute("value")).toBe(false);
+  expect(workflow.queryByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeNull();
   expect(screen.getByRole("button", { name: "0 Uploaded" })).toBeTruthy();
+});
+
+it("shows current AI Fill coverage separately from measured Intake work", () => {
+  const { initial } = monitoredSnapshot();
+  initial.monitor.counts = { ...initial.monitor.counts, uploaded: 6, aiFilled: 4 };
+  renderPage({ ...initial, intakeProgress: { completedUnits: 2, totalUnits: 5 } });
+  const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
+  const coverage = workflow.getByRole("progressbar", { name: "Current AI Fill results in this scope" });
+  expect(coverage.getAttribute("value")).toBe("4");
+  expect(coverage.getAttribute("max")).toBe("6");
+  expect(workflow.getByText("Uploaded intakes with a current AI Fill result · 4 of 6 (66%)")).toBeTruthy();
+  const intake = workflow.getByRole("progressbar", { name: "Files checked" });
+  expect(intake.getAttribute("value")).toBe("2");
+  expect(intake.getAttribute("max")).toBe("5");
+});
+
+it("keeps an unknown work total indeterminate only while a worker is running", () => {
+  const { initial } = monitoredSnapshot();
+  initial.monitor.counts = { ...initial.monitor.counts, uploaded: 0, aiFilled: 0 };
+  const view = renderPage(initial);
+  expect(screen.getByRole("progressbar", { name: "Worker processing" }).hasAttribute("value")).toBe(false);
+  expect(screen.queryByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeNull();
+  view.unmount();
+  initial.monitor.runtimes[1].queue.running = 0;
+  renderPage(initial);
+  expect(screen.queryByRole("progressbar")).toBeNull();
+});
+
+it("withholds a coverage percentage when the confirmed counts are inconsistent", () => {
+  const { initial } = monitoredSnapshot();
+  initial.monitor.counts = { ...initial.monitor.counts, uploaded: 1, aiFilled: 2 };
+  renderPage(initial);
+  expect(screen.queryByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeNull();
+});
+
+it.each([
+  ["paused", { paused: true }],
+  ["off", { enabled: false }],
+  ["offline", { heartbeatStatus: "offline" }],
+  ["stale", { heartbeatStatus: "stale" }],
+  ["awaiting acknowledgment", { acknowledgedVersion: 0 }],
+] as const)("retains coverage without reporting live work when the worker is %s", (_, runtime) => {
+  const { initial } = monitoredSnapshot();
+  Object.assign(initial.monitor.runtimes[1], runtime);
+  renderPage(initial);
+  expect(screen.getByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeTruthy();
+  expect(screen.queryByRole("progressbar", { name: "Worker processing" })).toBeNull();
 });

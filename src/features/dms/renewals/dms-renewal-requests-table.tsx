@@ -145,13 +145,25 @@ export function DmsRenewalRequestsTable({ filter = {}, canManage = false }: DmsR
     : undefined;
 
   const handleCancel = async (id: number) => {
-    if (!canManage || isError || isLoading || !visibleRenewals.some(row => row.id === id)) return;
-    const result = await cancelDmsRenewalRequest(id, "Cancelled from dashboard");
-    if (result.success) {
-      toast.success("Renewal request cancelled");
+    const row = visibleRenewals.find(item => item.id === id);
+    if (!canManage || isError || isLoading || !row || CLOSED_RENEWAL_STATUSES.includes(row.status)) return;
+    if (!Number.isSafeInteger(row.workspace_revision)) {
+      toast.error("Refresh and review the current renewal before cancelling.");
       invalidateDmsRenewals(queryClient);
-    } else {
-      toast.error(result.error ?? "Failed to cancel");
+      return;
+    }
+    try {
+      const result = await cancelDmsRenewalRequest({
+        requestId: row.id, documentId: row.document_id, revision: row.workspace_revision, reason: "Cancelled from dashboard",
+      });
+      if (result.success) {
+        toast.success("Renewal request cancelled");
+        invalidateDmsRenewals(queryClient);
+      } else {
+        toast.error(result.error ?? "Cancellation could not be confirmed.");
+      }
+    } catch {
+      toast.error("Cancellation is unconfirmed. Retry the same renewal to recover its receipt.");
     }
   };
 

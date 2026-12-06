@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "../remediation/f05/setup";
 import React from "react";
+import {toast} from "sonner";
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {act,cleanup,fireEvent,render,screen,waitFor} from "@testing-library/react";
 import {type QueryClient,useQueryClient} from "@tanstack/react-query";
@@ -44,7 +45,7 @@ vi.mock("@/components/erp/erp-child-dialog-form",()=>({ERPChildDialogForm:({open
 import {DmsExpiringDocumentsTable} from "@/features/dms/expiry/dms-expiring-documents-table";
 import {DmsRenewalRequestsTable} from "@/features/dms/renewals/dms-renewal-requests-table";
 const expiry={id:1,document_no:"SYNTH-1",title:"Synthetic expiry",expiry_date:"2026-01-01",issue_date:null,status:"active",confidentiality:"company",days_remaining:-20,document_type:"Synthetic type",category:"Test",is_renewable:true,owner:null,latest_reminder_status:null,expiry_tracking_override:null,expiry_override_reason:null};
-const renewal={id:1,renewal_no:"SYNTH-RENEW",document_id:1,status:"requested",priority:"normal",created_at:"2026-01-01",document:{id:1,document_no:"SYNTH-1",title:"Synthetic expiry",expiry_date:"2026-01-01",document_type_id:1}};
+const renewal={id:1,workspace_revision:3,renewal_no:"SYNTH-RENEW",document_id:1,status:"requested",priority:"normal",created_at:"2026-01-01",document:{id:1,document_no:"SYNTH-1",title:"Synthetic expiry",expiry_date:"2026-01-01",document_type_id:1}};
 const client=fixtureClient;
 function wrap(cache:QueryClient,children:React.ReactNode){return <FluentProvider theme={webLightTheme}><WorkspaceUiMemoryProvider><OwnedFixture handle={cache}>{children}</OwnedFixture></WorkspaceUiMemoryProvider></FluentProvider>;}
 const renewalRows=(page=1)=>Array.from({length:25},(_,index)=>({...renewal,id:(page-1)*25+index+1,renewal_no:index?`PAGE-${page}-${index}`:`PAGE-${page}`}));
@@ -161,7 +162,20 @@ it("renewal search is server-wide, masks old actions immediately and resets a la
 it("a confirmed cancellation refreshes the paged renewal family",async()=>{
  const cache=client();render(wrap(cache,<DmsRenewalRequestsTable canManage/>));await screen.findByText("SYNTH-RENEW");
  mocks.renewals.mockResolvedValue(renewalPage([]));fireEvent.click(screen.getByRole("button",{name:"Cancel renewal"}));
- await screen.findByText("No renewal requests found");expect(mocks.cancel).toHaveBeenCalledOnce();expect(mocks.renewals).toHaveBeenCalledTimes(2);
+ await screen.findByText("No renewal requests found");expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith({requestId:1,documentId:1,revision:3,reason:"Cancelled from dashboard"});expect(mocks.renewals).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the renewal visible and reports a declined cancellation",async()=>{
+ const success=vi.spyOn(toast,"success"),error=vi.spyOn(toast,"error");
+ try {
+  mocks.cancel.mockResolvedValueOnce({success:false,error:"Permission denied"});
+  render(wrap(client(),<DmsRenewalRequestsTable canManage/>));
+  await screen.findByText("SYNTH-RENEW");
+  fireEvent.click(screen.getByRole("button",{name:"Cancel renewal"}));
+  await waitFor(()=>expect(error).toHaveBeenCalledWith("Permission denied"));
+  expect(success).not.toHaveBeenCalled();expect(screen.getByText("SYNTH-RENEW")).toBeTruthy();
+  expect(mocks.renewals).toHaveBeenCalledOnce();
+ } finally {success.mockRestore();error.mockRestore();}
 });
 
 it("an old account's late read cannot replace the next account's denied result",async()=>{

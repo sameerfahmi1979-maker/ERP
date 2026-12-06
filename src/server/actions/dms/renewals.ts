@@ -45,6 +45,7 @@ export type DmsRenewalRequestRow = {
   created_by: number | null;
   created_at: string;
   updated_at: string;
+  workspace_revision: number;
   // joined
   document?: { id: number; document_no: string; title: string; expiry_date: string | null; document_type_id: number } | null;
   requester?: { full_name: string | null } | null;
@@ -312,43 +313,51 @@ export async function searchDmsDocumentsForRenewalReplacement(
 
 // ── cancelDmsRenewalRequest ───────────────────────────────────────────────────
 
-export async function cancelDmsRenewalRequest(
-  id: number,
-  reason?: string
-): Promise<ActionResult> {
+const cancelInput = z.strictObject({
+  requestId: dmsLifecycleId,
+  documentId: dmsLifecycleId,
+  revision: dmsLifecycleId.max(Number.MAX_SAFE_INTEGER - 1),
+  reason: z.string().max(4000).optional(),
+});
+const cancelReceipt = z.strictObject({
+  requestId: dmsLifecycleId,
+  documentId: dmsLifecycleId,
+  revision: dmsLifecycleId,
+  eventId: dmsLifecycleId,
+  status: z.literal("cancelled"),
+  replayed: z.boolean(),
+});
+
+export async function cancelDmsRenewalRequest(input: z.infer<typeof cancelInput>): Promise<ActionResult<z.infer<typeof cancelReceipt>>> {
+  const parsed = cancelInput.safeParse(input);
+  if (!parsed.success) return { success: false, error: "Refresh and review the current renewal before cancelling." };
+  const { requestId, documentId, revision, reason } = parsed.data;
+  const unconfirmed = { success: false, uncertain: true, error: "Cancellation is unconfirmed. Retry the same renewal to recover its receipt." };
+  let sent = false;
   try {
-    const supabase = await createClient();
     const ctx = await getAuthContext();
-    if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!canManageRenewals(ctx)) return { success: false, error: "Permission denied" };
-
-    const { data: renewalReq, error: fetchErr } = await supabase
-      .from("dms_renewal_requests")
-      .select("id, document_id, renewal_no")
-      .eq("id", id)
-      .single();
-
-    if (fetchErr || !renewalReq) return { success: false, error: "Renewal request not found" };
-    const req = renewalReq as Record<string, unknown>;
-    const now = new Date().toISOString();
-
-    await supabase
-      .from("dms_renewal_requests")
-      .update({ status: "cancelled", cancelled_at: now, notes: reason ?? null, updated_by: ctx.profile.id, updated_at: now })
-      .eq("id", id);
-
-    await supabase.from("dms_document_events").insert({
-      document_id: req.document_id,
-      event_type: "renewal_cancelled",
-      description: `Renewal ${req.renewal_no} cancelled${reason ? `: ${reason}` : ""}`,
-      performed_by: ctx.profile.id,
-      metadata_json: { renewal_id: id, reason },
+    if (!ctx.profile || !canManageRenewals(ctx)) return { success: false, error: "Permission denied" };
+    const client = await createClient();
+    sent = true;
+    const { data, error } = await client.rpc("dms_cancel_desktop_renewal", {
+      p_request_id: requestId, p_document_id: documentId, p_reviewed_revision: revision, p_reason: reason ?? null,
     });
-
-    revalidatePath("/dms/renewals");
-    revalidatePath("/dms/expiring");
-    return { success: true };
-  } catch (e) {
-    return { success: false, error: String(e) };
+    if (error?.code === "42501") return { success: false, error: "Permission denied" };
+    if (error?.code === "PT409") return { success: false, error: "The renewal changed. Refresh and review its current status." };
+    if (error && ["55P03", "40001", "40P01"].includes(error.code)) {
+      return { success: false, error: "The renewal is being updated. Refresh and try again." };
+    }
+    if (error && /^(22|23)[A-Z0-9]{3}$/.test(error.code)) return { success: false, error: "The cancellation was declined." };
+    if (error) return unconfirmed;
+    const receipt = cancelReceipt.safeParse(data);
+    if (!receipt.success || receipt.data.requestId !== requestId || receipt.data.documentId !== documentId ||
+        receipt.data.revision !== revision + 1) return unconfirmed;
+    try {
+      revalidatePath("/dms/renewals");
+      revalidatePath("/dms/expiring");
+    } catch { /* The receipt already confirms the database transaction. */ }
+    return { success: true, data: receipt.data };
+  } catch {
+    return sent ? unconfirmed : { success: false, error: "Could not check renewal access. Please try again." };
   }
 }

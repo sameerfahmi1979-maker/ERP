@@ -72,6 +72,27 @@ it('preserves the existing configured filing recipient',async()=>{
  expect(state.rpc).toHaveBeenLastCalledWith('f10_numbered_filing_notification_recipient',{p_event:20,p_profile:11});
 });
 
+it('routes an exact Railway EID filing through the existing officer recipient check',async()=>{
+ const filed={...event,event_type:'dms_numbered_filing_committed',source_snapshot:{
+  operation_id:operation,document_id:128,document_no:'SYNTHETIC-FILE',company_id:1,branch_id:1,
+  document_type_id:10,recipient_profile_id:11,enrollment_id:7,upload_session_id:2,approve_run_id:3,
+ }};
+ expect(await resolve({discoverOnly:true},filed)).toEqual([11]);
+ expect(state.rpc).toHaveBeenLastCalledWith('f10_numbered_filing_notification_recipient',{p_event:20,p_profile:11});
+ expect(await resolve({candidateIds:[12]},filed)).toEqual([]);
+ state.rpc.mockResolvedValue({data:false,error:null});
+ expect(await resolve(undefined,filed)).toEqual([]);
+});
+
+it('rejects Railway notices with a different company, branch, document type, or receipt shape',async()=>{
+ const snapshot={operation_id:operation,document_id:128,document_no:'SYNTHETIC-FILE',company_id:1,branch_id:1,
+  document_type_id:10,recipient_profile_id:11,enrollment_id:7,upload_session_id:2,approve_run_id:3};
+ for(const mismatch of [{company_id:2},{branch_id:2},{document_type_id:17},{enrollment_id:undefined},{holder_name:'Synthetic'}]){
+  expect(await resolve(undefined,{...event,event_type:'dms_numbered_filing_committed',source_snapshot:{...snapshot,...mismatch}})).toEqual([]);
+ }
+ expect(state.rpc).not.toHaveBeenCalled();
+});
+
 it('preserves the released fleet expiry lease-based routing',async()=>{
  const fleet={...event,id:21,source_table:'fleet_asset_evidence' as const,event_type:'compliance_expiry_day',
   source_snapshot:{t19_policy_id:1}};

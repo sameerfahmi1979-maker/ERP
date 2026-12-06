@@ -25,11 +25,14 @@ const hrProjection:Record<typeof hrSources[number],string>={
 const eventSchema=z.object({id:positive,event_key:z.string(),source_table:z.enum(['dms_document_events','dms_notification_queue','dms_review_queue','erp_report_template_events','fleet_asset_evidence',...hrSources]),
  source_id:positive,event_type:z.string(),actor_id:positive.nullable(),source_snapshot:z.record(z.string(),z.unknown()),lease_token:z.uuid()}).passthrough();
 const configuredDmsNoticeFields={operation_id:z.uuid(),document_id:positive,recipient_profile_id:positive};
-const numberedFilingSnapshot=z.strictObject({
+const numberedFilingFields={
  ...configuredDmsNoticeFields,document_no:z.string().max(120).regex(/^[^\p{C}]+$/u).refine(value=>value.trim().length>0),
- company_id:z.literal(1),branch_id:z.literal(1),document_type_id:z.literal(16),
- connection_id:z.uuid(),upload_session_id:positive,approve_run_id:positive,
-});
+ company_id:z.literal(1),branch_id:z.literal(1),upload_session_id:positive,approve_run_id:positive,
+};
+const numberedFilingSnapshot=z.discriminatedUnion('document_type_id',[
+ z.strictObject({...numberedFilingFields,document_type_id:z.literal(16),connection_id:z.uuid()}),
+ z.strictObject({...numberedFilingFields,document_type_id:z.literal(10),enrollment_id:positive}),
+]);
 const br1RenewalSnapshot=z.strictObject({...configuredDmsNoticeFields,renewal_request_id:positive});
 export type NotificationEvent=z.infer<typeof eventSchema>;
 type Recipient={profile_id:number;state:'pending'|'created'|'held';outcome?:string|null};

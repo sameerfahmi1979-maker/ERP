@@ -80,6 +80,9 @@ it('routes an exact Railway EID filing through the existing officer recipient ch
  expect(await resolve({discoverOnly:true},filed)).toEqual([11]);
  expect(state.rpc).toHaveBeenLastCalledWith('f10_numbered_filing_notification_recipient',{p_event:20,p_profile:11});
  expect(await resolve({candidateIds:[12]},filed)).toEqual([]);
+ expect(await resolve({candidateIds:[11]},filed)).toEqual([11]);
+ state.subjects.mockResolvedValueOnce(false);
+ expect(await resolve({candidateIds:[11]},filed)).toEqual([]);
  state.rpc.mockResolvedValue({data:false,error:null});
  expect(await resolve(undefined,filed)).toEqual([]);
 });

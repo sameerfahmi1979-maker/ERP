@@ -7,27 +7,60 @@ import {useReadCacheOwner} from '@/components/layout/read-cache-boundary';
 import {getAiQualitySnapshot,reviewAiFeedback,saveAiOperationControl,approveAiQualityVersion,saveAiEvaluationDataset,runAiQualityEvaluation,holdAiUncertainTurn} from '@/server/actions/ai/quality';
 import type {QualitySnapshot,QualityDataset,QualityCandidate,QualityObservations} from '@/lib/ai/quality/contracts';
 import {AiEvaluationEditor} from './evaluation-editor';
+type QualityMutation = {
+ work: () => Promise<{success: boolean; uncertain?: boolean; error?: string}>;
+ onConfirmed?: () => void;
+};
 export function AiQualityPanel({summary=false}:{summary?:boolean}){
  const owner=useReadCacheOwner();if(!owner?.identity||!owner.isLive())return null;
  return <QualitySession key={`${owner.identity.authUserId}:${owner.identity.scopeVersion}:${owner.generation}:${summary}`} summary={summary} live={owner.isLive}/>;
 }
 function QualitySession({summary,live}:{summary:boolean;live:()=>boolean}){
  const [data,setData]=useState<QualitySnapshot|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[state,setState]=useState(''),[source,setSource]=useState(''),[model,setModel]=useState(''),[profile,setProfile]=useState(''),[age,setAge]=useState(''),[cursor,setCursor]=useState<{feedbackBefore?:number;datasetBefore?:number;evaluationBefore?:number}>({});
- const generation=useRef(0),pending=useRef(false),retained=useRef<(()=>Promise<{success:boolean;uncertain?:boolean;error?:string}>)|null>(null);
- const [uncertain,setUncertain]=useState(false);
+ const generation=useRef(0),pending=useRef(false),retained=useRef<QualityMutation|null>(null);
+ const [recoveryLocation,setRecoveryLocation]=useState<'dataset'|'page'|null>(null);
+ const uncertain=recoveryLocation!==null;
  const load=async(next=cursor)=>{const n=++generation.current;setData(null);try{const r=await getAiQualitySnapshot({...next,...(state?{state}:{}),...(source?{source}:{}),...(model.trim()?{model:model.trim()}:{}),...(profile.trim()?{profile:profile.trim()}:{}),...(age?{dateFrom:new Date(Date.now()-Number(age)*86400000).toISOString()}: {})});if(!live()||generation.current!==n)return;if(r.success)setData(r.data);else setMessage(r.error);}catch{if(live()&&generation.current===n)setMessage('Quality data is unavailable. Refresh when access and the matching database contracts are ready.');}};
  useEffect(()=>{let retired=false;const n=++generation.current;void getAiQualitySnapshot({}).then(r=>{if(retired||!live()||generation.current!==n)return;if(r.success)setData(r.data);else setMessage(r.error);}).catch(()=>{if(!retired&&live()&&generation.current===n)setMessage('Quality data is unavailable. Check access and the matching database release.');});return()=>{retired=true;};},[live]);
- const mutate=async(work:()=>Promise<{success:boolean;uncertain?:boolean;error?:string}>)=>{if(pending.current)return false;pending.current=true;setBusy(true);retained.current??=work;
-  try{const r=await retained.current();if(!live())return false;if(r.success){retained.current=null;setUncertain(false);setMessage('Saved. No business records, prompts or providers were automatically changed.');await load();return true;}else{setUncertain(r.uncertain===true);if(!r.uncertain)retained.current=null;setMessage(r.error??'Request was not confirmed.');return false;}}
-  catch{if(live()){setUncertain(true);setMessage('Result is unconfirmed. Recover the retained request before making another change.');}return false;}finally{pending.current=false;if(live())setBusy(false);}
+ const mutate=async(work:QualityMutation['work'],onConfirmed?:QualityMutation['onConfirmed'])=>{
+  if(pending.current)return false;
+  pending.current=true;
+  setBusy(true);
+  const request=retained.current??={work,onConfirmed};
+  const location=request.onConfirmed?'dataset':'page';
+  try{
+   const r=await request.work();
+   if(!live())return false;
+   if(!r.success){
+    setRecoveryLocation(r.uncertain===true?location:null);
+    if(!r.uncertain)retained.current=null;
+    setMessage(r.error??'Request was not confirmed.');
+    return false;
+   }
+   retained.current=null;
+   setRecoveryLocation(null);
+   request.onConfirmed?.();
+   setMessage('Saved. No business records, prompts or providers were automatically changed.');
+   await load();
+   return true;
+  }catch{
+   if(live()){
+    setRecoveryLocation(location);
+    setMessage('Result is unconfirmed. Recover the retained request before making another change.');
+   }
+   return false;
+  }finally{pending.current=false;if(live())setBusy(false);}
  };
+ const qualityStatus=<>{message&&<p role="status" className="text-sm">{message}</p>}
+  {uncertain&&<Button type="button" disabled={busy} onClick={()=>{const request=retained.current;if(request)void mutate(request.work,request.onConfirmed);}}>Recover original request</Button>}
+ </>;
  const [feature,setFeature]=useState<'assistant'|'dms_jobs'>('dms_jobs'),[company,setCompany]=useState(''),[limit,setLimit]=useState<string|null>(null),[usd,setUsd]=useState<string|null>(null),[reason,setReason]=useState('');
  const selected=data?.operations?.controls.find(c=>c.feature===feature&&c.companyId===(company?Number(company):null));
  const [controlsOpen,setControlsOpen]=useState(false),[pauseChoice,setPauseChoice]=useState<boolean|null>(null);
  const saveControl=async()=>{const request={feature,companyId:company?Number(company):null,expectedRevision:selected?.revision??0,paused:pauseChoice??selected?.paused??false,dailyLimit:limit===null?selected?.dailyLimit??null:limit?Number(limit):null,dailyUsd:feature!=='dms_jobs'?null:usd===null?selected?.dailyUsd??null:usd?Number(usd):null,reason,requestId:crypto.randomUUID()};if(await mutate(()=>saveAiOperationControl(request))){setControlsOpen(false);setReason('');setLimit(null);setUsd(null);setPauseChoice(null);}};
  const [notes,setNotes]=useState<Record<number,string>>({});
  return <section className="space-y-4 rounded border bg-card p-4" aria-label="AI quality and operations"><div className="flex flex-wrap justify-between gap-2"><div><h2 className="font-semibold">AI quality and operations</h2><p className="text-sm text-muted-foreground">Reviewed corrections, reference checks and recoverable processing.</p></div><Button type="button" size="sm" variant="outline" disabled={busy||uncertain} onClick={()=>void load()}>Refresh quality status</Button></div>
-  {message&&<p role="status" className="text-sm">{message}</p>}{uncertain&&<Button type="button" disabled={busy} onClick={()=>{if(retained.current)void mutate(retained.current);}}>Recover original request</Button>}
+  {recoveryLocation!=='dataset'&&qualityStatus}
   {!data&&!message&&<p role="status">Loading permitted quality records…</p>}
   {data?.operations&&<div className="space-y-2"><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
    <Metric label="Known estimated cost · last 24 hours" value={`USD ${data.operations.usage.knownCostUsd.toFixed(4)}`} help={`${data.operations.usage.unknownCostCalls} calls have unknown cost. This is not a complete total when costs are missing.`}/>
@@ -43,7 +76,7 @@ function QualitySession({summary,live}:{summary:boolean;live:()=>boolean}){
   {data?.feedback.map(f=><article key={f.id} className="space-y-2 rounded border p-3"><div className="flex flex-wrap gap-2 text-sm"><strong>{f.reference}</strong><span>{f.category.replaceAll('_',' ')} · {f.source.kind} · {f.state}</span></div><p className="whitespace-pre-wrap text-sm">{f.correction}</p><p className="text-xs text-muted-foreground">Model: {typeof f.provenance.model==='string'?f.provenance.model:'unknown'} · prompt: {typeof f.provenance.prompt==='string'?f.provenance.prompt:'unknown'}. Feedback acceptance is not measured model accuracy.</p>{f.canReview&&<fieldset disabled={busy||uncertain} className="flex flex-wrap gap-2"><Input aria-label={`Review note ${f.reference}`} placeholder="Review finding / disagreement" maxLength={200} value={notes[f.id]??''} onChange={e=>setNotes(n=>({...n,[f.id]:e.target.value}))}/>{(['accepted','disagreed','rejected']as const).map(decision=><Button key={decision} type="button" variant="outline" size="sm" disabled={!notes[f.id]?.trim()} onClick={()=>{const request={id:f.id,decision,note:notes[f.id],requestId:crypto.randomUUID()};void mutate(()=>reviewAiFeedback(request));}}>{decision==='accepted'?'Accept for curation':decision==='disagreed'?'Record disagreement':'Reject feedback'}</Button>)}</fieldset>}</article>)}
   {data&&!data.feedback.length&&<p className="text-sm text-muted-foreground">No currently permitted feedback matches. Unshared or revoked-source feedback is not shown.</p>}
   {data?.hasMore.feedback&&<Button type="button" size="sm" variant="outline" disabled={busy||uncertain} onClick={()=>{const next={...cursor,feedbackBefore:data.feedback.at(-1)!.id};setCursor(next);void load(next);}}>Older feedback</Button>}
-  {data?.canEvaluate&&<AiEvaluationEditor datasets={data.datasets} evaluations={data.evaluations} feedback={data.feedback} busy={busy||uncertain} saveDataset={(v:QualityDataset)=>mutate(()=>saveAiEvaluationDataset(v))} run={(v:{datasetId:number;baselineId:number|null;candidate:QualityCandidate;observations:QualityObservations;requestId:string})=>mutate(()=>runAiQualityEvaluation(v))} approve={(kind,id)=>mutate(()=>approveAiQualityVersion({kind,id}))}/>}
+  {data?.canEvaluate&&<AiEvaluationEditor datasets={data.datasets} evaluations={data.evaluations} feedback={data.feedback} busy={busy||uncertain} saveDataset={(v:QualityDataset,onConfirmed)=>mutate(()=>saveAiEvaluationDataset(v),onConfirmed)} datasetMessage={message} editorRecovery={recoveryLocation==='dataset'?qualityStatus:undefined} run={(v:{datasetId:number;baselineId:number|null;candidate:QualityCandidate;observations:QualityObservations;requestId:string})=>mutate(()=>runAiQualityEvaluation(v))} approve={(kind,id)=>mutate(()=>approveAiQualityVersion({kind,id}))}/>}
   {data?.hasMore.datasets&&<Button type="button" variant="outline" size="sm" disabled={busy||uncertain} onClick={()=>{const next={...cursor,datasetBefore:data.datasets.at(-1)!.id};setCursor(next);void load(next);}}>Older datasets</Button>}
   {data?.hasMore.evaluations&&<Button type="button" variant="outline" size="sm" disabled={busy||uncertain} onClick={()=>{const next={...cursor,evaluationBefore:data.evaluations.at(-1)!.id};setCursor(next);void load(next);}}>Older evaluations</Button>}
   </>}

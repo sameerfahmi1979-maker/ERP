@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { renewalRowsSchema } from "./dms-renewal-contract";
 
 export const renewalBaseRowsSchema = z.array(renewalRowsSchema.element.omit({ document: true, requester: true, assignee: true }));
-export const renewalBaseSelect = `id, document_id, renewal_no, status, priority, requested_by, assigned_to,
+export const renewalBaseSelect = `id, document_id, workspace_revision, renewal_no, status, priority, requested_by, assigned_to,
   requested_at, target_renewal_date, old_expiry_date, new_expiry_date, replacement_document_id,
   replacement_version_id, notes, completed_at, cancelled_at, created_by, created_at, updated_at`;
 const documentsSchema = z.array(renewalRowsSchema.element.shape.document.unwrap());

@@ -43,6 +43,7 @@
 /supabase/migrations/20261121070619_qatar_residency_permit_catalog.sql text eol=lf
 
 # Preserve the exact independently replayed bytes on every platform.
+/supabase/migrations/20261206143119_dms_atomic_desktop_renewal_cancel.sql text eol=lf
 /supabase/migrations/202611230100*.sql -text
 /supabase/migrations/202611230200*.sql -text
 /supabase/migrations/2026112308*.sql -text

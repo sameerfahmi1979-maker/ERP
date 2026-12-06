@@ -9,7 +9,7 @@ import { renewalFilterSchema } from "./dms-renewal-contract";
 import type { ActionResult, DmsRenewalRequestRow } from "@/server/actions/dms/renewals";
 
 const text = z.string().trim().max(200);
-import { renewalBaseRowsSchema as baseRowsSchema, hydrateRenewalReferences } from "./dms-renewal-references";
+import { renewalBaseSelect, renewalBaseRowsSchema as baseRowsSchema, hydrateRenewalReferences } from "./dms-renewal-references";
 export const renewalPageSchema = renewalFilterSchema.extend({
   page: z.number().int().min(1).max(100000).default(1),
   pageSize: z.number().int().min(1).max(100).default(25),
@@ -52,12 +52,7 @@ export async function readDmsRenewalPage(input: unknown): Promise<ActionResult<R
         return { ...result, data: z.array(z.object({ id: z.number().int().positive() })).parse(result.data) };
       }, { identity: row => row.id, maxRows: 10000 })).map(row => row.id);
     };
-    let query = db.from("dms_renewal_requests").select(`
-      id, document_id, renewal_no, status, priority, requested_by, assigned_to,
-      requested_at, target_renewal_date, old_expiry_date, new_expiry_date,
-      replacement_document_id, replacement_version_id, notes,
-      completed_at, cancelled_at, created_by, created_at, updated_at
-    `, { count: "exact" }).is("deleted_at", null);
+    let query = db.from("dms_renewal_requests").select(renewalBaseSelect, { count: "exact" }).is("deleted_at", null);
     if (p.documentId) query = query.eq("document_id", p.documentId);
     if (p.status) query = query.eq("status", p.status);
     if (p.assignedToMe) query = query.eq("assigned_to", ctx.profile.id);

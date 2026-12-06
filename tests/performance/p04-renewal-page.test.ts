@@ -3,7 +3,7 @@ type Call = { table: string; ops: [string, unknown[]][] };
 const state = vi.hoisted(() => ({ active: true, allowed: true, forced: false, mode: "ok", total: 1107, calls: [] as Call[] }));
 vi.mock("@/lib/rbac/check", () => ({ getAuthContext: async () => ({ profile: { id: 9, must_change_password: state.forced }, isAccountActive: state.active }), hasPermission: () => state.allowed }));
 vi.mock("@/lib/logger", () => ({logger:{warn:vi.fn()}}));
-const row = (id: number) => ({ id, document_id: id, renewal_no: `TEST-${id}`, status: "requested", priority: "normal", requested_by: null, assigned_to: null, requested_at: "2026-01-01", target_renewal_date: null, old_expiry_date: null, new_expiry_date: null, replacement_document_id: null, replacement_version_id: null, notes: null, completed_at: null, cancelled_at: null, created_by: null, created_at: "2026-01-01", updated_at: "2026-01-01", document: null, requester: null, assignee: null });
+const row = (id: number) => ({ id, document_id: id, workspace_revision: 1, renewal_no: `TEST-${id}`, status: "requested", priority: "normal", requested_by: null, assigned_to: null, requested_at: "2026-01-01", target_renewal_date: null, old_expiry_date: null, new_expiry_date: null, replacement_document_id: null, replacement_version_id: null, notes: null, completed_at: null, cancelled_at: null, created_by: null, created_at: "2026-01-01", updated_at: "2026-01-01", document: null, requester: null, assignee: null });
 vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ from: (table: string) => {
  const c = {table,ops:[] as [string,unknown[]][]};state.calls.push(c);
  const chain=new Proxy({}, {get:(_,key)=>key==="then"?(resolve:(result:unknown)=>unknown)=>{

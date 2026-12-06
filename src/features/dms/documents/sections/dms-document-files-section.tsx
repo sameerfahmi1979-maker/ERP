@@ -38,6 +38,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useState } from "react";
+import { unstable_isUnrecognizedActionError } from "next/navigation";
 import { toast } from "sonner";
 
 // ── MIME type helpers ──────────────────────────────────────────────────────────
@@ -72,12 +73,20 @@ interface PreviewPanelProps {
 
 function PreviewPanel({ file, onClose, onDownload, canDownload, aiAction }: PreviewPanelProps) {
   const [imageScale, setImageScale] = useState(1);
+  const inlineUrl = `/api/dms/file?fileId=${file.id}&disposition=inline`;
   const { data: signedUrl, isPending: loading, error: queryError } = useQuery({
     queryKey: ["dms-file-preview", file.id],
     queryFn: async () => {
-      const result = await getDmsDocumentFileSignedUrl(file.id, "preview");
-      if (!result.success || !result.data?.signedUrl) throw new Error(result.error ?? "Failed to load preview.");
-      return result.data.signedUrl;
+      try {
+        const result = await getDmsDocumentFileSignedUrl(file.id, "preview");
+        if (!result.success || !result.data?.signedUrl) throw new Error(result.error ?? "Failed to load preview.");
+        return result.data.signedUrl;
+      } catch (error) {
+        // An older tab can lose its read-only action reference after a release.
+        // The same-origin file route rechecks current preview access before delivering bytes.
+        if (unstable_isUnrecognizedActionError(error)) return inlineUrl;
+        throw error;
+      }
     },
     retry: false, gcTime: 0, refetchOnWindowFocus: false,
   });
@@ -134,7 +143,7 @@ function PreviewPanel({ file, onClose, onDownload, canDownload, aiAction }: Prev
               className="h-7 w-7"
               onClick={() =>
                 window.open(
-                  `/api/dms/file?fileId=${file.id}&disposition=inline`,
+                  inlineUrl,
                   "_blank",
                   "noopener,noreferrer"
                 )

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { FluentProvider, webLightTheme } from '@fluentui/react-components';
+import { UnrecognizedActionError } from 'next/dist/client/components/unrecognized-action-error';
 import { DmsDocumentFilesSection } from '@/features/dms/documents/sections/dms-document-files-section';
 import { DmsDocumentVersionsSection } from '@/features/dms/documents/sections/dms-document-versions-section';
 import type { ReactNode } from 'react';
@@ -37,7 +38,29 @@ it.each([false,true])('does not offer pipeline for unauthorized users or attachm
  expect(screen.queryByRole('button',{name:'Run AI Pipeline'})).toBeNull();
 });
 it('failed file reads are retryable errors, not no-files states',async()=>{mocks.files.mockResolvedValueOnce({success:false,error:'private backend detail'});mount(<DmsDocumentFilesSection documentId={1}/>);await screen.findByText('Could not load document files.');expect(screen.queryByText('No files attached')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Retry'}));await screen.findByText('Synthetic file.pdf');expect(screen.queryByText('private backend detail')).toBeNull();});
-it('preview denial does not suggest an unauthorized download',async()=>{mocks.preview.mockResolvedValue({success:false,error:'restricted'});mount(<DmsDocumentFilesSection documentId={1} canPreview/>);await screen.findByText(/Preview could not be loaded/);expect(screen.queryByRole('button',{name:/Download/})).toBeNull();});
+it('preview denial does not suggest an unauthorized download',async()=>{mocks.preview.mockResolvedValue({success:false,error:'restricted'});mount(<DmsDocumentFilesSection documentId={1} canPreview/>);await screen.findByText(/Preview could not be loaded/);expect(screen.queryByRole('button',{name:/Download/})).toBeNull();expect(document.querySelector('iframe')).toBeNull();});
+it('recovers a preview opened across a deployment from the protected GET without replacing a draft', async () => {
+  mocks.preview.mockRejectedValue(new UnrecognizedActionError('Synthetic old action reference'));
+  mount(<><input aria-label="Unsaved note"/><DmsDocumentFilesSection documentId={1} canPreview/></>);
+  const draft = screen.getByRole('textbox', {name: 'Unsaved note'}) as HTMLInputElement;
+  fireEvent.change(draft, {target: {value: 'Keep my draft'}});
+  const protectedUrl = '/api/dms/file?fileId=10&disposition=inline';
+  expect((await screen.findByTitle('Synthetic file.pdf')).getAttribute('src')).toBe(protectedUrl);
+  fireEvent.click(screen.getByRole('button', {name:'Close preview'}));
+  expect(document.querySelector('iframe')).toBeNull();
+  fireEvent.click(screen.getByRole('button', {name:'Preview'}));
+  expect((await screen.findByTitle('Synthetic file.pdf')).getAttribute('src')).toBe(protectedUrl);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('button', {name:/Download/})).toBeNull();
+  expect(screen.getByDisplayValue('Keep my draft')).toBe(draft);
+  expect(mocks.ocr).not.toHaveBeenCalled();
+});
+it('keeps an ordinary preflight error out of the inline path even if its text resembles a release mismatch', async () => {
+  mocks.preview.mockRejectedValue(new Error('Server Action unavailable.'));
+  mount(<DmsDocumentFilesSection documentId={1} canPreview/>);
+  await screen.findByText(/Preview could not be loaded/);
+  expect(document.querySelector('iframe')).toBeNull();
+});
 it('embedded files retain their permitted data without a main-list toolbar or additional reads',async()=>{mount(<DmsDocumentFilesSection documentId={1}/>);await screen.findByText('Synthetic file.pdf');expect(screen.queryByRole('button',{name:'Edit filters'})).toBeNull();expect(screen.queryByRole('button',{name:'Edit columns'})).toBeNull();expect(screen.queryByRole('textbox',{name:/Search/})).toBeNull();expect(screen.getAllByText('Synthetic file.pdf')).toHaveLength(1);expect(mocks.files).toHaveBeenCalledOnce();});
 it('versions respect separate preview and download capabilities',async()=>{mount(<DmsDocumentVersionsSection documentId={1} canUpload={false} canPreview canDownload={false}/>);await screen.findByText('Synthetic file.pdf');expect(screen.getByRole('button',{name:'Preview'})).toBeTruthy();expect(screen.queryByRole('button',{name:'Download'})).toBeNull();expect(screen.queryByRole('button',{name:'Link New Version'})).toBeNull();});
 it('version file read failure cannot claim that a version has no files',async()=>{mocks.files.mockRejectedValue(new Error('private'));mount(<DmsDocumentVersionsSection documentId={1}/>);await screen.findByText('Could not load document versions and files.');expect(screen.queryByText('No files in this version')).toBeNull();});

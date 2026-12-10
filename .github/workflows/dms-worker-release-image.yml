@@ -1,0 +1,374 @@
+name: DMS worker private release image
+
+on:
+  push:
+    branches: ['codex/dms-evidence-recovery-20261210']
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Full 40-character commit at the protected main tip
+        required: true
+        type: string
+  workflow_run:
+    workflows: ['Engineering checks']
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+concurrency:
+  group: dms-worker-private-release-${{ github.repository_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    if: >-
+      github.repository == 'sameerfahmi1979-maker/ERP' &&
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.head_sha == github.sha))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.authority.outputs.release }}
+      checks: ${{ steps.authority.outputs.checks }}
+    steps:
+      - name: Admit only the reviewed main SHA and its successful push checks
+        id: authority
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.source_commit }}
+          TRIGGER_RUN: ${{ github.event.workflow_run.id }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            # Only the PR 59 merge can publish automatically. Later releases require dispatch.
+            merge=$(gh api "$repo/pulls/59" --jq 'select(.merged and .base.ref == "main" and .head.repo.id == .base.repo.id) | .merge_commit_sha')
+            [[ "$merge" == "$GITHUB_SHA" ]] || exit 0
+            gh api --paginate "$repo/pulls/59/files?per_page=100" --jq '.[].filename' > "$RUNNER_TEMP/changed"
+            grep -Eq '^(workers/sharepoint-agent/|\.github/workflows/dms-worker-release-image\.yml$)' "$RUNNER_TEMP/changed" || exit 0
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == "$GITHUB_SHA" ]]
+          fi
+          gh api "$repo/branches/main" | jq -e --arg sha "$GITHUB_SHA" '.protected == true and .commit.sha == $sha' >/dev/null
+          run=$(gh api "$repo/actions/workflows/engineering.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=100" |
+            jq -er --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              [.workflow_runs[] | select(.head_sha == $sha and .head_repository.full_name == $repo and
+                .head_branch == "main" and .event == "push")] | max_by(.run_number) |
+              select(.status == "completed" and .conclusion == "success") | .id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then [[ "$run" == "$TRIGGER_RUN" ]]; fi
+          gh api "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
+            jq -e '.total_count == (.jobs | length) and
+              any(.jobs[]; .name == "verify" and .conclusion == "success") and
+              any(.jobs[]; .name == "sharepoint-worker-image" and .conclusion == "success")' >/dev/null
+          printf 'release=true\nchecks=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
+  prove:
+    needs: gate
+    if: >-
+      always() && !cancelled() && ((github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/dms-evidence-recovery-20261210') ||
+      (needs.gate.result == 'success' && needs.gate.outputs.release == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      intake: ${{ steps.build.outputs.intake }}
+      tree: ${{ steps.build.outputs.tree }}
+    steps:
+      - &source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: workers/sharepoint-agent
+      - &build
+        name: Build the audited Dockerfile and fingerprint its installed files without running the application
+        id: build
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          cd workers/sharepoint-agent
+          # Pin the executable recipe, context rules and installation inputs in both jobs.
+          [[ "$(git hash-object --no-filters Dockerfile)" == df638540c8fe1ffba049d31fc63a2c26d50c051b ]]
+          [[ "$(git hash-object --no-filters .dockerignore)" == e85c3952243a11cb58b7329693955d8946e57aa6 ]]
+          [[ "$(git hash-object --no-filters package.json)" == 2bcd51d68339437617c2e00d5073f72f20a66415 ]]
+          [[ "$(git hash-object --no-filters package-lock.json)" == dd2cb55ed122c32693e1eeef7006b96d135eca46 ]]
+          [[ -z "$(find . -type l -print -quit)" ]]
+          # Exclude Dockerfile-specific ignore overrides and any alternative build context.
+          [[ ! -e Dockerfile.dockerignore ]]
+          export LC_ALL=C
+          awk '/^COPY / {for (i=2;i<NF;i++) if ($i !~ /^--/) print $i}' Dockerfile | sort > "$RUNNER_TEMP/sources"
+          [[ "$(wc -l < "$RUNNER_TEMP/sources")" == 24 ]]
+          intake=$(xargs -r sha256sum < "$RUNNER_TEMP/sources" | sha256sum | cut -d ' ' -f 1)
+          [[ "$intake" =~ ^[0-9a-f]{64}$ ]]
+          docker buildx build --load --platform linux/amd64 --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "net.algt.dms.intake.sha256=$intake" --tag dms-ci --file Dockerfile .
+          [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' dms-ci)" == "$GITHUB_SHA" ]]
+          cid=$(docker create --network none dms-ci)
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          # Stream the filesystem without extracting or executing files from the image.
+          docker cp "$cid:/opt/sharepoint-agent/." - | python3 -I -c '
+          import hashlib, json, pathlib, sys, tarfile
+          entries = {}
+          with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
+              for item in archive:
+                  path = pathlib.PurePosixPath(item.name)
+                  if path.is_absolute() or ".." in path.parts or str(path) in entries:
+                      raise SystemExit("Invalid image path")
+                  if item.isdir():
+                      continue
+                  if not item.isfile():
+                      raise SystemExit("Unexpected image entry")
+                  digest = hashlib.file_digest(archive.extractfile(item), "sha256").hexdigest()
+                  entries[str(path)] = [digest, item.mode, item.uid, item.gid]
+          if not any(p.startswith("node_modules/") for p in entries):
+              raise SystemExit("Missing runtime dependencies")
+          files = "".join(entries[p][0] + "  " + p + "\n" for p in sorted(entries) if not p.startswith("node_modules/"))
+          if hashlib.sha256(files.encode()).hexdigest() != sys.argv[1]:
+              raise SystemExit("Installed application differs from the reviewed source")
+          print("tree=" + hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest())
+          ' "$intake" >> "$GITHUB_OUTPUT"
+          printf 'intake=%s\n' "$intake" >> "$GITHUB_OUTPUT"
+      - name: Prove all four startup paths in both scopes without credentials or network
+        env:
+          INTAKE_SHA: ${{ steps.build.outputs.intake }}
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only --entrypoint node dms-ci --check worker.mjs
+          docker run --rm --network none --read-only --entrypoint node dms-ci -e 'require("pg"); if (process.getuid() === 0) process.exit(1)'
+          installed=$(docker run --rm --network none --read-only --entrypoint sh dms-ci -ec \
+            'export LC_ALL=C; find . -maxdepth 1 -type f -printf "%f\\n" | sort | xargs -r sha256sum | sha256sum' | cut -d ' ' -f 1)
+          [[ "$installed" == "$INTAKE_SHA" ]]
+          docker run --rm --network none --read-only -i --entrypoint node \
+            -e ARTIFACT="$installed" -e EXPECTED_COMMIT="$GITHUB_SHA" dms-ci --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readDmsFourWorkerConfig} from './dms-four-worker.mjs';
+          const sourceCommit = process.env.EXPECTED_COMMIT;
+          const intakeArtifactSha256 = process.env.ARTIFACT;
+          const workerImage = 'registry.example.invalid/test@sha256:' + 'a'.repeat(64);
+          for (const intakeScope of ['pilot','hr_root']) {
+            const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope};
+            if (intakeScope === 'hr_root') pins.intakeScopeSha256 = 'd'.repeat(64);
+            for (const mode of ['dms_intake','dms_ai_fill','dms_review','dms_lifecycle']) {
+              const env = {
+                AGENT_MODE:mode, RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555555',
+                RAILWAY_GIT_COMMIT_SHA:sourceCommit, DMS_FOUR_RELEASE_SOURCE_COMMIT:sourceCommit,
+                DMS_FOUR_WORKER_BUILD_REVISION:mode === 'dms_intake' ? 'intake-'+intakeArtifactSha256 : sourceCommit,
+                DMS_FOUR_WORKER_IMAGE:workerImage, DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify(pins),
+                DMS_FOUR_WORKER_LIVE_ORIGINS:'1', DMS_FOUR_WORKER_ERP_ORIGIN:'https://erp.algt.net',
+                DMS_FOUR_WORKER_AUTH_USER_ID:'00000000-0000-4000-8000-000000000001',
+                DMS_FOUR_WORKER_TOKEN:'synthetic-value-for-a-networkless-image-probe',
+                DMS_FOUR_WORKER_COMPANY_ID:'12', DMS_FOUR_WORKER_BRANCH_ID:'34',
+                DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only',
+                ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope}),
+                ...(mode === 'dms_intake' && intakeScope === 'hr_root' && {DMS_FOUR_INTAKE_SOURCE_KEY:'fixture_hr'}),
+              };
+              assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              assert.throws(()=>readDmsFourWorkerConfig({...env,RAILWAY_GIT_COMMIT_SHA:'e'.repeat(40)},mode));
+              assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_RELEASE_MANIFEST:undefined},mode));
+              if (mode === 'dms_intake') {
+                const wrong='b'.repeat(64);
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_BUILD_REVISION:'intake-'+wrong,
+                  DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify({...pins,intakeArtifactSha256:wrong})},mode));
+              }
+            }
+          }
+          NODE
+          # A Git-driven Review deployment missing its pins must never start the legacy reviewer.
+          result=0
+          rejected=$(docker run --rm --network none --read-only -e AGENT_MODE=dms_review \
+            -e RAILWAY_SERVICE_ID=fixture dms-ci) || result=$?
+          [[ "$result" == 1 ]]
+          grep -q '"reason":"dms_four_worker_binding_required"' <<<"$rejected"
+
+  publish:
+    needs: [gate, prove]
+    if: >-
+      github.event_name != 'push' && github.ref == 'refs/heads/main' &&
+      needs.gate.result == 'success' && needs.gate.outputs.release == 'true' && needs.prove.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Fresh runner. Only the pinned installation recipe runs, with scripts disabled.
+      # The publisher never executes worker code or imports artifacts from a PR.
+      - *source
+      - *build
+      - name: Require the tested application and dependency bytes
+        env:
+          TESTED_TREE: ${{ needs.prove.outputs.tree }}
+          BUILT_TREE: ${{ steps.build.outputs.tree }}
+          TESTED_INTAKE: ${{ needs.prove.outputs.intake }}
+          BUILT_INTAKE: ${{ steps.build.outputs.intake }}
+        run: |
+          set -euo pipefail
+          [[ "$TESTED_TREE" =~ ^[0-9a-f]{64}$ && "$TESTED_TREE" == "$BUILT_TREE" ]]
+          [[ "$TESTED_INTAKE" =~ ^[0-9a-f]{64}$ && "$TESTED_INTAKE" == "$BUILT_INTAKE" ]]
+      - name: Verify a private GHCR namespace, publish one revision and read it back by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS: ${{ needs.gate.outputs.checks }}
+          INTAKE: ${{ steps.build.outputs.intake }}
+          TREE: ${{ steps.build.outputs.tree }}
+        run: |
+          set -euo pipefail
+          umask 077
+          repo="repos/$GITHUB_REPOSITORY"
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          package="erp-dms-worker-$GITHUB_REPOSITORY_ID"
+          path="$owner/$package"
+          image="ghcr.io/$path"
+          tag="sha-$GITHUB_SHA"
+          api="$GITHUB_API_URL/users/$owner/packages/container/$package"
+          v2="https://ghcr.io/v2/$path"
+          scratch=$(mktemp -d)
+          export DOCKER_CONFIG="$scratch/auth"
+          mkdir "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+          verify_main() {
+            gh api "$repo/branches/main" | jq -e --arg sha "$GITHUB_SHA" '.protected == true and .commit.sha == $sha' >/dev/null
+            gh api "$repo/actions/runs/$CHECKS" | jq -e --arg sha "$GITHUB_SHA" '
+              .head_sha == $sha and .head_branch == "main" and .event == "push" and
+              .status == "completed" and .conclusion == "success"' >/dev/null
+          }
+          verify_main
+          gh api "$repo" | jq -e --arg id "$GITHUB_REPOSITORY_ID" '
+            (.id | tostring) == $id and .owner.type == "User" and .default_branch == "main"' >/dev/null
+
+          # Container packages for a personal owner start private, independently of repository visibility.
+          # https://docs.github.com/packages/working-with-a-github-packages-registry/working-with-the-container-registry
+          metadata() {
+            curl -sS -o "$scratch/package" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$api"
+          }
+          verify_private() {
+            [[ "$(metadata)" == 200 ]]
+            jq -e --arg name "$package" --arg id "$GITHUB_REPOSITORY_ID" '
+              .name == $name and .package_type == "container" and .visibility == "private" and
+              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null
+          }
+          deny_anonymous() {
+            local status token
+            status=$(curl -sS -o "$scratch/anonymous" -w '%{http_code}' -G https://ghcr.io/token \
+              --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$path:pull")
+            if [[ "$status" == 200 ]]; then
+              token=$(jq -er '.token | select(length > 0)' "$scratch/anonymous")
+              echo "::add-mask::$token"
+              status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
+            fi
+            [[ "$status" == 401 || "$status" == 403 ]]
+          }
+          registry_token() {
+            bearer=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" -G https://ghcr.io/token \
+              --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$path:pull,push" | jq -er '.token | select(length > 0)')
+            echo "::add-mask::$bearer"
+          }
+          registry_read() {
+            curl -sS -D "$scratch/$2.headers" -o "$scratch/$2" -w '%{http_code}' -H "Authorization: Bearer $bearer" \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/json' "$v2/$1"
+          }
+          deny_anonymous
+          registry_token
+          state=$(metadata)
+          if [[ "$state" == 404 ]]; then
+            # A hidden package also returns 404. Require a complete public inventory, an explicit
+            # registry NAME_UNKNOWN response and denied anonymous reads before provisioning.
+            gh api --paginate "users/$owner/packages?package_type=container&visibility=public&per_page=100" \
+              --jq '.[].name | ascii_downcase' > "$scratch/public"
+            if grep -Fxq "$package" "$scratch/public"; then exit 1; fi
+            [[ "$(registry_read tags/list absent)" == 404 ]]
+            jq -e '.errors | length == 1 and .[0].code == "NAME_UNKNOWN"' "$scratch/absent" >/dev/null
+            # Establish visibility using only a fixed, inert file. No checkout files enter this context.
+            mkdir "$scratch/empty"
+            printf 'private package visibility check\n' > "$scratch/empty/visibility"
+            marker="$image:visibility-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            printf 'FROM scratch\nCOPY visibility /visibility\n' |
+              docker buildx build --load --network none --provenance=false --sbom=false --tag "$marker" -f - "$scratch/empty"
+            docker image inspect "$marker" | jq -e '.[0] | (.RootFS.Layers | length) == 1 and
+              (.Config.Entrypoint // [] | length) == 0 and (.Config.Cmd // [] | length) == 0 and
+              (.Config.Labels // {} | length) == 0' >/dev/null
+            cid=$(docker create --entrypoint /inert --network none "$marker")
+            docker cp "$cid:/visibility" "$scratch/check"
+            docker rm "$cid" >/dev/null
+            cmp "$scratch/empty/visibility" "$scratch/check"
+            verify_main
+            deny_anonymous
+            [[ "$(metadata)" == 404 ]]
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker push "$marker"
+            for wait in 1 2 4 8 16; do
+              state=$(metadata)
+              if [[ "$state" != 404 ]]; then break; fi
+              sleep "$wait"
+            done
+          elif [[ "$state" != 200 ]]; then
+            exit 1
+          fi
+
+          # Never send worker layers until both the package and authenticated registry reads agree.
+          verify_private
+          deny_anonymous
+          registry_token
+          [[ "$(registry_read tags/list tags)" == 200 ]]
+          witness=$(jq -er '.tags[0] | select(test("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$"))' "$scratch/tags")
+          [[ "$(registry_read "manifests/$witness" witness)" == 200 ]]
+          jq -e '.schemaVersion == 2' "$scratch/witness" >/dev/null
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$image:$witness"
+          docker tag dms-ci "$image:$tag"
+          verify_main
+          deny_anonymous
+          verify_private
+          [[ "$(registry_read "manifests/$tag" collision)" == 404 ]]
+          jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' "$scratch/collision" >/dev/null
+          docker push "$image:$tag"
+          verify_private
+          deny_anonymous
+          registry_token
+          [[ "$(registry_read "manifests/$tag" published)" == 200 ]]
+          digest=$(awk 'tolower($1)=="docker-content-digest:" {gsub(/\r/,"",$2); print $2}' "$scratch/published.headers")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "sha256:$(sha256sum "$scratch/published" | cut -d ' ' -f 1)" == "$digest" ]]
+          pin="$image@$digest"
+          local_id=$(docker image inspect --format '{{.Id}}' dms-ci)
+          jq -e --arg id "$local_id" '.schemaVersion == 2 and .config.digest == $id' "$scratch/published" >/dev/null
+          docker pull --platform linux/amd64 "$pin"
+          [[ "$(docker image inspect --format '{{.Id}}' "$pin")" == "$local_id" ]]
+          jq -n --arg commit "$GITHUB_SHA" --arg image "$pin" --arg intake "$INTAKE" --arg tree "$TREE" \
+            --arg checks "$CHECKS" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{sourceCommit:$commit,workerImage:$image,intakeArtifactSha256:$intake,installationSha256:$tree,
+              visibility:"private",engineeringRun:$checks,releaseRun:$run,releaseAttempt:$attempt}' \
+              > "$RUNNER_TEMP/worker-release.json"
+          {
+            echo '### Verified private worker image'
+            echo '```json'
+            cat "$RUNNER_TEMP/worker-release.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the non-secret digest receipt only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: worker-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-release.json
+          if-no-files-found: error

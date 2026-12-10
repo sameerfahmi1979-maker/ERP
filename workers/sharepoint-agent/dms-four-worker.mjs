@@ -205,7 +205,7 @@ export async function runDmsFourQueueStep({ request, signal, intake, cycle, agen
   if (canFile && success) {
     try {
       const result = await request('service_file', lease, 360_000);
-      success = ['idle', 'filed', 'held'].includes(result?.status);
+      success = ['idle', 'filed', 'held', 'lifecycle_rearmed'].includes(result?.status);
     } catch {
       success = false;
     }

@@ -406,13 +406,15 @@ $$;
 CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(p_company bigint, p_branch bigint)
 RETURNS TABLE(case_id bigint, reason_codes text[])
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  VALUES (1001::bigint, ARRAY[]::text[]), (1002::bigint, ARRAY[]::text[]);
+  SELECT j.case_id,CASE WHEN j.status IN ('blocked','retry') THEN ARRAY['lifecycle_clearance_unverified']::text[]
+    ELSE ARRAY[]::text[] END FROM erp_private.dms_pipeline_jobs j WHERE j.stage_key='lifecycle';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(
   p_company bigint, p_branch bigint, p_subject_link_mode text
 ) RETURNS TABLE(case_id bigint, reason_codes text[])
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  VALUES (1001::bigint, ARRAY[]::text[]), (1002::bigint, ARRAY[]::text[]);
+  SELECT j.case_id,CASE WHEN j.status IN ('blocked','retry') THEN ARRAY['lifecycle_clearance_unverified']::text[]
+    ELSE ARRAY[]::text[] END FROM erp_private.dms_pipeline_jobs j WHERE j.stage_key='lifecycle';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_claim_before_issuer(
   p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid,
@@ -467,4 +469,57 @@ CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint,
 RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
 CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)
 RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
+-- Synthetic lifecycle rearm hook. This tests the service selector and the
+-- one-time transition contract without issuing any real scope or number.
+CREATE TABLE erp_private.dms_four_filing_lifecycle_rearms (
+  job_id bigint PRIMARY KEY, job_operation_id uuid NOT NULL, enrollment_id bigint NOT NULL,
+  review_run_id uuid NOT NULL, prior_fence bigint, prior_attempt integer, prior_receipt jsonb
+);
+CREATE FUNCTION erp_private.dms_four_filing_case_current(
+  p_case bigint, p_enrollment erp_private.dms_four_filing_enrollments, p_operation uuid, p_input_hash text,
+  p_lifecycle_rearm boolean DEFAULT false) RETURNS boolean LANGUAGE sql AS $$
+  SELECT p_lifecycle_rearm AND p_case IN (1001,1002) AND coalesce(current_setting('test.current',true),'yes')<>'no';
+$$;
+CREATE OR REPLACE FUNCTION erp_private.dms_four_filing_rearm_lifecycle(p_enrollment erp_private.dms_four_filing_enrollments, p_run uuid, p_permitted_until timestamp with time zone)
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO ''
+AS $function$
+DECLARE
+  original_job erp_private.dms_pipeline_jobs;
+BEGIN
+  IF p_enrollment.subject_link_mode IS DISTINCT FROM 'deferred' OR p_permitted_until <= clock_timestamp()
+    OR p_enrollment.expires_at <= clock_timestamp() THEN RETURN; END IF;
+
+  SELECT job.* INTO original_job
+  FROM erp_private.dms_pipeline_cases c
+  JOIN erp_private.dms_pipeline_jobs job ON job.case_id = c.id AND job.company_id = c.company_id
+    AND job.branch_id = c.branch_id AND job.stage_key = 'lifecycle' AND job.revision_id = c.result_id
+  WHERE c.company_id = p_enrollment.company_id AND c.branch_id = p_enrollment.branch_id
+    AND c.intake_id = p_enrollment.intake_id AND c.result_id = p_enrollment.result_id
+    AND c.original_hash = p_enrollment.original_hash AND c.source_key = p_enrollment.source_key
+    AND c.source_version = p_enrollment.source_version AND c.profile_revision = p_enrollment.profile_revision
+    AND job.status = 'blocked' AND job.outcome = 'held' AND job.attempt BETWEEN 1 AND 4 AND job.fence > 0
+    AND NOT job.effect_pending AND job.effect_receipt IS NULL
+    AND job.receipt = '{"reason":"lifecycle_subject_unverified","documentId":null}'::jsonb
+    AND NOT EXISTS (SELECT 1 FROM erp_private.dms_four_filing_lifecycle_rearms seen WHERE seen.job_id = job.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM erp_private.dms_four_filing_actions prior WHERE prior.intake_id = p_enrollment.intake_id
+    )
+  FOR UPDATE OF job SKIP LOCKED;
+  IF NOT FOUND OR NOT erp_private.dms_four_filing_case_current(original_job.case_id, p_enrollment, NULL, NULL, true)
+    OR clock_timestamp() >= LEAST(p_permitted_until, p_enrollment.expires_at) THEN RETURN; END IF;
+
+  INSERT INTO erp_private.dms_four_filing_lifecycle_rearms(job_id, job_operation_id, enrollment_id, review_run_id,
+    prior_fence, prior_attempt, prior_receipt)
+  VALUES (original_job.id, original_job.operation_id, p_enrollment.id, p_run,
+    original_job.fence, original_job.attempt, original_job.receipt)
+  ON CONFLICT (job_id) DO NOTHING;
+  IF NOT FOUND THEN RETURN; END IF;
+
+  UPDATE erp_private.dms_pipeline_jobs
+  SET status = 'retry', outcome = 'deferred_link_policy_rearm', due_at = clock_timestamp(), updated_at = clock_timestamp()
+  WHERE id = original_job.id;
+END;
+$function$;
 COMMIT;

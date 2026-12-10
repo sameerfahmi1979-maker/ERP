@@ -120,6 +120,16 @@ BEGIN
   UPDATE erp_private.ai_mod05_evaluations SET result=result||'{"regressions":["changed"]}';
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'regression ignored'; END IF;
   UPDATE erp_private.ai_mod05_evaluations SET result=result||'{"regressions":[]}';
+  UPDATE erp_private.dms_pipeline_jobs SET status='blocked',outcome='held',attempt=2,effect_pending=false,
+    receipt='{"reason":"lifecycle_subject_unverified","documentId":null}' WHERE id=501;
+  PERFORM set_config('test.current','no',true);
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'stale case rearmed'; END IF;
+  IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings) THEN RAISE EXCEPTION 'rejected transition left authority'; END IF;
+  PERFORM set_config('test.current','yes',true);
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'lifecycle_rearmed' THEN RAISE EXCEPTION 'unlinked rearm failed'; END IF;
+  IF pg_temp.try_claim() IS NOT NULL OR (SELECT count(*) FROM erp_private.dms_four_filing_lifecycle_rearms)<>1
+    THEN RAISE EXCEPTION 'duplicate rearm or premature filing'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET status='processing',outcome=NULL WHERE id=501;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'no native claim for evaluated original'; END IF;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR
     (SELECT count(*) FROM erp_private.dms_four_service_bindings)<>1 THEN RAISE EXCEPTION 'enrollment replay'; END IF;
@@ -153,6 +163,12 @@ BEGIN
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000900',true);
   PERFORM public.dms_four_manage_service_policy(revoke_op,rev,NULL);
   PERFORM public.dms_four_manage_service_policy(revoke_op,rev,NULL);
+  BEGIN
+    PERFORM public.dms_four_manage_service_policy(gen_random_uuid(),NULL,p||'{"authorization":"qualified_cohort"}');
+    RAISE EXCEPTION 'evaluated original used as a cohort';
+  EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  UPDATE erp_private.ai_mod05_datasets SET reviewed_at=now(),actor=920,reviewer=921;
+  UPDATE erp_private.ai_mod05_evaluations SET reviewed_at=now(),actor=920,reviewer=921;
   cid:=public.dms_four_manage_service_policy(gen_random_uuid(),NULL,p||'{"authorization":"qualified_cohort"}');
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
@@ -165,6 +181,12 @@ BEGIN
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'lost reservation presented as idle'; END IF;
   IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings WHERE policy_revision=cid) THEN RAISE EXCEPTION 'reserved number bypassed'; END IF;
   DELETE FROM erp_private.ai_approval_plans WHERE operation_id='00000000-0000-4000-8000-000000000095';
+  UPDATE erp_private.dms_pipeline_jobs SET status='blocked',outcome='held',attempt=1,effect_pending=false,
+    receipt='{"reason":"other_hold","documentId":null}' WHERE id=502;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'wrong hold rearmed'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET receipt='{"reason":"lifecycle_subject_unverified","documentId":null}' WHERE id=502;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'lifecycle_rearmed' THEN RAISE EXCEPTION 'cohort rearm missing'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET status='processing',outcome=NULL WHERE id=502;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'cohort response missing'; END IF;
   IF NOT EXISTS(
     SELECT FROM erp_private.dms_four_service_bindings b WHERE case_id=1002 AND b.policy_revision=cid)

@@ -6,6 +6,7 @@ import type { Agent } from "@/lib/ai-agent-center/contracts";
 import type { AgentCenterMonitorRuntime } from "@/lib/ai-agent-center/monitor";
 import {
   controlRequestSchema,
+  workerScheduleLabel,
   type AgentControlReceipt,
   type AgentControlRequest,
   type AgentControlScope,
@@ -31,7 +32,7 @@ const actionDetails = {
   off: "Stops new claims and preserves the schedule and queued work.",
   pause: "Stops new claims and preserves queued work. Already dispatched operations may still return.",
   resume: "Resumes eligible work using the current schedule and policy.",
-  run_now: "Queues one run using the current scope, limits, and release policy.",
+  run_now: "Checks the queue once. Automatic filing runs only on the scheduled Review cycle.",
   configure: "Applies to future scheduled runs and eligible work in the selected scope.",
 } satisfies Record<ControlAction, string>;
 
@@ -352,18 +353,26 @@ function WorkerControlCard({
         </div>}
         <dl className="ac-worker-settings">
           <div><dt>Mode</dt><dd>{modeLabels[state.mode]}{state.mode === "observe" && " · heartbeat only"}</dd></div>
-          <div><dt>Schedule</dt><dd>{state.dailyTime ? `Daily at ${state.dailyTime}` : `Every ${state.intervalMinutes} min`}
+          {agent === "dms.review" && <div><dt>Filing</dt><dd>Requires an active policy and a scheduled run</dd></div>}
+          <div><dt>Schedule</dt><dd>{workerScheduleLabel(state)}
             {" · "}{state.timeZone}</dd></div>
           {state.windowStart && state.windowEnd && <div><dt>Working window</dt><dd>{state.windowStart} to {state.windowEnd}</dd></div>}
-          <div><dt>Limits</dt><dd>{state.maxConcurrency} concurrent · {state.batchLimit} per batch</dd></div>
           {!children && <div><dt>Next run</dt><dd>{nextRunAt ? <GulfTime value={nextRunAt} /> : "No run scheduled"}</dd></div>}
           {runRequestedAt && <div><dt>Manual run requested</dt><dd><GulfTime value={runRequestedAt} /></dd></div>}
           {!children && lastRun.at && <div><dt>Last run</dt><dd><GulfTime value={lastRun.at} />
             {lastRun.status === "completed" ? " · Completed" : lastRun.status === "failed" ? " · Failed" : ""}</dd></div>}
-          <div><dt>Revision {state.revision}</dt><dd>{acknowledged
-            ? <>Acknowledged {acknowledgedAt && <GulfTime value={acknowledgedAt} />}</>
-            : "Worker acknowledgement pending"}</dd></div>
+          {!acknowledged && <div><dt>Control</dt><dd role="status">Waiting for the worker to apply this change</dd></div>}
         </dl>
+        <details className="ac-worker-receipt">
+          <summary>Worker details</summary>
+          <dl className="ac-worker-settings">
+            <div><dt>Limits</dt><dd>{state.maxConcurrency} concurrent · {state.batchLimit} per batch</dd></div>
+            <div><dt>Revision</dt><dd>{state.revision}</dd></div>
+            <div><dt>Worker response</dt><dd>{acknowledged
+              ? <>Applied {acknowledgedAt && <GulfTime value={acknowledgedAt} />}</>
+              : "Pending"}</dd></div>
+          </dl>
+        </details>
         {!projectedState && (runRequestedAt || !acknowledged) && !draft &&
           <div className="ac-control-actions"><button type="button" onClick={retryInspection}>Refresh controls</button></div>}
       </> : <div className="ac-control-actions">

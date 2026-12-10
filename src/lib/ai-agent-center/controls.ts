@@ -94,3 +94,13 @@ export type AgentControlState = z.infer<typeof controlStateSchema>;
 export type AgentControlReceipt = z.infer<typeof controlReceiptSchema>;
 export type AgentControlResult = ({ ok: true } & z.infer<typeof controlResponseSchema>) |
   { ok: false; reason: "unavailable" | "invalid" | "denied" | "conflict" | "unconfirmed" };
+
+/** The ERP stores minutes and accepts sub-minute schedules in whole seconds. */
+export function workerScheduleLabel(schedule: Pick<AgentControlState, "dailyTime" | "intervalMinutes">) {
+  if (schedule.dailyTime) return `Daily at ${schedule.dailyTime}`;
+  const seconds = Math.round(schedule.intervalMinutes * 60);
+  const minutes = Math.floor(seconds / 60);
+  if (!minutes) return `Every ${seconds} sec`;
+  if (seconds % 60 === 0) return `Every ${minutes} min`;
+  return `Every ${minutes} min ${seconds % 60} sec`;
+}

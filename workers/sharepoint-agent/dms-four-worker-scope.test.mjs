@@ -156,7 +156,7 @@ test('scheduled Review files at most once after the last ordinary job, with the 
 });
 
 test('idle scheduled Review checks retained approvals and accepts only resolved filing outcomes', async () => {
-  for (const status of ['idle', 'filed', 'held']) {
+  for (const status of ['idle', 'filed', 'held', 'lifecycle_rearmed']) {
     const { context, calls, actions } = reviewFixture({ claim: () => null, service_file: () => ({ status }) });
     context.cycle.remaining = 9;
     const result = await runDmsFourQueueStep(context);
@@ -199,7 +199,7 @@ test('failed or inconclusive Review work blocks filing for the entire batch', as
 
 test('unconfirmed, malformed and lost filing responses fail the cycle without replay', async () => {
   for (const service_file of [
-    () => ({ status: 'unconfirmed' }), () => ({ status: 'unknown' }), () => null,
+    () => ({ status: 'unconfirmed' }), () => ({ status: 'denied' }), () => ({ status: 'unknown' }), () => null,
     () => { throw new Error('transport unconfirmed'); },
   ]) {
     const { context, calls, actions, errors } = reviewFixture({ service_file });

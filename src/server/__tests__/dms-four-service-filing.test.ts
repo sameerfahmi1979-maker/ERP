@@ -101,10 +101,17 @@ describe("fenced Review service filing", () => {
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
+  it("reports a rearmed lifecycle comparison separately from a filing", async () => {
+    take.mockResolvedValueOnce(ok({ status: "lifecycle_rearmed" }));
+    expect(await run()).toEqual({ status: "lifecycle_rearmed" });
+    expect(readReceipt).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
   it("preserves a reserved operation for reconciliation without dispatch or idle success", async () => {
     take.mockResolvedValueOnce(ok({ status: "reconciliation_required" })).mockResolvedValueOnce(ok({ status: "denied" }));
     expect(await run()).toEqual({ status: "unconfirmed" });
-    expect(await run()).toEqual({ status: "held" });
+    expect(await run()).toEqual({ status: "denied" });
     expect(readReceipt).not.toHaveBeenCalled();
     expect(mock.approve).not.toHaveBeenCalled();
   });
@@ -112,7 +119,7 @@ describe("fenced Review service filing", () => {
   it("returns idle for an empty claim and stops on permission denial", async () => {
     take.mockResolvedValueOnce(ok(null)).mockResolvedValueOnce({ data: null, error: { code: "42501" } });
     expect(await run()).toEqual({ status: "idle" });
-    expect(await run()).toEqual({ status: "held" });
+    expect(await run()).toEqual({ status: "denied" });
     expect(readReceipt).not.toHaveBeenCalled();
     expect(mock.approve).not.toHaveBeenCalled();
   });

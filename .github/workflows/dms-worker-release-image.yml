@@ -287,6 +287,23 @@ jobs:
           set -euo pipefail
           [[ "$TESTED_TREE" =~ ^[0-9a-f]{64}$ && "$TESTED_TREE" == "$BUILT_TREE" ]]
           [[ "$TESTED_INTAKE" =~ ^[0-9a-f]{64}$ && "$TESTED_INTAKE" == "$BUILT_INTAKE" ]]
+      - name: Bind the exact built image before a possible lost registry response
+        id: intent
+        env:
+          TREE: ${{ steps.build.outputs.tree }}
+          INTAKE: ${{ steps.build.outputs.intake }}
+        run: |
+          set -euo pipefail
+          image_id=$(docker image inspect --format '{{.Id}}' dms-ci)
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$GITHUB_REPOSITORY_ID" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$TREE" "$INTAKE" "$image_id" > "$RUNNER_TEMP/image-intent.txt"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/image-intent.txt" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Keep the non-secret image intent on the protected run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dms-intent-${{ steps.intent.outputs.hash }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-intent.txt
+          if-no-files-found: error
       - name: Verify a private GHCR namespace, publish one revision and read it back by digest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -436,6 +453,28 @@ jobs:
           cmp "$scratch/published" "$scratch/pinned"
           pin="$image@$digest"
           local_id=$(docker image inspect --format '{{.Id}}' dms-ci)
+          # Timestamps can change the image ID on a rebuild. A lost response is recoverable
+          # only with an intent recorded before push by this protected run on a prior attempt,
+          # for this image ID, source SHA, repository and both current tested fingerprints.
+          # The proof is in immutable Actions metadata. Never download or execute an artifact.
+          if [[ "$collision" == 200 && "$local_id" != "$digest" ]]; then
+            original=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$scratch/pinned")
+            if [[ "$local_id" != "$original" ]]; then
+              [[ "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" -gt 1 ]]
+              intent=$(printf '%s\n' "$GITHUB_REPOSITORY_ID" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$TREE" "$INTAKE" "$original" | sha256sum | cut -d ' ' -f 1)
+              gh api --paginate --slurp "$repo/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+                jq -e --arg prefix "dms-intent-$intent-" --arg sha "$GITHUB_SHA" \
+                  --argjson run "$GITHUB_RUN_ID" --argjson here "$GITHUB_RUN_ATTEMPT" \
+                  --argjson repo "$GITHUB_REPOSITORY_ID" '
+                  any(.[].artifacts[];
+                    .expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha and
+                    .workflow_run.head_branch == "main" and .workflow_run.repository_id == $repo and
+                    .workflow_run.head_repository_id == $repo and (.name | startswith($prefix)) and
+                    (.name | ltrimstr($prefix) | test("^[1-9][0-9]*$")) and
+                    (.name | ltrimstr($prefix) | tonumber < $here))' >/dev/null
+              local_id=$original
+            fi
+          fi
           # Docker's image store can report the manifest ID or the config ID.
           jq -e --arg id "$local_id" --arg digest "$digest" '
             .schemaVersion == 2 and (.layers | type == "array" and length > 0) and

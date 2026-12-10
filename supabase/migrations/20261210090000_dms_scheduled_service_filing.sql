@@ -137,6 +137,13 @@ BEGIN
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
     AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
     AND ds.state='approved' AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
+    AND (p_policy->>'authorization'='evaluated_original' OR (
+      ds.reviewed_at IS NOT NULL AND ds.reviewer<>ds.actor AND ds.reviewer<>u.id
+      AND ev.reviewed_at IS NOT NULL AND ev.reviewer<>ev.actor AND ev.reviewer<>u.id))
+    AND ev.result @> '{"criticalFailures":0}'::jsonb AND ev.result->'regressions'='[]'::jsonb
+    AND ev.result->'total'=ev.result->'passed' AND jsonb_typeof(ev.result->'total')='number'
+    AND (ev.result->>'total')::int>0
+    AND ds.sha256=encode(sha256(convert_to(ds.definition::text,'UTF8')),'hex')
     AND ev.candidate->>'documentTypeId'=t.id::text AND ev.candidate->>'schemaHash'=p_policy->>'schemaHash'
     AND ev.candidate->>'profileRulesHash'=p_policy->>'rulesHash' AND ev.candidate->>'rulesVersion'=p_policy->>'rulesVersion'
     AND ev.candidate->>'promptVersion'=p_policy->>'promptVersion' AND ev.candidate->>'model'=p_policy->>'providerModel'
@@ -251,6 +258,14 @@ BEGIN
         'deferred'::text,1,p.notice_actor)
     OR p_enrollment.enabled IS NOT TRUE OR p_enrollment.expires_at<=clock_timestamp()
     OR erp_private.dms_four_filing_enrollment_controls(p_enrollment) IS NOT TRUE THEN RETURN false; END IF;
+  -- Revalidate the original trigger when a leased action reaches a native
+  -- confirmation, reservation or finish guard. The live run/lease check is
+  -- separately performed by the native filing action guard.
+  IF EXISTS(SELECT FROM erp_private.dms_four_filing_actions a
+    WHERE a.enrollment_id=b.enrollment_id AND a.state='leased' AND NOT EXISTS(
+      SELECT FROM erp_private.dms_pipeline_agent_runs r WHERE r.id=a.run_id
+        AND r.stage_key='review' AND r.trigger_kind='scheduled'
+        AND (r.company_id,r.branch_id)=(p.company_id,p.branch_id))) THEN RETURN false; END IF;
   h:=erp_private.dms_four_service_case_digest(p.revision,b.case_id,b.review_id);
   IF h IS DISTINCT FROM b.evidence_digest OR NOT EXISTS(
     SELECT 1 FROM erp_private.dms_pipeline_cases c WHERE c.id=b.case_id
@@ -389,8 +404,7 @@ BEGIN
         INSERT INTO erp_private.dms_four_service_bindings(enrollment_id,policy_revision,case_id,review_id,evidence_digest)
           VALUES(e.id,p.revision,candidate.id,candidate.review_id,digest);
       END IF;
-      IF p.policy->>'authorization'='qualified_cohort'
-        AND candidate.reason_codes=ARRAY['lifecycle_clearance_unverified']::text[] THEN
+      IF candidate.reason_codes=ARRAY['lifecycle_clearance_unverified']::text[] THEN
         -- A blocked lifecycle job cannot already belong to a cleared cohort.
         -- Only rearm the old missing-subject hold. The lifecycle worker still
         -- needs its own leased, source-bound comparison before any claim.
@@ -398,19 +412,28 @@ BEGIN
         SELECT j.id INTO lifecycle_job FROM erp_private.dms_pipeline_jobs j
         WHERE j.case_id=candidate.id AND j.stage_key='lifecycle' AND j.revision_id=candidate.result_id
           AND j.company_id=p.company_id AND j.branch_id=p.branch_id AND j.status='blocked' AND j.outcome='held'
-          AND EXISTS (SELECT FROM erp_private.dms_four_cohort_originals_v1(p.policy,candidate.id-1,NULL,j.id) allowed
+          AND j.receipt='{"reason":"lifecycle_subject_unverified","documentId":null}'::jsonb
+          AND j.attempt BETWEEN 1 AND 4 AND j.fence>0 AND NOT j.effect_pending AND j.effect_receipt IS NULL
+          AND ((p.policy->>'authorization'='evaluated_original'
+                  AND erp_private.dms_four_filing_enrollment_current(e) IS TRUE)
+            OR (p.policy->>'authorization'='qualified_cohort'
+              AND EXISTS (SELECT FROM erp_private.dms_four_cohort_originals_v1(p.policy,candidate.id-1,NULL,j.id) allowed
             WHERE (allowed.case_id,allowed.intake_id,allowed.result_id,allowed.review_id,allowed.lifecycle_operation,
               allowed.source_sha256,allowed.source_key_sha256,allowed.source_version_sha256)=
               (candidate.id,candidate.intake_id,candidate.result_id,candidate.review_id,j.operation_id,candidate.original_hash,
                 encode(sha256(convert_to(candidate.source_key,'UTF8')),'hex'),
-                encode(sha256(convert_to(candidate.source_version,'UTF8')),'hex')))
+                encode(sha256(convert_to(candidate.source_version,'UTF8')),'hex')))))
         FOR UPDATE OF j SKIP LOCKED;
         IF lifecycle_job IS NULL OR permitted_until IS NULL OR permitted_until<=clock_timestamp()
           OR erp_private.dms_four_filing_enrollment_controls(e) IS NOT TRUE THEN
           RAISE SQLSTATE 'PX401' USING MESSAGE='Lifecycle authorization unavailable';
         END IF;
         PERFORM erp_private.dms_four_filing_rearm_lifecycle(e,p_run,permitted_until);
-        CONTINUE;
+        IF NOT EXISTS(SELECT 1 FROM erp_private.dms_pipeline_jobs l WHERE l.id=lifecycle_job
+          AND l.status='retry' AND l.outcome='deferred_link_policy_rearm') THEN
+          RAISE SQLSTATE 'PX401' USING MESSAGE='Lifecycle rearm declined';
+        END IF;
+        RETURN jsonb_build_object('status','lifecycle_rearmed');
       END IF;
       IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN
         RAISE SQLSTATE 'PX401' USING MESSAGE='Enrollment authorization unavailable';

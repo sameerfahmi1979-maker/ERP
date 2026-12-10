@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210']
+    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210']
 permissions:
   contents: read
 concurrency:
@@ -40,7 +40,7 @@ jobs:
         run: |
           npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
           npm test --prefix workers/sharepoint-agent
-          node --test tooling/schema/dms-release-ledger.test.mjs tooling/release/dms-railway-pins.test.mjs
+          node --test tooling/schema/dms-release-ledger.test.mjs tooling/release/dms-railway-pins.test.mjs tooling/schema/dms-reservation-ledger.test.mjs
           node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
           docker build -q --tag dms-ci --label "org.opencontainers.image.revision=$GITHUB_SHA" workers/sharepoint-agent
           docker run --rm --network none --entrypoint node dms-ci --check worker.mjs

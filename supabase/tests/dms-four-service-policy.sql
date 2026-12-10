@@ -18,7 +18,7 @@ INSERT INTO public.dms_document_types(id,type_code,is_active,requires_approval)
   VALUES (7,'EMIRATES_ID',true,false);
 INSERT INTO erp_private.ai_mod04_profile_revisions(document_type_id,revision,configuration,profile_hash,schema_hash)
   SELECT 7,5,cfg,encode(sha256(convert_to(cfg::text,'UTF8')),'hex'),repeat('e',64)
-  FROM (SELECT '{"promptVersion":"prep1","evaluationReference":"AI-EV-000003","status":"active"}'::jsonb AS cfg) v;
+  FROM (SELECT '{"promptVersion":"dms-preparation/1","evaluationReference":"AI-EV-000003","status":"active"}'::jsonb AS cfg) v;
 UPDATE public.dms_document_types SET ai_active_preparation_profile=jsonb_build_object('revision',5,'status','active',
   'hash',(SELECT profile_hash FROM erp_private.ai_mod04_profile_revisions)) WHERE id=7;
 INSERT INTO erp_private.dms_pipeline_agent_controls(company_id,branch_id,stage_key,worker_id,worker_auth_user_id,
@@ -37,7 +37,7 @@ INSERT INTO erp_private.ai_mod05_evaluations(id,state,dataset_id,candidate,resul
     'mode','reviewed_provider_results','providerExecution',jsonb_build_object('evidenceSha256',repeat('c',64),'fill',jsonb_build_object('resultId',201,'configurationId',4,'revision',now()),
        'review',jsonb_build_object('receiptId',301,'configurationId',8,'revision',now()))),'{"eligible":true,"criticalFailures":0,"regressions":[],"total":7,"passed":7}');
 INSERT INTO erp_private.ai_mod05_evaluations(id,state,dataset_id,candidate,result)
-  SELECT 3,'approved',1,jsonb_set(candidate,'{promptVersion}','"prep1"'),result FROM erp_private.ai_mod05_evaluations WHERE id=2;
+  SELECT 3,'approved',1,jsonb_set(candidate,'{promptVersion}','"dms-preparation/1"'),result FROM erp_private.ai_mod05_evaluations WHERE id=2;
 INSERT INTO public.dms_upload_sessions(id,ai_result_id,owning_company_id,owning_branch_id,sha256_hash,file_size_bytes,status,intake_status,is_duplicate)
   SELECT 100+n,200+n,5,6,repeat(n::text,64),600,'uploaded','review_pending',false FROM generate_series(1,2) n;
 INSERT INTO erp_private.dms_pipeline_cases(id,company_id,branch_id,intake_id,result_id,source_key,source_binding,
@@ -85,7 +85,7 @@ DECLARE
     'sourceRootSha256',encode(sha256(convert_to('root','UTF8')),'hex'),'layout','sample-layout',
     'pipelineRevision','pipeline','datasetId',1,'datasetRevision',9,'datasetSha256',encode(sha256(convert_to('{}','UTF8')),'hex'),'evaluationId',2,
     'rulesHash',repeat('f',64),'schemaHash',repeat('e',64),'rulesVersion','r1','promptVersion','p1',
-    'reviewVersion','dms-intake-review/2','providerModel','sample','fillProviderId',4,'reviewProviderId',8,
+    'preparationPromptVersion','dms-preparation/1','reviewVersion','dms-intake-review/2','providerModel','sample','fillProviderId',4,'reviewProviderId',8,
     'fillProviderRevision',now(),'reviewProviderRevision',now());
   op uuid := gen_random_uuid();
   revoke_op uuid := gen_random_uuid();
@@ -111,6 +111,19 @@ BEGIN
     PERFORM public.dms_four_manage_service_policy(gen_random_uuid(),NULL,p - 'sourceRootSha256');
     RAISE EXCEPTION 'missing source root accepted';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN
+    PERFORM public.dms_four_manage_service_policy(gen_random_uuid(),NULL,p - 'preparationPromptVersion');
+    RAISE EXCEPTION 'missing preparation revision';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN
+    PERFORM public.dms_four_manage_service_policy(gen_random_uuid(),NULL,
+      p||'{"preparationPromptVersion":"p1","promptVersion":"dms-preparation/1"}');
+    RAISE EXCEPTION 'swapped prompt revisions';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  IF has_function_privilege('authenticated','erp_private.dms_four_service_cohort(jsonb,bigint,uuid,bigint)','EXECUTE')
+    OR has_function_privilege('service_role','erp_private.dms_four_service_cohort(jsonb,bigint,uuid,bigint)','EXECUTE')
+    OR EXISTS(SELECT FROM erp_private.dms_four_cohort_originals_v1(p)) THEN
+    RAISE EXCEPTION 'legacy cohort or execution access changed'; END IF;
   rev:=public.dms_four_manage_service_policy(op,NULL,p);
   IF rev IS DISTINCT FROM public.dms_four_manage_service_policy(op,NULL,p) THEN RAISE EXCEPTION 'non-idempotent policy'; END IF;
   BEGIN
@@ -133,6 +146,10 @@ BEGIN
   UPDATE public.user_roles SET branch_id=8;
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'wrong HR scope'; END IF;
   UPDATE public.user_roles SET branch_id=6;
+  INSERT INTO public.dms_upload_sessions(id,owning_company_id,sha256_hash,file_size_bytes,status,deleted_at)
+    VALUES(999,5,repeat('1',64),600,'cancelled',now());
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'retired negative control bypassed'; END IF;
+  DELETE FROM public.dms_upload_sessions WHERE id=999;
   UPDATE public.dms_upload_sessions SET is_duplicate=true WHERE id=101;
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'duplicate accepted'; END IF;
   UPDATE public.dms_upload_sessions SET is_duplicate=false WHERE id=101;

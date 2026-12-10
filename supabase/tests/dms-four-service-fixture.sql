@@ -454,7 +454,18 @@ CREATE FUNCTION erp_private.dms_four_cohort_originals_v1(
          encode(sha256(convert_to(c.source_key, 'UTF8')), 'hex'),
          encode(sha256(convert_to(c.source_version, 'UTF8')), 'hex')
   FROM erp_private.dms_pipeline_cases AS c
-  WHERE c.id = 1002 AND c.id > coalesce(p_after_case, 0) AND p_policy->>'datasetId' = '1';
+  CROSS JOIN jsonb_to_record(p_policy) AS p("rulesVersion" text,"promptVersion" text,"typeId" bigint)
+  JOIN erp_private.ai_mod04_profile_revisions profile ON profile.document_type_id=p."typeId"
+  JOIN erp_private.ai_mod05_evaluations baseline ON baseline.id=3
+  JOIN erp_private.ai_mod05_evaluations ev ON ev.id=2
+  CROSS JOIN (VALUES('p1'::text)) j(prompt_version)
+  WHERE c.id = 1002 AND c.id > coalesce(p_after_case, 0) AND p_policy->>'datasetId' = '1'
+    AND profile.configuration->>'promptVersion'=p."promptVersion"
+    AND baseline.candidate->>'promptVersion'=p."promptVersion"
+    AND ev.candidate->>'promptVersion'=p."promptVersion"
+    AND j.prompt_version=p."promptVersion"
+    AND NOT EXISTS(SELECT FROM public.dms_upload_sessions held_test WHERE held_test.id=999
+      AND held_test.owning_company_id=c.company_id AND lower(held_test.sha256_hash)=c.original_hash);
 $$;
 CREATE FUNCTION erp_private.dms_four_eid_company_comparison(
   p_company bigint, p_type bigint, p_intake bigint, p_result bigint, p_hash text, p_size bigint

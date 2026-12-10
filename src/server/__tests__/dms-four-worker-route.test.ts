@@ -91,13 +91,13 @@ describe("DMS worker route authorization", () => {
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 
-  it("prepares the upload under the signed-in worker and returns only the duplicate disposition", async () => {
+  it.each([1200, 50 * 1024 * 1024])("checks duplicates as the signed-in worker for %i bytes", async byteCount => {
     const data = { status: "duplicate", reason: "intake_exact_existing_intake" };
     const abortSignal = vi.fn().mockResolvedValue({ data });
     mocks.userRpc.mockImplementation(name => name === "f03_current_session_valid"
       ? Promise.resolve({ data: true })
       : { retry: () => ({ abortSignal }) });
-    const effect = { originalHash: "e".repeat(64), byteCount: 1200, mime: "application/pdf" };
+    const effect = { originalHash: "e".repeat(64), byteCount, mime: "application/pdf" };
     const response = await post({ action: "begin_effect", checkDuplicate: true, effect, jobId: 44, fence: 2, controlVersion: 4 });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true, data });
@@ -105,6 +105,16 @@ describe("DMS worker route authorization", () => {
       p_company: scope.companyId, p_branch: scope.branchId, p_worker: scope.serviceId,
       p_control_version: 4, p_job: 44, p_fence: 2, p_effect: effect,
     });
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized original before actor lookup or reserving an upload", async () => {
+    const effect = { originalHash: "e".repeat(64), byteCount: 50 * 1024 * 1024 + 1, mime: "application/pdf" };
+    const response = await post({ action: "begin_effect", checkDuplicate: true, effect, jobId: 44, fence: 2, controlVersion: 4 });
+    expect(response.status).toBe(400);
+    expect(mocks.getUser).not.toHaveBeenCalled();
+    expect(mocks.userRpc).not.toHaveBeenCalled();
+    expect(mocks.adminRpc).not.toHaveBeenCalled();
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 

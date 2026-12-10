@@ -242,7 +242,7 @@ const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
 
 function reconciliationFixture({
   mime = 'image/png', bytes = pngBytes, after = {}, before = {}, redirect = privateURL,
-  nested = {}, downloaded = bytes, downloadStatus = 200, cTag = '"bytes"',
+  nested = {}, downloaded = bytes, downloadStatus = 200, cTag = '"bytes"', fourWorkerIntake = false,
 } = {}) {
   const config = readConnectionConfig(env);
   const record = { id: reconciliationId, version: cTag ? `c:${cTag}` : 'e:"metadata"', etag: '"metadata"', mime, size: bytes.length };
@@ -251,7 +251,7 @@ function reconciliationFixture({
     eTag: record.etag, cTag, size: record.size, parentReference: parent('nested') };
   const remoteCalls = [];
   let metadataReads = 0;
-  const connection = createSharePointConnection(config, { fetch: async (input, options) => {
+  const connection = createSharePointConnection(config, { fourWorkerIntake, fetch: async (input, options) => {
     const url = new URL(input);
     if (url.hostname === 'login.microsoftonline.com') return Response.json({
       access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600,
@@ -357,4 +357,51 @@ test('refuses to follow reconciliation redirects outside the approved private or
     await assert.rejects(f.read(), /pilot_download_destination_invalid/);
     assert.ok(f.remoteCalls.every(call => call.url !== redirect));
   }
+});
+
+test('only dedicated intake accepts bound 50 MiB originals, with no oversize network read', async () => {
+  const limit = 50 * 1024 * 1024;
+  for (const size of [3 * 1024 * 1024 + 1, limit]) {
+    const bytes = Buffer.alloc(size, 7);
+    pngBytes.copy(bytes);
+    const f = reconciliationFixture({ bytes, fourWorkerIntake: true });
+    const original = await f.read();
+    assert.ok(original.bytes.equals(bytes));
+    const legacy = reconciliationFixture({ bytes });
+    await assert.rejects(legacy.read(), /reconciliation_file_binding_invalid/);
+    assert.equal(legacy.remoteCalls.length, 0);
+  }
+  const f = reconciliationFixture({ fourWorkerIntake: true });
+  await assert.rejects(f.connection.readReconciliationFile(
+    { ...f.record, size: limit + 1 }, reconciliationFolder), /reconciliation_file_binding_invalid/);
+  assert.equal(f.remoteCalls.length, 0);
+  const overrun = reconciliationFixture({ fourWorkerIntake: true, downloaded: Buffer.alloc(pngBytes.length + 1) });
+  await assert.rejects(overrun.read(), /pilot_size_changed/);
+});
+
+test('a deep drive sibling cannot stall the DMS feed or authorize an out-of-scope download', async () => {
+  const config = readConnectionConfig(env);
+  const parent = id => ({ driveId: config.driveId, id });
+  const graph = createSharePointConnection(config, { fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') {
+      return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (url.href === cursor) return Response.json({
+      value: [{ id: 'sibling' }, { id: 'ready' }], '@odata.deltaLink': cursor.replace('opaque', 'final'),
+    });
+    const id = url.pathname.split('/').at(-1);
+    if (id === 'sibling' || id === 'ready') return Response.json({
+      id, file: { mimeType: 'application/pdf' }, name: 'test.pdf', size: 32, eTag: 'v1',
+      parentReference: parent(id === 'ready' ? config.sourceId : 'ancestor-1'),
+    });
+    assert.match(id, /^ancestor-\d+$/);
+    return Response.json({ id, folder: {}, parentReference: parent('ancestor-' + (Number(id.slice(9)) + 1)) });
+  } });
+  const page = await graph.readChangePage(cursor, undefined, { includeAllFiles: true });
+  assert.equal(page.more, false);
+  assert.deepEqual(page.changes[0], { id: 'sibling', kind: 'unavailable', reason: 'source_location_unconfirmed' });
+  assert.equal(page.changes[1].id, 'ready');
+  assert.equal(page.changes[1].kind, 'file');
+  assert.deepEqual(page.changes[1].ancestors, [config.sourceId]);
 });

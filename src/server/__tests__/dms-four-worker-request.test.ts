@@ -21,6 +21,39 @@ function authenticated(overrides: Record<string, unknown> = {}, token: string | 
   return authenticateDmsFourWorker(parsed, token, rawBindings);
 }
 
+describe("DMS worker intake size boundaries", () => {
+  const maximum = 50 * 1024 * 1024;
+  const leased = { ...command, jobId: 19, fence: 1, controlVersion: 4 };
+  function uploadCommands(byteCount: number) {
+    const effect = { originalHash: "a".repeat(64), byteCount, mime: "application/pdf" };
+    const request = {
+      version: 1,
+      operationId: "00000000-0000-4000-8000-000000000001",
+      authUserId: "00000000-0000-4000-8000-000000000002",
+      context: null,
+      scope: { companyId: command.companyId, branchId: command.branchId },
+      metadata: {
+        original_filename: "fixture.pdf", mime_type: effect.mime,
+        file_size_bytes: byteCount, sha256_hash: effect.originalHash,
+      },
+    };
+    return [
+      { ...leased, action: "begin_effect", checkDuplicate: true, effect },
+      { ...leased, action: "intake_admit", request },
+      { ...leased, action: "intake_ack", request, intakeId: 27 },
+      { ...leased, action: "complete", outcome: "uploaded", receipt: effect, intakeId: 27 },
+    ];
+  }
+
+  it.each([1, 3 * 1024 * 1024 + 1, maximum])("preserves evidence across intake for %i bytes", byteCount => {
+    for (const payload of uploadCommands(byteCount)) expect(parseDmsFourWorkerCommand(payload)).toEqual(payload);
+  });
+
+  it.each([0, 1.5, maximum + 1])("rejects %s bytes at every upload step", byteCount => {
+    for (const payload of uploadCommands(byteCount)) expect(parseDmsFourWorkerCommand(payload)).toBeNull();
+  });
+});
+
 describe("DMS internal worker identity", () => {
   it("accepts the configured service token only for its exact stage, company, branch and service", () => {
     expect(authenticated()).toEqual(intake);

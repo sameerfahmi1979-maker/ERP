@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ConnectionError, createSharePointConnection, readConnectionConfig } from './connection.mjs';
+import { ConnectionError, createSharePointConnection, maxDmsIntakeBytes, readConnectionConfig } from './connection.mjs';
 
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -14,12 +14,12 @@ const formats = new Map([
   ['image/jpeg', /\.jpe?g$/i],
   ['image/png', /\.png$/i],
 ]);
-const maxBytes = 3 * 1024 * 1024;
 const maxPendingFolders = 5000;
 const reconcileIntervalMs = 24 * 60 * 60 * 1000;
+const incompleteRetryMs = 15 * 60 * 1000;
 
 function supported(file) {
-  return formats.get(file.mime)?.test(file.name) && validId(file.size) && file.size <= maxBytes;
+  return formats.get(file.mime)?.test(file.name) && validId(file.size) && file.size <= maxDmsIntakeBytes;
 }
 
 function readDiscoveryFile(file, sourceId) {
@@ -81,18 +81,23 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     await ensureCurrent(fence);
     await graph.verifySource(signal);
 
+    function startInventory(cursor) {
+      return nextCheckpoint(cursor, [{ id: sourceId, cursor: null }], current?.lastReconciledAt ?? 0, true);
+    }
+
     async function anchorInventory() {
       await ensureCurrent(fence);
       const initial = await graph.readChangePage(null, signal, { includeAllFiles: true });
       if (initial.more !== false || initial.changes?.length !== 0) {
         throw new ConnectionError('dms_intake_delta_anchor_invalid');
       }
-      return nextCheckpoint(initial.cursor, [{ id: sourceId, cursor: null }], current?.lastReconciledAt ?? 0, true);
+      return startInventory(initial.cursor);
     }
 
     if (current === null) current = await anchorInventory();
-    if (current.mode === 'delta' && (reconcile || !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs)) {
-      current = nextCheckpoint(current.deltaCursor, [{ id: sourceId, cursor: null }], current.lastReconciledAt ?? 0, true);
+    if (current.mode === 'delta') {
+      const dailyDue = !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs;
+      if (reconcile || (dailyDue && !current.fullInventoryIncomplete)) current = startInventory(current.deltaCursor);
     }
 
     if (current.mode === 'inventory') {
@@ -179,6 +184,12 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       else throw new ConnectionError('dms_intake_delta_entry_invalid');
     }
     await ensureCurrent(fence);
+    // SQL uses the last walk's finish time and incomplete flag together. Open the
+    // next generation only on an empty terminal page, never on a delta change.
+    if (current.fullInventoryIncomplete && !page.more && page.changes.length === 0 &&
+        now() - (current.lastReconciledAt ?? 0) >= incompleteRetryMs) {
+      return { checkpoint: startInventory(page.cursor), changes, more: true };
+    }
     return { checkpoint: nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt,
       false, current.fullInventoryIncomplete === true),
       changes, more: page.more || folders.length > 0 };
@@ -209,7 +220,8 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       if (result?.status !== 'unconfirmed') throw new ConnectionError('dms_intake_recovery_response_invalid');
     }
     if (!sourceAvailable) return sourceUnavailable;
-    if (file.kind !== 'file') return { outcome: 'held', receipt: { reason: 'source_file_unsupported' } };
+    if (file.kind !== 'file') return { outcome: 'held',
+      receipt: { reason: file.size > maxDmsIntakeBytes ? 'source_size_exceeded' : 'source_file_unsupported' } };
 
     await ensureCurrent(fence);
     await graph.verifySource(signal);
@@ -303,7 +315,7 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   if (allowCanonicalLiveOrigins ? graphOrigin && graphOrigin !== 'https://graph.microsoft.com' : !graphOrigin) {
     throw new ConnectionError('dms_intake_graph_origin_invalid');
   }
-  const graph = createSharePointConnection(graphConfig, { loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
+  const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, companyId, branchId, authUserId } });
   const fence = assertCurrent => async () => {

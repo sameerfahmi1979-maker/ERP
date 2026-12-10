@@ -76,7 +76,7 @@ const originalType = { id: 9, type_code: "CERTIFICATE", name_en: "Certificate", 
 const row = {
   status: "uploaded", intake_status: "review_pending", document_id: null, ai_result_id: 8,
   owning_company_id: 1, owning_branch_id: null, draft_values: [], draft_snapshot: "version",
-  mime_type: "application/pdf", file_size_bytes: 100,
+  mime_type: "application/pdf", file_size_bytes: Buffer.byteLength("synthetic PDF"),
   ai_result: {
     id: 8, upload_session_id: 7, suggested_document_type_id: 9, suggested_title: "Synthetic certificate",
     extracted_fields_json: { holder_name: "Synthetic Employee" }, issue_date_suggestion: null, expiry_date_suggestion: null,
@@ -316,5 +316,29 @@ describe("four-agent independent review", () => {
     mock.analyze.mockImplementationOnce(async () => { abort.abort(); return observed; });
     expect(await runExact(abort.signal)).toMatchObject({ status: "unconfirmed", reasons: ["review_interrupted"] });
     expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+});
+
+describe("dedicated review original size and provenance", () => {
+  it("accepts an exact 50 MiB stored original through the independent check", async () => {
+    const size = 50 * 1024 * 1024;
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: size } });
+    mock.readOriginal.mockResolvedValue({ bytes: Buffer.alloc(size), proof: { sha256: target.sourceHash, mime: row.mime_type },
+      object: { id: "fixture", version: "1", lastModified: "2026-12-03" } });
+    expect(await runExact()).toMatchObject({ status: "verified" });
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 0.5, 50 * 1024 * 1024 + 1])("holds invalid byte length %i before downloading", async size => {
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: size } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["original_outside_review_limits"] });
+    expect(mock.readOriginal).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("stops when the stored original has changed size since admission", async () => {
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: row.file_size_bytes + 1 } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["intake_or_original_changed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
   });
 });

@@ -215,6 +215,79 @@ test('an incomplete full inventory stays incomplete across delta and moved-folde
   assert.equal(full.checkpoint.lastReconciledAt, scanTime);
 });
 
+test('an incomplete walk retries after fifteen minutes and another incomplete walk restarts the delay', async () => {
+  let time = scanTime;
+  const f = fixture({ now: () => time, graph: { inventoryWindowUnchanged: async () => false } });
+  const step = checkpoint => f.adapter.scan({ checkpoint, fence: async () => true });
+  const initial = await step(null);
+  assert.equal(initial.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(initial.checkpoint.lastReconciledAt, scanTime);
+
+  time += 15 * 60 * 1000 - 1;
+  const early = await step(initial.checkpoint);
+  assert.equal(early.more, false);
+  assert.equal(early.checkpoint.mode, 'delta');
+  assert.equal(early.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(early.checkpoint.lastReconciledAt, scanTime);
+
+  time++;
+  const retry = await step(early.checkpoint);
+  assert.deepEqual(retry, {
+    checkpoint: { ...early.checkpoint, mode: 'inventory', folders: [{ id: 'root', cursor: null }],
+      fullInventory: true, fullInventoryIncomplete: false },
+    changes: [], more: true,
+  });
+  const failed = await step(retry.checkpoint);
+  assert.equal(failed.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(failed.checkpoint.lastReconciledAt, time);
+  const drained = await step(failed.checkpoint);
+  assert.equal(drained.more, false);
+  assert.equal(drained.checkpoint.mode, 'delta');
+  assert.equal(drained.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(f.calls.filter(call => call[0] === 'inventory').length, 2);
+});
+
+test('an overdue incomplete walk drains delta and moved folders before opening a fresh inventory generation', async () => {
+  const overdue = { ...checkpoint, fullInventoryIncomplete: true, lastReconciledAt: scanTime - 25 * 60 * 60 * 1000 };
+  const pages = [
+    { cursor: 'continuation', more: true, changes: [] },
+    { cursor: 'after-move', more: false, changes: [{ kind: 'folder', id: 'moved' }] },
+    { cursor: 'after-file', more: false, changes: [{ kind: 'file', ...item }] },
+    { cursor: 'quiet', more: false, changes: [] },
+  ];
+  const cursors = [];
+  const f = fixture({ graph: { readChangePage: async cursor => {
+    cursors.push(cursor);
+    return pages.shift();
+  } } });
+  const step = checkpoint => f.adapter.scan({ checkpoint, fence: async () => true });
+  const first = await step(overdue);
+  assert.equal(first.more, true);
+  assert.equal(first.checkpoint.mode, 'delta');
+  const moved = await step(first.checkpoint);
+  assert.deepEqual(moved.checkpoint.folders, [{ id: 'moved', cursor: null }]);
+  assert.equal(moved.checkpoint.fullInventory, false);
+  const subtree = await step(moved.checkpoint);
+  assert.equal(subtree.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(subtree.checkpoint.lastReconciledAt, overdue.lastReconciledAt);
+  const file = await step(subtree.checkpoint);
+  assert.deepEqual(file.changes, [{ kind: 'file', ...item }]);
+  assert.equal(file.checkpoint.mode, 'delta');
+  assert.equal(file.checkpoint.fullInventoryIncomplete, true);
+  const retry = await step(file.checkpoint);
+  assert.deepEqual(cursors, [checkpoint.deltaCursor, 'continuation', 'after-move', 'after-file']);
+  assert.deepEqual(retry, {
+    checkpoint: { ...overdue, mode: 'inventory', deltaCursor: 'quiet', folders: [{ id: 'root', cursor: null }],
+      fullInventory: true, fullInventoryIncomplete: false },
+    changes: [], more: true,
+  });
+  const completed = await step(retry.checkpoint);
+  assert.deepEqual(completed.checkpoint, { ...checkpoint, deltaCursor: 'quiet', lastReconciledAt: scanTime });
+  assert.deepEqual(f.calls.filter(call => call[0] === 'inventory'), [
+    ['inventory', 'root', 'moved', null], ['inventory', 'root', 'root', null],
+  ]);
+});
+
 test('an inconclusive transient probe or a lost lease leaves the last full inventory page available for retry', async () => {
   const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor: 'last-page' }] };
   for (const loseLease of [false, true]) {
@@ -325,4 +398,24 @@ test('custom local ERP login is single-flight and refuses nonlocal upload or leg
   assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://erp.algt.net' }), { message: 'loopback_origin_invalid' });
   assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://other.example', allowCanonicalLiveOrigins: true }),
     { message: 'pilot_origin_invalid' });
+});
+
+test('classifies size boundaries before fetching an original or reserving an upload', async () => {
+  const limit = 50 * 1024 * 1024;
+  const sizes = [3 * 1024 * 1024 + 1, limit, limit + 1];
+  const entries = sizes.map((size, i) => ({ file: { ...item, id: 'sample-' + i, size } }));
+  const f = fixture({ graph: { readReconciliationPage: async () => ({ entries, next: null }) } });
+  const page = await f.adapter.scan({ checkpoint: null, fence: async () => true });
+  assert.deepEqual(page.changes.map(c => c.kind), ['file', 'file', 'unsupported']);
+  const result = await f.adapter.intake({ ...f.intakeArgs, item: page.changes[2] });
+  assert.deepEqual(result, { outcome: 'held', receipt: { reason: 'source_size_exceeded' } });
+  assert.ok(!f.calls.some(call => ['source', 'begin', 'admit', 'upload'].includes(call[0])));
+});
+
+test('rejects a bound size mismatch before the first upload effect', async () => {
+  const f = fixture();
+  const result = await f.adapter.intake({ ...f.intakeArgs, item: { ...item, size: 50 * 1024 * 1024 } });
+  assert.equal(result.outcome, 'held');
+  assert.equal(result.receipt.reason, 'source_binding_changed');
+  assert.ok(!f.calls.some(call => ['begin', 'admit', 'upload'].includes(call[0])));
 });

@@ -391,6 +391,8 @@ jobs:
           npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
           npm test --prefix workers/sharepoint-agent
           node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
+      - name: Test fenced worker queues and independent review in disposable PostgreSQL
+        run: bash scripts/ci/dms-four-native.sh
       - name: Build and smoke-test the exact worker image without network access at runtime
         shell: bash
         run: |

@@ -3,6 +3,7 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
 const maxApprovedBytes = 3 * 1024 * 1024;
+export const maxDmsIntakeBytes = 50 * 1024 * 1024;
 const imageSignatures = new Map([
   ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
   ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
@@ -87,7 +88,8 @@ function folderMatchesSite(folder, expectedSite) {
   return new URL(ids.siteUrl).origin === `https://${host}`;
 }
 
-export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin } = {}) {
+export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin, fourWorkerIntake = false } = {}) {
+  const reconciliationLimit = fourWorkerIntake === true ? maxDmsIntakeBytes : maxApprovedBytes;
   const fixtureOrigin = loopbackOrigin === undefined ? null : readLoopbackOrigin(loopbackOrigin);
   const graphOrigin = fixtureOrigin ?? microsoftGraphOrigin;
   const downloadOrigin = fixtureOrigin ?? 'https://algtnet.sharepoint.com';
@@ -247,6 +249,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     while (current?.parentReference?.driveId === config.driveId && current.parentReference.id) {
       const parent = current.parentReference.id;
       if (parent === config.indexId) return null;
+      // Unknown drive siblings must not wedge the DMS cursor. Keep cycle checks strict.
+      if (strictPermission && ancestors.length >= 32 && !visited.has(parent)) return null;
       if (typeof parent !== 'string' || !itemId.test(parent) || visited.has(parent) || ancestors.length >= 32) {
         throw new ConnectionError('delta_ancestry_invalid');
       }
@@ -363,7 +367,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         throw new ConnectionError('reconciliation_child_out_of_scope');
       }
       if (child.id === config.indexId || !(child.folder || child.file || child.remoteItem)) continue;
-      if (child.remoteItem) {
+      if (child.remoteItem || (includeUnavailable && ancestors.length > 32)) {
         if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
         continue;
       }
@@ -429,14 +433,15 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       await response.body?.cancel().catch(() => {});
       throw new ConnectionError('pilot_download_unavailable');
     }
-    const chunks = [];
+    // One bounded allocation, even with many small chunks. Never retain a partial original.
+    const bytes = Buffer.alloc(expectedSize);
     let size = 0;
     for await (const chunk of response.body) {
-      size += chunk.length;
-      if (size > expectedSize) throw new ConnectionError('pilot_size_changed');
-      chunks.push(chunk);
+      if (chunk.byteLength > expectedSize - size) throw new ConnectionError('pilot_size_changed');
+      bytes.set(chunk, size);
+      size += chunk.byteLength;
     }
-    return Buffer.concat(chunks, size);
+    return bytes.subarray(0, size);
   }
 
   async function readApprovedPdf(id, etag, shutdown, version, requiredFolder) {
@@ -473,10 +478,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         typeof folderId !== 'string' || !itemId.test(folderId) || folderId === config.indexId || id === folderId ||
         typeof version !== 'string' || !/^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u.test(version) ||
         typeof etag !== 'string' || !etag.trim() || etag === '*' || etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(etag) ||
-        !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > maxApprovedBytes) {
+        !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > reconciliationLimit) {
       throw new ConnectionError('reconciliation_file_binding_invalid');
     }
-    const deadline = AbortSignal.timeout(45_000);
+    const deadline = AbortSignal.timeout(size > maxApprovedBytes ? 150_000 : 45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
 
     async function readBoundFile() {

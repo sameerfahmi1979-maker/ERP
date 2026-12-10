@@ -222,6 +222,7 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
   }
   const client = createDmsPilotClient(config.credentials, {
     shutdown: signal, erpOrigin: config.endpoint.origin, storageOrigin,
+    fourWorkerIntake: config.identity.agent === 'intake',
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
   });
   const request = createDmsFourWorkerClient(config, { signal, getAccessToken: client.getAccessToken });

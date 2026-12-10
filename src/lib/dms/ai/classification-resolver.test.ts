@@ -24,6 +24,9 @@ const employmentForm = [
   "Article (2) (Contract Details)",
 ].join("\n");
 
+const labourCard = "Electronic Work Permit Information\nMinistry of Human Resources\nCard Number\nCard Issuance Date\nCard Expiry Date";
+const permit = "TEMPORARY ELECTRONIC\nWORK PERMIT\nEstablishment Name\nCard Number\nCard Issuance Date\nCard Expiry Date";
+
 describe("MOHRE employment contract classification", () => {
   it("uses the specific document type even when the generic suggestion is high confidence", () => {
     expect(resolveSuggestedDocumentType("CONTRACT", catalog, employmentForm, 0.99)).toMatchObject({
@@ -34,12 +37,10 @@ describe("MOHRE employment contract classification", () => {
   });
 
   it("preserves a Labour Card with the separate card labels", () => {
-    const labourCard = "Electronic Work Permit Information\nMinistry of Human Resources\nCard Number\nCard Issuance Date\nCard Expiry Date";
     expect(resolveSuggestedDocumentType("VISA", catalog, labourCard, 0.99).typeCode).toBe("LABOUR_CARD");
   });
 
   it("routes the issued temporary permit by its printed heading and card labels", () => {
-    const permit = "TEMPORARY ELECTRONIC\nWORK PERMIT\nEstablishment Name\nCard Number\nCard Issuance Date\nCard Expiry Date";
     expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog, permit, 0.99)).toMatchObject({
       typeCode: "TEMPORARY_WORK_PERMIT", typeId: 122, source: "heuristic",
     });
@@ -79,6 +80,75 @@ describe("MOHRE employment contract classification", () => {
     const wrapped = employmentForm.replace("Name    TEST ORYX", "Name\nTEST ORYX");
     expect(mohreEmploymentOwnershipWarning(wrapped, "Alliance Transport L.L.C.")).toMatch(/^Employer mismatch:/);
     expect(mohreEmploymentOwnershipWarning(wrapped, "Test Oryx Transport L.L.C.")).toBeNull();
+  });
+});
+
+describe("MOHRE source evidence and catalog fallbacks", () => {
+  const held = { typeCode: null, typeId: null, source: "none" };
+
+  it.each(["TEMPORARY_WORK_PERMIT", "EMPLOYMENT_CONTRACT", "EMIRATES_ID"])(
+    "preserves the ordinary card against a high-confidence %s suggestion",
+    suggestion => {
+      expect(resolveSuggestedDocumentType(suggestion, catalog, labourCard, 0.99)).toMatchObject({
+        typeCode: "LABOUR_CARD", typeId: 16, source: "heuristic",
+      });
+    },
+  );
+
+  it("keeps the ordinary card fast path and the separate provider alias check", () => {
+    expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog, labourCard)).toMatchObject({ typeId: 16, source: "ai" });
+    expect(resolveSuggestedDocumentType("WORK_PERMIT", catalog, "")).toMatchObject({ typeId: 16, source: "alias" });
+    expect(resolveSuggestedDocumentType(null, catalog, labourCard)).toMatchObject({ typeId: 16, source: "heuristic" });
+  });
+
+  it("does not count a temporary heading ending in Information as an ordinary card", () => {
+    const source = "Ministry of Human Resources\n" + permit.replace("WORK PERMIT", "WORK PERMIT INFORMATION");
+    expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog, source).typeId).toBe(122);
+  });
+
+  it.each(["LABOUR_CARD", "WORK_PERMIT", "VISA", "TEMPORARY_WORK_PERMIT"])(
+    "holds an incomplete temporary permit instead of accepting %s",
+    suggestion => {
+      const incomplete = permit.replace("Card Expiry Date", "");
+      expect(resolveSuggestedDocumentType(suggestion, catalog, incomplete, 0.99)).toMatchObject(held);
+    },
+  );
+
+  it.each(["TEMPORARY_WORK_PERMIT", "Temporary Electronic Work Permit", "ELECTRONIC_WORK_PERMIT"])(
+    "requires printed evidence before accepting %s by code or fuzzy name",
+    suggestion => {
+      expect(resolveSuggestedDocumentType(suggestion, catalog, "OCR unavailable", 0.99)).toMatchObject(held);
+    },
+  );
+
+  it("ignores a permit reference in instructions even when all the field names occur", () => {
+    const instructions = permit.replace("TEMPORARY ELECTRONIC\nWORK PERMIT", "Attach a Temporary Electronic Work Permit.");
+    expect(resolveSuggestedDocumentType("CONTRACT", catalog, instructions, 0.99).typeId).toBe(13);
+  });
+
+  it.each([
+    employmentForm + "\n" + permit,
+    permit + "\n" + employmentForm,
+    labourCard + "\n" + permit,
+    labourCard + "\n" + employmentForm,
+    employmentForm + "\nTEMPORARY ELECTRONIC WORK PERMIT",
+  ])("holds conflicting MOHRE layouts in a packet", source => {
+    expect(resolveSuggestedDocumentType("LABOUR_CARD", catalog, source, 0.99)).toMatchObject(held);
+  });
+
+  it("holds an unavailable exact MOHRE type instead of substituting a generic type", () => {
+    const withoutContract = catalog.filter(type => type.type_code !== "EMPLOYMENT_CONTRACT");
+    const withoutCard = catalog.filter(type => type.type_code !== "LABOUR_CARD");
+    expect(resolveSuggestedDocumentType("CONTRACT", withoutContract, employmentForm, 0.99)).toMatchObject(held);
+    expect(resolveSuggestedDocumentType("EMPLOYMENT_CONTRACT", withoutContract, "", 0.99)).toMatchObject(held);
+    expect(resolveSuggestedDocumentType("TEMPORARY_WORK_PERMIT", withoutCard, labourCard, 0.99)).toMatchObject(held);
+  });
+
+  it("ignores missing or blank display names and empty fuzzy queries", () => {
+    const rows = [{ id: 91, type_code: "NO_NAME" }, { id: 92, type_code: "BLANK", name_en: "   " }, ...catalog];
+    expect(resolveSuggestedDocumentType("UNLISTED_DOCUMENT", rows, "")).toMatchObject(held);
+    expect(resolveSuggestedDocumentType("___", rows, "")).toMatchObject(held);
+    expect(resolveSuggestedDocumentType("SIGNED_CONTRACT", rows, "").typeId).toBe(13);
   });
 });
 

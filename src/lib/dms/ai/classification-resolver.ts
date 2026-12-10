@@ -69,21 +69,30 @@ const MEDICAL_INSURANCE_SIGNALS = [
   /تأمين\s*طبي/i,
 ];
 const TRADE_LICENSE_SIGNALS = [/trade\s*licen/i, /commercial\s*licen/i, /رخصة\s*تجارية/i, /ded/i, /sedd/i];
-const MOHRE_WORK_PERMIT_SIGNALS = [
-  /\belectronic\s+work\s+permit\s+information\b/i,
-  /\bministry\s+of\s+human\s+resources\b/i,
+const MOHRE_CARD_LABELS = [
   /\bcard\s+number\b/i,
   /\bcard\s+issuance\s+date\b/i,
   /\bcard\s+expiry\s+date\b/i,
 ];
 
+// OCR can wrap the heading or place the first printed field on the same line.
+const TEMPORARY_PERMIT_HEADING = /^[ \t]*temporary\s+electronic\s+work\s+permit(?:\s+information)?\b[ \t]*(?=$|establishment\s+name\b|card\s+number\b)/im;
+
 export const TEMPORARY_WORK_PERMIT_TYPE = "TEMPORARY_WORK_PERMIT";
 export const CICPA_INTRODUCTION_STATEMENT_TYPE = "CICPA_INTRODUCTION_STATEMENT";
 
 export function hasTemporaryWorkPermitEvidence(text: string): boolean {
-  return /\btemporary\s+electronic\s+work\s+permit\b/i.test(text)
+  return TEMPORARY_PERMIT_HEADING.test(text)
     && /\bestablishment\s+name\b/i.test(text)
-    && MOHRE_WORK_PERMIT_SIGNALS.slice(2).every(signal => signal.test(text));
+    && MOHRE_CARD_LABELS.every(signal => signal.test(text));
+}
+
+function hasLabourCardEvidence(text: string): boolean {
+  // A temporary heading ending in "Information" is not a second, ordinary card.
+  return /\belectronic\s+work\s+permit\s+information\b/i.test(text.replace(TEMPORARY_PERMIT_HEADING, ""))
+    && /\bministry\s+of\s+human\s+resources\b/i.test(text)
+    && MOHRE_CARD_LABELS.every(signal => signal.test(text))
+    && !/\bpermit\s+to\s+work\b/i.test(text);
 }
 
 const introductionHeadingEn = "(?:CICPA[ \\t]+)?Introduction[ \\t]+Statement";
@@ -127,6 +136,16 @@ function introductionStatementLayout(text: string): "absent" | "incomplete" | "v
 
 const verifiedLayouts = [
   {
+    code: EMPLOYMENT_CONTRACT_TYPE,
+    matches: isMohreEmploymentContract,
+    reason: "The MOHRE form contains the employment contract heading, work style and transaction number.",
+  },
+  {
+    code: "LABOUR_CARD",
+    matches: hasLabourCardEvidence,
+    reason: "The MOHRE employment form contains the electronic work permit information heading and labelled card fields.",
+  },
+  {
     code: TEMPORARY_WORK_PERMIT_TYPE,
     matches: hasTemporaryWorkPermitEvidence,
     reason: "The original shows the Temporary Electronic Work Permit heading and labelled establishment and card fields.",
@@ -158,7 +177,9 @@ const verifiedLayouts = [
 export function detectIntakeSourceLayout(text: string) {
   const matches = verifiedLayouts.filter(layout => layout.matches(text));
   const introduction = introductionStatementLayout(text);
-  if (matches.length > 1 || introduction === "conflict" || (introduction !== "absent" && matches.length)) {
+  const incompletePermit = TEMPORARY_PERMIT_HEADING.test(text) && !matches.some(match => match.code === TEMPORARY_WORK_PERMIT_TYPE);
+  if (matches.length > 1 || introduction === "conflict" || (introduction !== "absent" && matches.length)
+    || (incompletePermit && (matches.length > 0 || introduction !== "absent"))) {
     return { state: "conflict" } as const;
   }
   if (introduction === "verified") {
@@ -176,6 +197,11 @@ export type TypeResolutionResult = {
   source: "ai" | "alias" | "heuristic" | "none";
   overrideReason?: string;
 };
+
+function unverifiedTemporaryPermit(): TypeResolutionResult {
+  return { typeCode: null, typeId: null, source: "none",
+    overrideReason: "Verify the Temporary Electronic Work Permit heading and the establishment and card fields on the original." };
+}
 
 function scoreSignals(text: string, patterns: RegExp[]): number {
   return patterns.reduce((n, re) => (re.test(text) ? n + 1 : 0), 0);
@@ -235,6 +261,10 @@ export function resolveSuggestedDocumentType(
   }
   if (layout.state === "verified") {
     const type = findTypeRow(typeRows, layout.code);
+    // Preserve the existing single-pass path when the model and the MOHRE form agree.
+    if (type && aiCode === layout.code && (layout.code === "LABOUR_CARD" || layout.code === EMPLOYMENT_CONTRACT_TYPE)) {
+      return { typeCode: type.type_code, typeId: type.id, source: "ai" };
+    }
     return type ? { typeCode: type.type_code, typeId: type.id, source: "heuristic", overrideReason: layout.reason }
       : { typeCode: null, typeId: null, source: "none",
           overrideReason: "The document type established by the original is unavailable in the active catalog." };
@@ -244,32 +274,9 @@ export function resolveSuggestedDocumentType(
     return { typeCode: null, typeId: null, source: "none",
       overrideReason: "The Introduction Statement layout could not be verified from the original form." };
   }
-  if (aiCode !== EMPLOYMENT_CONTRACT_TYPE && isMohreEmploymentContract(text)) {
-    const contract = findTypeRow(typeRows, EMPLOYMENT_CONTRACT_TYPE);
-    if (contract) {
-      return {
-        typeCode: contract.type_code,
-        typeId: contract.id,
-        source: "heuristic",
-        overrideReason: "The MOHRE form contains the employment contract heading, work style and transaction number",
-      };
-    }
-  }
-  const visaSuggestion = aiCode !== null && (TYPE_CODE_ALIASES[aiCode] === "VISA" || aiCode === "VISA_RESIDENCE");
-  if (
-    (aiCode === "HSE_PERMIT_AR" || aiCode === null || visaSuggestion) &&
-    MOHRE_WORK_PERMIT_SIGNALS.every((signal) => signal.test(text)) &&
-    !/\bpermit\s+to\s+work\b/i.test(text)
-  ) {
-    const row = findTypeRow(typeRows, "LABOUR_CARD");
-    if (row) {
-      return {
-        typeCode: row.type_code,
-        typeId: row.id,
-        source: "heuristic",
-        overrideReason: "The MOHRE employment form contains the electronic work permit heading and labelled card fields",
-      };
-    }
+  if (TEMPORARY_PERMIT_HEADING.test(text) || aiCode === TEMPORARY_WORK_PERMIT_TYPE
+    || aiCode === "TEMPORARY_ELECTRONIC_WORK_PERMIT") {
+    return unverifiedTemporaryPermit();
   }
   const heuristicType = inferTypeCodeFromText(text);
 
@@ -291,10 +298,15 @@ export function resolveSuggestedDocumentType(
     }
   }
 
-  if (suggestedTypeCode) {
+  if (suggestedTypeCode?.trim()) {
     const direct = findTypeRow(typeRows, suggestedTypeCode);
     if (direct) {
       return { typeCode: direct.type_code, typeId: direct.id, source: "ai" };
+    }
+
+    if (aiCode === EMPLOYMENT_CONTRACT_TYPE) {
+      return { typeCode: null, typeId: null, source: "none",
+        overrideReason: "The employment contract type is unavailable in the active catalog." };
     }
 
     const aliasTarget = TYPE_CODE_ALIASES[normalizeToken(suggestedTypeCode)];
@@ -306,12 +318,13 @@ export function resolveSuggestedDocumentType(
     }
 
     // Fuzzy: match by name_en substring
+    const sug = suggestedTypeCode.toLowerCase().replace(/_/g, " ").trim();
     const fuzzy = typeRows.find((r) => {
-      const name = (r.name_en ?? "").toLowerCase();
-      const sug = suggestedTypeCode.toLowerCase().replace(/_/g, " ");
-      return name.includes(sug) || sug.includes(name);
+      const name = (r.name_en ?? "").trim().toLowerCase();
+      return !!sug && !!name && (name.includes(sug) || sug.includes(name));
     });
     if (fuzzy) {
+      if (normalizeToken(fuzzy.type_code) === TEMPORARY_WORK_PERMIT_TYPE) return unverifiedTemporaryPermit();
       if (normalizeToken(fuzzy.type_code) === CICPA_INTRODUCTION_STATEMENT_TYPE) {
         return { typeCode: null, typeId: null, source: "none",
           overrideReason: "The Introduction Statement layout could not be verified from the original form." };

@@ -64,6 +64,21 @@ describe("verified CICPA wording repair", () => {
       .toMatchObject({ status: "held", reason: "unreadable" });
   });
 
+  it("rejects empty or tatweel-only wording without altering legitimate multiline text", () => {
+    const resolve = (text: string) => resolveCicpaWording({
+      ...input, observed: text, witness: { ...witness, pages: [{ ...region, text }] },
+    });
+    expect(resolve("موقع الاختبار / ـــ")).toMatchObject({ status: "held", reason: "unreadable", value: null });
+    for (const separator of ["\n", "\r\n", "\r", "\u0085", "\u2028", "\u2029"]) {
+      for (const blank of ["ـــ", "123", ""]) {
+        const invalid = ["موقع الاختبار", blank, "م.المحطة"].join(separator);
+        expect(resolve(invalid)).toMatchObject({ status: "held", reason: "unreadable", value: null });
+      }
+      const original = ["جميـع م.الأولى", "/جميع م.الثانية"].join(separator);
+      expect(resolve(original)).toMatchObject({ status: "verified", disposition: "exact", value: original });
+    }
+  });
+
   it("holds two incompatible reviewed readings of the same printed region", () => {
     expect(resolveCicpaWording({ ...input, witness: { ...witness, pages: [region, { ...region, text: misread }] } }))
       .toMatchObject({ status: "held", reason: "ambiguous-region" });

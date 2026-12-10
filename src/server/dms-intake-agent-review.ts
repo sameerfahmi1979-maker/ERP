@@ -226,7 +226,8 @@ export async function runIndependentDmsReview(
     if (current.is_duplicate) return hold("duplicate_document_candidate");
     if (!result.suggested_document_type_id) return hold("document_type_unresolved");
     if (!["application/pdf", "image/jpeg", "image/png"].includes(current.mime_type) ||
-        current.file_size_bytes > 3 * 1024 * 1024) return hold("original_outside_review_limits");
+        !Number.isSafeInteger(current.file_size_bytes) || current.file_size_bytes < 1 ||
+        current.file_size_bytes > (exactTarget ? 50 : 3) * 1024 * 1024) return hold("original_outside_review_limits");
 
     const catalog = await client.from("dms_document_types")
       .select("id,type_code,name_en,description,requires_expiry_tracking,requires_approval")
@@ -243,6 +244,9 @@ export async function runIndependentDmsReview(
     if (original.plan.actorId !== actor.id || original.plan.source.company !== config.company ||
         original.plan.source.branch !== config.branch) return hold("original_scope_changed");
     if (exactTarget && original.proof.sha256 !== exactTarget.sourceHash) return hold("intake_or_original_changed");
+    if (exactTarget && (original.bytes.byteLength !== current.file_size_bytes || original.proof.mime !== current.mime_type)) {
+      return hold("intake_or_original_changed");
+    }
     const content = await extractFileContent(original.bytes, original.proof.mime, "original");
     if (!content.hasContent || content.text.length > 60_000 || content.images.length > 4 ||
         (content.images.length > 0 && original.proof.mime === "application/pdf" &&

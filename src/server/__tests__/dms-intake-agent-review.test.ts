@@ -191,7 +191,7 @@ describe("independent intake review", () => {
     };
     const body = Buffer.from(JSON.stringify({
       companyId: 1, branchId: null, actorId: 55, providerId: 3, model: "review-test", providerRevision: "provider-revision",
-      revision: "dms-intake-review/1", expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      revision: "dms-intake-review/3", expiresAt: new Date(Date.now() + 60_000).toISOString(),
       cases: [{ operationId, sha256: "a".repeat(64), comparison: "new_credential_verified", input, review }],
     }));
     const keys = generateKeyPairSync("ed25519");
@@ -287,7 +287,7 @@ describe("four-agent independent review", () => {
   it("preserves a retained exact receipt without repeating the provider call", async () => {
     mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: {
       sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
-      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
+      revision: "dms-intake-review/3", providerId: 3, model: "review-test",
     } } });
     expect(await runExact()).toMatchObject({ status: "verified", reviewId: 1, verifiedFields: ["holder_name"] });
     expect(mock.analyze).not.toHaveBeenCalled();
@@ -296,7 +296,7 @@ describe("four-agent independent review", () => {
   it("keeps legacy evidence outside a positive four-agent decision", async () => {
     mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: false, receipt: {
       sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
-      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
+      revision: "dms-intake-review/3", providerId: 3, model: "review-test",
     } } });
     expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
     expect(mock.analyze).not.toHaveBeenCalled();

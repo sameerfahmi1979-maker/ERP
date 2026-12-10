@@ -1,6 +1,6 @@
 import type { DmsAiOutput } from "@/lib/dms/ai/types";
 
-export const INTAKE_AGENT_REVIEW_REVISION = "dms-intake-review/1";
+export const INTAKE_AGENT_REVIEW_REVISION = "dms-intake-review/3";
 
 type Expected = {
   typeCode: string;

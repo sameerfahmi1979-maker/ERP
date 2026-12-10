@@ -26,7 +26,7 @@ END $$;
 
 CREATE FUNCTION pg_temp.extraction_output() RETURNS jsonb LANGUAGE sql AS $$
   SELECT jsonb_build_object('job',jsonb_build_object('provider','openai','providerConfigId',3,
-    'model','synthetic-model','promptVersion','v3.7-source-dates','inputTextHash',repeat('f',64),'durationMs',10),
+    'model','synthetic-model','promptVersion','v3.9-evidence-roles','inputTextHash',repeat('f',64),'durationMs',10),
     'result',jsonb_build_object('classificationConfidence','high','classificationScore',0.9,'title','Synthetic permit',
       'extractedFields','{}'::jsonb,'fieldConfidence','{}'::jsonb,'rawResponse',jsonb_build_object('preparation',
         jsonb_build_object('bundle','single','split','not_requested','sourceHash',repeat('a',64),'typeCode','LABOUR_CARD'))))

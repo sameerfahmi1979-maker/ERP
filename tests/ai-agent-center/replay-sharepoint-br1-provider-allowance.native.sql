@@ -108,7 +108,7 @@ BEGIN
 END $$;
 CREATE FUNCTION pg_temp.reserve(p_lease uuid DEFAULT '40000000-0000-4000-8000-000000000001',
   p_attempt uuid DEFAULT '60000000-0000-4000-8000-000000000001',p_model text DEFAULT 'synthetic-model',
-  p_prompt text DEFAULT 'v3.7-source-dates',p_actor bigint DEFAULT 101,
+  p_prompt text DEFAULT 'v3.9-evidence-roles',p_actor bigint DEFAULT 101,
   p_session uuid DEFAULT '20000000-0000-4000-8000-000000000101',
   p_claim_at timestamptz DEFAULT '2026-11-23Z') RETURNS jsonb LANGUAGE sql AS $$
   SELECT public.f07_reserve_sharepoint_worker_provider_attempt('30000000-0000-4000-8000-000000000001',1,
@@ -139,7 +139,7 @@ SELECT pg_temp.expect_error($$SELECT public.f07_publish_sharepoint_worker_review
 RESET ROLE;
 
 INSERT INTO erp_private.dms_sharepoint_br1_provider_allowances
-  VALUES ('30000000-0000-4000-8000-000000000001',3,'2026-11-23Z','synthetic-model','v3.7-source-dates',1,now()+interval '1 hour');
+  VALUES ('30000000-0000-4000-8000-000000000001',3,'2026-11-23Z','synthetic-model','v3.9-evidence-roles',1,now()+interval '1 hour');
 SET ROLE authenticated;
 SELECT pg_temp.expect_error('SELECT pg_temp.reserve()', '42501');
 RESET ROLE;
@@ -171,14 +171,14 @@ SELECT pg_temp.expect_error('SELECT pg_temp.reserve()', 'PT409');
 SELECT pg_temp.expect_error($$SELECT public.f07_publish_sharepoint_worker_review('30000000-0000-4000-8000-000000000001',1,
   '40000000-0000-4000-8000-000000000001',101,'20000000-0000-4000-8000-000000000101',
   '60000000-0000-4000-8000-000000000001','2026-11-23Z',
-  '{"job":{"model":"wrong-model","provider":"openai","providerConfigId":3,"promptVersion":"v3.7-source-dates"},"result":{}}')$$, 'PT409');
+  '{"job":{"model":"wrong-model","provider":"openai","providerConfigId":3,"promptVersion":"v3.9-evidence-roles"},"result":{}}')$$, 'PT409');
 RESET ROLE;
 
 CREATE FUNCTION pg_temp.publish_matching() RETURNS jsonb LANGUAGE sql AS $$
   SELECT public.f07_publish_sharepoint_worker_review('30000000-0000-4000-8000-000000000001',1,
     '40000000-0000-4000-8000-000000000001',101,'20000000-0000-4000-8000-000000000101',
     '60000000-0000-4000-8000-000000000001','2026-11-23Z',
-    '{"job":{"model":"synthetic-model","provider":"openai","providerConfigId":3,"promptVersion":"v3.7-source-dates"},"result":{}}')
+    '{"job":{"model":"synthetic-model","provider":"openai","providerConfigId":3,"promptVersion":"v3.9-evidence-roles"},"result":{}}')
 $$;
 -- The unchanged config reaches the existing output validator (invalid synthetic body).
 SELECT pg_temp.expect_error('SELECT pg_temp.publish_matching()', '22023');

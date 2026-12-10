@@ -678,6 +678,7 @@ async function runAiIntake(
 
     try {
       aiOutput = await traceSpan('dms.model.first', () => provider.analyze({
+        dateEvidenceMode: "source_roles",
         ocrText,
         imageFiles,
         currentTypeCode: sourceType?.type_code ?? null,
@@ -829,6 +830,7 @@ async function runAiIntake(
         try {
           const pass2StartMs = Date.now();
           const extractOutput = await traceSpan('dms.model.second', () => provider.analyze({
+            dateEvidenceMode: "source_roles",
             ocrText: pass1Transcription || ocrText,
             imageFiles,
             currentTypeCode: extractionTypeCode,

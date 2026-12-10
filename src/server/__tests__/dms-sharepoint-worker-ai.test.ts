@@ -111,7 +111,7 @@ describe("SharePoint Work Permit AI Fill", () => {
     await expect(analyzeSharePointWorkPermit(input)).rejects.toThrow("Operator allowance exhausted");
     expect(reserveProviderAttempt).toHaveBeenCalledExactlyOnceWith({
       provider: "openai", model: "gpt-6.1-sol", configId: 3, configUpdatedAt: "2026-11-23T00:00:00Z",
-      promptVersion: "v3.7-source-dates",
+      promptVersion: "v3.9-evidence-roles",
     });
     expect(mocks.analyze).not.toHaveBeenCalled();
   });

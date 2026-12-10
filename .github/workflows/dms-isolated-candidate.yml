@@ -1,0 +1,67 @@
+name: DMS isolated candidate checks
+on:
+  push:
+    branches: ['codex/dms-evidence-recovery-20261210']
+permissions:
+  contents: read
+concurrency:
+  group: dms-validation-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:16421
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: synthetic-ci-public-key
+  NEXT_PUBLIC_SITE_URL: http://127.0.0.1:16401
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native, worker, audit, focus]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: matrix.suite != 'native'
+        with:
+          node-version: '22.23.4'
+      - if: matrix.suite != 'native'
+        run: npm install --global npm@10.9.9
+      - if: matrix.suite == 'native'
+        run: bash scripts/ci/dms-four-native.sh
+      - if: matrix.suite == 'worker'
+        run: |
+          npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
+          npm test --prefix workers/sharepoint-agent
+          node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
+          docker build -q --tag dms-ci --label "org.opencontainers.image.revision=$GITHUB_SHA" workers/sharepoint-agent
+          docker run --rm --network none --entrypoint node dms-ci --check worker.mjs
+          docker run --rm --network none --entrypoint node dms-ci -e 'require("pg"); if (process.getuid() === 0) process.exit(1)'
+          docker image inspect --format '{{.Id}} {{ index .Config.Labels "org.opencontainers.image.revision" }}' dms-ci
+      - if: matrix.suite == 'audit'
+        run: |
+          status=0
+          npm audit --package-lock-only --json > "$RUNNER_TEMP/public-audit.json" || status=$?
+          node - "$RUNNER_TEMP/public-audit.json" <<'JS'
+          const audit = require(process.argv[2]);
+          if (!audit.vulnerabilities) throw Error("Missing dependency report");
+          for (const [name, v] of Object.entries(audit.vulnerabilities)) {
+            if (["high", "critical"].includes(v.severity) || typeof v.via[0] === "object") {
+              console.log(JSON.stringify([name,v.severity,v.range,v.via.map(v => typeof v === "string" ? v : [v.name,v.url,v.range]),v.fixAvailable]));
+            }
+          }
+          JS
+          exit "$status"
+      - if: matrix.suite == 'focus'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/vitest run src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts
+      - if: always() && matrix.suite == 'focus'
+        run: ./node_modules/.bin/tsc --noEmit --pretty false

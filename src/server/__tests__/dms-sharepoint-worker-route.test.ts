@@ -37,7 +37,7 @@ const processingRevision = "2026-11-23T00:01:00Z";
 const claim = { ...source, state: "processing", attemptId, processingRevision, started: true };
 const providerPin = {
   provider: "openai", model: "gpt-6.1-sol", configId: 3, configUpdatedAt: "2026-11-23T00:00:00Z",
-  promptVersion: "v3.7-source-dates",
+  promptVersion: "v3.9-evidence-roles",
 };
 const reservation = { operationId, sessionId: 42, attemptId, processingRevision, expiresAt: "2099-01-01T00:00:00Z" };
 
@@ -109,7 +109,7 @@ describe("supervised SharePoint intake boundary", () => {
       p_operation: operationId, p_session: 42, p_lease: sharePointLease, p_actor: source.actorId,
       p_auth_session: authSessionId, p_attempt: attemptId, p_claim_at: processingRevision,
       p_provider: "openai", p_config: 3, p_config_updated_at: providerPin.configUpdatedAt,
-      p_model: "gpt-6.1-sol", p_prompt: "v3.7-source-dates",
+      p_model: "gpt-6.1-sol", p_prompt: "v3.9-evidence-roles",
     });
     expect(mocks.admin).toHaveBeenLastCalledWith("f07_publish_sharepoint_worker_review", expect.objectContaining({
       p_actor: source.actorId, p_auth_session: authSessionId, p_attempt: attemptId, p_claim_at: processingRevision, p_output: extracted,

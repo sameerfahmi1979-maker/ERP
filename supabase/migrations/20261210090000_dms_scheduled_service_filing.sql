@@ -240,7 +240,32 @@ BEGIN
       AND life.operation_id IS NOT NULL
     JOIN public.dms_upload_sessions i ON i.id=c.intake_id AND i.ai_result_id=c.result_id
       AND (i.owning_company_id,i.owning_branch_id)=(c.company_id,c.branch_id)
-      AND i.deleted_at IS NULL AND i.document_id IS NULL AND i.status='uploaded' AND i.intake_status='review_pending'
+      AND i.deleted_at IS NULL
+      AND ((i.document_id IS NULL AND i.status='uploaded' AND i.intake_status='review_pending')
+        OR (i.document_id IS NOT NULL AND i.status='completed' AND i.intake_status='approved' AND EXISTS (
+          -- Native finish has already updated the upload when the receipt trigger
+          -- revalidates this digest. Accept that exact transaction only.
+          SELECT FROM erp_private.dms_four_filing_permit() permit
+          JOIN erp_private.dms_four_filing_actions act
+            ON act.operation_id=permit.operation_id AND act.fence=permit.fence
+            AND act.actor_id=public.current_user_profile_id()
+            AND act.actor_auth_user_id=permit.actor_auth_user_id AND act.actor_auth_user_id=auth.uid()
+            AND act.state='leased' AND act.lease_until>clock_timestamp()
+          JOIN erp_private.dms_four_service_bindings bind ON bind.enrollment_id=act.enrollment_id
+            AND bind.case_id=act.case_id AND bind.review_id=p_review AND bind.policy_revision=p_revision
+          JOIN erp_private.ai_approval_plans plan ON plan.operation_id=act.operation_id AND plan.actor_id=act.actor_id
+            AND plan.upload_session_id=act.intake_id AND plan.request_hash=permit.request_hash
+            AND act.input_hash=encode(sha256(convert_to((plan.request_json-'prepared')::text,'UTF8')),'hex')
+          JOIN public.dms_documents doc ON doc.id=plan.document_id AND doc.document_no=plan.document_no
+            AND doc.status='active' AND doc.created_by=act.actor_id AND doc.deleted_at IS NULL
+          JOIN erp_private.ai_approval_verified_copies cp ON cp.operation_id=plan.operation_id AND cp.actor_id=plan.actor_id
+            AND cp.request_hash=plan.request_hash AND cp.content_sha256=act.original_hash
+          WHERE permit.phase='finish' AND permit.subject_link_mode='deferred'
+            AND act.case_id=c.id AND act.intake_id=i.id AND act.result_id=c.result_id AND act.original_hash=c.original_hash
+            AND act.actor_id=p.worker_actor AND act.worker_id=p.worker_id
+            AND (act.company_id,act.branch_id,act.type_id)=(p.company_id,p.branch_id,p.type_id)
+            AND i.approve_run_id=plan.approve_run_id AND i.document_id=plan.document_id
+            AND (doc.owning_company_id,doc.owning_branch_id,doc.document_type_id)=(p.company_id,p.branch_id,p.type_id))))
       AND i.is_duplicate IS NOT TRUE AND i.duplicate_document_id IS NULL
       AND lower(i.sha256_hash)=c.original_hash AND i.file_size_bytes>0
     JOIN public.dms_ai_extraction_results r ON r.id=c.result_id AND r.upload_session_id=c.intake_id

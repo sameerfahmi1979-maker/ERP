@@ -203,6 +203,25 @@ BEGIN
     OR has_function_privilege('authenticated','erp_private.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text)','EXECUTE')
     THEN RAISE EXCEPTION 'legacy entry point isolation'; END IF;
   IF em.intake_id<>101 OR pg_temp.try_compare(1) IS NOT NULL THEN RAISE EXCEPTION 'reviewer cannot act as lifecycle'; END IF;
+  -- Exercise the transient approved upload seen by the native completion
+  -- trigger, independently of any fake document numbering or external call.
+  BEGIN
+    UPDATE public.dms_upload_sessions SET status='completed',intake_status='approved',document_id=9010,approve_run_id=9123 WHERE id=101;
+    IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'unbound completed upload'; END IF;
+    INSERT INTO public.dms_documents VALUES(9010,'synthetic',901,NULL,'active',5,6,7);
+    INSERT INTO erp_private.dms_four_filing_permits VALUES(op,4,em.actor_auth_user_id,'request','finish','deferred',pg_current_xact_id());
+    INSERT INTO erp_private.dms_four_filing_actions(operation_id,case_id,intake_id,result_id,company_id,branch_id,worker_id,
+      enrollment_id,run_id,state,fence,original_hash,type_id,actor_id,actor_auth_user_id,lease_until,input_hash)
+    VALUES(op,1001,101,201,5,6,'review-unit',em.id,'00000000-0000-4000-8000-000000000700','leased',4,em.original_hash,7,
+      em.actor_id,em.actor_auth_user_id,now()+interval '5 minutes',encode(sha256(convert_to('{}','UTF8')),'hex'));
+    INSERT INTO erp_private.ai_approval_plans VALUES(op,'{}','request','{}',901,101,9010,'synthetic',9123);
+    IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'completion without verified copy'; END IF;
+    INSERT INTO erp_private.ai_approval_verified_copies VALUES(op,901,'request',em.original_hash);
+    IF erp_private.dms_four_filing_enrollment_current(em) IS NOT TRUE THEN RAISE EXCEPTION 'bound native finish blocked'; END IF;
+    UPDATE erp_private.dms_four_filing_permits SET fence=5;
+    IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'wrong finish fence'; END IF;
+    RAISE SQLSTATE 'PX999' USING MESSAGE='discard finish fixture';
+  EXCEPTION WHEN SQLSTATE 'PX999' THEN NULL; END;
   UPDATE erp_private.dms_pipeline_cases SET original_hash=repeat('b',64) WHERE id=1001;
   IF erp_private.dms_four_filing_enrollment_current(em) OR pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'hash drift'; END IF;
   UPDATE erp_private.dms_pipeline_cases SET original_hash=repeat('1',64) WHERE id=1001;

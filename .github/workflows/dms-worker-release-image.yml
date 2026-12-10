@@ -2,7 +2,7 @@ name: DMS worker private release image
 
 on:
   push:
-    branches: ['codex/dms-evidence-recovery-20261210']
+    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-worker-registry-compatibility-20261210']
   workflow_dispatch:
     inputs:
       source_commit:
@@ -23,6 +23,44 @@ defaults:
     shell: bash
 
 jobs:
+  registry-read:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/dms-worker-registry-compatibility-20261210' && github.repository == 'sameerfahmi1979-maker/ERP'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      packages: read
+      contents: read
+    steps:
+      - name: Check registry status codes without disclosing package inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          api="$GITHUB_API_URL/users/$owner/packages"
+          package="erp-dms-worker-$GITHUB_REPOSITORY_ID"
+          temp=$(mktemp -d)
+          call() {
+            local status
+            status=$(curl --silent --show-error --max-time 15 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' -o "$temp/res" -w '%{http_code}' "$2")
+            printf 'CHECK %s %s\n' "$1" "$status"
+          }
+          call protected "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/branches/main"
+          call by_name "$api/container/$package"
+          call by_public "$api?package_type=container&visibility=public&per_page=100"
+          call by_public_page "$api?package_type=container&visibility=public&per_page=30&page=1"
+          call by_all "$api?package_type=container&per_page=100&page=1"
+          call by_default "$api?package_type=container"
+          call by_owner "$GITHUB_API_URL/user/packages?package_type=container&visibility=public&per_page=100"
+          echo "CHECK public_name $(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "$api/container/$package")"
+          v2="https://ghcr.io/v2/$owner/$package"
+          bearer=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" -G https://ghcr.io/token --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$owner/$package:pull" | jq -er '.token | select(length > 0)')
+          echo "::add-mask::$bearer"
+          result=$(curl -sS -o "$temp/check" -w '%{http_code}' -H "Authorization: Bearer $bearer" "$v2/tags/list")
+          code=$(jq -r '.errors[0].code // "NONE" | select(test("^[A-Z_]+$"))' "$temp/check")
+          echo "CHECK registry $result $code"
+
   gate:
     if: >-
       github.repository == 'sameerfahmi1979-maker/ERP' &&

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { ConnectionError } from './connection.mjs';
+import { ConnectionError, createSharePointConnection, readConnectionConfig } from './connection.mjs';
 import { createDmsFourIntakeAdapter, createDmsFourIntakeHandler } from './dms-four-intake.mjs';
 import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourQueueStep } from './dms-four-worker.mjs';
-import { createDmsPilotClient } from './dms-pilot.mjs';
+import { createDmsPilotClient, readDmsIntakePilotPolicy } from './dms-pilot.mjs';
 
 const bytes = Buffer.from('%PDF-1.7\nOriginal fixture\n%%EOF');
 const originalHash = createHash('sha256').update(bytes).digest('hex');
@@ -123,7 +123,7 @@ test('explicit pilot scope still runs without any HR release or source-key pins'
   assert.equal(Object.hasOwn(source, 'intakeScopeSha256'), false);
 });
 
-function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime } = {}) {
+function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot } = {}) {
   const calls = [];
   const graph = {
     verifySource: async () => { calls.push('verify'); },
@@ -156,7 +156,7 @@ function fixture({ graph: graphOverrides, client: clientOverrides, now = () => s
     ...clientOverrides,
   };
   return {
-    adapter: createDmsFourIntakeAdapter({ graph, client, config, now }),
+    adapter: createDmsFourIntakeAdapter({ graph, client, config: { ...config, pilot }, now }),
     calls,
     intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => {
       calls.push(['begin', proof]);
@@ -719,4 +719,295 @@ test('a failed heartbeat or a superseded claim stops the whole step until an idl
   await assert.rejects(control.heartbeat(), /unavailable/);
   await assert.rejects(control.request('scan_commit', { controlVersion: 4 }), /claim_superseded/);
   control.end();
+});
+
+function censusSettings({ pilot = false, mutate = () => {} } = {}) {
+  const env = { ...hrSettings(), DMS_HR_INVENTORY_ENABLED: '1' };
+  if (pilot) {
+    for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID',
+      'DMS_FOUR_INTAKE_SOURCE_KEY']) delete env[key];
+    env.GRAPH_PILOT_FOLDER_ID = env.GRAPH_SOURCE_FOLDER_ID;
+    env.DMS_FOUR_INTAKE_SCOPE = 'pilot';
+    env.DMS_FOUR_WORKER_RELEASE_MANIFEST = JSON.stringify({ ...hrPins, intakeScope: 'pilot', intakeScopeSha256: undefined });
+  }
+  const registry = {
+    scope: { tenantId: env.GRAPH_TENANT_ID, siteId: env.GRAPH_SITE_ID, driveId: env.GRAPH_DRIVE_ID,
+      sourceId: env.GRAPH_SOURCE_FOLDER_ID },
+    completeInventory: true, unconfirmedTestNameCount: 0,
+    reservedSubtrees: pilot ? [] : [{ role: '_agentindex', itemId: env.GRAPH_INDEX_FOLDER_ID },
+      { role: '_document_catalog', itemId: env.GRAPH_CATALOG_FOLDER_ID }],
+    testItems: [{ itemId: item.id, version: item.version, caseId: 19 }],
+  };
+  mutate(registry);
+  env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS = JSON.stringify(registry);
+  env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256 = createHash('sha256').update(env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS).digest('hex');
+  return env;
+}
+
+test('the independent observer requires complete, verified source exclusions and cannot retarget a running pilot or HR root', () => {
+  const invalid = [
+    { ...hrSettings(), DMS_HR_INVENTORY_ENABLED: '1' },
+    { ...censusSettings(), DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256: '0'.repeat(64) },
+    { ...censusSettings(), DMS_FOUR_WORKER_SOURCE_EXCLUSIONS: undefined },
+    ...[r => { r.scope.sourceId = 'other'; }, r => { r.scope.driveId = 'other'; }, r => { r.completeInventory = false; },
+      r => { r.unconfirmedTestNameCount = 1; }, r => r.testItems.push(r.testItems[0]), r => r.reservedSubtrees.pop(),
+      r => { r.testItems[0].itemId = hrVector[9]; }, r => { r.testItems[0].version = 'bad'; },
+    ].map(mutate => censusSettings({ mutate })),
+  ];
+  for (const settings of invalid) assert.throws(() => boundIntake(settings), /source_exclusion_registry/);
+  for (const pilot of [true, false]) {
+    for (const key of ['DMS_FOUR_WORKER_SOURCE_EXCLUSIONS', 'DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256',
+      'GRAPH_SOURCE_FOLDER_ID', 'DMS_FOUR_INTAKE_SCOPE', 'DMS_HR_INVENTORY_ENABLED']) {
+      const settings = censusSettings({ pilot });
+      const handler = boundIntake(settings);
+      handler.assertIntakeScope();
+      const original = settings[key];
+      settings[key] = 'substituted';
+      assert.throws(handler.assertIntakeScope, /scope_changed/);
+      settings[key] = original;
+      assert.throws(handler.assertIntakeScope, /scope_changed/);
+    }
+  }
+});
+
+test('census uses only metadata and distinguishes verified absence from changed, forbidden or missing versions', async () => {
+  const settings = censusSettings();
+  const graphConfig = readConnectionConfig(settings, { intakeOnly: true });
+  const name = createHash('sha256').update(item.version).digest('hex');
+  const version = { id: item.id, name: item.name, size: item.size, file: { mimeType: item.mime },
+    eTag: item.etag, cTag: item.version.slice(2), parentReference: { driveId: graphConfig.driveId, id: config.sourceId } };
+  let row = version;
+  let calls = 0;
+  const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') {
+      return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    }
+    assert.equal(url.pathname, '/v1.0/drives/' + graphConfig.driveId + '/items/' + item.id);
+    assert.ok(url.searchParams.get('$select').includes('deleted'));
+    calls++;
+    return typeof row === 'number' ? new Response(null, { status: row }) : Response.json(row);
+  } });
+  await assert.rejects(graph.readReconciliationFile(item, config.sourceId), /binding_invalid/);
+  assert.equal(calls, 0);
+  const present = await graph.readRegisteredControls();
+  assert.equal(present[0].version, item.version);
+  for (const [value, reason] of [
+    [403, 'unknown'], [404, 'unknown'], [{ ...version, deleted: {} }, 'removed'],
+
+    [{ ...version, parentReference: { ...version.parentReference, id: graphConfig.catalogId } }, 'outside'],
+  ]) {
+    row = value;
+    assert.deepEqual(await graph.readRegisteredControls(), [
+      { id: item.id, kind: 'unavailable', reason: 'control_' + reason + '_' + name },
+    ]);
+  }
+  row = { ...version, cTag: 'replacement' };
+  const [updated] = await graph.readRegisteredControls();
+  assert.equal(updated.kind, 'file');
+  assert.equal(updated.version, 'c:replacement');
+  assert.equal(updated.registeredVersion, item.version);
+  row = 503;
+  await assert.rejects(graph.readRegisteredControls(), /delta_item_http_503/);
+});
+
+test('a retained control is reported once on full close, never admitted or redownloaded, and only its exact version is excluded', async () => {
+  let proofs = 0;
+  const replacement = { ...item, version: 'c:replacement' };
+  const f = fixture({ graph: {
+    isRegisteredControlVersion: (id, version) => id === item.id && version === item.version,
+    readRegisteredControls: async () => { proofs++; return [item]; },
+    readReconciliationPage: async (_root, _folder, cursor) => ({
+      entries: [{ file: item }], next: cursor === null ? 'second-page' : null,
+    }),
+    readChangePage: async cursor => ({ cursor: 'next', more: false,
+      changes: cursor === null ? [] : [item, replacement].map(file => ({ ...file, kind: 'file' })) }),
+  } });
+  const fence = async () => true;
+  const first = await f.adapter.scan({ checkpoint: null, fence });
+  assert.deepEqual(first.changes, []);
+  assert.equal(proofs, 0);
+  const last = await f.adapter.scan({ checkpoint: first.checkpoint, fence });
+  assert.deepEqual(last.changes, [{ ...item, kind: 'unsupported' }]);
+  const delta = await f.adapter.scan({ checkpoint: last.checkpoint, fence });
+  assert.deepEqual(delta.changes, [{ ...replacement, kind: 'file' }]);
+  assert.equal(proofs, 1);
+  assert.deepEqual(await f.adapter.intake(f.intakeArgs), { outcome: 'held', receipt: { reason: 'source_registered_control' } });
+  const effect = { originalHash, byteCount: item.size, mime: item.mime };
+  const recover = result => f.adapter.intake({ ...f.intakeArgs, reconcile: true, effectReceipt: effect,
+    recoverIntake: async () => result });
+  assert.deepEqual(await recover({ status: 'unconfirmed' }), {
+    outcome: 'reconcile', receipt: { reason: 'source_registered_control_effect_unconfirmed' },
+  });
+  assert.deepEqual(await recover({ status: 'uploaded', intakeId: 42, ...effect }), {
+    outcome: 'held', receipt: { ...effect, reason: 'source_registered_control_original_retained' },
+  });
+  assert.ok(f.calls.every(call => call === 'verify'));
+});
+
+test('inventory permits neither reuse a queue lease nor acknowledge a new revision during a Graph page', async () => {
+  const calls = [];
+  let state = workerState;
+  const control = createDmsFourWorkerControl(async (action, details, timeout, beforeDispatch) => {
+    beforeDispatch?.();
+    calls.push([action, details, timeout]);
+    if (action === 'heartbeat') return state;
+    return action === 'claim' ? null : { state: 'claimed' };
+  }, workerState.workerBuild);
+  const claim = { observation: { operation: 'claim', lease: operationId } };
+  const observer = request => request('inventory_observe', claim);
+  assert.deepEqual(await control.runInventory(observer), { state: 'paused' });
+  await control.heartbeat();
+  let late;
+  await control.runInventory(async (request, assertCurrent) => {
+    late = request;
+    assertCurrent();
+    await assert.rejects(request('claim', claim), /claim_superseded/);
+    await assert.rejects(request('inventory_observe', { observation: { operation: 'execute' } }), /claim_superseded/);
+    assert.deepEqual(await observer(request), { state: 'claimed' });
+    assert.deepEqual(await control.runInventory(observer), { state: 'paused' });
+    assert.equal(await control.begin(), state.revision);
+    await assert.rejects(control.request('inventory_observe', { ...claim, controlVersion: 4 }), /claim_superseded/);
+    assert.equal(await control.request('claim'), null);
+    control.end();
+    state = { ...workerState, revision: 5, acknowledgedRevision: 4, paused: true };
+    await control.heartbeat();
+    assert.equal(calls.at(-1)[1].observedVersion, undefined);
+    assert.throws(assertCurrent, /claim_superseded/);
+    await assert.rejects(observer(request), /claim_superseded/);
+  });
+  state = { ...state, acknowledgedRevision: 5, paused: false };
+  await control.heartbeat();
+  assert.equal(calls.at(-1)[1].observedVersion, 5);
+  await assert.rejects(observer(late), /claim_superseded/);
+  assert.deepEqual(calls.filter(([action]) => action === 'inventory_observe'), [['inventory_observe', claim, 35_000]]);
+  assert.deepEqual(await control.runInventory(observer), { state: 'claimed' });
+});
+
+test('an observer cannot publish after scope drift during actor login, or after an unconfirmed heartbeat', async () => {
+  const settings = censusSettings({ pilot: true });
+  const scope = boundIntake(settings);
+  let unavailable = false;
+  let dispatched = false;
+  const transport = createDmsFourWorkerClient({ identity: { agent: 'intake' }, endpoint: 'https://fixture.invalid' }, {
+    signal: new AbortController().signal,
+    getAccessToken: async () => { settings.GRAPH_PILOT_FOLDER_ID = 'other'; return 'fixture'; },
+    fetcher: async () => { dispatched = true; throw new Error('unexpected request'); },
+  });
+  const control = createDmsFourWorkerControl(async (action, ...args) => {
+    if (action !== 'heartbeat') return transport(action, ...args);
+    if (unavailable) throw new Error('offline');
+    return workerState;
+  }, workerState.workerBuild);
+  const step = request => request('inventory_observe', { observation: { operation: 'claim', lease: operationId } });
+  await control.heartbeat();
+  await assert.rejects(control.runInventory(step, scope.assertIntakeScope), /scope_changed/);
+  assert.equal(dispatched, false);
+  unavailable = true;
+  await assert.rejects(control.heartbeat(), /offline/);
+  assert.deepEqual(await control.runInventory(step), { state: 'paused' });
+});
+
+function retainedTransport(pilotScope = false) {
+  const env = censusSettings({ pilot: pilotScope });
+  const graph = readConnectionConfig(env, { intakeOnly: true });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const data = Buffer.alloc(3 * 1024 * 1024 + 128, 32);
+  data.write('%PDF-1.7\n');
+  data.write('%%EOF', data.length - 5);
+  const file = { ...item, id: 'eligible-fixture', size: data.length };
+  Object.assign(env, {
+    DMS_FOUR_INTAKE_MAX_BYTES: String(data.length), DMS_FOUR_INTAKE_TRANSPORT: 'scoped-signed',
+    DMS_FOUR_WORKER_SCOPED_DELTA: 'false',
+    DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256: hash(JSON.stringify([1, config.companyId, config.branchId,
+      ...[graph.tenantId, graph.siteId, graph.driveId, graph.sourceId].map(hash),
+      file.id, file.version, file.etag, file.mime, file.size])),
+    DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256: hash(operationId),
+    DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256: hash(data),
+  });
+  const proof = { status: 'unconfirmed', storageOnlyOperation: operationId, storageOnlyOriginalHash: hash(data) };
+  const pilot = readDmsIntakePilotPolicy(env, graph, config.companyId, config.branchId);
+  return { env, pilot, proof, file, data };
+}
+
+test('a retained transfer profile cannot widen either source scope or outlive a pin change', async () => {
+  for (const pilotScope of [true, false]) {
+    const { env, file } = retainedTransport(pilotScope);
+    const handler = boundIntake(env);
+    assert.equal(handler.source.intakeScope, pilotScope ? 'pilot' : 'hr_root');
+    assert.throws(() => boundIntake({ ...env, DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256: undefined }),
+      /pilot_configuration_invalid/);
+    const decision = await handler.intake({
+      job: { ...config, stage: 'intake', operationId, sourceItem: { ...file, size: file.size + 1 }, sourceVersion: file.version },
+      assertCurrent: async () => { assert.fail('an out-of-scope source must stop before a native operation'); },
+    });
+    assert.equal(decision.receipt.reason, 'source_size_exceeded');
+    delete env.DMS_FOUR_INTAKE_MAX_BYTES;
+    assert.throws(() => handler.assertIntakeScope(), /scope_changed/);
+  }
+});
+
+test('only the pinned operation, original and independent ERP proof permit a restricted signed transfer', async () => {
+  const { pilot, proof, file, data } = retainedTransport();
+  let sourceReads = 0;
+  let content = Buffer.alloc(data.length);
+  const sibling = { ...file, id: 'unapproved-fixture' };
+  const f = fixture({ pilot, graph: {
+    readChangePage: async () => ({ cursor: 'next', more: false,
+      changes: [file, sibling, { ...file, size: file.size + 1 }].map(entry => ({ ...entry, kind: 'file' })) }),
+    readReconciliationFile: async () => { sourceReads++; return { bytes: content, name: file.name }; },
+  } });
+  const page = await f.adapter.scan({ checkpoint, fence: async () => true });
+  assert.deepEqual(page.changes.map(change => change.kind), ['file', 'unsupported', 'unsupported']);
+  const run = options => f.adapter.intake({ ...f.intakeArgs, item: file, recoverIntake: async () => proof, ...options });
+  assert.equal((await run({ item: sibling })).receipt.reason, 'source_outside_scoped_intake_pilot');
+  assert.equal((await run({ operationId: '22345678-1234-4123-8123-123456789abc' })).receipt.reason,
+    'operation_outside_scoped_intake_pilot');
+  assert.equal((await run({ recoverIntake: async () => ({ status: 'unconfirmed' }) })).receipt.reason,
+    'native_storage_only_proof_required');
+  assert.equal(sourceReads, 0);
+  assert.equal((await run()).receipt.reason, 'original_outside_scoped_intake_pilot');
+  assert.equal(sourceReads, 1);
+  assert.ok(f.calls.every(call => call === 'verify'));
+  content = data;
+  const uploaded = await run();
+  assert.equal(uploaded.outcome, 'uploaded');
+  assert.equal(uploaded.receipt.originalHash, proof.storageOnlyOriginalHash);
+  assert.equal(sourceReads, 2);
+  assert.deepEqual(f.calls.filter(call => call[0] === 'upload'), [['upload', data, file.mime]]);
+  const receipt = { status: 'uploaded', intakeId: uploaded.intakeId, ...uploaded.receipt };
+  const reconcile = result => run({ reconcile: true, effectReceipt: uploaded.receipt, recoverIntake: async () => result });
+  assert.equal((await reconcile(receipt)).receipt.reason, 'native_storage_only_proof_required');
+  assert.deepEqual(await reconcile({ ...proof, ...receipt }), uploaded);
+  assert.equal(sourceReads, 2);
+  assert.equal(f.calls.filter(call => call[0] === 'upload').length, 1);
+});
+
+test('a registered item with a new confirmed version survives the end of a full walk', async () => {
+  const latest = { ...item, version: 'c:newer' };
+  const graph = {
+    isRegisteredControlVersion: (id, version) => id === item.id && version === item.version,
+    readRegisteredControls: async () => [{ ...latest, kind: 'file', registeredVersion: item.version }],
+    readReconciliationPage: async () => ({ entries: [{ file: latest }], next: null }),
+  };
+  const scan = async (overrides = {}) => fixture({ graph: { ...graph, ...overrides } }).adapter.scan({
+    checkpoint, reconcile: true, fence: async () => true,
+  });
+  const result = await scan();
+  assert.deepEqual(result.changes, [{ ...latest, kind: 'file' }]);
+  assert.equal(result.checkpoint.fullInventoryIncomplete, false);
+  const rechecked = await scan({ readReconciliationPage: async () => ({ entries: [], next: null }) });
+  assert.deepEqual(rechecked.changes, result.changes);
+  await assert.rejects(scan({ readRegisteredControls: async () => [{ ...latest, registeredVersion: 'c:other' }] }),
+    /control_metadata_invalid/);
+  const unknown = await scan({ readRegisteredControls: async () => [
+    { id: item.id, kind: 'unavailable', reason: 'control_unknown_' + '0'.repeat(64) },
+  ] });
+  assert.equal(unknown.checkpoint.fullInventoryIncomplete, true);
+  assert.deepEqual(unknown.changes, result.changes);
+  const gone = await scan({ readRegisteredControls: async () => [
+    { id: item.id, kind: 'unavailable', reason: 'control_removed_' + '0'.repeat(64) },
+  ] });
+  assert.equal(gone.changes.length, 1);
+  assert.equal(gone.changes[0].kind, 'unavailable');
 });

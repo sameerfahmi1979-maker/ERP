@@ -8,7 +8,7 @@ import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
 import { runDmsFourReview } from "@/server/dms-four-review";
 import { admitSingleUpload, acknowledgeSingleUpload } from "@/server/dms-single-upload-admission";
 import {
-  authenticateDmsFourWorker, parseDmsFourWorkerCommand, type DmsFourWorkerCommand,
+  authenticateDmsFourWorker, inventoryReplies, parseDmsFourWorkerCommand, type DmsFourWorkerCommand,
 } from "@/server/dms-four-worker-request";
 
 export const runtime = "nodejs";
@@ -109,6 +109,24 @@ async function advance(
     return data;
   }
   const scope = { p_company: cmd.companyId, p_branch: cmd.branchId, p_worker: cmd.serviceId };
+  if (cmd.action === "inventory_observe") {
+    if (!sourceKey) throw new WorkerError(403);
+    // The registered source and authenticated actor are authoritative. The RPC
+    // checks the build, acknowledged control and scheduled run under its lease.
+    const obs = cmd.observation;
+    const data = await rpc("dms_hr_inventory_run", {
+      ...scope, p_build: cmd.buildRevision, p_actor: actorId, p_source: sourceKey, p_lease: obs.lease,
+      p_action: obs.operation, p_revision: "revision" in obs ? obs.revision : null,
+      p_cursor: obs.operation === "page" ? obs.cursor : null,
+      p_terminal: obs.operation === "page" ? obs.terminal : null,
+      p_items: obs.operation === "page" ? obs.items : null,
+      p_error: "error" in obs ? obs.error : null,
+      p_retry_seconds: "retrySeconds" in obs ? obs.retrySeconds : null,
+    });
+    const reply = inventoryReplies[obs.operation].safeParse(data);
+    if (!reply.success) throw new WorkerError(503);
+    return reply.data;
+  }
   const stage = { ...scope, p_stage: cmd.agent };
   const schedule = (p_action: string, options: Record<string, unknown> = {}) =>
     rpc("dms_pipeline_agent_schedule", { ...stage, p_build: cmd.buildRevision, p_action, ...options });

@@ -1,0 +1,207 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {bindInventory,createInventoryDatabase,inventoryTick,makeInventoryGraph,scopedCursor,startRootInventory} from './root-inventory.mjs';
+
+const site='33333333-3333-4333-8333-333333333333',web='44444444-4444-4444-8444-444444444444';
+const tenant='11111111-1111-4111-8111-111111111111',client='22222222-2222-4222-8222-222222222222';
+const s={tenant,client,root:'root',drive:'drive',pilot:'pilot',index:'index',catalog:'catalog',site:'example.sharepoint.com,'+site+','+web,revision:'7',cursor:null};
+const shared={GRAPH_TENANT_ID:tenant,GRAPH_CLIENT_ID:client,GRAPH_DRIVE_ID:'drive',GRAPH_SITE_ID:s.site,GRAPH_CLIENT_SECRET:'fixture'};
+const env={...shared,DMS_FOUR_INTAKE_SCOPE:'pilot',GRAPH_SOURCE_FOLDER_ID:'pilot',GRAPH_PILOT_FOLDER_ID:'pilot'};
+const hr={...shared,DMS_FOUR_INTAKE_SCOPE:'hr_root',GRAPH_SOURCE_FOLDER_ID:'root',GRAPH_HR_ROOT_FOLDER_ID:'root',
+ GRAPH_INDEX_FOLDER_ID:'index',GRAPH_CATALOG_FOLDER_ID:'catalog'};
+const live={...hr,AGENT_MODE:'dms_intake',DMS_HR_INVENTORY_ENABLED:'1',DMS_FOUR_WORKER_LIVE_ORIGINS:'1'};
+const scope=bindInventory(s,env);const origin='https://graph.microsoft.com/v1.0/drives/drive/items/root/delta?';
+const signal=new AbortController().signal;
+function mockGraph({value=[],pinSwap=false,graphCode=200,pinCode=200,tokenRoles=['Files.SelectedOperations.Selected'],next,final=origin+'token=done',retryAfter}={}) {
+ const requests=[];
+ const appToken='fake.'+Buffer.from(JSON.stringify({tid:tenant,appid:client,aud:'https://graph.microsoft.com',roles:tokenRoles})).toString('base64url')+'.fixture';
+ const fetchImpl=async(input,init)=>{
+   const url=new URL(input);requests.push({path:url.pathname,verb:init.method,redirect:init.redirect});
+   if(url.hostname==='login.microsoftonline.com')return Response.json({token_type:'bearer',expires_in:1200,access_token:appToken});
+   if(url.pathname.endsWith('/delta')){
+     if(graphCode!==200)return new Response('',{status:graphCode,headers:retryAfter?{'Retry-After':retryAfter}:{}});
+     return Response.json({value,...(next?{'@odata.nextLink':next}:{}),...(final?{'@odata.deltaLink':final}:{})});
+   }
+   if(pinCode!==200)return new Response('',{status:pinCode});
+   const id=url.pathname.split('/').at(-1),name={root:'Human Resources',pilot:'Employee directory',index:'_AgentIndex',catalog:'_Document_Catalog'}[id];
+   return Response.json({id,name,folder:{},parentReference:{driveId:'drive',id:pinSwap&&id==='index'?'elsewhere':'root'},
+     sharepointIds:{siteId:site,webId:web,siteUrl:'https://example.sharepoint.com/sites/fixture'}});
+ };
+ return {graph:makeInventoryGraph(env,{fetchImpl}),requests,fetchImpl};
+}
+function file(id,name='private-person-name.pdf',tag='v1') {
+ return {id,name,file:{mimeType:'application/pdf'},parentReference:{id:'pilot',driveId:'drive'},eTag:tag,size:70};
+}
+test('an exact bound delta persists hashes and last occurrence; names and raw IDs never leave page normalization',async()=>{
+ const {graph,requests}=mockGraph({value:[file('sensitive-raw-id'),file('sensitive-raw-id','private-person-name.pdf','v2'),{id:'gone',deleted:{}}]});
+ const result=await graph.page(scope,signal);
+ assert.equal(result.items.length,2);assert.equal(result.items[0].kind,'file');assert.equal(result.items[0].version.length,64);
+ assert.equal(result.items[1].kind,'deleted');assert.equal(result.terminal,true);
+ assert.doesNotMatch(JSON.stringify(result.items),/sensitive-raw-id|private-person-name|gone|\.pdf|v2/);
+ assert.deepEqual(requests.map(r=>r.verb),['POST','GET','GET','GET','GET','GET']);
+ assert.equal(requests.filter(r=>r.path.includes('/content')).length,0);assert.ok(requests.every(r=>r.redirect==='error'));
+});
+test('only the exact root and authorized client, site and pilot may be used',()=>{
+ for(const change of [{drive:'other'},{root:'pilot'},{site:'other.example.com,'+site+','+web},{client:tenant},{pilot:'other'}])
+   assert.throws(()=>bindInventory({...s,...change},env));
+});
+test('pilot and HR root use distinct, explicit release pins while observing the same registered tree',()=>{
+ assert.deepEqual(bindInventory(s,hr),scope);
+ assert.deepEqual(bindInventory(s,{...env,GRAPH_INDEX_FOLDER_ID:'index'}),scope);
+ for(const change of [{DMS_FOUR_INTAKE_SCOPE:undefined},{DMS_FOUR_INTAKE_SCOPE:'other'},{GRAPH_PILOT_FOLDER_ID:undefined},
+   {GRAPH_PILOT_FOLDER_ID:'sibling'},{GRAPH_SOURCE_FOLDER_ID:'root'},{GRAPH_HR_ROOT_FOLDER_ID:'root'},
+   {GRAPH_CATALOG_FOLDER_ID:'catalog'},{GRAPH_INDEX_FOLDER_ID:'other'}])
+   assert.throws(()=>bindInventory(s,{...env,...change}),/source_binding_mismatch/);
+ for(const change of [{GRAPH_PILOT_FOLDER_ID:'pilot'},{GRAPH_SOURCE_FOLDER_ID:'pilot'},{GRAPH_HR_ROOT_FOLDER_ID:undefined},
+   {GRAPH_HR_ROOT_FOLDER_ID:'sibling'},{GRAPH_INDEX_FOLDER_ID:'catalog'},{GRAPH_CATALOG_FOLDER_ID:'index'},
+   {GRAPH_INDEX_FOLDER_ID:undefined},{GRAPH_CATALOG_FOLDER_ID:undefined},{DMS_FOUR_INTAKE_SCOPE:'pilot'}])
+   assert.throws(()=>bindInventory(s,{...hr,...change}),/source_binding_mismatch/);
+ for(const key of ['root','index','catalog','pilot','drive']) for(const invalid of [undefined,null,123,{},['id']])
+   assert.throws(()=>bindInventory({...s,[key]:invalid},hr),/source_identity_mismatch/);
+});
+test('origin-preserving query data and role/anchor authorization are required',async()=>{
+ for(const url of [origin.replace('graph.microsoft.com','elsewhere.invalid')+'token=a',origin.replace('/root/','/sibling/')+'token=a',
+   origin+'token=latest',origin+'token=1&$expand=sensitive',origin+'token=a&token=b',origin+'token=x#bad',
+   origin.replace('graph.microsoft.com','user:secret@graph.microsoft.com')+'token=a']) assert.throws(()=>scopedCursor(url,scope));
+ assert.equal(scopedCursor(origin+'$select=id&$skipToken=abc',scope,false),origin+'$select=id&$skipToken=abc');
+ await assert.rejects(mockGraph({tokenRoles:['Files.Read.All']}).graph.page(scope,signal),/identity_mismatch/);
+ await assert.rejects(mockGraph({pinSwap:true}).graph.page(scope,signal),/folder_mismatch/);
+});
+test('delta rows with foreign site/drive, broken version or wrong terminal URL cannot commit',async()=>{
+ for(const input of [{...file('a'),sharepointIds:{siteId:'x'}},{...file('a'),parentReference:{id:'p',driveId:'b'}},{...file('a'),eTag:null}])
+   await assert.rejects(mockGraph({value:[input]}).graph.page(scope,signal));
+ await assert.rejects(mockGraph({next:origin+'$skiptoken=a'}).graph.page(scope,signal),/invalid_graph_page/);
+ await assert.rejects(mockGraph({final:origin+'$skiptoken=a'}).graph.page(scope,signal),/bound_delta_cursor_invalid/);
+});
+test('a foreign tombstone prevents publishing the entire delta page',async()=>{
+ for(const foreign of [
+   {parentReference:{driveId:'other-drive'}},
+   {sharepointIds:{siteId:tenant,webId:web}},
+   {sharepointIds:{siteId:site,webId:client}},
+ ]){
+   const {graph}=mockGraph({value:[file('same-id'),{id:'same-id',deleted:{},...foreign}]});
+   const calls=[];
+   const db=async op=>{calls.push(op);return op==='claim'?{...s,state:'claimed'}:{state:'deferred'};};
+   const ack=await inventoryTick({db,graph,env,signal});
+   assert.deepEqual(calls,['claim','retry']);
+   assert.deepEqual(ack,{state:'deferred',reason:'source_item_scope_mismatch'});
+ }
+});
+test('sparse and matching tombstones need no parent item or name',async()=>{
+ const {graph}=mockGraph({value:[
+   {id:'deleted-sparse',deleted:{}},
+   {id:'deleted-matching',deleted:{},parentReference:{driveId:s.drive},sharepointIds:{siteId:site,webId:web}},
+ ]});
+ const {items}=await graph.page(scope,signal);
+ assert.equal(items.length,2);
+ for(const {id,...row} of items){
+   assert.match(id,/^[0-9a-f]{64}$/);
+   assert.deepEqual(row,{parent:null,kind:'deleted',version:null,name:null,bytes:0});
+ }
+});
+test('idle, paused and absent scheduled permits produce zero Graph calls',async()=>{
+ for(const state of ['idle','paused','stale']){
+  const mg=mockGraph();const ack=await inventoryTick({db:async()=>({state}),graph:mg.graph,env,signal});
+  assert.equal(ack.state,state);assert.equal(mg.requests.length,0);
+ }
+});
+test('retry-after and expired-bound-delta recovery; a pin HTTP 410 cannot reset the generation',async()=>{
+ for(const [options,action,backoff] of [[{graphCode:429,retryAfter:'123'},'retry',123],[{graphCode:410},'resync',60],[{pinCode:410},'retry',60]]) {
+  const commands=[];const db=async(...a)=>{commands.push(a);return a[0]==='claim'?{...s,cursor:origin+'token=before',state:'claimed'}:{state:'deferred'};};
+  const ack=await inventoryTick({db,graph:mockGraph(options).graph,env,signal});
+  assert.equal(ack.state,'deferred');assert.deepEqual(commands.map(a=>a[0]),['claim',action]);
+  assert.equal(commands[1][2],'7');assert.equal(commands[1][3].retrySeconds,backoff);
+ }
+});
+test('aborted or unconfirmed publication stays fenced and can be reconciled by its original lease',async()=>{
+ const commands=[];const id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+ const db=async(...args)=>{commands.push(args);if(args[0]==='claim')return {...s,state:'claimed'};if(args[0]==='page')throw Error('untrusted secret');return {state:'stale'};};
+ const ack=await inventoryTick({db,graph:mockGraph().graph,env,signal,makeLease:()=>id});
+ assert.deepEqual(commands.map(a=>a[0]),['claim','page','retry']);assert.ok(commands.every(a=>a[1]===id));
+ assert.equal(ack.reason,'inventory_operation_unconfirmed');assert.doesNotMatch(JSON.stringify(ack),/secret/);
+ const cancel=new AbortController();cancel.abort();
+ const stopped=await inventoryTick({db,graph:{page:async()=>({})},env,signal:cancel.signal,makeLease:()=>id});
+ assert.equal(stopped.state,'stopping');
+});
+
+test('the ordinary authenticated Intake request is the only inventory transport', async () => {
+ const calls=[];
+ const db=createInventoryDatabase(async (...args)=>{calls.push(args);return {state:'idle'};});
+ const lease='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+ await db('claim',lease);
+ await db('page',lease,'2',{cursor:'fixture',terminal:false,items:[]});
+ await db('retry',lease,'2',{error:'private employee text',retrySeconds:15});
+ assert.deepEqual(calls.map(x=>x[0]),['inventory_observe','inventory_observe','inventory_observe']);
+ assert.deepEqual(calls[0][1],{observation:{operation:'claim',lease}});
+ assert.equal(calls[2][1].observation.error,'source_check_unavailable');
+ assert.ok(calls.every(x=>x[2]===35000));
+ assert.doesNotMatch(JSON.stringify(calls),/private employee|database_url|sourceKey|intake_admit|scan_commit/);
+});
+
+test('disabled, non-Intake, loopback and uncontrolled observers cannot start live Graph reads',async t=>{
+ const fetcher=t.mock.method(globalThis,'fetch',async()=>{ throw Error('unexpected network'); });
+ const runInventory=async()=>{ throw Error('unexpected control call'); };
+ const args={signal,report:()=>{},runInventory};
+ await startRootInventory({...args,env:{...live,DMS_HR_INVENTORY_ENABLED:'0'}});
+ for(const change of [{AGENT_MODE:'dms_review'},{DMS_FOUR_WORKER_LIVE_ORIGINS:undefined},
+   {DMS_FOUR_WORKER_LIVE_ORIGINS:'0'},{DMS_FOUR_WORKER_GRAPH_ORIGIN:'http://localhost:9000'},
+   {GRAPH_CLIENT_SECRET:' '}])
+   await assert.rejects(startRootInventory({...args,env:{...live,...change}}),/observer_configuration_invalid/);
+ await assert.rejects(startRootInventory({env:live,signal,report:()=>{},request:async()=>{}}),/observer_configuration_invalid/);
+ assert.equal(fetcher.mock.callCount(),0);
+});
+
+test('each observer tick holds one control permit through the final acknowledgement',async t=>{
+ const {fetchImpl,requests}=mockGraph({value:[file('test-record')]});
+ t.mock.method(globalThis,'fetch',fetchImpl);
+ const stopped=new AbortController(),messages=[],events=[];
+ let active=false;
+ function assertCurrent(){assert.ok(active);events.push('check');}
+ const request=async(action,{observation},timeout)=>{
+   assert.ok(active);
+   assert.equal(action,'inventory_observe');
+   assert.equal(timeout,35000);
+   events.push(observation.operation);
+   if(observation.operation==='claim') return {...s,state:'claimed'};
+   assert.equal(observation.operation,'page');
+   assert.equal(observation.items.length,1);
+   return {state:'committed',terminal:true};
+ };
+ const runInventory=async step=>{
+   active=true;
+   try {return await step(request,assertCurrent);}
+   finally {active=false;stopped.abort();}
+ };
+ await startRootInventory({env:live,signal:stopped.signal,runInventory,report:(...args)=>messages.push(args)});
+ assert.equal(requests.length,6);
+ assert.deepEqual(events,['check','claim',...Array(7).fill('check'),'page']);
+ assert.deepEqual(messages,[['dms_intake_root_inventory',{state:'committed',terminal:true,items:1}]]);
+});
+
+test('revocation blocks each subsequent OAuth or Graph dispatch and the database acknowledgement',async()=>{
+ for(let stopAt=0;stopAt<=7;stopAt++){
+   const {graph,requests}=mockGraph();
+   const calls=[];
+   let checks=0;
+   const assertCurrent=()=>{if(checks++>=stopAt)throw Error('permit lost');};
+   const db=async op=>{calls.push(op);return {...s,state:'claimed'};};
+   await assert.rejects(inventoryTick({db,graph,env:hr,signal,assertCurrent}),/permit lost/);
+   assert.equal(requests.length,Math.max(0,stopAt-1));
+   assert.deepEqual(calls,stopAt===0?[]:['claim']);
+ }
+});
+
+test('a paused control or a missing dispatch guard produces no Graph or gateway traffic',async t=>{
+ const fetcher=t.mock.method(globalThis,'fetch',async()=>{ throw Error('unexpected network'); });
+ for(const paused of [true,false]){
+   const stop=new AbortController(),messages=[],calls=[];
+   const runInventory=async step=>{
+     try {return paused?{state:'paused'}:await step(async(...args)=>{calls.push(args);});}
+     finally {stop.abort();}
+   };
+   await startRootInventory({env:live,signal:stop.signal,runInventory,report:(...args)=>messages.push(args)});
+   assert.deepEqual(calls,[]);
+   assert.deepEqual(messages,[]);
+ }
+ assert.equal(fetcher.mock.callCount(),0);
+});

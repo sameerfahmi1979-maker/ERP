@@ -7,7 +7,7 @@ vi.mock('@/server/notification-document-authority',()=>({notificationDocumentSub
 import {notificationUploadReviewAllowed} from '@/server/notification-upload-authority';
 const codes=['notifications.view','dms.review_queue.view','dms.documents.review_ai'];
 function ctx(branch=2,extra:string[]=[]){const permissions=[...codes,...extra];return {...syntheticAuthContext(permissions,{id:1}),globalPermissionCodes:[],roleAssignments:[{roleId:1,roleCode:'synthetic',ownerCompanyId:1,branchId:branch,permissionCodes:permissions}]};}
-beforeEach(()=>{vi.clearAllMocks();s.failed='';s.rows={dms_upload_sessions:{id:5,uploaded_by:1,document_id:null,batch_id:null,origin_entity_type:null,origin_entity_id:null,owning_company_id:1,owning_branch_id:2}};s.subjects.mockResolvedValue(true);s.employee.mockResolvedValue({subject:{owner_company_id:1,branch_id:2},allows:()=>true});});
+beforeEach(()=>{vi.clearAllMocks();s.failed='';s.rows={dms_upload_sessions:{id:5,uploaded_by:1,status:'uploaded',intake_status:'pending',discarded_at:null,document_id:null,batch_id:null,origin_entity_type:null,origin_entity_id:null,owning_company_id:1,owning_branch_id:2}};s.subjects.mockResolvedValue(true);s.employee.mockResolvedValue({subject:{owner_company_id:1,branch_id:2},allows:()=>true});});
 it('allows permitted original generic intake but not another branch',async()=>{expect(await notificationUploadReviewAllowed(ctx(),5)).toBe(true);expect(await notificationUploadReviewAllowed(ctx(3),5)).toBe(false);});
 it('later document linking cannot be interpreted as the old unlinked source',async()=>{s.rows.dms_upload_sessions.document_id=7;expect(await notificationUploadReviewAllowed(ctx(),5)).toBe(false);});
 it('original employee subject uses real scoped employee admission and original organization',async()=>{
@@ -31,3 +31,13 @@ it('linked intake retains the full DMS subject check and original source binding
  s.subjects.mockResolvedValue(false);expect(await notificationUploadReviewAllowed(ctx(2,['dms.documents.view']),5,7)).toBe(false);
 });
 it('source query failure is not proof of a missing source',async()=>{s.failed='dms_upload_sessions';await expect(notificationUploadReviewAllowed(ctx(),5)).rejects.toThrow('authority unavailable');});
+it.each([
+ {intake_status:'approved'}, {intake_status:'discarded'}, {discarded_at:'2030-02-01T00:00:00Z'},
+ {status:'cancelled'}, {status:'expired'},
+])('rejects a stale intake before any subject or administrative bypass %o',async transition=>{
+ Object.assign(s.rows.dms_upload_sessions,transition);
+ const global={...ctx(),roleAssignments:[{roleId:62,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]};
+ expect(await notificationUploadReviewAllowed(ctx(),5)).toBe(false);
+ expect(await notificationUploadReviewAllowed(global,5)).toBe(false);
+ expect(s.subjects).not.toHaveBeenCalled();
+});

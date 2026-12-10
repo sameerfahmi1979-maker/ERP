@@ -117,6 +117,7 @@ function normalizeIssuer(value: string) {
 const issuerCodes = new Set(["issuer", "issuer_country", "issuing_country", "issuance_country", "provider", "issuing_authority", "awarding_body", "employer", "employer_name", "company_name"]);
 const fieldAliases: Record<string, string> = PHASE2_CATALOG.legacyFieldAliases;
 type PrintedAlias = readonly [legacy: string, canonical: string, caption: RegExp];
+const workPermitEstablishmentLabel = /^establishment name$/u;
 const opitoHolderAliases: readonly PrintedAlias[] = [
   ["holder_name", "participant_name", /^this is to certify that$/u],
 ];
@@ -126,6 +127,7 @@ const printedAliasesByProfile: Partial<Record<string, readonly PrintedAlias[]>> 
   "uae-visit-entry": [["visa_holder_name", "holder_name", /^full name$/u]],
   "work-permit": [
     ["full_name_en", "holder_name", /^person name$/u],
+    ["employer_name", "employer", workPermitEstablishmentLabel],
     ["labour_card_number", "work_permit_reference", /^card number$/u],
     ["expiry_date", "permit_expires_on", /^card expiry date$/u],
   ],
@@ -186,7 +188,11 @@ export async function verifyApprovedProfile(
 
   for (const report of reportedFields) {
     const code = fieldAliases[report.code] ?? report.code;
-    const evidence = fields[code];
+    let evidence = fields[code];
+    if (profile.id === "work-permit" && code === "employer_name" && fields.employer &&
+      workPermitEstablishmentLabel.test(normalizeIssuer(fields.employer.label))) {
+      evidence = fields.employer;
+    }
     if (!issuerCodes.has(code) || !report.value?.trim() || !evidence) continue;
     const value = normalizeIssuer(report.value);
     const acceptedPakistanTitle = profile.id === "foreign-national-id" && code === "issuer_country"

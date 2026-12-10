@@ -47,7 +47,57 @@ const intakeReceipt = z.looseObject({
   originalHash: hash.optional(), byteCount: intakeBytes.optional(), mime: z.string().max(255).optional(),
   reason: z.string().max(180).optional(), documentId: id.optional(),
 });
+const observationRevision = z.string().regex(/^(0|[1-9][0-9]{0,17})$/);
+const inventoryCursor = z.string().max(12288).regex(
+  /^https:\/\/graph\.microsoft\.com\/v1\.0\/drives\/[A-Za-z0-9_!-]{1,256}\/items\/[A-Za-z0-9_!-]{1,256}\/delta\?[^\s#]+$/,
+);
+const inventoryRow = z.strictObject({
+  id: hash, parent: hash.nullable(), kind: z.enum(["file", "folder", "other", "deleted"]),
+  version: hash.nullable(), name: hash.nullable(), bytes: z.int().nonnegative(),
+}).refine(row => (row.kind !== "file" || row.version !== null) &&
+  (row.kind === "folder" || row.kind === "deleted" || row.parent !== null));
+const observationLease = { lease: z.uuid() };
+const recovery = { ...observationLease, revision: observationRevision, retrySeconds: z.int().min(1).max(604800) };
+const observation = z.discriminatedUnion("operation", [
+  z.strictObject({ ...observationLease, operation: z.literal("claim") }),
+  z.strictObject({
+    ...observationLease, operation: z.literal("page"), revision: observationRevision,
+    cursor: inventoryCursor, terminal: z.boolean(), items: z.array(inventoryRow).max(600),
+  }),
+  z.strictObject({
+    ...recovery, operation: z.literal("retry"),
+    error: z.enum(["graph_http_410", "graph_http_429", "graph_http_400", "graph_http_401", "graph_http_403",
+      "graph_http_404", "graph_http_500", "graph_http_502", "graph_http_503", "graph_http_504",
+      "inventory_operation_unconfirmed", "source_check_unavailable"]),
+  }),
+  z.strictObject({ ...recovery, operation: z.literal("resync"), error: z.literal("graph_http_410") }),
+]);
+
+// Only a successful claim may return the registered source and continuation to Intake.
+const graphId = z.string().regex(/^[A-Za-z0-9_!-]{1,256}$/);
+const paused = z.strictObject({ state: z.literal("paused") });
+const stale = z.strictObject({ state: z.literal("stale") });
+const deferred = z.union([paused, stale, z.strictObject({ state: z.literal("deferred") })]);
+export const inventoryReplies = {
+  claim: z.union([
+    paused,
+    z.strictObject({ state: z.literal("idle"), nextAt: z.string().max(80).nullable() }),
+    z.strictObject({
+      state: z.literal("claimed"), revision: observationRevision, generation: observationRevision,
+      cursor: inventoryCursor.nullable(), tenant: z.guid(), client: z.guid(),
+      drive: graphId, root: graphId, pilot: graphId, index: graphId, catalog: graphId,
+      site: z.string().min(1).max(512),
+    }),
+  ]),
+  page: z.union([paused, stale, z.strictObject({
+    state: z.literal("committed"), revision: observationRevision, terminal: z.boolean(),
+  })]),
+  retry: deferred,
+  resync: deferred,
+};
+
 const command = z.discriminatedUnion("action", [
+  z.strictObject({ ...scope, agent: z.literal("intake"), action: z.literal("inventory_observe"), observation }),
   z.strictObject({ ...scope, action: z.literal("heartbeat"), observedVersion: z.int().nonnegative().optional() }),
   z.strictObject({ ...scope, action: z.enum(["claim", "scan_claim", "cycle_claim"]) }),
   z.strictObject({ ...scope, ...lease, action: z.enum(["execute", "recover_intake"]) }),

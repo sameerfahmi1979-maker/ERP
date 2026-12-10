@@ -187,6 +187,85 @@ describe("Agent Center aggregate monitor authorization", () => {
     expect(rpc.mock.calls.every(([name]) => name !== "dms_agent_center_monitor")).toBe(true);
   });
 
+  function asCompanyViewer() {
+    vi.mocked(getAuthContext).mockResolvedValue({
+      ...context,
+      roleAssignments: context.roleAssignments?.map(assignment => ({ ...assignment, branchId: null })),
+    });
+  }
+
+  function companyDashboard(data: unknown, error: { code: string } | null = null) {
+    asCompanyViewer();
+    readResult(workflowSnapshot());
+    const monitor = telemetry();
+    readResult({ ...monitor, scopeRuntimes: [{ branchId: null, branchLabel: "Company only", runtimes: monitor.runtimes }] });
+    rpc.mockReturnValueOnce({ retry: () => ({ abortSignal: async () => ({ data, error }) }) });
+    return readAgentCenterSnapshot({ ...scope, companyOnly: true });
+  }
+
+  const dashboard = {
+    enabled: true, revision: "5", generation: "7", publishedGeneration: "6", observedAt: confirmedAt,
+    attemptAt: confirmedAt, nextAt: confirmedAt, error: null,
+    counts: { files: 21, folders: 3, reservedFiles: 4, pilotFiles: 2, otherItems: 0, bytes: 400 },
+  };
+
+  it("offers a permitted company scope without a company worker and keeps counts out of aggregate reads", async () => {
+    asCompanyViewer();
+    readResult(workflowSnapshot());
+    readResult(telemetry());
+    const result = await readAgentCenterSnapshot(scope);
+    expect(result).toMatchObject({ success: true, data: { canViewCompanyScope: true } });
+    if (result.success) expect(result.data.rootInventory).toBeUndefined();
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not expose inventory in a branch or accept a dashboard injected by the legacy reader", async () => {
+    readResult(workflowSnapshot(1, 11));
+    readResult(telemetry());
+    const result = await readAgentCenterSnapshot({ companyId: 1, branchId: 11 });
+    expect(result).toMatchObject({ success: true, data: { canViewCompanyScope: false } });
+    if (result.success) expect(result.data.rootInventory).toBeUndefined();
+    expect(rpc).toHaveBeenCalledTimes(2);
+    readResult({ ...workflowSnapshot(), rootInventory: dashboard });
+    await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({ success: false });
+  });
+
+  it("returns only validated public counts and scan status from the company dashboard", async () => {
+    const result = await companyDashboard(dashboard);
+    expect(rpc).toHaveBeenNthCalledWith(3, "dms_hr_inventory_dashboard", { p_company: scope.companyId });
+    expect(result.success && result.data.rootInventory).toEqual({
+      enabled: true, observedAt: confirmedAt, delayed: false, refreshing: true,
+      counts: { files: 21, folders: 3, reservedFiles: 4 },
+    });
+  });
+
+  it("fails closed if dashboard access was revoked during the read", async () => {
+    await expect(companyDashboard(dashboard, { code: "42501" })).resolves.toEqual({
+      success: false, error: "Permission denied",
+    });
+  });
+
+  it.each([
+    { ...dashboard, rawPath: "not allowed" },
+    { ...dashboard, counts: { ...dashboard.counts, reservedFiles: 22 } },
+    { ...dashboard, observedAt: null },
+    null,
+  ])("keeps invalid or missing inventory out of the monitor", async data => {
+    await expect(companyDashboard(data)).resolves.toMatchObject({ success: true, data: { rootInventory: null } });
+  });
+
+  it("accepts a discarded intake in the legacy snapshot without losing access to the monitor", async () => {
+    readResult({ ...workflowSnapshot(), cases: [{
+      id: "10000000-0000-4000-8000-000000000010", title: "Fixture", sessionCode: null, documentId: null, dmsNumber: null,
+      stage: "validation", status: "discarded", discoveredAt: null, uploadedAt: null, startedAt: null, analysisFinishedAt: null,
+      waitingSince: null, finishedAt: confirmedAt, updatedAt: confirmedAt,
+    }] });
+    readResult(telemetry());
+    await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({
+      success: true, data: { cases: [{ status: "discarded" }] },
+    });
+  });
+
   it("keeps aggregate Workflow Map data out of an authorized company-only view", async () => {
     vi.mocked(getAuthContext).mockResolvedValue({
       ...context,

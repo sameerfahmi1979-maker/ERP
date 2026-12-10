@@ -18,6 +18,21 @@ const claimSchema = z.object({
   receiptOnly: z.boolean().optional(),
   typeId: id, profileRevision: digest, release: z.object({ subjectLinkMode: z.literal("deferred") }),
 });
+// These facts come from the authenticated native claim. The database keeps the
+// full /2 witness and rechecks its source, citations, policy and comparisons
+// during the fenced approval. A fresh /3 review has its own parser and cannot
+// substitute for that retained evidence.
+const revision = z.string().trim().min(1);
+const retainedEidClaimSchema = claimSchema.extend({
+  receiptOnly: z.literal(false).optional(),
+  release: claimSchema.shape.release.extend({
+    reviewRevision: z.literal("dms-intake-review/2"),
+    variant: z.enum(["emirates-id/L3", "emirates-id/L3-scan", "emirates-id/L3-scan-unlinked"]),
+    evaluationId: id, datasetId: id, datasetRevision: id, profileRulesHash: digest, schemaHash: digest,
+    rulesRevision: revision, promptRevision: revision, providerId: id, providerModel: revision,
+    providerRevision: z.iso.datetime({ offset: true }),
+  }),
+});
 type Scope = z.infer<typeof scopeSchema>;
 type Claim = z.infer<typeof claimSchema>;
 type Outcome = { status: "idle" | "filed" | "held" | "unconfirmed" | "denied" | "lifecycle_rearmed" };
@@ -31,7 +46,8 @@ function boundInput(value: unknown, claim: Claim, scope: Scope) {
   if (request.uploadSessionId !== claim.intakeId || request.aiResultId !== claim.resultId ||
       request.documentTypeId !== claim.typeId || request.owningCompanyId !== scope.companyId ||
       request.owningBranchId !== scope.branchId || request.prepared !== undefined ||
-      request.allowDuplicate !== false || request.links.length || request.partyId != null) return null;
+      request.confidentialityLevel !== "hr" || request.allowDuplicate !== false ||
+      request.links.length || request.partyId != null) return null;
   return request;
 }
 
@@ -42,7 +58,8 @@ function boundSnapshot(value: unknown, claim: Claim, scope: Scope) {
   const { source } = snapshot;
   if (snapshot.content_sha256 !== claim.sourceHash || source.sha256_hash?.toLowerCase() !== claim.sourceHash ||
       source.id !== claim.intakeId || source.ai_result_id !== claim.resultId ||
-      snapshot.analysis_result_id !== claim.resultId || snapshot.type.id !== claim.typeId ||
+      snapshot.analysis_result_id !== claim.resultId || !snapshot.analysis_fingerprint ||
+      snapshot.type.id !== claim.typeId || snapshot.type.type_code !== "EMIRATES_ID" ||
       source.owning_company_id !== scope.companyId || source.owning_branch_id !== scope.branchId) return null;
   return snapshot;
 }
@@ -111,6 +128,9 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
     if (recovered) return recovered;
     // Completed operations confer no authority to read inputs or repeat filing.
     if (claim.receiptOnly) return unconfirmed;
+    // A completed operation remains recoverable after policy expiry. Only a
+    // new write needs a full, supported native evidence contract.
+    if (!retainedEidClaimSchema.safeParse(acquired).success) return held;
     const readInput = async () => {
       signal.throwIfAborted();
       return boundInput(await rpc("dms_four_read_filing_input", lease), claim, scope.data);

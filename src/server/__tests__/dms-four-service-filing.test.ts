@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { INTAKE_AGENT_REVIEW_REVISION } from "@/lib/dms/intake-agent-review";
 import type { AiApprovalInput, AiApprovalReceipt } from "@/lib/dms/numbered-ai-approval";
 
 const mock = vi.hoisted(() => ({
@@ -39,11 +40,16 @@ const operationId = "33333333-3333-4333-8333-333333333333";
 const sourceHash = "a".repeat(64);
 const claim = {
   operationId, fence: 4, intakeId: 10, resultId: 11, sourceHash, typeId: 12, profileRevision: "b".repeat(64),
-  release: { subjectLinkMode: "deferred" },
+  release: {
+    subjectLinkMode: "deferred", reviewRevision: "dms-intake-review/2", variant: "emirates-id/L3-scan-unlinked",
+    evaluationId: 101, datasetId: 102, datasetRevision: 2, profileRulesHash: "1".repeat(64), schemaHash: "2".repeat(64),
+    rulesRevision: "synthetic-rules", promptRevision: "synthetic-fill", providerId: 103, providerModel: "test-model",
+    providerRevision: "2026-01-01T00:00:00.123456+00:00",
+  },
 };
 const request = {
   uploadSessionId: 10, aiResultId: 11, documentTypeId: 12, owningCompanyId: 1, owningBranchId: 2,
-  title: "Synthetic certificate", issueDate: "2026-01-01", expiryDate: "2027-01-01",
+  title: "Synthetic ID", issueDate: "2026-01-01", expiryDate: "2027-01-01", confidentialityLevel: "hr",
   links: [], tagIds: [], metadataValues: [], allowDuplicate: false,
 } satisfies AiApprovalInput;
 const snapshot = {
@@ -52,7 +58,7 @@ const snapshot = {
     temp_storage_path: "fixture/synthetic.pdf", original_filename: "synthetic.pdf", mime_type: "application/pdf",
     file_size_bytes: 512, sha256_hash: sourceHash, ai_result_id: 11,
   },
-  type: { id: 12, category_id: 3, type_code: "CERTIFICATE", default_confidentiality: "hr", requires_expiry_tracking: true },
+  type: { id: 12, category_id: 3, type_code: "EMIRATES_ID", default_confidentiality: "hr", requires_expiry_tracking: true },
   source_fingerprint: "c".repeat(64), context_fingerprint: "d".repeat(64), analysis_result_id: 11,
   analysis_fingerprint: "e".repeat(64), storage_year: 2026, content_sha256: sourceHash,
 } satisfies NonNullable<AiApprovalInput["prepared"]>;
@@ -76,6 +82,47 @@ beforeEach(() => {
 });
 
 describe("fenced Review service filing", () => {
+  it("keeps fresh Review on its own revision and never rewrites a retained claim", async () => {
+    expect(INTAKE_AGENT_REVIEW_REVISION).toBe("dms-intake-review/3");
+    const frozen = Object.freeze({ ...claim, release: Object.freeze({ ...claim.release }) });
+    take.mockResolvedValue(ok(frozen));
+    expect(await run()).toEqual({ status: "filed" });
+    expect(frozen.release.reviewRevision).toBe("dms-intake-review/2");
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId, p_fence: 4, p_request: request });
+  });
+
+  it.each([
+    { reviewRevision: INTAKE_AGENT_REVIEW_REVISION }, { reviewRevision: undefined },
+    { variant: "unknown" }, { variant: undefined }, { rulesRevision: " " }, { promptRevision: null },
+    { evaluationId: 0 }, { datasetId: null }, { datasetRevision: 0 }, { schemaHash: "bad" },
+    { profileRulesHash: null }, { providerId: 0 }, { providerRevision: "unverified" }, { providerModel: "" },
+  ])("holds an unsupported or incomplete native release before any write %#", async patch => {
+    take.mockResolvedValue(ok({ ...claim, release: { ...claim.release, ...patch } }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(readReceipt).toHaveBeenCalledOnce();
+    expect(readInput).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+    expect(ack).not.toHaveBeenCalled();
+  });
+
+  it("cannot replace missing native evidence with caller-supplied facts", async () => {
+    take.mockResolvedValue(ok({ ...claim, release: { subjectLinkMode: "deferred" } }));
+    const extra = { ...scope, release: claim.release, physicalEvidence: { sourceHash } };
+    expect(await runDmsFourServiceFiling(extra, new AbortController().signal)).toEqual({ status: "held" });
+    expect(take.mock.calls[0][0]).not.toHaveProperty("release");
+    expect(take.mock.calls[0][0]).not.toHaveProperty("physicalEvidence");
+    expect(readInput).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("requires the native witness checks even for a complete release", async () => {
+    readInput.mockResolvedValue(ok(null));
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
   it("passes the authenticated cycle, confirms two matching reads and verifies the commit immediately", async () => {
     expect(await run()).toEqual({ status: "filed" });
     expect(take).toHaveBeenCalledWith({
@@ -111,7 +158,7 @@ describe("fenced Review service filing", () => {
     expect(await run()).toEqual({ status: "unconfirmed" });
     expect(ack).toHaveBeenCalledOnce();
 
-    take.mockResolvedValueOnce(ok({ ...claim, receiptOnly: true }));
+    take.mockResolvedValueOnce(ok({ ...claim, receiptOnly: true, release: { subjectLinkMode: "deferred" } }));
     const next = { ...scope, runId: "44444444-4444-4444-8444-444444444444",
       leaseToken: "55555555-5555-4555-8555-555555555555" };
     expect(await runDmsFourServiceFiling(next, new AbortController().signal)).toEqual({ status: "filed" });
@@ -195,6 +242,7 @@ describe("fenced Review service filing", () => {
 
   it.each([
     { owningCompanyId: 2 }, { owningBranchId: 3 }, { uploadSessionId: 20 }, { aiResultId: 21 },
+    { confidentialityLevel: "internal" }, { confidentialityLevel: undefined },
     { documentTypeId: 22 }, { allowDuplicate: true }, { partyId: 42 },
     { links: [{ entityType: "employee", entityId: 42 }] }, { prepared: snapshot },
   ])("refuses a substituted or unsafe filing request %#", async patch => {
@@ -221,6 +269,8 @@ describe("fenced Review service filing", () => {
     { operation_id: scope.runId }, { snapshot: { ...snapshot, content_sha256: "0".repeat(64) } },
     { snapshot: { ...snapshot, analysis_result_id: 21 } },
     { snapshot: { ...snapshot, type: { ...snapshot.type, id: 22 } } },
+    { snapshot: { ...snapshot, type: { ...snapshot.type, type_code: "OTHER" } } },
+    { snapshot: { ...snapshot, analysis_fingerprint: null } },
     ...[{ id: 20 }, { ai_result_id: 21 }, { owning_company_id: 2 }, { owning_branch_id: 3 },
       { sha256_hash: "0".repeat(64) }].map(patch => ({
       snapshot: { ...snapshot, source: { ...snapshot.source, ...patch } },

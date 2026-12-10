@@ -9,15 +9,18 @@ import {notificationDocumentSubjectsAllowed} from '@/server/notification-documen
 import {requireDmsNoticeAccess} from '@/lib/email/queue/dms-policy';
 const id=z.number().int().positive().refine(Number.isSafeInteger);
 const scope={owning_company_id:id.nullable(),owning_branch_id:id.nullable()};
-const sessionSchema=z.object({id,uploaded_by:id.nullable(),document_id:id.nullable(),batch_id:id.nullable(),origin_entity_type:z.string().nullable(),origin_entity_id:id.nullable(),...scope});
+const sessionSchema=z.object({id,uploaded_by:id.nullable(),document_id:id.nullable(),batch_id:id.nullable(),origin_entity_type:z.string().nullable(),origin_entity_id:id.nullable(),status:z.string(),intake_status:z.string().nullable(),discarded_at:z.string().nullable(),...scope});
 const reviewCaps=['dms.review_queue.view','dms.review_queue.manage','dms.documents.review_ai','dms.admin'] as const;
 /** Prospective F03/F07 upload boundary, with no JWT impersonation. */
 export async function notificationUploadReviewAllowed(ctx:AuthContext,sessionId:number,expectedDocumentId:number|null=null):Promise<boolean>{
  if(!canUseApplication(ctx)||!id.safeParse(sessionId).success||!hasPermission(ctx,'notifications.view'))return false;
  const db=createAdminClient();
- const r=await boundedQuery(db.from('dms_upload_sessions').select('id,uploaded_by,document_id,batch_id,origin_entity_type,origin_entity_id,owning_company_id,owning_branch_id').eq('id',sessionId).is('deleted_at',null).maybeSingle());
+ const r=await boundedQuery(db.from('dms_upload_sessions').select('id,uploaded_by,document_id,batch_id,origin_entity_type,origin_entity_id,owning_company_id,owning_branch_id,status,intake_status,discarded_at').eq('id',sessionId).is('deleted_at',null).maybeSingle());
  if(r.error)throw Error('Upload recipient authority unavailable');if(!r.data)return false;
  const s=sessionSchema.parse(r.data);
+ // A queued event may be dispatched after the intake has already been resolved.
+ if(s.intake_status==='approved'||s.intake_status==='discarded'||s.discarded_at!==null||
+  s.status==='cancelled'||s.status==='expired')return false;
  // The review and upload must still refer to the same original source.
  if(s.document_id!==expectedDocumentId)return false;
  if(isGlobalAdmin(ctx))return true;

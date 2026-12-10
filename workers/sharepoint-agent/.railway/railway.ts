@@ -73,6 +73,9 @@ export default defineRailway(({ projectName }) => {
         DMS_FOUR_WORKER_PASSWORD: preserve(),
         ...(mode === 'dms_intake' && {
           DMS_FOUR_INTAKE_SCOPE: intakeScope,
+          DMS_HR_INVENTORY_ENABLED: preserve(),
+          DMS_FOUR_WORKER_SOURCE_EXCLUSIONS: preserve(),
+          DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256: preserve(),
           DMS_FOUR_WORKER_STORAGE_ORIGIN: preserve(),
           GRAPH_TENANT_ID: preserve(),
           GRAPH_SITE_ID: preserve(),

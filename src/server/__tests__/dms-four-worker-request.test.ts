@@ -138,3 +138,69 @@ describe("HR root intake binding", () => {
     expect(parsed && authenticateDmsFourWorker(parsed, review.token, bindings)).toBeNull();
   });
 });
+
+describe("Intake inventory observation contract", () => {
+  const lease = "00000000-0000-4000-8000-000000000011";
+  const row = {
+    id: "a".repeat(64), parent: "b".repeat(64), kind: "file", version: "c".repeat(64),
+    name: "d".repeat(64), bytes: 85_000_000,
+  };
+  const page = {
+    operation: "page", lease, revision: "9007199254740993", terminal: false,
+    cursor: "https://graph.microsoft.com/v1.0/drives/fixture/items/root/delta?$skiptoken=next",
+    items: [row],
+  };
+  const retry = { operation: "retry", lease, revision: "0", error: "graph_http_429", retrySeconds: 60 };
+  const parse = (observation: unknown, fields = {}) => parseDmsFourWorkerCommand({
+    ...command, action: "inventory_observe", observation, ...fields,
+  });
+
+  it("accepts bounded pages, recovery and the separate inventory lease without converting revisions to numbers", () => {
+    for (const observation of [
+      { operation: "claim", lease }, { ...page, items: Array(600).fill(row) },
+      { ...page, items: [{ ...row, kind: "deleted", parent: null, version: null, name: null, bytes: 0 }] },
+      retry, { ...retry, operation: "resync", error: "graph_http_410", retrySeconds: 604800 },
+    ]) expect(parse(observation)).toEqual({ ...command, action: "inventory_observe", observation });
+  });
+
+  it("rejects caller-selected authority, extra fields and non-Intake stages", () => {
+    const claim = { operation: "claim", lease };
+    for (const fields of [
+      { agent: "review" }, { agent: "lifecycle" }, { agent: "ai_fill" }, { sourceKey: "unbound" },
+      { actorId: 1 }, { runId: lease }, { controlVersion: 1 }, { jobId: 1, fence: 1 },
+    ]) expect(parse(claim, fields)).toBeNull();
+    for (const observation of [
+      { ...claim, lease: "missing" }, { ...claim, sourceKey: "unbound" }, { ...claim, revision: "1" },
+      { ...claim, operation: "execute" }, { ...claim, folder: "unbound" }, { ...page, revision: 1 },
+      { ...page, revision: "01" }, { ...page, revision: "7".repeat(19) },
+      { ...page, cursor: "https://fixture.invalid/delta?token=x" },
+      { ...page, cursor: page.cursor + "x".repeat(12288) }, { ...page, items: Array(601).fill(row) },
+      { ...retry, error: "arbitrary" }, { ...retry, retrySeconds: 0 }, { ...retry, retrySeconds: 604801 },
+      { ...retry, operation: "resync" },
+    ]) expect(parse(observation)).toBeNull();
+  });
+
+  it("admits only hashed metadata with valid file and parent references", () => {
+    for (const fields of [
+      { id: "raw" }, { name: "raw" }, { parent: "raw" }, { version: "raw" }, { raw: "omit" },
+      { parent: null }, { version: null }, { bytes: -1 }, { bytes: 1.5 }, { kind: "other", parent: null },
+    ]) expect(parse({ ...page, items: [{ ...row, ...fields }] })).toBeNull();
+  });
+
+  it("keeps control observations on the fenced discovery and completion commands", () => {
+    const scan = {
+      ...command, action: "scan_commit", runId: lease, leaseToken: lease, controlVersion: 1,
+      checkpoint: { mode: "inventory", deltaCursor: "", folders: [] }, checkpointVersion: 0, more: false,
+      changes: ["unknown", "outside", "removed"].map(status => ({
+        kind: "unavailable", id: "fixture", reason: "control_" + status + "_" + "e".repeat(64),
+      })),
+    };
+    expect(parseDmsFourWorkerCommand(scan)).toEqual(scan);
+    for (const reason of ["source_registered_control", "source_registered_control_effect_unconfirmed",
+      "source_registered_control_original_retained"]) {
+      const completion = { ...command, action: "complete", jobId: 1, fence: 1, controlVersion: 1,
+        outcome: "held", receipt: { reason } };
+      expect(parseDmsFourWorkerCommand(completion)).toEqual(completion);
+    }
+  });
+});

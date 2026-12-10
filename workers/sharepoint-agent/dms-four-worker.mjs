@@ -34,7 +34,7 @@ const railwayWorkerFiles = [
   'employee-lifecycle-photo.mjs', 'employee-lifecycle-policy.mjs', 'employee-lifecycle-profiles.mjs',
   'employee-lifecycle-readback.mjs', 'employee-lifecycle-renewal.mjs', 'employee-lifecycle-start.mjs',
   'employee-lifecycle-store.mjs', 'employee-lifecycle-subject.mjs', 'employee-lifecycle.mjs', 'ledger.mjs',
-  'package-lock.json', 'package.json', 'worker.mjs',
+  'package-lock.json', 'package.json', 'root-inventory.mjs', 'worker.mjs',
 ];
 const railwayRegistry = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+railway-registry\.com$/;
 const serviceUuid = /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -232,11 +232,12 @@ export function createDmsFourWorkerControl(transport, buildRevision) {
   let observedVersion;
   let permittedVersion;
   let inFlight = false;
+  let inventoryStep;
   let pending;
 
   async function observe() {
     try {
-      const control = await transport('heartbeat', { observedVersion: inFlight ? undefined : observedVersion }, 10_000);
+      const control = await transport('heartbeat', { observedVersion: inFlight || inventoryStep ? undefined : observedVersion }, 10_000);
       const revision = control?.revision;
       const acknowledged = control?.acknowledgedRevision;
       if (!Number.isSafeInteger(revision) || revision < 0 || (observedVersion !== undefined && revision < observedVersion) ||
@@ -248,7 +249,7 @@ export function createDmsFourWorkerControl(transport, buildRevision) {
       }
       observedVersion = revision;
       const ready = control.enabled && !control.paused && control.mode === 'recommend' && acknowledged === revision;
-      permittedVersion = ready && (!inFlight || permittedVersion === revision) ? revision : undefined;
+      permittedVersion = ready && ((!inFlight && !inventoryStep) || permittedVersion === revision) ? revision : undefined;
     } catch (error) {
       permittedVersion = undefined;
       throw error;
@@ -269,6 +270,7 @@ export function createDmsFourWorkerControl(transport, buildRevision) {
   }
 
   async function request(action, details = {}, timeoutMs) {
+    if (action === 'inventory_observe') throw new ConnectionError('dms_four_worker_claim_superseded');
     const claiming = ['claim', 'scan_claim', 'cycle_claim'].includes(action);
     function assertCurrent() {
       if (!inFlight || permittedVersion === undefined || (!claiming && details.controlVersion !== permittedVersion)) {
@@ -295,7 +297,38 @@ export function createDmsFourWorkerControl(transport, buildRevision) {
     return result;
   }
 
-  return { heartbeat, begin, request, end() { inFlight = false; } };
+  // The independent metadata observer has its own database lease. A queue
+  // step may run concurrently, but neither may acknowledge a newer revision.
+  async function runInventory(step, assertScope) {
+    if (pending) await pending.catch(() => {});
+    if (inventoryStep || permittedVersion === undefined) return { state: 'paused' };
+    const permit = { revision: permittedVersion };
+    inventoryStep = permit;
+    function assertCurrent() {
+      if (inventoryStep !== permit || permittedVersion !== permit.revision) {
+        throw new ConnectionError('dms_four_worker_claim_superseded');
+      }
+      assertScope?.();
+    }
+    async function observeInventory(action, details) {
+      assertCurrent();
+      const observation = details?.observation;
+      if (action !== 'inventory_observe' || !['claim', 'page', 'retry', 'resync'].includes(observation?.operation)) {
+        throw new ConnectionError('dms_four_worker_claim_superseded');
+      }
+      const result = await transport(action, { observation }, 35_000, assertCurrent);
+      assertCurrent();
+      return result;
+    }
+    try {
+      assertCurrent();
+      return await step(observeInventory, assertCurrent);
+    } finally {
+      inventoryStep = undefined;
+    }
+  }
+
+  return { heartbeat, begin, request, runInventory, end() { inFlight = false; } };
 }
 
 async function sendHeartbeats(control, signal, report) {
@@ -470,6 +503,19 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
 
   await Promise.all([
     sendHeartbeats(control, signal, report),
+    ...(handler && config.allowCanonicalLiveOrigins && env.DMS_HR_INVENTORY_ENABLED === '1' ? [
+      import('./root-inventory.mjs')
+        .then(({ startRootInventory }) => startRootInventory({
+          env, signal, report,
+          runInventory: step => control.runInventory(step, () => {
+            signal.throwIfAborted();
+            handler.assertIntakeScope();
+          }),
+        }))
+        .catch(() => {
+          if (!signal.aborted) report('dms_intake_root_inventory', { state: 'configuration_unavailable' });
+        }),
+    ] : []),
     (async () => {
       let scanContinuation = null;
       let nextScan = 0;

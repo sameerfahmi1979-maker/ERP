@@ -27,6 +27,7 @@ export type ExtendedClassificationFields = {
 const MAX_ALTERNATIVES = 3;
 const MAX_EVIDENCE_ITEMS = 8;
 const MAX_REASON_LEN = 200;
+export const UNRESOLVED_CLASSIFICATION_REASON = "No active catalog document type was confirmed.";
 
 function safeConfidence(val: unknown): number {
   const n = typeof val === "number" ? val : parseFloat(String(val ?? "0"));
@@ -82,11 +83,9 @@ export function deriveNeedsHumanReview(
   suggestedTypeCode: string | null,
   explicit?: boolean | null
 ): boolean {
-  if (explicit === true) return true;
-  if (explicit === false) return false;
-  if (!suggestedTypeCode) return true;
-  if (confidenceLabel === "needs_manual_review") return true;
-  return confidenceScore < 0.6;
+  return explicit === true || !suggestedTypeCode?.trim()
+    || confidenceLabel === "needs_manual_review"
+    || !Number.isFinite(confidenceScore) || confidenceScore < 0.6 || confidenceScore > 1;
 }
 
 /** Parse extended classification fields from raw AI classification object. */
@@ -111,9 +110,11 @@ export function parseExtendedClassification(
   const reviewReason =
     typeof rawClass.review_reason === "string" && rawClass.review_reason.trim()
       ? rawClass.review_reason.slice(0, MAX_REASON_LEN)
-      : needsHumanReview && confidenceScore < 0.6
-        ? "Classification confidence is below the review threshold"
-        : null;
+      : !suggestedTypeCode?.trim()
+        ? UNRESOLVED_CLASSIFICATION_REASON
+        : needsHumanReview && confidenceScore < 0.6
+          ? "Classification confidence is below the review threshold"
+          : null;
 
   return {
     alternativeDocumentTypes,
@@ -163,19 +164,7 @@ export function buildSanitizedClassificationPayload(
   suggestedTypeCode: string | null,
   reason: string
 ): Record<string, unknown> {
-  const ext = rawClass
-    ? parseExtendedClassification(rawClass, confidenceScore, confidenceLabel, suggestedTypeCode)
-    : {
-        alternativeDocumentTypes: [] as DmsClassificationAlternative[],
-        classificationEvidence: null as DmsClassificationEvidence | null,
-        needsHumanReview: deriveNeedsHumanReview(
-          confidenceScore,
-          confidenceLabel,
-          suggestedTypeCode,
-          null
-        ),
-        reviewReason: null as string | null,
-      };
+  const ext = parseExtendedClassification(rawClass ?? {}, confidenceScore, confidenceLabel, suggestedTypeCode);
 
   return {
     suggested_type_code: suggestedTypeCode,

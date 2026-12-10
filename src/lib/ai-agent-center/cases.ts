@@ -5,6 +5,7 @@ export const CASE_STATUS = {
   running: "Running",
   review: "Awaiting DMS officer approval",
   filed: "Filed",
+  discarded: "Discarded",
   duplicate: "Duplicate confirmed",
   failed: "Failed",
   exception: "Needs review",

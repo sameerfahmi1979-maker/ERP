@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210']
+    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210']
 permissions:
   contents: read
 concurrency:

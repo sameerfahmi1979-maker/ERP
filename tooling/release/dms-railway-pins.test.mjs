@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { applicationFiles, installedApplicationSha256, validateRailwayPacket, validateRailwayPins } from './dms-railway-pins.mjs';
 
@@ -41,9 +42,19 @@ function fixture() {
   return pin({ review, sealed, current });
 }
 
+test('the release file list exactly matches the 25 worker Docker COPY inputs', () => {
+  const dockerfile = readFileSync(new URL('../../workers/sharepoint-agent/Dockerfile', import.meta.url), 'utf8');
+  const names = dockerfile.split(/\r?\n/).filter(line => line.startsWith('COPY '))
+    .flatMap(line => line.split(/\s+/).slice(1, -1).filter(name => !name.startsWith('--'))).sort();
+  assert.equal(applicationFiles.length, 25);
+  assert.deepEqual(applicationFiles, names);
+  assert.ok(applicationFiles.includes('root-inventory.mjs'));
+  const previous = fixture().review.files.filter(file => file.name !== 'root-inventory.mjs');
+  assert.throws(() => installedApplicationSha256(previous), /incomplete application/);
+});
+
 test('all four roles must restart or redeploy the same sealed application', () => {
   const input = fixture();
-  assert.equal(applicationFiles.length, 24);
   assert.equal(installedApplicationSha256(input.review.files), input.review.intakeArtifactSha256);
   input.current.rows.reverse();
   const result = validateRailwayPins(pin(input), now);

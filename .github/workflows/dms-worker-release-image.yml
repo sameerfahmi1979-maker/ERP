@@ -167,16 +167,16 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           cd workers/sharepoint-agent
           # Pin the executable recipe, context rules and installation inputs in both jobs.
-          [[ "$(git hash-object --no-filters Dockerfile)" == df638540c8fe1ffba049d31fc63a2c26d50c051b ]]
-          [[ "$(git hash-object --no-filters .dockerignore)" == e85c3952243a11cb58b7329693955d8946e57aa6 ]]
-          [[ "$(git hash-object --no-filters package.json)" == 2bcd51d68339437617c2e00d5073f72f20a66415 ]]
+          [[ "$(git hash-object --no-filters Dockerfile)" == 9aeaf1aa4f7a06f89c83bbbc6c0625c59c94ba37 ]]
+          [[ "$(git hash-object --no-filters .dockerignore)" == 082a09c6bc4df5e4db90b527fb7ed452ab631a86 ]]
+          [[ "$(git hash-object --no-filters package.json)" == ed38756eecb4cd0f2fa2ccf2edce92157186ca61 ]]
           [[ "$(git hash-object --no-filters package-lock.json)" == dd2cb55ed122c32693e1eeef7006b96d135eca46 ]]
           [[ -z "$(find . -type l -print -quit)" ]]
           # Exclude Dockerfile-specific ignore overrides and any alternative build context.
           [[ ! -e Dockerfile.dockerignore ]]
           export LC_ALL=C
           awk '/^COPY / {for (i=2;i<NF;i++) if ($i !~ /^--/) print $i}' Dockerfile | sort > "$RUNNER_TEMP/sources"
-          [[ "$(wc -l < "$RUNNER_TEMP/sources")" == 24 ]]
+          [[ "$(wc -l < "$RUNNER_TEMP/sources")" == 25 ]]
           intake=$(xargs -r sha256sum < "$RUNNER_TEMP/sources" | sha256sum | cut -d ' ' -f 1)
           [[ "$intake" =~ ^[0-9a-f]{64}$ ]]
           docker buildx build --load --platform linux/amd64 --provenance=false --sbom=false \

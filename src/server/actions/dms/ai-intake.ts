@@ -26,7 +26,8 @@ import {dmsTraceId, traceOperation, traceSpan} from '@/lib/performance/trace';
  */
 
 import { logDmsAiUsage } from "@/lib/ai/observability/log-dms-ai-usage";
-import { buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
+import { buildCatalogProposal } from "@/lib/dms/preparation/catalog-proposal";
+import { aliasesForTypeCode, buildClassificationCandidates, loadClassificationCandidateData } from "@/lib/dms/ai/classification-candidate-builder";
 import { buildSanitizedClassificationPayload } from "@/lib/dms/ai/classification-output";
 import { CICPA_INTRODUCTION_STATEMENT_TYPE, detectIntakeSourceLayout, resolveSuggestedDocumentType } from "@/lib/dms/ai/classification-resolver";
 import { H2S_CERTIFICATE_TYPE, H2S_IMAGE_EVIDENCE_METHOD, H2S_OUTCOME_FIELD, readH2sImageOutcome, readPrintedH2sCompletion } from "@/lib/dms/ai/h2s-image-outcome";
@@ -826,6 +827,35 @@ async function runAiIntake(
       }
     }
 
+    // A conflicting printed heading takes precedence over a model guess.
+    // Only complete, hash-bound reader text may seed a new catalog proposal.
+    // Never use the model's own transcription as independent source evidence.
+    const catalogProposal = worker && verifiedSource && workerPdfCoverage && workerEvidenceComplete &&
+        !(layout.state === "verified" && layout.code === CICPA_INTRODUCTION_STATEMENT_TYPE)
+      ? buildCatalogProposal({
+          intakeId: uploadSessionId, sourceSha256: verifiedSource.proof.sha256,
+          sourceText: ocrText, extraction: aiOutput.extraction,
+          bundle: aiOutput.preparation?.bundle ?? "unknown",
+          conflictingLayouts: sourceConflict, resolvedTypeId: typeResolution.typeId,
+          needsLayoutReview: sourceConflict, checkPrintedType: true,
+          catalog: candidateData.types, aliases: aliasesForTypeCode,
+        })
+      : null;
+    if (catalogProposal) {
+      workerEvidenceComplete = false;
+      typeResolution = {
+        typeCode: null, typeId: null, source: "none",
+        overrideReason: "Review the original document heading and catalog match before applying type-specific fields.",
+      };
+      aiOutput.extraction.fields = [];
+      aiOutput.extraction.additionalFields = [];
+      aiOutput.extraction.issueDateSuggestion = null;
+      aiOutput.extraction.expiryDateSuggestion = null;
+      aiOutput.detectedEntities = [];
+      aiOutput.suggestedLinks = [];
+      if (aiOutput.preparation) aiOutput.preparation.tagNames = [];
+    }
+
     let suggestedTypeId = typeResolution.typeId;
     let suggestedTypeCode = typeResolution.typeCode;
     if (!suggestedTypeId && typeResolution.overrideReason) {
@@ -972,7 +1002,7 @@ async function runAiIntake(
     }
 
     const introductionLayout = layout.state === "verified" && layout.code === CICPA_INTRODUCTION_STATEMENT_TYPE;
-    let approvedReview = verifiedSource && !sourceConflict && !introductionLayout &&
+    let approvedReview = verifiedSource && !catalogProposal && !sourceConflict && !introductionLayout &&
       approvedProfilePreviewEnabled(verifiedSource.plan.source.company)
       ? await verifyApprovedProfile(verifiedSource.proof, suggestedTypeCode, null,
         aiOutput.extraction.fields.map(field => ({ code: field.fieldCode, value: field.value })))
@@ -1148,8 +1178,8 @@ async function runAiIntake(
     }
 
     // ── Match detected entities against the parties database ───────────────
-    const partyMatches = restrictIntroduction ? [] : await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
-    const suggestedLinks = restrictIntroduction ? [] : [
+    const partyMatches = restrictIntroduction || catalogProposal ? [] : await matchEntitiesToParties(supabase, aiOutput.detectedEntities);
+    const suggestedLinks = restrictIntroduction || catalogProposal ? [] : [
       ...(aiOutput.suggestedLinks ?? []),
       ...partyMatches,
     ];
@@ -1230,6 +1260,7 @@ async function runAiIntake(
         raw_response_json: {
           ...sanitizedResponse,
           preparation: prepared,
+          ...(catalogProposal && { catalogProposal }),
           classification: {
             ...sanitizedResponse.classification,
             needs_human_review: aiOutput.classification.needsHumanReview ?? false,

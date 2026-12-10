@@ -3,7 +3,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { jsx } from "react/jsx-runtime";
-import { fireEvent } from "@testing-library/react";
+import { fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReadCacheBoundary } from "@/components/layout/read-cache-boundary";
 import { AgentCenterPageClient } from "@/features/ai-agent-center/agent-center-page-client";
@@ -158,11 +158,8 @@ it("keeps unsearched attention out of a filtered activity result", async () => {
   vi.mocked(readJson).mockResolvedValueOnce({ data: initial });
   const input = host.querySelector<HTMLInputElement>('input[aria-label="Find a case"]')!;
   await act(async () => fireEvent.change(input, { target: { value: "Intake 1151" } }));
-  await act(async () => {
-    fireEvent.submit(input.form!);
-    await new Promise(done => setTimeout(done, 15));
-  });
-  expect(host.textContent).toContain("Search results");
+  await act(async () => { fireEvent.submit(input.form!); });
+  await waitFor(() => expect(host.textContent).toContain("Search results"));
   await returnToActivityAfterCaseRead(newerRead);
   expect(host.querySelector('[aria-label="Needs attention"]')).toBeNull();
   expect(host.textContent).not.toContain(nextAttention.title);

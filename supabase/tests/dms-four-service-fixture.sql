@@ -391,7 +391,7 @@ $$;
 CREATE FUNCTION erp_private.dms_four_filing_enrollment_controls(
   p_enrollment erp_private.dms_four_filing_enrollments
 ) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  SELECT true;
+  SELECT coalesce(current_setting('test.controls',true),'yes')<>'no';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_enrollment_before_issuer(
   p_enrollment erp_private.dms_four_filing_enrollments
@@ -457,4 +457,14 @@ GRANT EXECUTE ON FUNCTION auth.uid(), auth.jwt(), public.current_user_profile_id
   public.f03_current_session_valid(), public.current_user_is_global_admin(),
   public.current_user_has_permission(text) TO authenticated, service_role;
 
+CREATE FUNCTION erp_private.dms_four_distinct_eid_scope(bigint,bigint,bigint)
+RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7); $$;
+CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
+  erp_private.dms_four_filing_enrollments,text,jsonb)
+RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;
+CREATE TABLE erp_private.ai_approval_plans(operation_id uuid PRIMARY KEY,result jsonb);
+CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid, p_release_digest text, p_public_key_sha256 text, p_release_signature_sha256 text)
+RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
+CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)
+RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
 COMMIT;

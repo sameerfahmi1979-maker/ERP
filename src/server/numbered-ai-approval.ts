@@ -143,11 +143,12 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
   // Only post-commit effects are best-effort. Mandatory business children,
   // history and the numbering consumption have already committed atomically.
   if(!receipt.data.replayed){
-   // The optional OCR fallback can start a separate provider call outside the worker's filing authorization.
+   // Both manual hooks can start unrelated AI jobs. A scheduled filing has
+   // only the native transactional children and its governed notification.
    if(!worker){
     try{await runPostCommitOcr(client,storage,{documentId:p.documentId,aiResultId:request.prepared.analysis_result_id,fileId:receipt.data.file_id,createFileVersion:true,sessionCode:source.session_code,userId:p.actor_id,mimeType:source.mime_type,resolvedFileName:fileName});}catch{}
+    try{await triggerDmsPostApproveOrchestration({sessionCode:source.session_code,documentId:p.documentId,uploadSessionId:request.uploadSessionId,approveRunId:p.approve_run_id,source:'single_file_approve'});}catch{}
    }
-   try{await triggerDmsPostApproveOrchestration({sessionCode:source.session_code,documentId:p.documentId,uploadSessionId:request.uploadSessionId,approveRunId:p.approve_run_id,source:'single_file_approve'});}catch{}
   }
   try{revalidatePath('/dms/documents');revalidatePath('/dms/inbox');revalidatePath(`/dms/intake/${source.session_code}`);}catch{}
   return {success:true,data:receipt.data};

@@ -70,6 +70,7 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
       p_run: runId, p_run_token: leaseToken,
     });
     if (acquired === null) return { status: "idle" };
+    if (z.object({ status: z.literal("reconciliation_required") }).strict().safeParse(acquired).success) return unconfirmed;
     const parsed = claimSchema.safeParse(acquired);
     if (!parsed.success) return held;
     const claim = parsed.data;

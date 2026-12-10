@@ -58,34 +58,33 @@ CREATE FUNCTION public.dms_four_manage_service_policy(
   p_operation uuid,p_revoke bigint,p_policy jsonb
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET lock_timeout='5s' AS $$
 DECLARE
-  actor bigint := public.current_user_profile_id();
+  operator_id bigint := public.current_user_profile_id();
   existing erp_private.dms_four_service_policies;
   profile_uid uuid;
   revision_id bigint;
   fld text;
 BEGIN
-  IF p_operation IS NULL OR actor IS NULL OR auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
+  IF p_operation IS NULL OR operator_id IS NULL OR auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS NOT TRUE
-    OR erp_private.dms_four_standing_owner_grant(actor) IS NOT TRUE THEN
+    OR erp_private.dms_four_standing_owner_grant(operator_id) IS NOT TRUE THEN
     RAISE EXCEPTION 'DMS service policy role required' USING ERRCODE='42501';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-policy:'||p_operation::text,0));
   SELECT * INTO existing FROM erp_private.dms_four_service_policies
     WHERE operation=p_operation OR revocation=p_operation FOR UPDATE;
   IF FOUND THEN
-    IF (existing.operation=p_operation AND p_revoke IS NULL AND existing.owner_id=actor AND existing.policy=p_policy)
-      OR (existing.revocation=p_operation AND p_revoke=existing.revision AND p_policy IS NULL AND existing.revoked_by=actor)
+    IF (existing.operation=p_operation AND p_revoke IS NULL AND existing.owner_id=operator_id AND existing.policy=p_policy)
+      OR (existing.revocation=p_operation AND p_revoke=existing.revision AND p_policy IS NULL AND existing.revoked_by=operator_id)
     THEN RETURN existing.revision; END IF;
     RAISE EXCEPTION 'Service policy operation conflict' USING ERRCODE='PT409';
   END IF;
   IF p_revoke IS NOT NULL THEN
     IF p_policy IS NOT NULL THEN RAISE EXCEPTION 'Revocation cannot replace a policy' USING ERRCODE='22023'; END IF;
-    UPDATE erp_private.dms_four_service_policies SET revoked_at=clock_timestamp(),revoked_by=actor,revocation=p_operation
+    UPDATE erp_private.dms_four_service_policies SET revoked_at=clock_timestamp(),revoked_by=operator_id,revocation=p_operation
       WHERE revision=p_revoke AND revoked_at IS NULL RETURNING revision INTO revision_id;
     IF NOT FOUND THEN RAISE EXCEPTION 'Policy not current' USING ERRCODE='PT409'; END IF;
-    UPDATE erp_private.dms_four_filing_enrollments e SET enabled=false
-      FROM erp_private.dms_four_service_bindings b WHERE e.id=b.enrollment_id
-        AND b.policy_revision=revision_id AND e.enabled;
+    -- Service grants are subordinate to this locked policy. Never lock the
+    -- individual enrollment after the policy in the revocation transaction.
     RETURN revision_id;
   END IF;
   IF jsonb_typeof(p_policy) IS DISTINCT FROM 'object' OR octet_length(p_policy::text)>8192
@@ -134,8 +133,9 @@ BEGIN
   JOIN erp_private.ai_mod05_evaluations ev ON ev.id=(p_policy->>'evaluationId')::bigint
   JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.id=(p_policy->>'datasetId')::bigint
   WHERE a.company_id=(p_policy->>'companyId')::bigint AND a.branch_id=(p_policy->>'branchId')::bigint
+    AND erp_private.dms_four_distinct_eid_scope(a.company_id,a.branch_id,t.id) IS TRUE
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
-    AND u.id<>actor AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
+    AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
     AND ds.state='approved' AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
     AND ev.candidate->>'documentTypeId'=t.id::text AND ev.candidate->>'schemaHash'=p_policy->>'schemaHash'
     AND ev.candidate->>'profileRulesHash'=p_policy->>'rulesHash' AND ev.candidate->>'rulesVersion'=p_policy->>'rulesVersion'
@@ -147,7 +147,7 @@ BEGIN
     worker_id,worker_actor,worker_uid,owner_id,notice_actor,expires_at)
   VALUES(p_operation,p_policy,(p_policy->>'companyId')::bigint,(p_policy->>'branchId')::bigint,
     (p_policy->>'typeId')::bigint,p_policy->>'workerService',(p_policy->>'workerId')::bigint,profile_uid,
-    actor,(p_policy->>'noticeOfficerId')::bigint,(p_policy->>'expiresAt')::timestamptz)
+    operator_id,(p_policy->>'noticeOfficerId')::bigint,(p_policy->>'expiresAt')::timestamptz)
   RETURNING revision INTO revision_id;
   RETURN revision_id;
 END $$;
@@ -160,7 +160,7 @@ DECLARE d text;
 BEGIN
   SELECT encode(sha256(convert_to(jsonb_build_array(p.revision,p.policy,p.worker_uid,p.worker_id,
       c.id,c.source_key,c.source_version,c.intake_id,c.result_id,c.original_hash,c.profile_revision,
-      r.extracted_fields_json,r.suggested_document_type_id,v.id,v.receipt,ev.candidate,ev.result,ds.sha256)::text,'UTF8')),'hex')
+      life.operation_id,r.extracted_fields_json,r.suggested_document_type_id,v.id,v.receipt,ev.candidate,ev.result,ds.sha256)::text,'UTF8')),'hex')
     INTO d
     FROM erp_private.dms_four_service_policies p
     JOIN erp_private.dms_pipeline_agent_controls ctrl ON ctrl.company_id=p.company_id AND ctrl.branch_id=p.branch_id
@@ -171,29 +171,55 @@ BEGIN
       AND c.source_key=jsonb_build_array(c.source_binding,c.source_item->>'id')::text
       AND encode(sha256(convert_to(c.source_binding,'UTF8')),'hex')=p.policy->>'scopeBindingSha256'
       AND c.profile_revision=p.policy->>'profileRevision' AND c.policy_revision=p.policy->>'pipelineRevision'
+    JOIN erp_private.dms_pipeline_jobs life ON life.case_id=c.id AND life.company_id=c.company_id
+      AND life.branch_id=c.branch_id AND life.stage_key='lifecycle' AND life.revision_id=c.result_id
+      AND life.operation_id IS NOT NULL
     JOIN public.dms_ai_extraction_results r ON r.id=c.result_id AND r.upload_session_id=c.intake_id
       AND r.suggested_document_type_id=p.type_id
+      AND r.raw_response_json#>>'{dmsFourFill,profileRevision}'=c.profile_revision
+      AND nullif(btrim(r.extracted_fields_json->>'employer'),'') IS NULL
+      AND coalesce(r.suggested_links_json,'[]'::jsonb)='[]'::jsonb
     JOIN erp_private.dms_intake_agent_reviews v ON v.id=p_review AND v.intake_id=c.intake_id
       AND v.result_id=c.result_id AND v.company_id=c.company_id AND v.branch_id=c.branch_id
       AND v.actor_id=p.worker_actor AND v.exact_source_sha256=c.original_hash
       AND v.receipt->>'revision'=p.policy->>'reviewVersion'
+      AND v.receipt->>'scopedEvidenceProfileRevision'=c.profile_revision
+      AND v.state IN ('verified','filed')
+      AND NOT (coalesce(v.receipt->'verifiedFields','[]'::jsonb) ? 'employer')
+      AND NOT (coalesce(v.receipt#>'{physicalEvidence,fields}','{}'::jsonb) ? 'employer')
+    JOIN public.erp_ai_provider_configs fp ON fp.id=(p.policy->>'fillProviderId')::bigint
+      AND fp.model_id=p.policy->>'providerModel' AND fp.is_active AND fp.is_enabled AND fp.deleted_at IS NULL
+      AND fp.requires_human_review IS FALSE AND fp.updated_at=(p.policy->>'fillProviderRevision')::timestamptz
+    JOIN public.erp_ai_provider_configs rp ON rp.id=(p.policy->>'reviewProviderId')::bigint
+      AND rp.is_active AND rp.is_enabled AND rp.deleted_at IS NULL AND rp.requires_human_review IS FALSE
+      AND rp.updated_at=(p.policy->>'reviewProviderRevision')::timestamptz
+      AND v.receipt->'providerId'=to_jsonb(rp.id) AND (v.receipt->>'providerRevision')::timestamptz=rp.updated_at
+      AND r.raw_response_json#>'{dmsFourFill,providerConfigId}'=to_jsonb(fp.id)
+      AND (r.raw_response_json#>>'{dmsFourFill,providerRevision}')::timestamptz=fp.updated_at
       AND v.receipt#>>'{physicalEvidence,layout}'=p.policy->>'layout'
       AND v.receipt#>>'{physicalEvidence,sourceHash}'=c.original_hash
     JOIN erp_private.ai_mod05_evaluations ev ON ev.id=(p.policy->>'evaluationId')::bigint
-      AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
+      AND ev.state='approved' AND ev.result @> '{"eligible":true,"criticalFailures":0,"regressions":[]}'::jsonb
+      AND ev.result->'regressions'='[]'::jsonb AND ev.result->'total'=ev.result->'passed'
+      AND jsonb_typeof(ev.result->'total')='number' AND (ev.result->>'total')::int>0
+      AND ev.candidate#>'{providerExecution,fill,configurationId}'=to_jsonb(fp.id)
+      AND ev.candidate#>'{providerExecution,review,configurationId}'=to_jsonb(rp.id)
+      AND (ev.candidate#>>'{providerExecution,fill,revision}')::timestamptz=fp.updated_at
+      AND (ev.candidate#>>'{providerExecution,review,revision}')::timestamptz=rp.updated_at
       AND ev.candidate->>'schemaHash'=p.policy->>'schemaHash' AND ev.candidate->>'profileRulesHash'=p.policy->>'rulesHash'
       AND ev.candidate->>'promptVersion'=p.policy->>'promptVersion' AND ev.candidate->>'model'=p.policy->>'providerModel'
       AND ev.candidate->>'rulesVersion'=p.policy->>'rulesVersion'
     JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.state='approved'
       AND ds.id=(p.policy->>'datasetId')::bigint AND ds.revision=(p.policy->>'datasetRevision')::int
       AND ds.sha256=p.policy->>'datasetSha256'
+      AND ds.sha256=encode(sha256(convert_to(ds.definition::text,'UTF8')),'hex')
     WHERE p.revision=p_revision AND p.revoked_at IS NULL AND p.starts_at<=clock_timestamp() AND p.expires_at>clock_timestamp()
       AND erp_private.dms_four_standing_owner_grant(p.owner_id)
       AND erp_private.dms_intake49_filing_notice_current(p.notice_actor)
       AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.source_item->'ancestors')='array'
         THEN c.source_item->'ancestors' ELSE '[]'::jsonb END) x
         WHERE encode(sha256(convert_to(x,'UTF8')),'hex')=p.policy->>'sourceRootSha256')
-    FOR SHARE OF p,c,r,v,ev,ds,ctrl;
+    FOR SHARE OF p,c,r,v,ev,ds,ctrl,life,fp,rp;
   RETURN d;
 END $$;
 
@@ -255,6 +281,9 @@ DECLARE
   e erp_private.dms_four_filing_enrollments;
   candidate record;
   active_op erp_private.dms_four_filing_actions;
+  lifecycle_job bigint;
+  permitted_until timestamptz;
+  unresolved boolean:=false;
   digest text;
   response jsonb;
 BEGIN
@@ -262,31 +291,48 @@ BEGIN
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
     OR public.current_user_has_permission('numbering.rules.generate') IS DISTINCT FROM false
     OR erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token) IS NULL
-  THEN RETURN NULL; END IF;
+  THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM 1 FROM erp_private.dms_pipeline_agent_runs a
     WHERE a.id=p_run AND a.company_id=p_company AND a.branch_id=p_branch AND a.stage_key='review'
       AND a.control_version=p_control_version AND a.lease_token=p_run_token AND a.status='running'
       AND a.lease_until>clock_timestamp() AND a.trigger_kind='scheduled' FOR SHARE;
-  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF NOT FOUND THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch||':'||p_worker,0));
   -- Resolve a previous reservation before any new write. Never replace the operation id.
-  SELECT * INTO active_op FROM erp_private.dms_four_filing_actions a
+  FOR active_op IN SELECT a.* FROM erp_private.dms_four_filing_actions a
+    JOIN erp_private.dms_four_service_bindings binding ON binding.enrollment_id=a.enrollment_id
     WHERE a.company_id=p_company AND a.branch_id=p_branch AND a.worker_id=p_worker
-      AND (a.run_id=p_run OR a.state='leased') ORDER BY (a.run_id=p_run) DESC,a.created_at LIMIT 1 FOR UPDATE;
-  IF FOUND THEN
+      AND (a.run_id=p_run OR a.state='leased') ORDER BY (a.run_id=p_run) DESC,a.created_at FOR UPDATE OF a
+  LOOP
     SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
       JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
       WHERE en.id=active_op.enrollment_id AND en.actor_auth_user_id=auth.uid()
         AND en.actor_id=public.current_user_profile_id() FOR UPDATE OF en;
-    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF NOT FOUND THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
     IF active_op.state='completed' AND active_op.run_id=p_run THEN
       -- Receipt read-back only. The native write guards reject a completed action.
       RETURN jsonb_build_object('operationId',active_op.operation_id,'fence',active_op.fence,'intakeId',e.intake_id,
         'resultId',e.result_id,'sourceHash',e.original_hash,'typeId',e.type_id,'profileRevision',e.profile_revision,
         'release',jsonb_build_object('subjectLinkMode','deferred'));
     END IF;
-    IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN RETURN NULL; END IF;
-    RETURN erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,e.release_digest);
+    IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN
+      -- A lost authorization is never a new operation. A reservation whose
+      -- outcome is unknown must be reconciled before any subsequent number.
+      IF active_op.run_id=p_run OR EXISTS(SELECT FROM erp_private.ai_approval_plans ap
+          WHERE ap.operation_id=active_op.operation_id AND ap.result IS NULL) THEN
+        RETURN jsonb_build_object('status','reconciliation_required');
+      END IF;
+      unresolved:=true;
+      CONTINUE;
+    END IF;
+    response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,e.release_digest);
+    RETURN coalesce(response,jsonb_build_object('status','reconciliation_required'));
+  END LOOP;
+  IF NOT EXISTS (SELECT 1 FROM erp_private.dms_four_service_policies s
+    WHERE s.company_id=p_company AND s.branch_id=p_branch AND s.worker_id=p_worker
+      AND s.worker_actor=public.current_user_profile_id() AND s.worker_uid=auth.uid()
+      AND s.revoked_at IS NULL AND s.starts_at<=clock_timestamp() AND s.expires_at>clock_timestamp())
+    THEN RETURN jsonb_build_object('status',CASE WHEN unresolved THEN 'reconciliation_required' ELSE 'denied' END);
   END IF;
   FOR p IN SELECT * FROM erp_private.dms_four_service_policies s
     WHERE s.company_id=p_company AND s.branch_id=p_branch AND s.worker_id=p_worker
@@ -305,8 +351,10 @@ BEGIN
         AND NOT EXISTS (SELECT FROM erp_private.dms_four_filing_actions a WHERE a.intake_id=c.intake_id)
         AND NOT EXISTS (SELECT FROM erp_private.dms_four_filing_enrollments other
           WHERE other.intake_id=c.intake_id AND other.enabled AND other.expires_at>clock_timestamp()
-            AND NOT EXISTS (SELECT FROM erp_private.dms_four_service_bindings mine WHERE mine.enrollment_id=other.id
-              AND mine.policy_revision=p.revision))
+            AND NOT EXISTS (SELECT FROM erp_private.dms_four_service_bindings mine
+              JOIN erp_private.dms_four_service_policies mp ON mp.revision=mine.policy_revision
+              WHERE mine.enrollment_id=other.id AND (mine.policy_revision=p.revision
+                 OR mp.revoked_at IS NOT NULL OR mp.expires_at<=clock_timestamp())))
       ORDER BY cardinality(ready.reason_codes),c.id FOR SHARE OF c,v SKIP LOCKED
     LOOP
       digest:=erp_private.dms_four_service_case_digest(p.revision,candidate.id,candidate.review_id);
@@ -316,6 +364,9 @@ BEGIN
           AND ev.candidate#>>'{providerExecution,fill,resultId}'=candidate.result_id::text
           AND ev.candidate#>>'{providerExecution,review,receiptId}'=candidate.review_id::text
       ) THEN CONTINUE; END IF;
+      -- Validation that needs an enrollment runs inside a subtransaction.
+      -- A denied candidate must not leave behind a live enrollment or binding.
+      BEGIN
       SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
         JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
         WHERE b.case_id=candidate.id AND b.policy_revision=p.revision AND b.review_id=candidate.review_id
@@ -343,17 +394,34 @@ BEGIN
         -- A blocked lifecycle job cannot already belong to a cleared cohort.
         -- Only rearm the old missing-subject hold. The lifecycle worker still
         -- needs its own leased, source-bound comparison before any claim.
-        IF erp_private.dms_four_filing_enrollment_controls(e) IS TRUE THEN
-          PERFORM erp_private.dms_four_filing_rearm_lifecycle(e,p_run,
-            erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token));
+        permitted_until:=erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token);
+        SELECT j.id INTO lifecycle_job FROM erp_private.dms_pipeline_jobs j
+        WHERE j.case_id=candidate.id AND j.stage_key='lifecycle' AND j.revision_id=candidate.result_id
+          AND j.company_id=p.company_id AND j.branch_id=p.branch_id AND j.status='blocked' AND j.outcome='held'
+          AND EXISTS (SELECT FROM erp_private.dms_four_cohort_originals_v1(p.policy,candidate.id-1,NULL,j.id) allowed
+            WHERE (allowed.case_id,allowed.intake_id,allowed.result_id,allowed.review_id,allowed.lifecycle_operation,
+              allowed.source_sha256,allowed.source_key_sha256,allowed.source_version_sha256)=
+              (candidate.id,candidate.intake_id,candidate.result_id,candidate.review_id,j.operation_id,candidate.original_hash,
+                encode(sha256(convert_to(candidate.source_key,'UTF8')),'hex'),
+                encode(sha256(convert_to(candidate.source_version,'UTF8')),'hex')))
+        FOR UPDATE OF j SKIP LOCKED;
+        IF lifecycle_job IS NULL OR permitted_until IS NULL OR permitted_until<=clock_timestamp()
+          OR erp_private.dms_four_filing_enrollment_controls(e) IS NOT TRUE THEN
+          RAISE SQLSTATE 'PX401' USING MESSAGE='Lifecycle authorization unavailable';
         END IF;
+        PERFORM erp_private.dms_four_filing_rearm_lifecycle(e,p_run,permitted_until);
         CONTINUE;
       END IF;
-      IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN CONTINUE; END IF;
+      IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN
+        RAISE SQLSTATE 'PX401' USING MESSAGE='Enrollment authorization unavailable';
+      END IF;
       response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,digest);
       IF response IS NOT NULL THEN RETURN response; END IF;
+      EXCEPTION WHEN SQLSTATE 'PX401' THEN CONTINUE;
+      END;
     END LOOP;
   END LOOP;
+  IF unresolved THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
   RETURN NULL;
 END $$;
 
@@ -407,13 +475,16 @@ BEGIN
     PERFORM 1 FROM erp_private.dms_four_service_bindings b
       JOIN erp_private.dms_four_filing_enrollments e ON e.id=b.enrollment_id
       JOIN erp_private.ai_mod05_evaluations ev ON ev.id=e.evaluation_id
-      WHERE b.case_id=item.case_id AND b.review_id=item.review_id AND b.policy_revision=item.revision
+      JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id
+      WHERE erp_private.dms_four_quality_authorization_current(e,'ai_quality.dataset',to_jsonb(ds)) IS TRUE
+        AND erp_private.dms_four_quality_authorization_current(e,'ai_quality.evaluation',to_jsonb(ev)) IS TRUE
+        AND b.case_id=item.case_id AND b.review_id=item.review_id AND b.policy_revision=item.revision
         AND b.evidence_digest=e.release_digest AND e.enabled AND e.valid_from<=clock_timestamp() AND e.expires_at>clock_timestamp()
         AND e.result_id=item.result_id AND e.intake_id=item.intake_id AND e.original_hash=item.original_hash
         AND ev.candidate#>>'{providerExecution,fill,resultId}'=item.result_id::text
         AND ev.candidate#>>'{providerExecution,review,receiptId}'=item.review_id::text
         AND e.release_digest=erp_private.dms_four_service_case_digest(item.revision,item.case_id,item.review_id)
-      FOR SHARE OF e,ev;
+      FOR SHARE OF e,ev,ds;
     IF NOT FOUND THEN RETURN NULL; END IF;
   END IF;
   verdict:=erp_private.dms_four_eid_company_comparison(p_company,item.type_id,item.intake_id,item.result_id,
@@ -435,4 +506,29 @@ GRANT EXECUTE ON FUNCTION public.dms_four_manage_service_policy(uuid,bigint,json
   public.dms_four_claim_service_filing(bigint,bigint,text,bigint,uuid,uuid),
   public.dms_four_service_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid)
   TO authenticated;
+-- Legacy callers keep their original authority for legacy releases alone.
+-- A service digest is valid exclusively in the scheduled service path.
+ALTER FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) RENAME TO dms_four_legacy_issuer_claim;
+REVOKE ALL ON FUNCTION erp_private.dms_four_legacy_issuer_claim(bigint,bigint,text,bigint,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid, p_release_digest text, p_public_key_sha256 text, p_release_signature_sha256 text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET "TimeZone"='UTC' AS $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM erp_private.dms_four_service_bindings b WHERE b.evidence_digest=p_release_digest)
+  THEN RETURN NULL; END IF;
+  RETURN erp_private.dms_four_legacy_issuer_claim($1,$2,$3,$4,$5,$6,$7,$8,$9);
+END $$;
+REVOKE ALL ON FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) TO authenticated;
+ALTER FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) RENAME TO dms_four_legacy_eid_comparison;
+ALTER FUNCTION public.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) SET SCHEMA erp_private;
+REVOKE ALL ON FUNCTION erp_private.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET "TimeZone"='UTC' AS $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM erp_private.dms_four_service_bindings b WHERE b.evidence_digest=p_release_digest)
+  THEN RETURN NULL; END IF;
+  RETURN erp_private.dms_four_legacy_eid_comparison($1,$2,$3,$4,$5,$6,$7,$8);
+END $$;
+REVOKE ALL ON FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) TO authenticated;
 COMMIT;

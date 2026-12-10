@@ -101,6 +101,14 @@ describe("fenced Review service filing", () => {
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
+  it("preserves a reserved operation for reconciliation without dispatch or idle success", async () => {
+    take.mockResolvedValueOnce(ok({ status: "reconciliation_required" })).mockResolvedValueOnce(ok({ status: "denied" }));
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(await run()).toEqual({ status: "held" });
+    expect(readReceipt).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
   it("returns idle for an empty claim and stops on permission denial", async () => {
     take.mockResolvedValueOnce(ok(null)).mockResolvedValueOnce({ data: null, error: { code: "42501" } });
     expect(await run()).toEqual({ status: "idle" });

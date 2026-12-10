@@ -25,9 +25,37 @@ function positiveInteger(value) {
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
+// Direct Git deployments build one image per service. All four must reproduce
+// the complete application bundle from the reviewed Dockerfile.
+const railwayWorkerFiles = [
+  'connection.mjs', 'continuous.mjs', 'discovery.mjs', 'dms-four-intake.mjs', 'dms-four-worker.mjs',
+  'dms-pilot.mjs', 'dms-review-worker.mjs', 'employee-lifecycle-admission.mjs',
+  'employee-lifecycle-credential.mjs', 'employee-lifecycle-decision.mjs', 'employee-lifecycle-native.mjs',
+  'employee-lifecycle-photo.mjs', 'employee-lifecycle-policy.mjs', 'employee-lifecycle-profiles.mjs',
+  'employee-lifecycle-readback.mjs', 'employee-lifecycle-renewal.mjs', 'employee-lifecycle-start.mjs',
+  'employee-lifecycle-store.mjs', 'employee-lifecycle-subject.mjs', 'employee-lifecycle.mjs', 'ledger.mjs',
+  'package-lock.json', 'package.json', 'worker.mjs',
+];
+const railwayRegistry = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+railway-registry\.com$/;
+const serviceUuid = /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+function verifyReleaseTransport(env, live) {
+  const transport = env.DMS_FOUR_RELEASE_TRANSPORT;
+  const image = env.DMS_FOUR_WORKER_IMAGE;
+  const [host, repository, ...extra] = typeof image === 'string' ? image.split('@', 1)[0].split('/') : [];
+  // A native Railway pin cannot opt out of Git and installed-file verification.
+  const nativeImage = typeof image === 'string' && /(?:^|[./])railway-registry\.com(?:[.:/@]|$)/i.test(image);
+  if (transport === undefined && !nativeImage) return false;
+  if (transport !== 'railway_git' || !live || !host || host.length > 253 || !railwayRegistry.test(host) ||
+      extra.length || !serviceUuid.test(repository ?? '') || repository !== env.RAILWAY_SERVICE_ID) {
+    throw new ConnectionError('dms_four_worker_release_unverified');
+  }
+  return true;
+}
+
 // Reproduce a sorted sha256sum manifest of the Docker COPY inputs. Dependencies
 // are pinned by the lockfile and remain outside the application file manifest.
-export function verifyDmsFourIntakeArtifact(directory, expectedDigest) {
+export function verifyDmsFourIntakeArtifact(directory, expectedDigest, railwayGit = false) {
   try {
     if (!lstatSync(directory).isDirectory()) throw new Error();
     const names = [];
@@ -36,8 +64,10 @@ export function verifyDmsFourIntakeArtifact(directory, expectedDigest) {
       if (!entry.isFile() || !/^(?:[A-Za-z0-9._-]+\.mjs|package(?:-lock)?\.json)$/.test(entry.name)) throw new Error();
       names.push(entry.name);
     }
-    for (const required of ['worker.mjs', 'dms-four-worker.mjs', 'dms-four-intake.mjs', 'package.json', 'package-lock.json']) {
-      if (!names.includes(required)) throw new Error();
+    const required = railwayGit ? railwayWorkerFiles :
+      ['worker.mjs', 'dms-four-worker.mjs', 'dms-four-intake.mjs', 'package.json', 'package-lock.json'];
+    if ((railwayGit && names.length !== required.length) || required.some(name => !names.includes(name))) {
+      throw new Error();
     }
     const manifest = createHash('sha256');
     for (const name of names.sort()) {
@@ -56,7 +86,7 @@ export function verifyDmsFourIntakeArtifact(directory, expectedDigest) {
   }
 }
 
-function verifyLiveRelease(env, mode) {
+function verifyLiveRelease(env, mode, railwayGit) {
   const raw = env.DMS_FOUR_WORKER_RELEASE_MANIFEST;
   let pins;
   try {
@@ -76,17 +106,17 @@ function verifyLiveRelease(env, mode) {
       typeof intakeArtifactSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
       !['pilot', 'hr_root'].includes(intakeScope) || !env.RAILWAY_SERVICE_ID || env.AGENT_MODE !== mode ||
       env.DMS_FOUR_RELEASE_SOURCE_COMMIT !== sourceCommit || env.DMS_FOUR_WORKER_IMAGE !== workerImage ||
-      (env.RAILWAY_GIT_COMMIT_SHA !== undefined && env.RAILWAY_GIT_COMMIT_SHA !== sourceCommit) ||
+      ((railwayGit || env.RAILWAY_GIT_COMMIT_SHA !== undefined) && env.RAILWAY_GIT_COMMIT_SHA !== sourceCommit) ||
       env.DMS_FOUR_WORKER_BUILD_REVISION !== (intake ? `intake-${intakeArtifactSha256}` : sourceCommit) ||
       (intake && env.DMS_FOUR_INTAKE_SCOPE !== intakeScope)) {
     throw new ConnectionError('dms_four_worker_release_unverified');
   }
-  if (intake) {
+  if (intake || railwayGit) {
     if (import.meta.url !== 'file:///opt/sharepoint-agent/dms-four-worker.mjs') {
       throw new ConnectionError('dms_four_worker_artifact_unverified');
     }
-    verifyDmsFourIntakeArtifact('/opt/sharepoint-agent', intakeArtifactSha256);
-    if (root) {
+    verifyDmsFourIntakeArtifact('/opt/sharepoint-agent', intakeArtifactSha256, railwayGit);
+    if (intake && root) {
       const sourceKey = env.DMS_FOUR_INTAKE_SOURCE_KEY;
       if (typeof sourceKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sourceKey)) {
         throw new ConnectionError('dms_four_worker_source_unverified');
@@ -125,7 +155,8 @@ export function readDmsFourWorkerConfig(env, mode) {
     throw new ConnectionError('dms_four_worker_erp_origin_invalid');
   }
 
-  const pins = allowCanonicalLiveOrigins ? verifyLiveRelease(env, mode) : {};
+  const railwayGit = verifyReleaseTransport(env, allowCanonicalLiveOrigins);
+  const pins = allowCanonicalLiveOrigins ? verifyLiveRelease(env, mode, railwayGit) : {};
 
   return {
     token,

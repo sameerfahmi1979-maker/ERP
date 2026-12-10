@@ -410,27 +410,52 @@ jobs:
           verify_main
           deny_anonymous
           verify_private
-          [[ "$(registry_read "manifests/$tag" collision)" == 404 ]]
-          jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' "$scratch/collision" >/dev/null
-          echo 'Publishing the verified worker'
-          docker push "$image:$tag"
+          # Never overwrite a prior publication. A retry may adopt only the identical tested image.
+          collision=$(registry_read "manifests/$tag" collision)
+          if [[ "$collision" == 404 ]]; then
+            jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' "$scratch/collision" >/dev/null
+            echo 'Publishing the verified worker'
+            docker push "$image:$tag" 2>&1 | tee "$scratch/push"
+            expected=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size: [0-9]+.*$/\1/p' "$scratch/push" | sort -u)
+          elif [[ "$collision" == 200 ]]; then
+            echo 'Verifying existing release without a second push'
+            expected="sha256:$(sha256sum "$scratch/collision" | cut -d ' ' -f 1)"
+          else
+            echo "::error::Unexpected release tag status $collision"
+            exit 1
+          fi
+          [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]]
+          verify_main
           verify_private
           deny_anonymous
           registry_token
           [[ "$(registry_read "manifests/$tag" published)" == 200 ]]
           digest=$(awk 'tolower($1)=="docker-content-digest:" {gsub(/\r/,"",$2); print $2}' "$scratch/published.headers")
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "sha256:$(sha256sum "$scratch/published" | cut -d ' ' -f 1)" == "$digest" ]]
+          [[ "$digest" == "$expected" && "sha256:$(sha256sum "$scratch/published" | cut -d ' ' -f 1)" == "$digest" ]]
+          [[ "$(registry_read "manifests/$digest" pinned)" == 200 ]]
+          cmp "$scratch/published" "$scratch/pinned"
           pin="$image@$digest"
-          echo "Published worker manifest $digest"
           local_id=$(docker image inspect --format '{{.Id}}' dms-ci)
           # Docker's image store can report the manifest ID or the config ID.
-          # Verify the canonical registry bytes above and the immutable pulled local ID below.
           jq -e --arg id "$local_id" --arg digest "$digest" '
-            .schemaVersion == 2 and (.config.digest | test("^sha256:[0-9a-f]{64}$")) and
-            (.config.digest == $id or $digest == $id)' "$scratch/published" >/dev/null
+            .schemaVersion == 2 and (.layers | type == "array" and length > 0) and
+            (.config.digest | test("^sha256:[0-9a-f]{64}$")) and
+            (.config.digest == $id or $digest == $id)' "$scratch/pinned" >/dev/null
+          # Read every layer directly over HTTPS without using the local Docker cache.
+          # curl drops Authorization on cross-origin redirects. Keep signed URLs out of logs.
+          jq -r '.config.digest, .layers[].digest' "$scratch/pinned" > "$scratch/blobs"
+          while IFS= read -r blob; do
+            [[ "$blob" =~ ^sha256:[0-9a-f]{64}$ ]]
+            curl --silent --fail --location --proto '=https' --proto-redir '=https' --max-time 120 --retry 2 \
+              -H "Authorization: Bearer $bearer" "$v2/blobs/$blob" -o "$scratch/blob"
+            [[ "sha256:$(sha256sum "$scratch/blob" | cut -d ' ' -f 1)" == "$blob" ]]
+          done < "$scratch/blobs"
           docker pull --platform linux/amd64 "$pin"
           [[ "$(docker image inspect --format '{{.Id}}' "$pin")" == "$local_id" ]]
+          verify_main
+          verify_private
+          deny_anonymous
+          echo "Verified private worker manifest $digest"
           jq -n --arg commit "$GITHUB_SHA" --arg image "$pin" --arg intake "$INTAKE" --arg tree "$TREE" \
             --arg checks "$CHECKS" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{sourceCommit:$commit,workerImage:$image,intakeArtifactSha256:$intake,installationSha256:$tree,

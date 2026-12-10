@@ -49,10 +49,10 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'package-lock.json':'288a5b2be355c28e7e75f9aa583c1544242fd7943c65cd54ebdfdaf77c6b2a6b',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
- // The already-verified capacity changes instrument the same PDF parser and renderer.
- 'src/lib/dms/file-content-extractor.ts':'a1434692f73309b078554424039855671f91bbd9258ad66b13b93e7b0d271c42',
+ // Verify full digital page coverage using the existing offline PDF.js parser and Node SHA-256.
+ 'src/lib/dms/file-content-extractor.ts':'e55d3db537a4ecbda1914a53c48b3f9778d08cdc7d64d93194037335fd1dbb5a',
  'src/lib/performance/trace.ts':'37e2ba32ae0a94f50b057a12e8bd7d03d482e741f1afa914d58673fcb3865ef6',
- 'src/lib/dms/pdf-to-images.ts':'5ca4f225a24c0e2e59ddad6b4917f8baee2c4610e184d51d9e43ebd609e2b4b9',
+ 'src/lib/dms/pdf-to-images.ts':'0bef593d5f86f9461f031c220680397a64c3f3bfc233a8c24f54775a0c80d0ce',
  'src/lib/dms/pdf-text-quality.ts':'82c743f7785ab87c9a839044f46765d531bebbb75b3167fb10b8606d7438f737',
  'src/lib/logger.ts':'e7d552f81142e3bf6449694b8c14293c4353c0564e2f6c3697824e50a5226067',
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',

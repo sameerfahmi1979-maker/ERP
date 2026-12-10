@@ -5,6 +5,9 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../supabase"
 
 # Only expose the tested SQL to the server. Preserve the relative paths used by \ir.
 files=(
+  migrations/20261210090000_dms_scheduled_service_filing.sql
+  tests/dms-four-service-policy.sql
+  tests/dms-four-service-fixture.sql
   tests/dms-four-exact-original-scope.sql
   migrations/20261210083500_dms_lifecycle_exact_match_scope.sql
   tests/dms-four-fixture.sql
@@ -36,7 +39,7 @@ image_id=$(docker image inspect --format '{{.Id}}' "$image")
 echo "PostgreSQL test image $image_id"
 
 # All suites require a fresh dms_four_agents_test and create cluster-wide roles.
-for suite in exact-match queue-and-fill exact-review; do
+for suite in exact-match queue-and-fill exact-review service-policy; do
   echo "Running DMS native suite $suite"
   docker run --rm -i --network none --user postgres --cap-drop ALL \
     --security-opt=no-new-privileges --read-only \
@@ -77,6 +80,11 @@ case "$1" in
   exact-review)
     # This suite includes its own fixture, controls, queue and review migrations.
     run_sql tests/dms-four-exact-review.native.sql
+    ;;
+  service-policy)
+    run_sql tests/dms-four-service-fixture.sql
+    run_sql migrations/20261210090000_dms_scheduled_service_filing.sql
+    run_sql tests/dms-four-service-policy.sql
     ;;
   *) exit 2 ;;
 esac

@@ -1,0 +1,460 @@
+\set ON_ERROR_STOP on
+
+-- Synthetic PostgreSQL 17 contract-test dependencies for the DMS service policy.
+-- Run first in an empty, disposable cluster. The caller supplies the migration,
+-- synthetic rows and assertions. These doubles do not validate upstream services,
+-- production grants, provider calls, employee records or end-to-end filing.
+BEGIN;
+DO $guard$
+BEGIN
+  IF current_database() <> 'dms_four_agents_test'
+     OR to_regnamespace('erp_private') IS NOT NULL
+     OR to_regnamespace('auth') IS NOT NULL
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace)
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = 'public'::regnamespace)
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname IN ('anon', 'service_role', 'authenticated'))
+  THEN
+    RAISE EXCEPTION 'DMS service contract tests require a fresh, isolated dms_four_agents_test database';
+  END IF;
+END;
+$guard$;
+
+CREATE ROLE anon NOLOGIN;
+CREATE ROLE service_role NOLOGIN;
+CREATE ROLE authenticated NOLOGIN;
+CREATE SCHEMA auth;
+CREATE SCHEMA erp_private;
+
+-- Upstream column types and primary keys only. Other constraints, defaults,
+-- policies and triggers are deliberately outside this fixture.
+CREATE TABLE public.dms_ai_extraction_results (
+  id bigint,
+  job_id bigint,
+  upload_session_id bigint,
+  document_id bigint,
+  suggested_document_type_id bigint,
+  classification_confidence text,
+  classification_score numeric,
+  extracted_fields_json jsonb,
+  suggested_links_json jsonb,
+  expiry_date_suggestion date,
+  raw_ocr_text text,
+  raw_response_json jsonb,
+  reviewed_by bigint,
+  reviewed_at timestamp with time zone,
+  review_action text,
+  created_at timestamp with time zone,
+  file_id bigint,
+  result_type text,
+  ai_status text,
+  field_confidence_json jsonb,
+  classification_reason text,
+  suggested_title text,
+  suggested_description text,
+  issue_date_suggestion date,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE public.erp_ai_provider_configs (
+  id bigint,
+  config_code text,
+  provider_type text,
+  provider_name text,
+  api_endpoint text,
+  model_id text,
+  api_version text,
+  purpose text,
+  is_default boolean,
+  is_enabled boolean,
+  is_active boolean,
+  requires_human_review boolean,
+  confidence_threshold numeric,
+  config_json jsonb,
+  secret_ref text,
+  masked_secret_preview text,
+  last_test_status text,
+  last_test_at timestamp with time zone,
+  last_test_message text,
+  notes text,
+  created_by bigint,
+  created_at timestamp with time zone,
+  updated_by bigint,
+  updated_at timestamp with time zone,
+  deleted_at timestamp with time zone,
+  workspace_revision bigint,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE public.dms_document_types (
+  id bigint,
+  type_code text,
+  name_en text,
+  name_ar text,
+  description text,
+  category_id bigint,
+  requires_expiry_tracking boolean,
+  default_confidentiality text,
+  requires_approval boolean,
+  default_retention_days integer,
+  ai_extraction_schema jsonb,
+  allowed_entity_types text[],
+  is_system boolean,
+  is_active boolean,
+  sort_order integer,
+  created_by bigint,
+  created_at timestamp with time zone,
+  updated_by bigint,
+  updated_at timestamp with time zone,
+  deleted_at timestamp with time zone,
+  ai_suggestions_generated_at timestamp with time zone,
+  ai_suggestions_approved_at timestamp with time zone,
+  is_renewable boolean,
+  ai_preparation_profile jsonb,
+  ai_active_preparation_profile jsonb,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE public.user_profiles (
+  id bigint,
+  auth_user_id uuid,
+  user_code text,
+  full_name text,
+  display_name text,
+  phone text,
+  job_title text,
+  department text,
+  owner_company_id bigint,
+  branch_id bigint,
+  status text,
+  avatar_url text,
+  created_at timestamp with time zone,
+  updated_at timestamp with time zone,
+  employee_reference text,
+  manager_user_profile_id bigint,
+  preferred_language text,
+  timezone text,
+  last_admin_updated_at timestamp with time zone,
+  notes text,
+  must_change_password boolean,
+  must_change_password_reason text,
+  password_changed_at timestamp with time zone,
+  password_reset_sent_at timestamp with time zone,
+  password_set_by_admin_at timestamp with time zone,
+  email_confirmed_by_admin_at timestamp with time zone,
+  email_confirmed_by_admin_id bigint,
+  last_password_security_action_at timestamp with time zone,
+  last_password_security_action text,
+  last_password_security_action_by bigint,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.dms_four_filing_enrollments (
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  company_id bigint,
+  branch_id bigint,
+  worker_id text,
+  actor_id bigint,
+  actor_auth_user_id uuid,
+  type_id bigint,
+  intake_id bigint,
+  result_id bigint,
+  source_key text,
+  source_version text,
+  original_hash text,
+  release_digest text,
+  subject_link_mode text,
+  profile_revision text,
+  evaluation_id bigint,
+  review_provider_id bigint,
+  review_provider_revision timestamp with time zone,
+  fill_provider_id bigint,
+  fill_provider_revision timestamp with time zone,
+  valid_from timestamp with time zone,
+  expires_at timestamp with time zone,
+  enabled boolean,
+  max_filings integer,
+  filing_notice_officer_id bigint,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.dms_four_filing_actions (
+  operation_id uuid,
+  case_id bigint,
+  intake_id bigint,
+  result_id bigint,
+  company_id bigint,
+  branch_id bigint,
+  actor_id bigint,
+  actor_auth_user_id uuid,
+  original_hash text,
+  source_version text,
+  profile_revision text,
+  type_id bigint,
+  enrollment_id bigint,
+  run_id uuid,
+  run_token uuid,
+  control_version bigint,
+  worker_id text,
+  state text,
+  fence bigint,
+  lease_until timestamp with time zone,
+  input_hash text,
+  receipt jsonb,
+  created_at timestamp with time zone,
+  completed_at timestamp with time zone,
+  PRIMARY KEY (operation_id)
+);
+
+CREATE TABLE erp_private.dms_intake_agent_reviews (
+  id bigint,
+  intake_id bigint,
+  result_id bigint,
+  company_id bigint,
+  branch_id bigint,
+  actor_id bigint,
+  state text,
+  claim_token uuid,
+  lease_until timestamp with time zone,
+  operation_id uuid,
+  document_id bigint,
+  document_no text,
+  receipt jsonb,
+  updated_at timestamp with time zone,
+  exact_source_sha256 text,
+  exact_job_id bigint,
+  exact_job_fence bigint,
+  provider_started_at timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.dms_pipeline_agent_controls (
+  company_id bigint,
+  branch_id bigint,
+  stage_key text,
+  worker_id text,
+  worker_auth_user_id uuid,
+  enabled boolean,
+  paused boolean,
+  control_version bigint,
+  mode text,
+  interval_minutes numeric,
+  time_zone text,
+  daily_time time without time zone,
+  window_start time without time zone,
+  window_end time without time zone,
+  max_concurrency integer,
+  batch_limit integer,
+  next_run_at timestamp with time zone,
+  run_now_at timestamp with time zone,
+  last_run_at timestamp with time zone,
+  last_run_status text,
+  acknowledged_version bigint,
+  acknowledged_at timestamp with time zone,
+  worker_seen_at timestamp with time zone,
+  worker_build text,
+  PRIMARY KEY (company_id, branch_id, stage_key)
+);
+
+CREATE TABLE erp_private.dms_pipeline_agent_runs (
+  id uuid,
+  company_id bigint,
+  branch_id bigint,
+  stage_key text,
+  trigger_kind text,
+  status text,
+  control_version bigint,
+  due_at timestamp with time zone,
+  attempted_at timestamp with time zone,
+  finished_at timestamp with time zone,
+  attempts integer,
+  lease_token uuid,
+  lease_until timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.dms_pipeline_cases (
+  id bigint,
+  company_id bigint,
+  branch_id bigint,
+  source_key text,
+  source_version text,
+  source_item jsonb,
+  source_binding text,
+  source_available boolean,
+  source_unavailable_reason text,
+  last_seen_generation bigint,
+  intake_id bigint,
+  original_hash text,
+  result_id bigint,
+  profile_revision text,
+  profile_managed boolean,
+  policy_revision text,
+  created_at timestamp with time zone,
+  updated_at timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.dms_pipeline_jobs (
+  id bigint,
+  case_id bigint,
+  company_id bigint,
+  branch_id bigint,
+  stage_key text,
+  revision_id bigint,
+  operation_id uuid,
+  status text,
+  outcome text,
+  fence bigint,
+  attempt integer,
+  due_at timestamp with time zone,
+  lease_owner text,
+  lease_until timestamp with time zone,
+  control_version bigint,
+  effect_pending boolean,
+  effect_receipt jsonb,
+  receipt jsonb,
+  created_at timestamp with time zone,
+  updated_at timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.ai_mod05_evaluations (
+  id bigint,
+  dataset_id bigint,
+  baseline_id bigint,
+  actor bigint,
+  request_id uuid,
+  candidate jsonb,
+  observations jsonb,
+  result jsonb,
+  state text,
+  reviewer bigint,
+  created_at timestamp with time zone,
+  reviewed_at timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+CREATE TABLE erp_private.ai_mod05_datasets (
+  id bigint,
+  code text,
+  revision integer,
+  definition jsonb,
+  sha256 text,
+  actor bigint,
+  state text,
+  reviewer bigint,
+  created_at timestamp with time zone,
+  reviewed_at timestamp with time zone,
+  PRIMARY KEY (id)
+);
+
+-- Synthetic actor and session controls. Unset or reset actor IDs confer no authority.
+CREATE FUNCTION public.current_user_profile_id() RETURNS bigint
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT nullif(current_setting('test.actor', true), '')::bigint;
+$$;
+CREATE FUNCTION auth.uid() RETURNS uuid
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT nullif(current_setting('test.uid', true), '')::uuid;
+$$;
+CREATE FUNCTION auth.jwt() RETURNS jsonb
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT '{"role":"authenticated"}'::jsonb;
+$$;
+CREATE FUNCTION public.f03_current_session_valid() RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT true;
+$$;
+CREATE FUNCTION public.current_user_is_global_admin() RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT coalesce(public.current_user_profile_id() = 900, false);
+$$;
+CREATE FUNCTION public.current_user_has_permission(permission_code text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT false;
+$$;
+
+-- The contract tests vary the caller, notice officer, enrollment and cohort.
+CREATE FUNCTION erp_private.dms_four_standing_owner_grant(p_actor bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT coalesce(p_actor = 900, false);
+$$;
+CREATE FUNCTION erp_private.dms_intake49_filing_notice_current(p_officer bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT coalesce(p_officer = 903, false);
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_enrollment_current(
+  p_enrollment erp_private.dms_four_filing_enrollments
+) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT false;
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_enrollment_controls(
+  p_enrollment erp_private.dms_four_filing_enrollments
+) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT true;
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_enrollment_before_issuer(
+  p_enrollment erp_private.dms_four_filing_enrollments
+) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT coalesce((p_enrollment).intake_id = 101, false);
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_review_run(
+  p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid
+) RETURNS timestamp with time zone LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT now() + interval '5 minutes';
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(p_company bigint, p_branch bigint)
+RETURNS TABLE(case_id bigint, reason_codes text[])
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  VALUES (1001::bigint, ARRAY[]::text[]), (1002::bigint, ARRAY[]::text[]);
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(
+  p_company bigint, p_branch bigint, p_subject_link_mode text
+) RETURNS TABLE(case_id bigint, reason_codes text[])
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  VALUES (1001::bigint, ARRAY[]::text[]), (1002::bigint, ARRAY[]::text[]);
+$$;
+CREATE FUNCTION erp_private.dms_four_filing_claim_before_issuer(
+  p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid,
+  p_run_token uuid, p_release_digest text
+) RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT '{"called":true}'::jsonb;
+$$;
+
+-- The original is already a SHA-256 digest. Recompute the two locator digests
+-- from the synthetic case row so source changes are visible to policy checks.
+CREATE FUNCTION erp_private.dms_four_cohort_originals_v1(
+  p_policy jsonb, p_after_case bigint DEFAULT 0, p_operation uuid DEFAULT NULL,
+  p_lifecycle_job bigint DEFAULT NULL
+) RETURNS TABLE(
+  case_id bigint, intake_id bigint, result_id bigint, review_id bigint, lifecycle_operation uuid,
+  source_sha256 text, source_key_sha256 text, source_version_sha256 text
+) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT c.id, 102::bigint, 202::bigint, 302::bigint,
+         '00000000-0000-4000-8000-000000000402'::uuid, c.original_hash,
+         encode(sha256(convert_to(c.source_key, 'UTF8')), 'hex'),
+         encode(sha256(convert_to(c.source_version, 'UTF8')), 'hex')
+  FROM erp_private.dms_pipeline_cases AS c
+  WHERE c.id = 1002 AND c.id > coalesce(p_after_case, 0) AND p_policy->>'datasetId' = '1';
+$$;
+CREATE FUNCTION erp_private.dms_four_eid_company_comparison(
+  p_company bigint, p_type bigint, p_intake bigint, p_result bigint, p_hash text, p_size bigint
+) RETURNS text LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT current_setting('test.verdict', true);
+$$;
+CREATE FUNCTION erp_private.dms_four_lifecycle_claim_snapshot(
+  p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint,
+  p_fence bigint, p_operation uuid
+) RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+  SELECT nullif(current_setting('test.snapshot', true), '')::jsonb;
+$$;
+
+-- Restrict the doubles only. Preserve the database's default privileges for the
+-- subsequent migration so its own grants and revocations remain testable.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA auth, public, erp_private FROM PUBLIC;
+GRANT USAGE ON SCHEMA auth TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION auth.uid(), auth.jwt(), public.current_user_profile_id(),
+  public.f03_current_session_valid(), public.current_user_is_global_admin(),
+  public.current_user_has_permission(text) TO authenticated, service_role;
+
+COMMIT;

@@ -263,8 +263,9 @@ export function buildCombinedPrompt(
   originalFilename?: string,
   classificationPackets?: DmsClassificationCandidatePacket[],
   // Keep the adapter call signature. Both modes require printed date roles.
-  _dateEvidenceMode?: DmsAiDateEvidenceMode
+  dateEvidenceMode: DmsAiDateEvidenceMode = "source_roles"
 ): BuiltPrompt {
+  if (dateEvidenceMode !== "source_roles") throw new Error("unsupported_date_evidence_mode");
   // SPEED.2N: head+tail sampling — keep the start (headers, parties, IDs) AND the
   // end (signatures, expiry tables) of very long documents instead of hard-cutting.
   const ocrTruncated = ocrText.length > MAX_OCR_CHARS;

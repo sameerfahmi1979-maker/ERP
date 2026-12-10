@@ -267,7 +267,9 @@ function releaseFixture(intakeScope = 'pilot') {
     DMS_FOUR_WORKER_IMAGE: workerImage,
     DMS_FOUR_INTAKE_ARTIFACT_SHA256: intakeArtifactSha256,
     DMS_FOUR_INTAKE_SCOPE: intakeScope,
-    DMS_FOUR_INTAKE_RELEASE_MANIFEST: JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope }),
+    ...(intakeScope === 'hr_root' ? { DMS_FOUR_INTAKE_SCOPE_SHA256: 'd'.repeat(64) } : {}),
+    DMS_FOUR_INTAKE_RELEASE_MANIFEST: JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope,
+      ...(intakeScope === 'hr_root' ? { intakeScopeSha256: 'd'.repeat(64) } : {}) }),
   };
 }
 
@@ -295,7 +297,7 @@ test('Railway binds only Intake to its reviewed artifact and scopes the preserve
       assert.equal(runtime.GRAPH_CLIENT_SECRET, intake ? preserved : undefined);
       assert.equal(runtime.GRAPH_SOURCE_FOLDER_ID, intake ? preserved : undefined);
       assert.equal(runtime.GRAPH_PILOT_FOLDER_ID, intake && scope === 'pilot' ? preserved : undefined);
-      for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID']) {
+      for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'DMS_FOUR_INTAKE_SOURCE_KEY']) {
         assert.equal(runtime[key], intake && scope === 'hr_root' ? preserved : undefined);
       }
     }
@@ -440,5 +442,40 @@ test('Intake checks a sorted sha256sum manifest of the installed regular files',
     writeFileSync(join(directory, 'node_modules', 'linked.mjs'), 'intake\n');
     symlinkSync(join(directory, 'node_modules', 'linked.mjs'), join(directory, 'dms-four-intake.mjs'));
     assert.throws(verify, /dms_four_worker_artifact_unverified/);
+  }
+});
+
+test('HR root deployment refuses missing, substituted and unreviewed folder bindings', () => {
+  const release = releaseFixture('hr_root');
+  for (const digest of [undefined, 'e'.repeat(64), '0'.repeat(64)]) {
+    assert.throws(() => renderWorkerPlan({ ...release, DMS_FOUR_INTAKE_SCOPE_SHA256: digest }),
+      /binding digest|manifest does not match/);
+  }
+  const runtime = livePlanFixture('dms_ai_fill', 'hr_root');
+  const pins = JSON.parse(runtime.DMS_FOUR_WORKER_RELEASE_MANIFEST);
+  delete pins.intakeScopeSha256;
+  assert.throws(() => readDmsFourWorkerConfig({
+    ...runtime, DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify(pins),
+  }, 'dms_ai_fill'), /release_unverified/);
+});
+
+test('a changed HR root at actor login prevents the claim reaching ERP', async () => {
+  const config = readDmsFourWorkerConfig(env, 'dms_intake');
+  config.identity.intakeScopeSha256 = 'd'.repeat(64);
+  config.identity.intakeSourceKey = 'source_A';
+  for (const driftGuard of [true, false]) {
+    let authenticated = false;
+    let dispatched = false;
+    const request = createDmsFourWorkerClient(config, {
+      signal: new AbortController().signal,
+      getAccessToken: async () => { authenticated = true; return 'synthetic-actor'; },
+      fetcher: async () => { dispatched = true; throw new Error('unexpected request'); },
+      ...(driftGuard && { assertIntakeScope: () => {
+        if (authenticated) throw new Error('changed HR root');
+      } }),
+    });
+    await assert.rejects(request('claim'), driftGuard ? /changed HR root/ : /source_unverified/);
+    assert.equal(authenticated, true);
+    assert.equal(dispatched, false);
   }
 });

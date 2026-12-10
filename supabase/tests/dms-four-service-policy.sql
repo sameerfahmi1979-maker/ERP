@@ -158,6 +158,44 @@ BEGIN
   UPDATE public.dms_upload_sessions SET is_duplicate=true WHERE id=101;
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'duplicate accepted'; END IF;
   UPDATE public.dms_upload_sessions SET is_duplicate=false WHERE id=101;
+  -- Exercise both arrival orders, including a competing upload in another branch.
+  -- A retired upload must not suppress a valid original or mask a real duplicate.
+  INSERT INTO public.dms_upload_sessions(id,owning_company_id,owning_branch_id,sha256_hash,file_size_bytes,
+    status,intake_status,is_duplicate,review_status)
+    VALUES(99,5,6,repeat('1',64),600,'uploaded','review_pending',false,'pending');
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'earlier active copy ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET expires_at=statement_timestamp()-interval '1 hour' WHERE id=99;
+  IF erp_private.dms_four_service_case_digest(rev,1001,301) IS NULL THEN RAISE EXCEPTION 'expired copy blocked original'; END IF;
+  INSERT INTO public.dms_upload_sessions(id,owning_company_id,owning_branch_id,sha256_hash,file_size_bytes,
+    status,intake_status,is_duplicate,expires_at)
+    VALUES(103,5,8,repeat('1',64),600,'pending','uploaded',false,statement_timestamp()+interval '1 day');
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'later pending copy ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET status='uploaded',intake_status='review_pending',expires_at=NULL WHERE id=103;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'later active copy ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET temp_cleaned_at=statement_timestamp() WHERE id=103;
+  IF erp_private.dms_four_service_case_digest(rev,1001,301) IS NULL THEN RAISE EXCEPTION 'cleaned copy blocked original'; END IF;
+  UPDATE public.dms_upload_sessions SET temp_cleaned_at=NULL,discarded_at=statement_timestamp() WHERE id=103;
+  IF erp_private.dms_four_service_case_digest(rev,1001,301) IS NULL THEN RAISE EXCEPTION 'discard timestamp ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET discarded_at=NULL,intake_status='discarded' WHERE id=103;
+  IF erp_private.dms_four_service_case_digest(rev,1001,301) IS NULL THEN RAISE EXCEPTION 'terminal intake blocked original'; END IF;
+  UPDATE public.dms_upload_sessions SET intake_status='review_pending',expires_at=statement_timestamp(),review_status='in_review' WHERE id=103;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'active officer review ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET review_status='pending',intake_status='unknown' WHERE id=103;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'ambiguous copy ignored'; END IF;
+  UPDATE public.dms_upload_sessions SET intake_status='review_pending',document_id=9011 WHERE id=103;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'document link ignored after expiry'; END IF;
+  UPDATE public.dms_upload_sessions SET document_id=NULL,approve_status='storage_copied' WHERE id=103;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'approval in progress ignored after expiry'; END IF;
+  UPDATE public.dms_upload_sessions SET approve_status=NULL WHERE id=103;
+  INSERT INTO erp_private.ai_approval_plans(operation_id,upload_session_id) VALUES(op,103);
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'retained approval ignored after expiry'; END IF;
+  DELETE FROM erp_private.ai_approval_plans WHERE operation_id=op;
+  INSERT INTO erp_private.dms_four_filing_actions(operation_id,intake_id,state) VALUES(op,103,'leased');
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'leased copy ignored after expiry'; END IF;
+  DELETE FROM erp_private.dms_four_filing_actions WHERE operation_id=op;
+  UPDATE public.dms_upload_sessions SET status='cancelled',intake_status='discarded',review_status='discarded',
+    discarded_at=statement_timestamp(),expires_at=NULL WHERE id=103;
+  -- Keep both retired rows through the normal rearm, comparison, claim and finish tests.
   UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,
     '{physicalEvidence,fields,emirates_id_number,side}','"back"') WHERE id=301;
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'bad source side'; END IF;
@@ -212,6 +250,12 @@ BEGIN
   IF pg_temp.try_compare(1) IS NOT NULL THEN RAISE EXCEPTION 'closed lease reused'; END IF;
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
+  -- A competitor can arrive after the Lifecycle clearance and before the scheduled claim.
+  INSERT INTO public.dms_upload_sessions(id,owning_company_id,owning_branch_id,sha256_hash,file_size_bytes,
+    status,intake_status,is_duplicate)
+    VALUES(104,5,6,repeat('1',64),600,'uploaded','review_pending',false);
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'late copy bypassed the claim recheck'; END IF;
+  UPDATE public.dms_upload_sessions SET expires_at=statement_timestamp()-interval '1 minute' WHERE id=104;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'no native claim for evaluated original'; END IF;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR
     (SELECT count(*) FROM erp_private.dms_four_service_bindings)<>1 THEN RAISE EXCEPTION 'enrollment replay'; END IF;

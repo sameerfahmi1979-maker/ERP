@@ -64,7 +64,8 @@ jobs:
           const intakeArtifactSha256 = process.env.ARTIFACT;
           const workerImage = 'registry.example.invalid/test@sha256:' + 'a'.repeat(64);
           for (const intakeScope of ['pilot','hr_root']) {
-            const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope};
+            const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope,
+              ...(intakeScope === 'hr_root' ? {intakeScopeSha256:'d'.repeat(64)} : {})};
             for (const mode of ['dms_intake','dms_ai_fill','dms_review','dms_lifecycle']) {
               const env = {
                 AGENT_MODE:mode, RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555555',
@@ -76,9 +77,14 @@ jobs:
                 DMS_FOUR_WORKER_TOKEN:'synthetic-value-for-a-networkless-image-probe',
                 DMS_FOUR_WORKER_COMPANY_ID:'12', DMS_FOUR_WORKER_BRANCH_ID:'34',
                 DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only',
-                ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope}),
+                ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope,DMS_FOUR_INTAKE_SOURCE_KEY:'source_A'}),
               };
               assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              const identity = readDmsFourWorkerConfig(env,mode).identity;
+              const isRoot = mode === 'dms_intake' && intakeScope === 'hr_root';
+              assert.equal(identity.intakeScopeSha256, isRoot ? pins.intakeScopeSha256 : undefined);
+              assert.equal(identity.intakeSourceKey, isRoot ? 'source_A' : undefined);
+              if(isRoot) assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_INTAKE_SOURCE_KEY:undefined},mode));
               assert.throws(()=>readDmsFourWorkerConfig({...env,RAILWAY_GIT_COMMIT_SHA:'e'.repeat(40)},mode));
               assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_RELEASE_MANIFEST:undefined},mode));
               if (mode === 'dms_intake') {

@@ -416,7 +416,19 @@ BEGIN
       AND NOT EXISTS(SELECT FROM public.dms_upload_sessions other
         WHERE other.owning_company_id=i.owning_company_id AND other.id<>i.id
           AND lower(other.sha256_hash)=c.original_hash AND other.file_size_bytes=i.file_size_bytes
-          AND other.deleted_at IS NULL AND other.status NOT IN ('cancelled','expired'))
+          AND other.deleted_at IS NULL
+          -- Either arrival order can contain a live competitor. Ignore only a retired
+          -- temporary upload with no review, document or approval still at stake.
+          AND (other.status IN ('pending','uploaded','cancelled','expired')
+            AND other.intake_status IN ('uploaded','review_pending','discarded','cancelled','expired')
+            AND other.review_status IN ('not_started','pending','discarded')
+            AND other.document_id IS NULL AND other.duplicate_document_id IS NULL AND other.is_duplicate IS FALSE
+            AND other.approve_run_id IS NULL AND other.approve_status IS NULL AND other.approved_at IS NULL
+            AND (other.status IN ('cancelled','expired') OR other.intake_status IN ('discarded','cancelled','expired')
+              OR other.discarded_at<=statement_timestamp() OR other.temp_cleaned_at<=statement_timestamp()
+              OR other.expires_at<=statement_timestamp())
+            AND NOT EXISTS(SELECT FROM erp_private.ai_approval_plans plan WHERE plan.upload_session_id=other.id)
+            AND NOT EXISTS(SELECT FROM erp_private.dms_four_filing_actions act WHERE act.intake_id=other.id)) IS NOT TRUE)
       AND erp_private.dms_four_standing_owner_grant(p.owner_id)
       AND erp_private.dms_intake49_filing_notice_current(p.notice_actor)
       AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.source_item->'ancestors')='array'

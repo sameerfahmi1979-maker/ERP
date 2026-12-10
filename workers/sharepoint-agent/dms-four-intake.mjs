@@ -324,10 +324,58 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
   return { scan, intake };
 }
 
+// The reviewed manifest is independent of the runtime folder settings. Never
+// infer an HR binding from an accessible folder or a locally computed default.
+function bindHrIntakeScope(env, graph, companyId, branchId) {
+  if (graph.intakeScope !== 'hr_root') return null;
+  const raw = env.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  const sourceKey = env.DMS_FOUR_INTAKE_SOURCE_KEY;
+  let manifest;
+  try {
+    manifest = JSON.parse(raw);
+  } catch {
+    throw new ConnectionError('dms_intake_scope_unverified');
+  }
+  const { sourceCommit, workerImage, intakeArtifactSha256, intakeScope, intakeScopeSha256 } = manifest ?? {};
+  // Keep the exact key order checked by the worker release verifier. Reject
+  // duplicate JSON members, mixed scopes, and a missing or malformed digest.
+  if (raw !== JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope, intakeScopeSha256 }) ||
+      typeof sourceCommit !== 'string' || !/^(?!0{40}$)[a-f0-9]{40}$/.test(sourceCommit) ||
+      typeof workerImage !== 'string' || !/^[a-z0-9][a-z0-9./:_-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/.test(workerImage) ||
+      typeof intakeArtifactSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
+      intakeScope !== 'hr_root' || typeof intakeScopeSha256 !== 'string' || !sha256.test(intakeScopeSha256) ||
+      !validId(companyId) || !validId(branchId) || typeof sourceKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sourceKey)) {
+    throw new ConnectionError('dms_intake_scope_unverified');
+  }
+
+  // UTF-8 JSON array, numeric company/branch, lower-case site, case-sensitive IDs.
+  const canonical = JSON.stringify([intakeScope, companyId, branchId, sourceKey, graph.tenantId, graph.clientId,
+    graph.siteId, graph.driveId, graph.sourceId, graph.indexId, graph.catalogId]);
+  if (createHash('sha256').update(canonical, 'utf8').digest('hex') !== intakeScopeSha256) {
+    throw new ConnectionError('dms_intake_scope_unverified');
+  }
+
+  // A running handler cannot be retargeted, even by switching every pin and
+  // the manifest together. Recreate it under the newly reviewed release.
+  const inputs = [
+    'DMS_FOUR_WORKER_RELEASE_MANIFEST', 'DMS_FOUR_INTAKE_SCOPE', 'DMS_FOUR_INTAKE_SOURCE_KEY',
+    'DMS_FOUR_WORKER_COMPANY_ID', 'DMS_FOUR_WORKER_BRANCH_ID', 'GRAPH_TENANT_ID', 'GRAPH_CLIENT_ID',
+    'GRAPH_SITE_ID', 'GRAPH_DRIVE_ID', 'GRAPH_SOURCE_FOLDER_ID', 'GRAPH_HR_ROOT_FOLDER_ID',
+    'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_PILOT_FOLDER_ID',
+  ].map(key => [key, env[key]]);
+  let changed = false;
+  function assertIntakeScope() {
+    changed ||= inputs.some(([key, value]) => env[key] !== value);
+    if (changed) throw new ConnectionError('dms_intake_scope_changed');
+  }
+  return Object.freeze({ intakeScopeSha256, assertIntakeScope });
+}
+
 export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, authUserId, client,
   allowCanonicalLiveOrigins = false,
 }) {
   const graphConfig = readConnectionConfig(env, { intakeOnly: true });
+  const binding = bindHrIntakeScope(env, graphConfig, companyId, branchId);
   const graphOrigin = env.DMS_FOUR_WORKER_GRAPH_ORIGIN;
   if (allowCanonicalLiveOrigins ? graphOrigin && graphOrigin !== 'https://graph.microsoft.com' : !graphOrigin) {
     throw new ConnectionError('dms_intake_graph_origin_invalid');
@@ -336,24 +384,37 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
       companyId, branchId, authUserId } });
-  const fence = assertCurrent => async () => {
+  function guarded(action) {
+    if (!binding || typeof action !== 'function') return action;
+    return async (...args) => {
+      binding.assertIntakeScope();
+      const result = await action(...args);
+      binding.assertIntakeScope();
+      return result;
+    };
+  }
+  const fence = assertCurrent => guarded(async () => {
     await assertCurrent();
     return true;
-  };
+  });
   return {
+    ...(binding && { assertIntakeScope: binding.assertIntakeScope }),
     source: Object.freeze({ tenantId: graphConfig.tenantId, siteId: graphConfig.siteId,
-      driveId: graphConfig.driveId, rootItemId: graphConfig.sourceId }),
-    scan: ({ job, assertCurrent }) => adapter.scan({
+      driveId: graphConfig.driveId, rootItemId: graphConfig.sourceId,
+      ...(graphConfig.intakeScope && { intakeScope: graphConfig.intakeScope }),
+      ...(binding && { intakeScopeSha256: binding.intakeScopeSha256 }) }),
+    scan: guarded(({ job, assertCurrent }) => adapter.scan({
       checkpoint: job.checkpoint, fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
-    }),
-    intake: ({ job, assertCurrent, beginEffect, recoverIntake, admitIntake, ackIntake }) => {
+    })),
+    intake: guarded(({ job, assertCurrent, beginEffect, recoverIntake, admitIntake, ackIntake }) => {
       if (job.companyId !== companyId || job.branchId !== branchId || job.stage !== 'intake' ||
           job.sourceItem?.version !== job.sourceVersion) throw new ConnectionError('dms_intake_job_scope_mismatch');
       return adapter.intake({
         item: job.sourceItem, operationId: job.operationId, fence: fence(assertCurrent),
-        beginEffect, reconcile: job.reconcile === true, sourceAvailable: job.sourceAvailable !== false,
-        effectReceipt: job.effectReceipt, recoverIntake, admitIntake, ackIntake,
+        beginEffect: guarded(beginEffect), reconcile: job.reconcile === true, sourceAvailable: job.sourceAvailable !== false,
+        effectReceipt: job.effectReceipt, recoverIntake: guarded(recoverIntake),
+        admitIntake: guarded(admitIntake), ackIntake: guarded(ackIntake),
       });
-    },
+    }),
   };
 }

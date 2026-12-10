@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { ConnectionError } from './connection.mjs';
-import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
+import { createDmsFourIntakeAdapter, createDmsFourIntakeHandler } from './dms-four-intake.mjs';
 import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourQueueStep } from './dms-four-worker.mjs';
 import { createDmsPilotClient } from './dms-pilot.mjs';
 
@@ -16,6 +16,112 @@ const code = 'A'.repeat(32);
 const scanTime = 1796300000000;
 const checkpoint = { mode: 'delta', deltaCursor: 'original-cursor', folders: [],
   lastReconciledAt: scanTime - 60_000, fullInventory: false, fullInventoryIncomplete: false };
+
+// Reference vector for the reviewed manifest and the independent ERP binding.
+// Serialize with JSON.stringify and no trailing newline. Only the site is folded.
+const hrVector = [
+  'hr_root', 1, 2, 'fixture_hr', '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
+  'fixture.sharepoint.com,33333333-3333-4333-8333-333333333333,44444444-4444-4444-8444-444444444444',
+  'fixture-drive', 'root', 'fixture-index', 'fixture-catalog',
+];
+const hrPins = {
+  sourceCommit: 'a'.repeat(40), workerImage: 'fixture/worker@sha256:' + 'b'.repeat(64),
+  intakeArtifactSha256: 'c'.repeat(64), intakeScope: 'hr_root',
+  intakeScopeSha256: 'b77f20283839c21a3e4a5a8fff0cec7611021da17799469b3b138b8347695d8a',
+};
+
+function hrSettings() {
+  return {
+    DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify(hrPins),
+    DMS_FOUR_INTAKE_SCOPE: 'hr_root', DMS_FOUR_INTAKE_SOURCE_KEY: 'fixture_hr',
+    DMS_FOUR_WORKER_COMPANY_ID: '1', DMS_FOUR_WORKER_BRANCH_ID: '2',
+    GRAPH_TENANT_ID: hrVector[4], GRAPH_CLIENT_ID: hrVector[5], GRAPH_SITE_ID: hrVector[6].toUpperCase(),
+    GRAPH_DRIVE_ID: 'fixture-drive', GRAPH_SOURCE_FOLDER_ID: 'root', GRAPH_HR_ROOT_FOLDER_ID: 'root',
+    GRAPH_INDEX_FOLDER_ID: 'fixture-index', GRAPH_CATALOG_FOLDER_ID: 'fixture-catalog',
+    GRAPH_CLIENT_SECRET: 'fixture-only',
+  };
+}
+
+function boundIntake(env, overrides = {}) {
+  return createDmsFourIntakeHandler({ ...config, env, client: {}, allowCanonicalLiveOrigins: true, ...overrides });
+}
+
+test('HR binds the Graph identity, three folder IDs and logical ERP source to the reviewed scope digest', () => {
+  assert.equal(createHash('sha256').update(JSON.stringify(hrVector), 'utf8').digest('hex'), hrPins.intakeScopeSha256);
+  const handler = boundIntake(hrSettings());
+  assert.equal(handler.source.intakeScope, 'hr_root');
+  assert.equal(handler.source.intakeScopeSha256, hrPins.intakeScopeSha256);
+  assert.ok(Object.isFrozen(handler.source));
+  handler.assertIntakeScope();
+  for (const changed of [
+    { GRAPH_TENANT_ID: hrVector[5] }, { GRAPH_CLIENT_ID: hrVector[4] },
+    { GRAPH_SITE_ID: hrVector[6].replace('fixture.', 'sibling.') }, { GRAPH_DRIVE_ID: 'Fixture-drive' },
+    { GRAPH_SOURCE_FOLDER_ID: 'other', GRAPH_HR_ROOT_FOLDER_ID: 'other' },
+    { GRAPH_INDEX_FOLDER_ID: 'sibling' }, { GRAPH_CATALOG_FOLDER_ID: 'sibling' },
+    { GRAPH_INDEX_FOLDER_ID: 'fixture-catalog', GRAPH_CATALOG_FOLDER_ID: 'fixture-index' },
+    { DMS_FOUR_INTAKE_SOURCE_KEY: 'pilot' }, { DMS_FOUR_INTAKE_SOURCE_KEY: undefined },
+  ]) {
+    assert.throws(() => boundIntake({ ...hrSettings(), ...changed }), /dms_intake_scope_unverified/);
+  }
+  for (const changed of [{ companyId: 3 }, { branchId: 3 }]) {
+    assert.throws(() => boundIntake(hrSettings(), changed), /dms_intake_scope_unverified/);
+  }
+});
+
+test('HR refuses a missing, malformed, ambiguous or mismatched manifest before Graph access', () => {
+  for (const raw of [
+    undefined, '', '{', 'null', JSON.stringify({ ...hrPins, intakeScope: 'pilot' }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: undefined }), JSON.stringify({ ...hrPins, workerImage: 'latest' }),
+    JSON.stringify({ ...hrPins, sourceCommit: '' }), JSON.stringify({ ...hrPins, intakeArtifactSha256: '0'.repeat(64) }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: '0'.repeat(64) }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: hrPins.intakeScopeSha256.toUpperCase() }),
+    JSON.stringify(hrPins).replace('{', '{"intakeScopeSha256":"ignored",'),
+  ]) {
+    assert.throws(() => boundIntake({ ...hrSettings(), DMS_FOUR_WORKER_RELEASE_MANIFEST: raw }),
+      /dms_intake_scope_unverified/);
+  }
+});
+
+test('a changed HR binding stops scans and recovery across lease checks until a fresh handler starts', async () => {
+  const settings = hrSettings();
+  const handler = boundIntake(settings);
+  const original = settings.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  delete settings.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  await assert.rejects(handler.scan({ job: { checkpoint }, assertCurrent: async () => assert.fail('stale scope') }),
+    /dms_intake_scope_changed/);
+  settings.DMS_FOUR_WORKER_RELEASE_MANIFEST = original;
+  assert.throws(() => handler.assertIntakeScope(), /dms_intake_scope_changed/);
+
+  const job = { ...config, stage: 'intake', reconcile: true, sourceItem: item, sourceVersion: item.version,
+    operationId, effectReceipt: { originalHash, byteCount: item.size, mime: item.mime } };
+  const fresh = boundIntake(settings);
+  await assert.rejects(fresh.intake({ job, assertCurrent: async () => { settings.GRAPH_CATALOG_FOLDER_ID = 'sibling'; },
+    recoverIntake: async () => assert.fail('binding changed during lease check') }), /dms_intake_scope_changed/);
+
+  const rotated = hrSettings();
+  const inFlight = boundIntake(rotated);
+  await assert.rejects(inFlight.intake({ job, assertCurrent: async () => {}, recoverIntake: async () => {
+    const next = [...hrVector];
+    next[3] = 'replacement';
+    rotated.DMS_FOUR_INTAKE_SOURCE_KEY = 'replacement';
+    rotated.DMS_FOUR_WORKER_RELEASE_MANIFEST = JSON.stringify({ ...hrPins,
+      intakeScopeSha256: createHash('sha256').update(JSON.stringify(next)).digest('hex') });
+    return { status: 'uploaded', intakeId: 123, ...job.effectReceipt };
+  } }), /dms_intake_scope_changed/);
+  boundIntake(rotated).assertIntakeScope();
+});
+
+test('explicit pilot scope still runs without any HR release or source-key pins', () => {
+  const env = hrSettings();
+  for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID',
+    'DMS_FOUR_INTAKE_SOURCE_KEY']) delete env[key];
+  env.GRAPH_PILOT_FOLDER_ID = env.GRAPH_SOURCE_FOLDER_ID;
+  env.DMS_FOUR_INTAKE_SCOPE = 'pilot';
+  env.DMS_FOUR_WORKER_RELEASE_MANIFEST = JSON.stringify({ ...hrPins, intakeScope: 'pilot', intakeScopeSha256: undefined });
+  const { source } = boundIntake(env);
+  assert.equal(source.intakeScope, 'pilot');
+  assert.equal(Object.hasOwn(source, 'intakeScopeSha256'), false);
+});
 
 function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime } = {}) {
   const calls = [];

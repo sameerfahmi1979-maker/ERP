@@ -14,7 +14,7 @@ This is the engineering supplement to the controlled DMS Automation Master Plan.
 | Migration | SHA-256 of the UTF-8 SQL |
 |---|---|
 | [20261210083500_dms_lifecycle_exact_match_scope.sql](../../supabase/migrations/20261210083500_dms_lifecycle_exact_match_scope.sql) | `9d029dc2a175a7babe1a3b7b9f5d66c769c2f7d00c1f78aba9b2a7ed4532ac66` |
-| [20261210090000_dms_scheduled_service_filing.sql](../../supabase/migrations/20261210090000_dms_scheduled_service_filing.sql) | `bd15616f3abfb529c119e306a9429a018458e0cb9eaf7c90d9dc7f9b15f87655` |
+| [20261210090000_dms_scheduled_service_filing.sql](../../supabase/migrations/20261210090000_dms_scheduled_service_filing.sql) | `8a75ac5589a59cc91065523b9780bd3a02959411d7080ba07ae154085ec11956` |
 
 5. Build and test the exact candidate and merge revision, preserving the required Engineering checks. Confirm leadership of the work queue before allowing Git-driven automatic deployments. Deploy compatible database, gateway and workers in that order. Leave the flag off during rollout. Verify the service identity, source root, authorized company, branch, current credentials, storage limits and build of each consumer.
 6. Require an approved dataset, current positive and negative evaluation cases, active profile, matching provider revisions, notification recipient, and verified exact originals. The first adapter is restricted to the supported unlinked Emirates ID scope. A missing employee link never overrides ambiguous company, original, type, duplicate or renewal evidence. Other document families remain outside this adapter until their own evidence checks pass.
@@ -53,3 +53,15 @@ This is the engineering supplement to the controlled DMS Automation Master Plan.
 The Review service checks outstanding commitments across the branch before issuing another number. If a previous service has an unseen filing receipt, a replacement receives only a reconciliation status. Recover with the original authorized identity and verify acknowledgment before changing the worker binding. The policy preserves a private hash, length and company snapshot of the preexisting negative control, including after the underlying intake is retired. An empty or unbound snapshot prevents policy issue.
 
 The deployment configuration forwards the validated pins using `DMS_FOUR_WORKER_RELEASE_MANIFEST`, `DMS_FOUR_RELEASE_SOURCE_COMMIT`, `DMS_FOUR_WORKER_IMAGE` and the stage-specific build revision. A Railway Review process without its pins cannot fall back to the legacy worker. The production worker requires matching runtime release pins even on a direct Git deployment. The isolated image test compares Docker COPY inputs with the installed top-level files in the non-root container. For each regular file, sort ASCII basenames in byte order and append its lowercase SHA-256, two spaces, basename and LF. Hash this concatenation for the Intake artifact. Keep the registry manifest digest distinct from the ephemeral CI container image ID. A new release requires its own externally attested registry digest and exact source commit.
+
+### HR source binding
+
+Before widening from the pilot, obtain the approved source mapping from the ERP and the independent Graph directory and folder inventory. Check the tenant, application, drive, HR root and exclusions. Compute the lowercase SHA-256 of the UTF-8 JSON serialization of this ordered array, with no whitespace between elements. Company and branch are positive JSON integers. All other values are strings. Lowercase the site ID and preserve case in the remaining identifiers.
+
+```text
+["hr_root",companyId,branchId,sourceKey,tenantId,clientId,siteId,driveId,sourceId,indexId,catalogId]
+```
+
+Keep actual identifiers in restricted release evidence. Append `intakeScopeSha256` to the HR release manifest, set the reviewed IaC input `DMS_FOUR_INTAKE_SCOPE_SHA256`, and supply `DMS_FOUR_INTAKE_SOURCE_KEY` only to Intake. Put the same approved digest and `sourceKey` in the ERP Intake binding. Never derive the expected binding from an incoming request. Each HR request must present both values, including a heartbeat, claim and final commit. A change during actor authentication must prevent dispatch. Drain the old pilot claims and preserve their checkpoint before switching scope. Retain the separate pilot manifest and binding for rollback.
+
+A non-deleted competing upload still blocks when active, ambiguous, linked, reserved or in approval. Ignore a retired temporary copy only when its retirement is effective, its other states are compatible and there is no document or reserved approval. Preserve both originals and their receipts.

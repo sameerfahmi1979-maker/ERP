@@ -16,6 +16,8 @@ const scope = {
   branchId: id,
   serviceId: identity,
   buildRevision: identity,
+  intakeScopeSha256: hash.optional(),
+  intakeSourceKey: identity.optional(),
 };
 const lease = { jobId: id, fence: id, controlVersion: z.int().nonnegative() };
 const scanLease = { runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative() };
@@ -76,6 +78,7 @@ const command = z.discriminatedUnion("action", [
 const binding = z.strictObject({
   token, companyId: id, branchId: id, serviceId: identity, actorId: id,
   sourceKey: identity.optional(),
+  intakeScopeSha256: hash.optional(),
 });
 const bindings = z.partialRecord(stage, binding);
 export type DmsFourWorkerCommand = z.infer<typeof command>;
@@ -104,6 +107,15 @@ export function authenticateDmsFourWorker(input: DmsFourWorkerCommand, workerTok
     const entry = configured.data[input.agent];
     if (!entry || entry.companyId !== input.companyId || entry.branchId !== input.branchId ||
         entry.serviceId !== input.serviceId) return null;
+    // Both sides must carry the same approved root binding. The pilot has
+    // neither field. A partial or downgraded HR request must never reach an RPC.
+    if (entry.intakeScopeSha256 !== undefined || input.intakeScopeSha256 !== undefined ||
+        input.intakeSourceKey !== undefined) {
+      if (input.agent !== "intake" || !entry.intakeScopeSha256 ||
+          entry.intakeScopeSha256 === "0".repeat(64) ||
+          entry.intakeScopeSha256 !== input.intakeScopeSha256 ||
+          !entry.sourceKey || entry.sourceKey !== input.intakeSourceKey) return null;
+    }
     const expected = Buffer.from(entry.token);
     const presented = Buffer.from(workerToken);
     return expected.length === presented.length && timingSafeEqual(expected, presented) ? entry : null;

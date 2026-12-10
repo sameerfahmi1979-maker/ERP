@@ -32,7 +32,12 @@ export default defineRailway(({ projectName }) => {
   } catch {
     throw new Error('Supply a valid Intake release manifest.');
   }
-  const expected = { sourceCommit: buildRevision, workerImage, intakeArtifactSha256, intakeScope };
+  const intakeScopeSha256 = process.env.DMS_FOUR_INTAKE_SCOPE_SHA256;
+  if (intakeScope === 'hr_root' && (!intakeScopeSha256 || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeScopeSha256))) {
+    throw new Error('Supply the reviewed HR root binding digest.');
+  }
+  const expected = { sourceCommit: buildRevision, workerImage, intakeArtifactSha256, intakeScope,
+    ...(intakeScope === 'hr_root' ? { intakeScopeSha256 } : {}) };
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) ||
       Object.keys(manifest).length !== Object.keys(expected).length ||
       Object.entries(expected).some(([key, value]) => !Object.hasOwn(manifest, key) || manifest[key] !== value)) {
@@ -74,6 +79,7 @@ export default defineRailway(({ projectName }) => {
           GRAPH_DRIVE_ID: preserve(),
           GRAPH_SOURCE_FOLDER_ID: preserve(),
           ...(intakeScope === 'hr_root' ? {
+            DMS_FOUR_INTAKE_SOURCE_KEY: preserve(),
             GRAPH_HR_ROOT_FOLDER_ID: preserve(),
             GRAPH_INDEX_FOLDER_ID: preserve(),
             GRAPH_CATALOG_FOLDER_ID: preserve(),

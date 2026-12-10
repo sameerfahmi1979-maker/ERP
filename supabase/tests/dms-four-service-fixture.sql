@@ -33,7 +33,9 @@ CREATE TABLE public.permissions (id bigint PRIMARY KEY, permission_code text, is
 CREATE TABLE public.role_permissions (role_id bigint, permission_id bigint);
 CREATE TABLE public.dms_upload_sessions (id bigint PRIMARY KEY, ai_result_id bigint, owning_company_id bigint,
   owning_branch_id bigint, sha256_hash text, file_size_bytes bigint, status text, intake_status text,
-  is_duplicate boolean, duplicate_document_id bigint, deleted_at timestamptz, document_id bigint);
+  is_duplicate boolean, duplicate_document_id bigint, deleted_at timestamptz, document_id bigint,
+  review_status text NOT NULL DEFAULT 'not_started', approve_status text, approved_at timestamptz,
+  discarded_at timestamptz, temp_cleaned_at timestamptz, expires_at timestamptz);
 CREATE TABLE erp_private.ai_mod04_profile_revisions (document_type_id bigint,revision bigint,configuration jsonb,
   profile_hash text,schema_hash text);
 CREATE FUNCTION erp_private.ai_mod04_type_schema_hash(bigint) RETURNS text LANGUAGE sql AS $$ SELECT repeat('e',64); $$;

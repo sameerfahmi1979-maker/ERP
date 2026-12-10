@@ -111,3 +111,30 @@ describe("scheduled filing admission", () => {
     ]) expect(parseDmsFourWorkerCommand({ ...lease, ...change })).toBeNull();
   });
 });
+
+describe("HR root intake binding", () => {
+  const digest = "c".repeat(64);
+  const pin = { intakeScopeSha256: digest, intakeSourceKey: "source_A" };
+  const bindings = JSON.stringify({ intake: { ...intake, intakeScopeSha256: digest, sourceKey: "source_A" }, review });
+  const authenticate = (fields: Record<string, unknown>, raw = bindings) => {
+    const parsed = parseDmsFourWorkerCommand({ ...command, ...fields });
+    return parsed && authenticateDmsFourWorker(parsed, intake.token, raw);
+  };
+
+  it("requires both the reviewed digest and ERP source key on every root claim or heartbeat", () => {
+    for (const action of ["heartbeat", "claim", "scan_claim"]) {
+      expect(authenticate({ ...pin, action })).toMatchObject({ actorId: 7 });
+      expect(authenticate({ action })).toBeNull();
+      expect(authenticate({ ...pin, action, intakeScopeSha256: "e".repeat(64) })).toBeNull();
+      expect(authenticate({ ...pin, action, intakeSourceKey: "source_B" })).toBeNull();
+      expect(authenticate({ ...pin, action }, rawBindings)).toBeNull();
+    }
+  });
+
+  it("denies a partial binding and a scope asserted by a different worker", () => {
+    expect(authenticate({ intakeSourceKey: "source_A" })).toBeNull();
+    expect(authenticate({ intakeScopeSha256: digest })).toBeNull();
+    const parsed = parseDmsFourWorkerCommand({ ...command, ...pin, agent: "review", serviceId: review.serviceId });
+    expect(parsed && authenticateDmsFourWorker(parsed, review.token, bindings)).toBeNull();
+  });
+});

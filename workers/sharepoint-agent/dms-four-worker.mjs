@@ -64,10 +64,13 @@ function verifyLiveRelease(env, mode) {
   } catch {
     throw new ConnectionError('dms_four_worker_release_unverified');
   }
-  const { sourceCommit, workerImage, intakeArtifactSha256, intakeScope } = pins ?? {};
+  const { sourceCommit, workerImage, intakeArtifactSha256, intakeScope, intakeScopeSha256 } = pins ?? {};
+  const root = intakeScope === 'hr_root';
   const intake = mode === 'dms_intake';
   // Exact serialization also rejects extra keys and duplicate JSON members.
-  if (raw !== JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope }) ||
+  if (raw !== JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope,
+        ...(root ? { intakeScopeSha256 } : {}) }) ||
+      (root && (typeof intakeScopeSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeScopeSha256))) ||
       typeof sourceCommit !== 'string' || !/^(?!0{40}$)[a-f0-9]{40}$/.test(sourceCommit) ||
       typeof workerImage !== 'string' || !/^[a-z0-9][a-z0-9./:_-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/.test(workerImage) ||
       typeof intakeArtifactSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
@@ -83,7 +86,15 @@ function verifyLiveRelease(env, mode) {
       throw new ConnectionError('dms_four_worker_artifact_unverified');
     }
     verifyDmsFourIntakeArtifact('/opt/sharepoint-agent', intakeArtifactSha256);
+    if (root) {
+      const sourceKey = env.DMS_FOUR_INTAKE_SOURCE_KEY;
+      if (typeof sourceKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sourceKey)) {
+        throw new ConnectionError('dms_four_worker_source_unverified');
+      }
+      return { intakeScopeSha256, intakeSourceKey: sourceKey };
+    }
   }
+  return {};
 }
 
 export function readDmsFourWorkerConfig(env, mode) {
@@ -114,7 +125,7 @@ export function readDmsFourWorkerConfig(env, mode) {
     throw new ConnectionError('dms_four_worker_erp_origin_invalid');
   }
 
-  if (allowCanonicalLiveOrigins) verifyLiveRelease(env, mode);
+  const pins = allowCanonicalLiveOrigins ? verifyLiveRelease(env, mode) : {};
 
   return {
     token,
@@ -128,6 +139,7 @@ export function readDmsFourWorkerConfig(env, mode) {
       PILOT_ERP_PASSWORD: env.DMS_FOUR_WORKER_PASSWORD,
     }),
     identity: {
+      ...pins,
       agent: dmsFourModes[mode],
       companyId: Number(company),
       branchId: Number(branch),
@@ -137,12 +149,17 @@ export function readDmsFourWorkerConfig(env, mode) {
   };
 }
 
-export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch }) {
+export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch, assertIntakeScope }) {
   return async function request(action, details = {}, timeoutMs = 20_000, beforeDispatch) {
     signal.throwIfAborted();
     const actorToken = await getAccessToken();
     signal.throwIfAborted();
     beforeDispatch?.();
+    // Check after the asynchronous actor login, including for heartbeats and claims.
+    if (config.identity.intakeScopeSha256 && typeof assertIntakeScope !== 'function') {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
+    assertIntakeScope?.();
     const deadline = AbortSignal.timeout(timeoutMs);
     let response;
     try {
@@ -392,9 +409,6 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
     fourWorkerIntake: config.identity.agent === 'intake',
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
   });
-  const transport = createDmsFourWorkerClient(config, { signal, getAccessToken: client.getAccessToken });
-  const control = createDmsFourWorkerControl(transport, config.identity.buildRevision);
-  const { request } = control;
   let handler;
   if (config.identity.agent === 'intake') {
     const { createDmsFourIntakeHandler } = await import('./dms-four-intake.mjs');
@@ -402,7 +416,16 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
       env, signal, ...config.identity, client, authUserId: config.credentials.authUserId,
       allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
     });
+    if (config.allowCanonicalLiveOrigins && handler.source.intakeScopeSha256 !== config.identity.intakeScopeSha256) {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
   }
+
+  const transport = createDmsFourWorkerClient(config, {
+    signal, getAccessToken: client.getAccessToken, assertIntakeScope: handler?.assertIntakeScope,
+  });
+  const control = createDmsFourWorkerControl(transport, config.identity.buildRevision);
+  const { request } = control;
 
   function reportRetry(error) {
     if (!signal.aborted) {

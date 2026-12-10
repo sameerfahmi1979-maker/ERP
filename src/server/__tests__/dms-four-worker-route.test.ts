@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   userRpc: vi.fn(),
   adminRpc: vi.fn(),
   workerRpc: vi.fn(),
+  serviceFiling: vi.fn(),
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -22,6 +23,8 @@ vi.mock("@/lib/supabase/admin", () => ({
 vi.mock("@/server/dms-four-ai-fill", () => ({ runDmsFourAiFill: vi.fn() }));
 vi.mock("@/server/dms-four-lifecycle", () => ({ evaluateDmsFourLifecycle: vi.fn() }));
 vi.mock("@/server/dms-four-review", () => ({ runDmsFourReview: vi.fn() }));
+
+vi.mock("@/server/dms-four-service-filing", () => ({ runDmsFourServiceFiling: mocks.serviceFiling }));
 
 const userId = "00000000-0000-4000-8000-000000000009";
 const actorToken = "fixture.scoped.actor";
@@ -91,13 +94,13 @@ describe("DMS worker route authorization", () => {
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 
-  it("prepares the upload under the signed-in worker and returns only the duplicate disposition", async () => {
+  it.each([1200, 50 * 1024 * 1024])("checks duplicates as the signed-in worker for %i bytes", async byteCount => {
     const data = { status: "duplicate", reason: "intake_exact_existing_intake" };
     const abortSignal = vi.fn().mockResolvedValue({ data });
     mocks.userRpc.mockImplementation(name => name === "f03_current_session_valid"
       ? Promise.resolve({ data: true })
       : { retry: () => ({ abortSignal }) });
-    const effect = { originalHash: "e".repeat(64), byteCount: 1200, mime: "application/pdf" };
+    const effect = { originalHash: "e".repeat(64), byteCount, mime: "application/pdf" };
     const response = await post({ action: "begin_effect", checkDuplicate: true, effect, jobId: 44, fence: 2, controlVersion: 4 });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true, data });
@@ -105,6 +108,16 @@ describe("DMS worker route authorization", () => {
       p_company: scope.companyId, p_branch: scope.branchId, p_worker: scope.serviceId,
       p_control_version: 4, p_job: 44, p_fence: 2, p_effect: effect,
     });
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized original before actor lookup or reserving an upload", async () => {
+    const effect = { originalHash: "e".repeat(64), byteCount: 50 * 1024 * 1024 + 1, mime: "application/pdf" };
+    const response = await post({ action: "begin_effect", checkDuplicate: true, effect, jobId: 44, fence: 2, controlVersion: 4 });
+    expect(response.status).toBe(400);
+    expect(mocks.getUser).not.toHaveBeenCalled();
+    expect(mocks.userRpc).not.toHaveBeenCalled();
+    expect(mocks.adminRpc).not.toHaveBeenCalled();
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 
@@ -140,6 +153,42 @@ describe("DMS worker route authorization", () => {
   it("requires the configured actor even when another actor has the same exact grants", async () => {
     mocks.adminRpc.mockResolvedValue({ data: { ...graph, profile: { ...graph.profile, id: intake.actorId + 1 } } });
     expect((await post()).status).toBe(403);
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+});
+
+describe("scheduled filing authorization", () => {
+  const lease = { runId: "10000000-0000-4000-8000-000000000001",
+    leaseToken: "20000000-0000-4000-8000-000000000002", controlVersion: 13 };
+  function scheduled(codes: string[]) {
+    mocks.adminRpc.mockResolvedValue({ data: {
+      ...graph, profile: { ...graph.profile, id: review.actorId },
+      roles: [{ id: 1, role_code: "dms_review_worker" }],
+      links: codes.map((_, index) => ({ role_id: 1, permission_id: index + 1 })),
+      permissions: codes.map((permission_code, index) => ({ id: index + 1, permission_code })),
+    } });
+    return POST(new Request("https://fixture.invalid/api/internal/dms/agent-worker", {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${review.token}`,
+        "x-dms-actor-token": actorToken },
+      body: JSON.stringify({ ...command, agent: "review", serviceId: review.serviceId, action: "service_file", ...lease }),
+    }));
+  }
+  const grants = ["dms.documents.view", "dms.documents.upload", "dms.documents.preview", "dms.documents.review_ai"];
+  const scoped = [...grants, "dms.documents.view.hr"];
+  it("rejects a disabled service, missing HR permission or broad numbering grant", async () => {
+    vi.stubEnv("DMS_FOUR_SERVICE_FILING", "disabled");
+    expect((await scheduled(scoped)).status).toBe(403);
+    vi.stubEnv("DMS_FOUR_SERVICE_FILING", "enabled");
+    expect((await scheduled(grants)).status).toBe(403);
+    expect((await scheduled([...scoped, "numbering.rules.generate"])).status).toBe(403);
+    expect(mocks.serviceFiling).not.toHaveBeenCalled();
+  });
+  it("passes only the authenticated worker scope and cycle lease", async () => {
+    vi.stubEnv("DMS_FOUR_SERVICE_FILING", "enabled");
+    mocks.serviceFiling.mockResolvedValue({ status: "idle" });
+    const response = await scheduled(scoped);
+    expect(response.status).toBe(200);
+    expect(mocks.serviceFiling).toHaveBeenCalledExactlyOnceWith({ ...scope, serviceId: review.serviceId, ...lease }, expect.any(AbortSignal));
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 });

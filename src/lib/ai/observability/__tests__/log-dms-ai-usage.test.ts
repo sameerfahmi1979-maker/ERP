@@ -52,6 +52,98 @@ describe("logDmsAiUsage", () => {
     vi.clearAllMocks();
   });
 
+  const intake = {
+    featureArea: "dms_intake",
+    operationType: "intake_classify_extract_pass1",
+    status: "success",
+    extractionJobId: 42,
+    uploadSessionId: 73,
+  } as const;
+
+  it.each([
+    "intake_classify_extract_pass1",
+    "intake_extract_pass2",
+    "intake_h2s_outcome_image",
+  ])("stores the extraction ID outside the queue FK for %s", async (operationType) => {
+    const log = createChainableMock({ data: { id: 88 }, error: null });
+    mockFrom.mockReturnValue(log);
+    const result = await logDmsAiUsage({
+      ...intake,
+      operationType,
+      inputTokenCount: 123,
+      outputTokenCount: 45,
+      metadata: { prompt: "omit", ocr_text: "omit", extraction_job_id: "untrusted", image_count: 2 },
+    });
+
+    expect(result).toBe(88);
+    expect(mockFrom).toHaveBeenCalledTimes(1);
+    expect(mockFrom).toHaveBeenCalledWith("erp_ai_usage_logs");
+    expect(log.insert).toHaveBeenCalledTimes(1);
+    expect(log.insert).toHaveBeenCalledWith(expect.objectContaining({
+      ai_job_id: null,
+      upload_session_id: 73,
+      input_token_count: 123,
+      output_token_count: 45,
+      estimated_cost: null,
+      metadata_json: { extraction_job_id: 42, image_count: 2, cost_currency: null },
+    }));
+  });
+
+  it("keeps an actual queue claim even when its ID equals an extraction ID", async () => {
+    const log = createChainableMock({ data: { id: 89 }, error: null });
+    mockFrom.mockReturnValue(log);
+    await logDmsAiUsage({
+      featureArea: "DMS_SEMANTIC_CHUNKING",
+      operationType: "semantic_chunk_embedding_batch",
+      status: "success",
+      aiJobId: 42,
+      documentId: 95,
+      metadata: { extraction_job_id: 42, chunk_count: 1 },
+    });
+    expect(log.insert).toHaveBeenCalledTimes(1);
+    expect(log.insert).toHaveBeenCalledWith(expect.objectContaining({
+      ai_job_id: 42,
+      document_id: 95,
+      upload_session_id: null,
+      metadata_json: { chunk_count: 1, cost_currency: null },
+    }));
+  });
+
+  it.each([
+    { extractionJobId: null, aiJobId: 42 },
+    { aiJobId: 42 },
+    { extractionJobId: 0 },
+    { extractionJobId: 1.5 },
+    { extractionJobId: Number.MAX_SAFE_INTEGER + 1 },
+    { uploadSessionId: null },
+    { uploadSessionId: -1 },
+  ])("refuses ambiguous or invalid intake attribution before any database call (%j)", async (overrides) => {
+    expect(await logDmsAiUsage({ ...intake, ...overrides })).toBeNull();
+    expect(mockFrom).not.toHaveBeenCalled();
+  });
+
+  it("refuses an invalid queue ID without unlinking the usage and retrying", async () => {
+    const result = await logDmsAiUsage({
+      featureArea: "DMS_SEMANTIC_CHUNKING",
+      operationType: "semantic_chunk_embedding_batch",
+      status: "success",
+      aiJobId: -1,
+    });
+    expect(result).toBeNull();
+    expect(mockFrom).not.toHaveBeenCalled();
+  });
+
+  it("logs failed extraction once and never retries a rejected insert with different IDs", async () => {
+    const log = createChainableMock({ data: null, error: { code: "23503" } });
+    mockFrom.mockReturnValue(log);
+    expect(await logDmsAiUsage({ ...intake, status: "failed" })).toBeNull();
+    expect(log.insert).toHaveBeenCalledTimes(1);
+    expect(log.insert).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", ai_job_id: null, upload_session_id: 73,
+      metadata_json: { extraction_job_id: 42, cost_currency: null },
+    }));
+  });
+
   it('chooses the confirmed price effective on the Dubai calendar day',async()=>{
     vi.useFakeTimers();vi.setSystemTime(new Date('2026-11-01T21:00:00Z'));
     const rate=createChainableMock({data:{rate_type:'token',currency_code:'USD',requires_confirmation:false,input_cost_per_1m_tokens:1,output_cost_per_1m_tokens:2}}),log=createChainableMock({data:{id:1},error:null});

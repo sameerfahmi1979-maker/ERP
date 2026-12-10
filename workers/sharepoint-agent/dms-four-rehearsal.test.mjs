@@ -97,7 +97,7 @@ async function startDatabase(context, stopFixture) {
     }
   });
   await postgresControl(['-D', data, '-l', join(directory, 'postgres.log'), '-o',
-    '-h 127.0.0.1 -p ' + port + ' -c shared_buffers=16MB -c max_connections=16 -c max_wal_size=32MB -c min_wal_size=32MB',
+    '-h 127.0.0.1 -p ' + port + (process.platform === 'win32' ? '' : " -k ''") + ' -c shared_buffers=16MB -c max_connections=16 -c max_wal_size=32MB -c min_wal_size=32MB',
     '-w', 'start']);
   started = true;
 
@@ -156,6 +156,8 @@ function startWorker(stage, origin, serviceId, bearer, extra = {}) {
         GRAPH_CLIENT_ID: '92000000-0000-4000-8000-000000000002',
         GRAPH_DRIVE_ID: 'FixtureDrive',
         GRAPH_SOURCE_FOLDER_ID: 'FixtureSource',
+        DMS_FOUR_INTAKE_SCOPE: 'pilot',
+        GRAPH_PILOT_FOLDER_ID: 'FixtureSource',
         GRAPH_SITE_ID: fixtureSiteId,
         GRAPH_CLIENT_SECRET: 'synthetic-only',
         DMS_FOUR_WORKER_AUTH_USER_ID: fixtureActor(stage),
@@ -475,6 +477,26 @@ async function installProductionRoute(context, fixture, bindings) {
     canUseApplication: ctx => Boolean(ctx?.profile),
     isGlobalAdmin: () => false,
     withMobileToken: (token, operation) => storage.run(token, operation),
+    // The external admission adapter is synthetic. Keep the actual durable
+    // effect fence in PostgreSQL on the same worker, job and control version.
+    // The native file-equality SQL is tested separately by the exact-match suite.
+    async createClient() {
+      assert.equal(storage.getStore(), bindings.intake.accessToken);
+      return { rpc(name, params) {
+        assert.equal(name, 'dms_four_prepare_intake_upload');
+        assert.equal(params.p_worker, bindings.intake.serviceId);
+        assert.equal(params.p_company, identity.companyId);
+        assert.equal(params.p_branch, identity.branchId);
+        return { retry(enabled) {
+          assert.equal(enabled, false);
+          return { async abortSignal(signal) {
+            signal.throwIfAborted();
+            const admitted = await fixture.rpc('dms_agent_queue_begin_effect', { ...params, p_stage: 'intake' });
+            return { data: admitted === true ? { status: 'authorized' } : null, error: null };
+          } };
+        } };
+      } };
+    },
     createAdminClient() {
       return {
         rpc(name, params) {
@@ -501,6 +523,7 @@ async function installProductionRoute(context, fixture, bindings) {
   const mocks = {
     '@/lib/rbac/check': ['getAuthContext', 'canUseApplication', 'isGlobalAdmin'],
     '@/lib/supabase/admin': ['createAdminClient'],
+    '@/lib/supabase/server': ['createClient'],
     '@/lib/supabase/mobile-request': ['withMobileToken'],
     '@/server/dms-four-ai-fill': ['runDmsFourAiFill'],
     '@/server/dms-four-review': ['runDmsFourReview'],

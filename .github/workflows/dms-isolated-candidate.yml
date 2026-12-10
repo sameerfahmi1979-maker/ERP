@@ -1,0 +1,135 @@
+name: DMS isolated candidate checks
+on:
+  push:
+    branches: ['codex/dms-evidence-recovery-20261210']
+permissions:
+  contents: read
+concurrency:
+  group: dms-validation-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:16421
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: synthetic-ci-public-key
+  NEXT_PUBLIC_SITE_URL: http://127.0.0.1:16401
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [native, worker, audit, focus, rehearsal]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: matrix.suite != 'native'
+        with:
+          node-version: '22.23.4'
+      - if: matrix.suite != 'native'
+        run: npm install --global npm@10.9.9
+      - if: matrix.suite == 'native'
+        run: bash scripts/ci/dms-four-native.sh
+      - if: matrix.suite == 'worker'
+        run: |
+          npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
+          npm test --prefix workers/sharepoint-agent
+          node --test tooling/schema/dms-release-ledger.test.mjs
+          node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
+          docker build -q --tag dms-ci --label "org.opencontainers.image.revision=$GITHUB_SHA" workers/sharepoint-agent
+          docker run --rm --network none --entrypoint node dms-ci --check worker.mjs
+          docker run --rm --network none --entrypoint node dms-ci -e 'require("pg"); if (process.getuid() === 0) process.exit(1)'
+          docker image inspect --format '{{.Id}} {{ index .Config.Labels "org.opencontainers.image.revision" }}' dms-ci
+          # Compute the installed content digest independently of the worker.
+          # The container ID is diagnostic only. Never use it as a registry pin.
+          set -euo pipefail
+          installed=$(docker run --rm --network none --entrypoint sh dms-ci -ec \
+            'export LC_ALL=C; find . -maxdepth 1 -type f -printf "%f\\n" | sort | xargs -r sha256sum | sha256sum' | cut -d ' ' -f 1)
+          [[ "$installed" =~ ^[0-9a-f]{64}$ ]]
+          # Verify against the source bytes copied by the reviewed Dockerfile.
+          (cd workers/sharepoint-agent
+           awk '/^COPY / {for(i=2;i<NF;i++)if($i!~/^--/)print $i}' Dockerfile | LC_ALL=C sort | xargs -r sha256sum | sha256sum) | grep -Fx "$installed  -"
+          echo "Intake artifact SHA256 $installed"
+          docker run --rm --network none --read-only -i --entrypoint node \
+            -e ARTIFACT="$installed" -e EXPECTED_COMMIT="$GITHUB_SHA" dms-ci --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readDmsFourWorkerConfig} from './dms-four-worker.mjs';
+          const sourceCommit = process.env.EXPECTED_COMMIT;
+          const intakeArtifactSha256 = process.env.ARTIFACT;
+          const workerImage = 'registry.example.invalid/test@sha256:' + 'a'.repeat(64);
+          for (const intakeScope of ['pilot','hr_root']) {
+            const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope,
+              ...(intakeScope === 'hr_root' ? {intakeScopeSha256:'d'.repeat(64)} : {})};
+            for (const mode of ['dms_intake','dms_ai_fill','dms_review','dms_lifecycle']) {
+              const env = {
+                AGENT_MODE:mode, RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555555',
+                RAILWAY_GIT_COMMIT_SHA:sourceCommit, DMS_FOUR_RELEASE_SOURCE_COMMIT:sourceCommit,
+                DMS_FOUR_WORKER_BUILD_REVISION:mode === 'dms_intake' ? 'intake-'+intakeArtifactSha256 : sourceCommit,
+                DMS_FOUR_WORKER_IMAGE:workerImage, DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify(pins),
+                DMS_FOUR_WORKER_LIVE_ORIGINS:'1', DMS_FOUR_WORKER_ERP_ORIGIN:'https://erp.algt.net',
+                DMS_FOUR_WORKER_AUTH_USER_ID:'00000000-0000-4000-8000-000000000001',
+                DMS_FOUR_WORKER_TOKEN:'synthetic-value-for-a-networkless-image-probe',
+                DMS_FOUR_WORKER_COMPANY_ID:'12', DMS_FOUR_WORKER_BRANCH_ID:'34',
+                DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only',
+                ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope,DMS_FOUR_INTAKE_SOURCE_KEY:'source_A'}),
+              };
+              assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              const identity = readDmsFourWorkerConfig(env,mode).identity;
+              const isRoot = mode === 'dms_intake' && intakeScope === 'hr_root';
+              assert.equal(identity.intakeScopeSha256, isRoot ? pins.intakeScopeSha256 : undefined);
+              assert.equal(identity.intakeSourceKey, isRoot ? 'source_A' : undefined);
+              if(isRoot) assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_INTAKE_SOURCE_KEY:undefined},mode));
+              assert.throws(()=>readDmsFourWorkerConfig({...env,RAILWAY_GIT_COMMIT_SHA:'e'.repeat(40)},mode));
+              assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_RELEASE_MANIFEST:undefined},mode));
+              if (mode === 'dms_intake') {
+                const wrong='b'.repeat(64);
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_BUILD_REVISION:'intake-'+wrong,
+                  DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify({...pins,intakeArtifactSha256:wrong})},mode));
+              }
+            }
+          }
+          NODE
+          # A Git-driven Review deployment missing its pins must never start the legacy reviewer.
+          result=0
+          rejected=$(docker run --rm --network none --read-only -e AGENT_MODE=dms_review \
+            -e RAILWAY_SERVICE_ID=fixture dms-ci) || result=$?
+          [[ "$result" == 1 ]]
+          grep -q '"reason":"dms_four_worker_binding_required"' <<<"$rejected"
+      - if: matrix.suite == 'rehearsal'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
+          export DMS_FOUR_REHEARSAL_PG_BIN="$(pg_config --bindir)"
+          export DMS_FOUR_REHEARSAL_SCRATCH="$RUNNER_TEMP"
+          test -x "$DMS_FOUR_REHEARSAL_PG_BIN/initdb"
+          node --experimental-transform-types --test workers/sharepoint-agent/dms-four-rehearsal.test.mjs
+      - if: matrix.suite == 'audit'
+        run: |
+          status=0
+          npm audit --package-lock-only --audit-level=high --json > "$RUNNER_TEMP/public-audit.json" || status=$?
+          node - "$RUNNER_TEMP/public-audit.json" <<'JS'
+          const audit = require(process.argv[2]);
+          if (!audit.vulnerabilities) throw Error("Missing dependency report");
+          for (const [name, v] of Object.entries(audit.vulnerabilities)) {
+            if (["high", "critical"].includes(v.severity) || typeof v.via[0] === "object") {
+              console.log(JSON.stringify([name,v.severity,v.range,v.via.map(v => typeof v === "string" ? v : [v.name,v.url,v.range]),v.fixAvailable]));
+            }
+          }
+          JS
+          exit "$status"
+      - if: matrix.suite == 'focus'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/vitest run src/lib/dms/__tests__/pdf-rendering-offline.test.ts src/lib/ai/observability/__tests__/log-dms-ai-usage.test.ts src/server/actions/dms/__tests__/cicpa-introduction-native-intake.test.ts
+          ./node_modules/.bin/vitest run --config tests/ai-mod05/vitest.config.mts tests/ai-mod05/actions.test.ts
+          ./node_modules/.bin/vitest run src/lib/ai-agent-center/__tests__/worker-schedule.test.ts src/lib/ai-agent-center/__tests__/controls.test.ts src/lib/ai-agent-center/__tests__/monitor-aggregate-security.test.ts src/lib/ai-agent-center/__tests__/progress.test.ts src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-eid-physical-original src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag
+          ./node_modules/.bin/vitest run --config tests/ai-mod04/vitest.config.mts tests/ai-mod04/preparation-worker.test.ts
+          ./node_modules/.bin/vitest run --config tests/remediation/f07/compatibility.config.mts tests/remediation/f06/dms-numbered-ai-approval.test.ts
+      - if: always() && matrix.suite == 'focus'
+        run: npm run typecheck

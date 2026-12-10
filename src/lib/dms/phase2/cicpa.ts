@@ -101,28 +101,26 @@ function containsBounds(outer: NonNullable<CicpaEvidenceRegion["bounds"]>, inner
   return outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3];
 }
 
-function printedStrip(text: string) {
-  const matched = Object.entries(strips).flatMap(([label, scope]) => {
+function printedStrips(text: string) {
+  return Object.entries(strips).flatMap(([label, scope]) => {
     const raw = new RegExp(`(?<![\\p{L}\\p{N}])${label.replaceAll(" ", "\\s+")}(?![\\p{L}\\p{N}])`, "u").exec(text)?.[0];
     return raw ? [{ scope, raw }] : [];
   });
-  return matched.length === 1 ? matched[0] : undefined;
 }
 
 function readFront(
   authorityCrops: readonly CicpaEvidenceRegion[],
   stripCrops: readonly CicpaEvidenceRegion[],
   expiryCrops: CicpaEvidenceRegion[],
-): FrontProof | undefined {
+): FrontProof | "conflicting" | undefined {
   const authorities = authorityCrops.flatMap(crop => {
     const raw = guardHeading.exec(crop.text)?.[0];
     return raw ? [{ crop, raw }] : [];
   });
-  const stripsFound = stripCrops.flatMap(crop => {
-    const found = printedStrip(crop.text);
-    return found ? [{ crop, ...found }] : [];
-  });
-  if (!authorities.length || !stripsFound.length || new Set(stripsFound.map(strip => strip.scope)).size !== 1) return undefined;
+  if (!authorities.length) return undefined;
+  const stripsFound = stripCrops.flatMap(crop => printedStrips(crop.text).map(found => ({ crop, ...found })));
+  if (!stripsFound.length) return undefined;
+  if (new Set(stripsFound.map(strip => strip.scope)).size !== 1) return "conflicting";
   const { scope, ...strip } = stripsFound[0];
   return { scope, authority: authorities[0], strip, expiryCrops };
 }
@@ -148,20 +146,27 @@ export function readCicpaLayout(pages: readonly CicpaEvidenceRegion[], typeCode:
     focusGroups.set(key, group);
   }
 
-  const focused = Array.from(focusGroups.values()).flatMap(group => {
+  // A contradictory reading must not disappear when another crop offers a single scope.
+  const conflict: SourceLayoutProof = {
+    profileId: null, fields: {}, reasons: ["cicpa_scope_strip_conflicting"], limitToProofFields: true,
+  };
+  const focused: FrontProof[] = [];
+  for (const group of focusGroups.values()) {
     const front = readFront(group.filter(crop => crop.region === "authority"), group.filter(crop => crop.region === "permit-strip"),
       group.filter(crop => crop.region === "expiry"));
-    return front ? [front] : [];
-  });
-  const broad = broadCrops.flatMap(crop => {
+    if (front === "conflicting") return conflict;
+    if (front) focused.push(front);
+  }
+  const cards = [...focused];
+  for (const crop of broadCrops) {
     const front = readFront([crop], [crop], []);
+    if (front === "conflicting") return conflict;
     if (!front || focused.some(other => other.scope === front.scope
       && crop.page === other.strip.crop.page
       && containsBounds(crop.bounds!, other.strip.crop.bounds!)
-      && containsBounds(crop.bounds!, other.authority.crop.bounds!))) return [];
-    return [front];
-  });
-  const cards = [...focused, ...broad];
+      && containsBounds(crop.bounds!, other.authority.crop.bounds!))) continue;
+    cards.push(front);
+  }
   if (!cards.length && [...broadCrops, ...Array.from(focusGroups.values()).flat().filter(crop => crop.region === "authority")]
     .some(crop => guardHeading.test(crop.text))) {
     return { profileId: null, fields: {}, reasons: ["cicpa_scope_strip_unreadable"] };
@@ -188,6 +193,12 @@ export function readCicpaLayout(pages: readonly CicpaEvidenceRegion[], typeCode:
   }
   return { profileId: `cicpa-${scope}`, reasons, fields };
 }
+
+// Tatweel (U+0640) extends a glyph but alone cannot establish a readable location.
+function hasArabicLetter(text: string): boolean {
+  return /[\u0621-\u063f\u0641-\u064a]/u.test(text);
+}
+
 function extractValue(region: CicpaRegion, text: string): string | undefined {
   const normalized = normalizedLabel(text);
   switch (region) {
@@ -199,8 +210,8 @@ function extractValue(region: CicpaRegion, text: string): string | undefined {
       return expiryDate(text);
     case "locations":
       return !/[?؟�…]|\.{2}|\[[^\]]*\]/u.test(text)
-        && text.split("/").every((phrase) => /[\u0621-\u064a]/u.test(phrase))
-        && text.split(/\r?\n/u).every((line) => /[\u0621-\u064a]/u.test(line))
+        && text.split("/").every(hasArabicLetter)
+        && text.split(/\r\n|[\r\n\u0085\u2028\u2029]/u).every(hasArabicLetter)
         ? text : undefined;
     case "reverse-company":
       return /^الشركة\s*[:：]?\s*(\d+)$/u.exec(westernDigits(normalized))?.[1];

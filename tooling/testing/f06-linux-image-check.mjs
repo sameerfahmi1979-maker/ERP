@@ -45,20 +45,21 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'vendor/shadcn/tailwind.css':'146941ac3ff65496fdf1cb306e697255328e4dadc7c105d66e36bb031b00f6d6',
  // Reviewed registry fixes for cross-spawn and DOMPurify preserve the
  // exact resolved package versions and integrity checks.
- 'package.json':'e28ec1748a2fe57325e5750cd529cd5763a3d1295cd10b6e95408df53937f68a',
- 'package-lock.json':'e1e0cf1beeb260d654b14ccbaa9e74d8bff41b75a70d01ba1bcb3a7b25159e2e',
+ 'package.json':'8d8badfe2efdb5826e3351301991f419bbdf5bbe8c888eaa3667be977fa6486b',
+ 'package-lock.json':'288a5b2be355c28e7e75f9aa583c1544242fd7943c65cd54ebdfdaf77c6b2a6b',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
- // The already-verified capacity changes instrument the same PDF parser and renderer.
- 'src/lib/dms/file-content-extractor.ts':'a1434692f73309b078554424039855671f91bbd9258ad66b13b93e7b0d271c42',
+ // Verify full digital page coverage using the existing offline PDF.js parser and Node SHA-256.
+ 'src/lib/dms/file-content-extractor.ts':'e55d3db537a4ecbda1914a53c48b3f9778d08cdc7d64d93194037335fd1dbb5a',
  'src/lib/performance/trace.ts':'37e2ba32ae0a94f50b057a12e8bd7d03d482e741f1afa914d58673fcb3865ef6',
- 'src/lib/dms/pdf-to-images.ts':'5ca4f225a24c0e2e59ddad6b4917f8baee2c4610e184d51d9e43ebd609e2b4b9',
+ 'src/lib/dms/pdf-to-images.ts':'0bef593d5f86f9461f031c220680397a64c3f3bfc233a8c24f54775a0c80d0ce',
  'src/lib/dms/pdf-text-quality.ts':'82c743f7785ab87c9a839044f46765d531bebbb75b3167fb10b8606d7438f737',
  'src/lib/logger.ts':'e7d552f81142e3bf6449694b8c14293c4353c0564e2f6c3697824e50a5226067',
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',
  'tooling/dms/validate-intake.cjs':'d524803ef5049bf600ca16e37ef74229b7dd494792df677326a1e7765f1764c6'
 };
-export const LOCK_GRAPH_SHA='3f511e06bbb73b0afc114e2fbe6d3a1ef136490d29c85fe2a8431989128d9345';
+// Reviewed npm 10.9.9 graph with the patched ExcelJS archive reader (unzipper 0.12.5).
+export const LOCK_GRAPH_SHA='69a89fcb1dcdd68e54cb347ae9789becdcf15838722c1f97acfdcf92d0938b5d';
 export const TRUST_ROOTS=['/etc/ssl/certs','/usr/local/share/ca-certificates','/etc/ca-certificates.conf','/usr/local/etc/npmrc','/etc/npmrc','/root/.npmrc','/home/node/.npmrc','/root/.npm','/home/node/.npm'];
 // F07 ships exactly one reviewed parser subprocess, not the developer tooling
 // tree. Keep strict runtime layout/hash checks and all original trust gates.

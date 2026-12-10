@@ -1,6 +1,7 @@
 import 'server-only';
 import {z} from 'zod';
 import {createClient} from '@/lib/supabase/server';
+import {mobileAccessToken} from '@/lib/supabase/mobile-request';
 import {createAdminClient} from '@/lib/supabase/admin';
 import {getAuthContext,hasPermission} from '@/lib/rbac/check';
 import {revalidatePath} from 'next/cache';
@@ -32,18 +33,47 @@ function failure(code?:string,retained?:{documentId:number;documentNo:string}):A
  * reservation is not a document or a successful approval; never compensate an
  * uncertain outcome by deleting bytes, voiding a number or replacing identity. */
 export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceSaveContract):Promise<AiApprovalResult>{
+ return approveIntake(input,contract,null);
+}
+
+/** Server-only, inside the authenticated worker request. The caller retains the
+ * claim across both passes. Only the fenced RPCs may authorize this operation. */
+export async function approveDmsFourNumberedIntake(input:unknown,operationId:string,fence:number):Promise<AiApprovalResult>{
+ if(!mobileAccessToken()||!Number.isSafeInteger(fence)||fence<1)return failure('42501');
+ return approveIntake(input,{operationId,revision:null},{fence});
+}
+
+function matchesFilingSource(request:z.infer<typeof aiApprovalInputSchema>,snapshot:z.infer<typeof aiApprovalSnapshotSchema>,actor:number){
+ const {source}=snapshot;
+ return source.uploaded_by!==actor&&source.owning_company_id===request.owningCompanyId&&source.owning_branch_id===request.owningBranchId
+  &&request.aiResultId!=null&&source.ai_result_id===request.aiResultId&&snapshot.analysis_result_id===request.aiResultId
+  &&source.sha256_hash!=null&&(!request.prepared||source.sha256_hash.toLowerCase()===request.prepared.content_sha256);
+}
+
+async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefined,worker:{fence:number}|null):Promise<AiApprovalResult>{
  const c=aiApprovalContractSchema.safeParse(contract),parsed=aiApprovalInputSchema.safeParse(input);
  if(!c.success)return {success:false,error:'Reopen this intake before approving. Its request identity is missing.'};
- if(!parsed.success)return {success:false,error:parsed.error.issues[0]?.message??'Invalid approval request.'};
+ if(!parsed.success)return worker?failure('22023'):{success:false,error:parsed.error.issues[0]?.message??'Invalid approval request.'};
  const preparationFailure=(result:AiApprovalResult):AiApprovalResult=>!parsed.data.prepared&&!result.success&&!result.uncertain&&!result.prepared&&!result.retained
   ?{...result,uncertain:false,preparationRejected:{operation_id:c.data.operationId,upload_session_id:parsed.data.uploadSessionId}}:result;
  let retained:{documentId:number;documentNo:string}|undefined,dispatched=false;
  try{
   const ctx=await getAuthContext();
   if(!ctx.profile||!hasPermission(ctx,'dms.documents.upload'))return preparationFailure(failure('42501'));
-  const client=await createClient(),request=parsed.data;
+  const request=parsed.data;
+  if(worker){
+   const grants=ctx.roleAssignments?.filter(a=>a.ownerCompanyId===request.owningCompanyId&&a.branchId===request.owningBranchId)
+    .flatMap(a=>a.permissionCodes)??[];
+   if(!ctx.isAccountActive||ctx.profile.must_change_password||hasPermission(ctx,'numbering.rules.generate')||
+    !request.owningCompanyId||!request.owningBranchId||!request.aiResultId||request.allowDuplicate||
+    !['dms.documents.upload','dms.documents.view','dms.documents.preview','dms.documents.review_ai','dms.documents.view.hr'].every(code=>grants.includes(code))||
+    (request.prepared&&!matchesFilingSource(request,request.prepared,ctx.profile.id)))return preparationFailure(failure('42501'));
+  }
+  const client=await createClient();
   if(!request.prepared){
-   const prepared=await client.rpc('prepare_numbered_ai_intake',{p_request:request});
+   const prepared=worker
+    ?await client.rpc('dms_four_prepare_numbered_ai_intake',{p_operation:c.data.operationId,p_fence:worker.fence,p_request:request}).retry(false)
+    :await client.rpc('prepare_numbered_ai_intake',{p_request:request});
    if(prepared.error){
     const {code,message}=prepared.error;
     const guidance=code==='22023'&&message==='Complete the required metadata before approval'
@@ -57,6 +87,7 @@ export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceS
    }
    const snapshot=aiApprovalSnapshotSchema.safeParse(prepared.data);
    if(!snapshot.success||snapshot.data.source.id!==request.uploadSessionId||snapshot.data.type.id!==request.documentTypeId)return {success:false,error:'The approval context could not be verified.'};
+   if(worker&&!matchesFilingSource(request,snapshot.data,ctx.profile.id))return preparationFailure(failure('42501'));
    if(request.standardFileName&&!validateStandardFileName(request.standardFileName,{requiresExpiryTracking:snapshot.data.type.requires_expiry_tracking}).valid)return preparationFailure({success:false,error:'Standard file name is incomplete. Review it before approving.'});
    const storage=createAdminClient(),source=snapshot.data.source;
    let original:Awaited<ReturnType<typeof verifiedApprovalBytes>>;
@@ -66,7 +97,10 @@ export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceS
    return {success:false,prepared:{operation_id:c.data.operationId,snapshot:{...snapshot.data,content_sha256:sha}}};
   }
   dispatched=true;
-  const begun=await client.rpc('reserve_numbered_ai_intake',{p_operation:c.data.operationId,p_request:request});
+  const reserve=()=>worker
+   ?client.rpc('dms_four_reserve_numbered_ai_intake',{p_operation:c.data.operationId,p_fence:worker.fence,p_request:request}).retry(false)
+   :client.rpc('reserve_numbered_ai_intake',{p_operation:c.data.operationId,p_request:request});
+  const begun=await reserve();
   if(begun.error){
    if(begun.error.code==='PT409'&&begun.error.message==='Intake has another retained approval')return {success:false,recoveryRequired:true,error:'An earlier approval is retained. Recover its original request before retrying.'};
    return failure(begun.error.code);
@@ -83,7 +117,7 @@ export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceS
   if(!validateStandardFileName(fileName,{requiresExpiryTracking:request.prepared.type.requires_expiry_tracking}).valid)return failure('22023',retained);
   const storage=createAdminClient(),original=await verifiedApprovalBytes(storage.storage.from('dms-temp'),source.temp_storage_path,source,request.prepared.content_sha256);
   await storage.storage.from('dms-documents').upload(p.storage_path,original.blob,{contentType:original.proof.mime,upsert:false});
-  const recheck=await client.rpc('reserve_numbered_ai_intake',{p_operation:c.data.operationId,p_request:request});
+  const recheck=await reserve();
   const current=aiApprovalPlanSchema.safeParse(recheck.data);
   if(recheck.error||!current.success||['documentId','documentNo','operation_id','upload_session_id','approve_run_id','storage_path','actor_id','auth_session_id'].some(key=>current.data[key as keyof typeof current.data]!==p[key as keyof typeof p]))return failure(recheck.error?.code,retained);
   if(current.data.completed){
@@ -96,18 +130,25 @@ export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceS
   await verifiedApprovalBytes(storage.storage.from('dms-documents'),p.storage_path,source,request.prepared.content_sha256);
   const after=await storage.storage.from('dms-documents').info(p.storage_path),afterId=identity.safeParse(after.data);
   if(after.error||!afterId.success||JSON.stringify(afterId.data)!==JSON.stringify(beforeId.data))return failure('PT409',retained);
-  const proof=await storage.rpc('attest_numbered_ai_intake',{p_actor:p.actor_id,p_session:p.auth_session_id,p_operation:c.data.operationId,p_request:request,
+  const attestation=storage.rpc('attest_numbered_ai_intake',{p_actor:p.actor_id,p_session:p.auth_session_id,p_operation:c.data.operationId,p_request:request,
    p_object:afterId.data.id,p_version:afterId.data.version,p_updated_at:afterId.data.lastModified,p_sha256:request.prepared.content_sha256,p_size:source.file_size_bytes,p_file_name:fileName});
+  const proof=await (worker?attestation.retry(false):attestation);
   if(proof.error)return failure(proof.error.code,retained);
-  const finished=await client.rpc('finish_numbered_ai_intake',{p_operation:c.data.operationId,p_request:request,p_file_name:fileName});
+  const finished=worker
+   ?await client.rpc('dms_four_finish_numbered_ai_intake',{p_operation:c.data.operationId,p_fence:worker.fence,p_request:request,p_file_name:fileName}).retry(false)
+   :await client.rpc('finish_numbered_ai_intake',{p_operation:c.data.operationId,p_request:request,p_file_name:fileName});
   if(finished.error)return failure(finished.error.code,retained);
   const receipt=aiApprovalReceiptSchema.safeParse(finished.data);
   if(!receipt.success||receipt.data.operation_id!==c.data.operationId||receipt.data.upload_session_id!==request.uploadSessionId||receipt.data.documentId!==p.documentId||receipt.data.documentNo!==p.documentNo||receipt.data.approve_run_id!==p.approve_run_id)return failure(undefined,retained);
   // Only post-commit effects are best-effort. Mandatory business children,
   // history and the numbering consumption have already committed atomically.
   if(!receipt.data.replayed){
-   try{await runPostCommitOcr(client,storage,{documentId:p.documentId,aiResultId:request.prepared.analysis_result_id,fileId:receipt.data.file_id,createFileVersion:true,sessionCode:source.session_code,userId:p.actor_id,mimeType:source.mime_type,resolvedFileName:fileName});}catch{}
-   try{await triggerDmsPostApproveOrchestration({sessionCode:source.session_code,documentId:p.documentId,uploadSessionId:request.uploadSessionId,approveRunId:p.approve_run_id,source:'single_file_approve'});}catch{}
+   // Both manual hooks can start unrelated AI jobs. A scheduled filing has
+   // only the native transactional children and its governed notification.
+   if(!worker){
+    try{await runPostCommitOcr(client,storage,{documentId:p.documentId,aiResultId:request.prepared.analysis_result_id,fileId:receipt.data.file_id,createFileVersion:true,sessionCode:source.session_code,userId:p.actor_id,mimeType:source.mime_type,resolvedFileName:fileName});}catch{}
+    try{await triggerDmsPostApproveOrchestration({sessionCode:source.session_code,documentId:p.documentId,uploadSessionId:request.uploadSessionId,approveRunId:p.approve_run_id,source:'single_file_approve'});}catch{}
+   }
   }
   try{revalidatePath('/dms/documents');revalidatePath('/dms/inbox');revalidatePath(`/dms/intake/${source.session_code}`);}catch{}
   return {success:true,data:receipt.data};

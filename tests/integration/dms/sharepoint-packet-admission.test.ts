@@ -92,8 +92,10 @@ it("holds a medical packet whose support page was listed without an assessment l
       "Work Scope: offshore", "Signed Fitness Conclusion: fit"],
   ]);
   expect(packet.proof.sourceReview.packet).toEqual({ certificatePages: [2], supportingPages: [1] });
+  expect(packet.proof.sourceReview.outcome).toBe("held");
+  expect(packet.proof.sourceReview.reasons).toContain("mixed_medical_support_unverified");
   expect(assessPacketAdmission(packet)).toEqual({
-    status: "held", reason: "medical_packet_evidence_incomplete",
+    status: "held", reason: "packet_review_required",
   });
 });
 
@@ -132,7 +134,7 @@ async function readMedicalTestPacket(packet: ReturnType<typeof createSyntheticPa
     return { page, text, method: "verified-transcription", kind: lines[0] === medicalCertificate[0] ? "certificate" : "supporting-test" };
   });
   const admission = assessPacketAdmission({ item: packet.item, bytes: download.bytes, proof: { ...proof, medicalPageEvidence } });
-  return { admission, downloadedBytes: download.bytes };
+  return { admission, downloadedBytes: download.bytes, review: proof.sourceReview };
 }
 
 it("admits one byte-identical medical original with independently identified supporting tests before and after the certificate", async () => {
@@ -148,6 +150,8 @@ it("admits one byte-identical medical original with independently identified sup
 it("holds the whole medical original if one supporting test belongs to another exact assessment", async () => {
   const otherAssessment = audiometry.map(line => line.replace("AS-7634", "AS-7635"));
   const lines = [bloodTest, medicalCertificate, otherAssessment];
-  const { admission } = await readMedicalTestPacket(createSyntheticPacket(lines), lines);
-  expect(admission).toEqual({ status: "held", reason: "medical_packet_evidence_incomplete" });
+  const { admission, review } = await readMedicalTestPacket(createSyntheticPacket(lines), lines);
+  expect(review.outcome).toBe("held");
+  expect(review.reasons).toContain("mixed_medical_support_unverified");
+  expect(admission).toEqual({ status: "held", reason: "packet_review_required" });
 });

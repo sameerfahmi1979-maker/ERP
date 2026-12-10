@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConnectionError } from './connection.mjs';
 import { createDmsPilotClient, readDmsPilotConfig } from './dms-pilot.mjs';
@@ -20,6 +23,78 @@ const canonicalErpOrigin = 'https://erp.algt.net';
 
 function positiveInteger(value) {
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+// Reproduce a sorted sha256sum manifest of the Docker COPY inputs. Dependencies
+// are pinned by the lockfile and remain outside the application file manifest.
+export function verifyDmsFourIntakeArtifact(directory, expectedDigest) {
+  try {
+    if (!lstatSync(directory).isDirectory()) throw new Error();
+    const names = [];
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' && entry.isDirectory()) continue;
+      if (!entry.isFile() || !/^(?:[A-Za-z0-9._-]+\.mjs|package(?:-lock)?\.json)$/.test(entry.name)) throw new Error();
+      names.push(entry.name);
+    }
+    for (const required of ['worker.mjs', 'dms-four-worker.mjs', 'dms-four-intake.mjs', 'package.json', 'package-lock.json']) {
+      if (!names.includes(required)) throw new Error();
+    }
+    const manifest = createHash('sha256');
+    for (const name of names.sort()) {
+      const file = openSync(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!fstatSync(file).isFile()) throw new Error();
+        const hash = createHash('sha256').update(readFileSync(file)).digest('hex');
+        manifest.update(`${hash}  ${name}\n`);
+      } finally {
+        closeSync(file);
+      }
+    }
+    if (manifest.digest('hex') !== expectedDigest) throw new Error();
+  } catch {
+    throw new ConnectionError('dms_four_worker_artifact_unverified');
+  }
+}
+
+function verifyLiveRelease(env, mode) {
+  const raw = env.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  let pins;
+  try {
+    pins = JSON.parse(raw);
+  } catch {
+    throw new ConnectionError('dms_four_worker_release_unverified');
+  }
+  const { sourceCommit, workerImage, intakeArtifactSha256, intakeScope, intakeScopeSha256 } = pins ?? {};
+  const root = intakeScope === 'hr_root';
+  const intake = mode === 'dms_intake';
+  // Exact serialization also rejects extra keys and duplicate JSON members.
+  if (raw !== JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope,
+        ...(root ? { intakeScopeSha256 } : {}) }) ||
+      (root && (typeof intakeScopeSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeScopeSha256))) ||
+      typeof sourceCommit !== 'string' || !/^(?!0{40}$)[a-f0-9]{40}$/.test(sourceCommit) ||
+      typeof workerImage !== 'string' || !/^[a-z0-9][a-z0-9./:_-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/.test(workerImage) ||
+      typeof intakeArtifactSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
+      !['pilot', 'hr_root'].includes(intakeScope) || !env.RAILWAY_SERVICE_ID || env.AGENT_MODE !== mode ||
+      env.DMS_FOUR_RELEASE_SOURCE_COMMIT !== sourceCommit || env.DMS_FOUR_WORKER_IMAGE !== workerImage ||
+      (env.RAILWAY_GIT_COMMIT_SHA !== undefined && env.RAILWAY_GIT_COMMIT_SHA !== sourceCommit) ||
+      env.DMS_FOUR_WORKER_BUILD_REVISION !== (intake ? `intake-${intakeArtifactSha256}` : sourceCommit) ||
+      (intake && env.DMS_FOUR_INTAKE_SCOPE !== intakeScope)) {
+    throw new ConnectionError('dms_four_worker_release_unverified');
+  }
+  if (intake) {
+    if (import.meta.url !== 'file:///opt/sharepoint-agent/dms-four-worker.mjs') {
+      throw new ConnectionError('dms_four_worker_artifact_unverified');
+    }
+    verifyDmsFourIntakeArtifact('/opt/sharepoint-agent', intakeArtifactSha256);
+    if (root) {
+      const sourceKey = env.DMS_FOUR_INTAKE_SOURCE_KEY;
+      if (typeof sourceKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sourceKey)) {
+        throw new ConnectionError('dms_four_worker_source_unverified');
+      }
+      return { intakeScopeSha256, intakeSourceKey: sourceKey };
+    }
+  }
+  return {};
 }
 
 export function readDmsFourWorkerConfig(env, mode) {
@@ -50,6 +125,8 @@ export function readDmsFourWorkerConfig(env, mode) {
     throw new ConnectionError('dms_four_worker_erp_origin_invalid');
   }
 
+  const pins = allowCanonicalLiveOrigins ? verifyLiveRelease(env, mode) : {};
+
   return {
     token,
     endpoint: new URL('/api/internal/dms/agent-worker', origin),
@@ -62,6 +139,7 @@ export function readDmsFourWorkerConfig(env, mode) {
       PILOT_ERP_PASSWORD: env.DMS_FOUR_WORKER_PASSWORD,
     }),
     identity: {
+      ...pins,
       agent: dmsFourModes[mode],
       companyId: Number(company),
       branchId: Number(branch),
@@ -71,10 +149,17 @@ export function readDmsFourWorkerConfig(env, mode) {
   };
 }
 
-export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch }) {
-  return async function request(action, details = {}, timeoutMs = 20_000) {
+export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch, assertIntakeScope }) {
+  return async function request(action, details = {}, timeoutMs = 20_000, beforeDispatch) {
     signal.throwIfAborted();
     const actorToken = await getAccessToken();
+    signal.throwIfAborted();
+    beforeDispatch?.();
+    // Check after the asynchronous actor login, including for heartbeats and claims.
+    if (config.identity.intakeScopeSha256 && typeof assertIntakeScope !== 'function') {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
+    assertIntakeScope?.();
     const deadline = AbortSignal.timeout(timeoutMs);
     let response;
     try {
@@ -110,16 +195,83 @@ export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetc
   };
 }
 
-async function sendHeartbeats(request, signal, report, state) {
+// A heartbeat can observe a newer revision while work is in flight. Only an
+// idle worker may acknowledge it. Never reopen a stopped step under a new lease.
+export function createDmsFourWorkerControl(transport, buildRevision) {
+  let observedVersion;
+  let permittedVersion;
+  let inFlight = false;
+  let pending;
+
+  async function observe() {
+    try {
+      const control = await transport('heartbeat', { observedVersion: inFlight ? undefined : observedVersion }, 10_000);
+      const revision = control?.revision;
+      const acknowledged = control?.acknowledgedRevision;
+      if (!Number.isSafeInteger(revision) || revision < 0 || (observedVersion !== undefined && revision < observedVersion) ||
+          !(acknowledged === null || (Number.isSafeInteger(acknowledged) && acknowledged >= 0 && acknowledged <= revision)) ||
+          control.workerBound !== true || control.workerBuild !== buildRevision ||
+          typeof control.enabled !== 'boolean' || typeof control.paused !== 'boolean' ||
+          !['observe', 'recommend'].includes(control.mode)) {
+        throw new ConnectionError('dms_four_worker_heartbeat_unconfirmed');
+      }
+      observedVersion = revision;
+      const ready = control.enabled && !control.paused && control.mode === 'recommend' && acknowledged === revision;
+      permittedVersion = ready && (!inFlight || permittedVersion === revision) ? revision : undefined;
+    } catch (error) {
+      permittedVersion = undefined;
+      throw error;
+    }
+  }
+
+  function heartbeat() {
+    pending ??= observe().finally(() => { pending = undefined; });
+    return pending;
+  }
+
+  async function begin() {
+    // Wait for an idle acknowledgement to settle before marking the step busy.
+    if (pending) await pending.catch(() => {});
+    if (inFlight || permittedVersion === undefined) return undefined;
+    inFlight = true;
+    return permittedVersion;
+  }
+
+  async function request(action, details = {}, timeoutMs) {
+    const claiming = ['claim', 'scan_claim', 'cycle_claim'].includes(action);
+    function assertCurrent() {
+      if (!inFlight || permittedVersion === undefined || (!claiming && details.controlVersion !== permittedVersion)) {
+        throw new ConnectionError('dms_four_worker_claim_superseded');
+      }
+    }
+    assertCurrent();
+    if (action === 'service_file') {
+      // A null queue claim can also mean paused. Read again after the claim
+      // even if an earlier background heartbeat is still settling.
+      if (pending) await pending;
+      assertCurrent();
+      await heartbeat();
+      assertCurrent();
+    }
+    const result = await transport(action, details, timeoutMs, assertCurrent);
+    // Let a submitted filing resolve. Never retry it on a heartbeat change.
+    if (action === 'service_file' || action === 'cycle_finish') return result;
+    assertCurrent();
+    if (claiming && result !== null && result?.controlVersion !== permittedVersion) {
+      permittedVersion = undefined;
+      throw new ConnectionError('dms_four_worker_claim_superseded');
+    }
+    return result;
+  }
+
+  return { heartbeat, begin, request, end() { inFlight = false; } };
+}
+
+async function sendHeartbeats(control, signal, report) {
   while (!signal.aborted) {
     const started = performance.now();
     try {
-      const observedVersion = state.inFlight ? undefined : state.observedVersion;
-      const control = await request('heartbeat', { observedVersion }, 10_000);
-      if (Number.isSafeInteger(control?.revision) && control.revision >= 0) {
-        state.observedVersion = control.revision;
-        state.acceptsWork = control.enabled === true && control.paused === false && control.mode === 'recommend';
-      }
+      await control.heartbeat();
     } catch {
       if (!signal.aborted) report('dms_four_worker_heartbeat_unconfirmed');
     }
@@ -129,7 +281,7 @@ async function sendHeartbeats(request, signal, report, state) {
   }
 }
 
-export async function runDmsFourWorkerTick({ request, signal, intake }) {
+export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycle }) {
   const job = await request('claim');
   if (job === null) return false;
   if (!Number.isSafeInteger(job?.jobId) || job.jobId < 1 ||
@@ -140,7 +292,8 @@ export async function runDmsFourWorkerTick({ request, signal, intake }) {
   signal.throwIfAborted();
   const lease = { jobId: job.jobId, fence: job.fence, controlVersion: job.controlVersion };
   if (!intake) {
-    await request('execute', lease, 360_000);
+    const result = await request('execute', lease, 360_000);
+    if (reviewCycle && !['accepted', 'held'].includes(result?.status)) reviewCycle.unconfirmed = true;
     return true;
   }
 
@@ -183,6 +336,37 @@ export async function runDmsFourWorkerTick({ request, signal, intake }) {
   return true;
 }
 
+export async function runDmsFourQueueStep({ request, signal, intake, cycle, agent, env, reportRetry }) {
+  if (signal.aborted) return { processed: undefined, cycle: null };
+  const canFile = agent === 'review' && cycle?.trigger === 'scheduled' &&
+    env.DMS_FOUR_SERVICE_FILING === 'enabled';
+  let processed;
+  try {
+    processed = await runDmsFourWorkerTick({ request, signal, intake, reviewCycle: canFile ? cycle : undefined });
+  } catch (error) {
+    reportRetry(error);
+  }
+
+  if (!cycle || signal.aborted) return { processed, cycle: null };
+  if (processed && --cycle.remaining > 0) return { processed, cycle };
+
+  // An empty queue can still have retained approvals. A failed tick cannot authorize filing.
+  const { runId, leaseToken, controlVersion } = cycle.lease;
+  const lease = { runId, leaseToken, controlVersion };
+  let success = processed !== undefined && !cycle.unconfirmed;
+  if (canFile && success) {
+    try {
+      const result = await request('service_file', lease, 360_000);
+      success = ['idle', 'filed', 'held', 'lifecycle_rearmed'].includes(result?.status);
+    } catch {
+      success = false;
+    }
+  }
+  // Never replay a filing request when either its response or the final acknowledgement is lost.
+  if (!signal.aborted) await request('cycle_finish', { ...lease, success }).catch(reportRetry);
+  return { processed, cycle: null };
+}
+
 export async function runDmsFourIntakeScan({ request, signal, scan, continuation }) {
   const job = continuation ?? await request('scan_claim');
   if (job === null) return { worked: false, continuation: null };
@@ -222,9 +406,9 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
   }
   const client = createDmsPilotClient(config.credentials, {
     shutdown: signal, erpOrigin: config.endpoint.origin, storageOrigin,
+    fourWorkerIntake: config.identity.agent === 'intake',
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
   });
-  const request = createDmsFourWorkerClient(config, { signal, getAccessToken: client.getAccessToken });
   let handler;
   if (config.identity.agent === 'intake') {
     const { createDmsFourIntakeHandler } = await import('./dms-four-intake.mjs');
@@ -232,7 +416,16 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
       env, signal, ...config.identity, client, authUserId: config.credentials.authUserId,
       allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
     });
+    if (config.allowCanonicalLiveOrigins && handler.source.intakeScopeSha256 !== config.identity.intakeScopeSha256) {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
   }
+
+  const transport = createDmsFourWorkerClient(config, {
+    signal, getAccessToken: client.getAccessToken, assertIntakeScope: handler?.assertIntakeScope,
+  });
+  const control = createDmsFourWorkerControl(transport, config.identity.buildRevision);
+  const { request } = control;
 
   function reportRetry(error) {
     if (!signal.aborted) {
@@ -244,17 +437,26 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
     }
   }
 
-  const state = { inFlight: false, observedVersion: undefined, acceptsWork: undefined };
   await Promise.all([
-    sendHeartbeats(request, signal, report, state),
+    sendHeartbeats(control, signal, report),
     (async () => {
       let scanContinuation = null;
       let nextScan = 0;
       let cycle = null;
       let nextCycle = 0;
       while (!signal.aborted) {
-        state.inFlight = true;
-        let waitMs = state.acceptsWork === false ? retryIntervalMs : idleQueueIntervalMs;
+        const revision = await control.begin();
+        if (revision === undefined) {
+          cycle = null;
+          scanContinuation = null;
+          await delay(idleQueueIntervalMs, undefined, { signal }).catch(error => {
+            if (!signal.aborted) throw error;
+          });
+          continue;
+        }
+        if (cycle && cycle.lease.controlVersion !== revision) cycle = null;
+        if (scanContinuation && scanContinuation.controlVersion !== revision) scanContinuation = null;
+        let waitMs = idleQueueIntervalMs;
         try {
           if (handler && performance.now() >= nextScan) {
             try {
@@ -272,6 +474,7 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
               if (run && Number.isSafeInteger(run.batchLimit) && run.batchLimit > 0) {
                 cycle = {
                   lease: { runId: run.runId, leaseToken: run.leaseToken, controlVersion: run.controlVersion },
+                  trigger: run.trigger,
                   remaining: run.batchLimit,
                 };
               }
@@ -282,25 +485,14 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
           }
 
           if (signal.aborted) break;
-          let processed;
-          try {
-            processed = await runDmsFourWorkerTick({ request, signal, intake: handler?.intake });
-            if (processed) waitMs = activeQueueIntervalMs;
-          } catch (error) {
-            reportRetry(error);
-            waitMs = retryIntervalMs;
-          }
-
-          if (cycle && !signal.aborted) {
-            if (processed) cycle.remaining--;
-            if (!processed || cycle.remaining === 0) {
-              const { lease } = cycle;
-              cycle = null;
-              await request('cycle_finish', { ...lease, success: processed !== undefined }).catch(reportRetry);
-            }
-          }
+          const step = await runDmsFourQueueStep({
+            request, signal, intake: handler?.intake, cycle, agent: config.identity.agent, env, reportRetry,
+          });
+          cycle = step.cycle;
+          if (step.processed) waitMs = activeQueueIntervalMs;
+          if (step.processed === undefined) waitMs = retryIntervalMs;
         } finally {
-          state.inFlight = false;
+          control.end();
         }
         await delay(waitMs - Math.floor(Math.random() * 500), undefined, { signal }).catch(error => {
           if (!signal.aborted) throw error;

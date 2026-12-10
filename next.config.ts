@@ -22,6 +22,16 @@ const buildId=diagnosticBuildId();
 
 const nextConfig: NextConfig = {
   distDir,
+  webpack(config, { webpack }) {
+    // ExcelJS streams local workbooks. Its patched unzipper also offers an
+    // optional S3 reader. Do not bundle that reader's absent SDK or affect
+    // resolution for any real AWS client elsewhere in the application.
+    config.plugins.push(new webpack.IgnorePlugin({
+      resourceRegExp: /^@aws-sdk\/client-s3$/,
+      contextRegExp: /[\\/]node_modules[\\/]unzipper[\\/]lib[\\/]Open$/,
+    }));
+    return config;
+  },
   // Use the same public source identity for diagnostics and Next's navigation
   // version-skew protection. Development HMR does not need deployment reloads.
   env: { NEXT_PUBLIC_ALGT_BUILD_COMMIT: buildId },

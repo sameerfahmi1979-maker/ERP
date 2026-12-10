@@ -61,6 +61,33 @@ describe("CICPA personnel pass evidence", () => {
     }
   });
 
+  it("holds conflicting strip readings even when another crop offers a single scope", () => {
+    const onshore = { ...focusedFront[1], text: "تصريح دخول بري" };
+    const mixed = { ...onshore, text: "تصريح دخول بري\nتصريح دخول بحري" };
+    const broad = { page: 1, method: "tesseract-card-region-ocr", bounds: frontBounds,
+      text: "NATIONAL GUARD\nتصريح دخول بحري" };
+    const mixedBroad = { ...broad, text: "NATIONAL GUARD\nتصريح دخول بحري\nتصريح دخول بري" };
+    for (const crops of [
+      [...focusedFront, mixed],
+      [mixed, ...focusedFront],
+      [...focusedFront, onshore, broad],
+      [broad, ...focusedFront, onshore],
+      [mixedBroad, ...focusedFront],
+    ]) {
+      expect(readCicpaLayout(crops, "CICPA_PASS")).toEqual({
+        profileId: null, fields: {}, reasons: ["cicpa_scope_strip_conflicting"], limitToProofFields: true,
+      });
+    }
+  });
+
+  it("retains a consistent repeated strip and ignores an out-of-frame conflicting crop", () => {
+    const outside = { ...focusedFront[1], bounds: [1, 1, 5, 5] as const, text: "تصريح دخول بري" };
+    expect(readCicpaLayout([...focusedFront, focusedFront[1], outside], "CICPA_PASS")).toMatchObject({
+      profileId: "cicpa-offshore", fields: { access_scope: { value: "offshore" } },
+      reasons: ["cicpa_regions_require_verification"],
+    });
+  });
+
   it("does not reuse a date from another card frame or infer the scope from an authority-only crop", () => {
     const wrongFrame = { ...focusedFront[2], cardBounds: [81, 100, 280, 379] as const };
     const result = readCicpaLayout([...focusedFront.slice(0, 2), wrongFrame], "CICPA_PASS");
@@ -100,6 +127,17 @@ describe("CICPA personnel pass evidence", () => {
         passNumber: { value: "0000123456", evidence: { page: 2, region: "reverse-pass", side: "reverse" } },
       },
     });
+  });
+
+  it("withholds a reviewed location phrase made only of tatweel", () => {
+    const evidence = fixture().map(entry =>
+      entry.region === "locations" ? { ...entry, text: "موقع الاختبار / ـــ" } : entry
+    );
+    const result = parseCicpaEvidence(evidence);
+    expect(result.status).toBe("held");
+    expect(result.issues).toContainEqual({ code: "unreadable", region: "locations" });
+    expect(result.fields.locationsArabic).toBeUndefined();
+    expect(result.variant).toBe("onshore");
   });
 
   it("accepts a combined card and keeps offshore group wording unchanged", () => {

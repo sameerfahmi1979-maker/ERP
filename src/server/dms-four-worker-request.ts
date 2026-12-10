@@ -1,8 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { BATCH_MAX_BYTES } from "@/lib/dms/batch-admission";
 import { singleUploadRequestSchema } from "@/lib/dms/single-upload-admission";
 
 const id = z.int().positive();
+// The original goes directly to Storage. Bound its declared size across reservation and completion.
+const intakeBytes = id.max(BATCH_MAX_BYTES);
 const identity = z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/);
 const token = z.string().regex(/^[A-Za-z0-9_.~-]{32,512}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -13,6 +16,8 @@ const scope = {
   branchId: id,
   serviceId: identity,
   buildRevision: identity,
+  intakeScopeSha256: hash.optional(),
+  intakeSourceKey: identity.optional(),
 };
 const lease = { jobId: id, fence: id, controlVersion: z.int().nonnegative() };
 const scanLease = { runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative() };
@@ -39,7 +44,7 @@ const checkpoint = z.strictObject({
   fullInventoryIncomplete: z.boolean().optional(),
 });
 const intakeReceipt = z.looseObject({
-  originalHash: hash.optional(), byteCount: id.optional(), mime: z.string().max(255).optional(),
+  originalHash: hash.optional(), byteCount: intakeBytes.optional(), mime: z.string().max(255).optional(),
   reason: z.string().max(180).optional(), documentId: id.optional(),
 });
 const command = z.discriminatedUnion("action", [
@@ -49,8 +54,9 @@ const command = z.discriminatedUnion("action", [
   z.strictObject({
     ...scope, ...lease, action: z.literal("begin_effect"),
     checkDuplicate: z.literal(true).optional(),
-    effect: z.strictObject({ originalHash: hash, byteCount: id, mime: z.string().min(1).max(255) }),
+    effect: z.strictObject({ originalHash: hash, byteCount: intakeBytes, mime: z.string().min(1).max(255) }),
   }),
+  z.strictObject({ ...scope, ...scanLease, agent: z.literal("review"), action: z.literal("service_file") }),
   z.strictObject({ ...scope, ...scanLease, action: z.literal("cycle_finish"), success: z.boolean() }),
   z.strictObject({ ...scope, ...lease, action: z.literal("intake_admit"), request: singleUploadRequestSchema }),
   z.strictObject({
@@ -72,6 +78,7 @@ const command = z.discriminatedUnion("action", [
 const binding = z.strictObject({
   token, companyId: id, branchId: id, serviceId: identity, actorId: id,
   sourceKey: identity.optional(),
+  intakeScopeSha256: hash.optional(),
 });
 const bindings = z.partialRecord(stage, binding);
 export type DmsFourWorkerCommand = z.infer<typeof command>;
@@ -100,6 +107,15 @@ export function authenticateDmsFourWorker(input: DmsFourWorkerCommand, workerTok
     const entry = configured.data[input.agent];
     if (!entry || entry.companyId !== input.companyId || entry.branchId !== input.branchId ||
         entry.serviceId !== input.serviceId) return null;
+    // Both sides must carry the same approved root binding. The pilot has
+    // neither field. A partial or downgraded HR request must never reach an RPC.
+    if (entry.intakeScopeSha256 !== undefined || input.intakeScopeSha256 !== undefined ||
+        input.intakeSourceKey !== undefined) {
+      if (input.agent !== "intake" || !entry.intakeScopeSha256 ||
+          entry.intakeScopeSha256 === "0".repeat(64) ||
+          entry.intakeScopeSha256 !== input.intakeScopeSha256 ||
+          !entry.sourceKey || entry.sourceKey !== input.intakeSourceKey) return null;
+    }
     const expected = Buffer.from(entry.token);
     const presented = Buffer.from(workerToken);
     return expected.length === presented.length && timingSafeEqual(expected, presented) ? entry : null;

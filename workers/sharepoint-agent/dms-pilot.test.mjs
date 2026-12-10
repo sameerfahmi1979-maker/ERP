@@ -150,6 +150,42 @@ test('sends explicit JPEG and PNG bytes with their declared MIME and rejects mis
   assert.equal(calls.length, 2);
 });
 
+test('only the four-worker intake transport can PUT more than 3 MiB, up to exactly 50 MiB', async () => {
+  const pilotLimit = 3 * 1024 * 1024;
+  const intakeLimit = 50 * 1024 * 1024;
+  const payload = Buffer.alloc(intakeLimit + 1);
+  Buffer.from('89504e470d0a1a0a', 'hex').copy(payload);
+  const slot = { code, uploadUrl: `/storage/v1/object/upload/sign/dms-temp/sessions/${code}/scan.png?token=mock`,
+    fourWorkerIntake: true, maxBytes: payload.length };
+  const sent = [];
+  const fetch = async (url, options) => {
+    sent.push({ url, options });
+    return new Response(null, { status: 200 });
+  };
+  const pilot = createDmsPilotClient({ ...config, fourWorkerIntake: true }, { fetch });
+  const intake = createDmsPilotClient(config, { fetch, fourWorkerIntake: true });
+  const pilotBody = payload.subarray(0, pilotLimit);
+  const intakeBody = payload.subarray(0, intakeLimit);
+
+  await pilot.upload(slot, pilotBody, 'image/png');
+  await assert.rejects(pilot.upload(slot, payload.subarray(0, pilotLimit + 1), 'image/png'), /pilot_invalid_upload_content/);
+  await intake.upload(slot, intakeBody, 'image/png');
+  await assert.rejects(intake.upload(slot, payload, 'image/png'), /pilot_invalid_upload_content/);
+  await assert.rejects(intake.upload(slot, intakeBody, 'application/pdf'), /pilot_invalid_upload_content/);
+  await assert.rejects(intake.upload({ ...slot, uploadUrl: 'https://example.invalid' + slot.uploadUrl }, intakeBody, 'image/png'),
+    /pilot_invalid_storage_destination/);
+
+  assert.equal(sent.length, 2);
+  for (const [index, body] of [pilotBody, intakeBody].entries()) {
+    const { url, options } = sent[index];
+    assert.equal(url.pathname + url.search, slot.uploadUrl);
+    assert.equal(options.method, 'PUT');
+    assert.equal(options.body, body);
+    assert.deepEqual(options.headers, { 'Content-Type': 'image/png', 'x-upsert': 'false' });
+    assert.equal(options.redirect, 'error');
+  }
+});
+
 test('reads filing types and intake field definitions from the native DMS catalog', async () => {
   const types = [{ id: 84, label: 'Training Certificate', expiryRequired: true, confidentiality: 'internal' }];
   const fields = [{ id: 141, code: 'certificate_no', type: 'text', required: true }];

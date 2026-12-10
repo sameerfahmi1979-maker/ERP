@@ -10,6 +10,7 @@
  */
 
 import { logger } from "@/lib/logger";
+import { createHash } from "node:crypto";
 import path from "path";
 import { pathToFileURL } from "node:url";
 
@@ -47,6 +48,76 @@ async function loadLocalPdf(buffer: Buffer, stopAtErrors = false) {
     verbosity: 0,
     stopAtErrors,
   });
+}
+
+export interface DigitalPdfTextCoverage {
+  sourceSha256: string;
+  textSha256: string;
+  originalPages: number;
+  processedPages: number;
+}
+
+/** Prove the local reader included each original page. A parser's total page
+ * count alone can include skipped pages or pages containing only a scan. */
+export async function verifyDigitalPdfText(
+  buffer: Buffer, text: string, pageCount: number,
+): Promise<DigitalPdfTextCoverage | undefined> {
+  if (!Number.isSafeInteger(pageCount) || pageCount < 1 || !text.trim() || text.length > 48_000) return;
+  let loadingTask: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
+  try {
+    loadingTask = await loadLocalPdf(buffer, true);
+    const pdf = await loadingTask.promise;
+    if (pdf.numPages !== pageCount || pdf.isPureXfa) return;
+    const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const rasterOps = new Set<number>(Object.entries(OPS).flatMap(([name, code]) =>
+      typeof code === "number" && /^paint.*(?:Image|Jpeg)/u.test(name) ? [code] : []));
+    if (!rasterOps.size) return;
+
+    const normalize = (value: string) => value.replace(/\s+/gu, " ").trim();
+    const expected = normalize(text);
+    let offset = 0;
+    let processedPages = 0;
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+      const page = await pdf.getPage(pageNumber);
+      try {
+        if (page.pageNumber !== pageNumber) return;
+        const operations = await page.getOperatorList();
+        if (operations.fnArray.some((op: number) => rasterOps.has(op))) return;
+
+        const content = await page.getTextContent();
+        let previousY: number | undefined;
+        let pageText = "";
+        for (const item of content.items) {
+          if (!("str" in item)) continue;
+          const y: number = item.transform[5];
+          if (!Number.isFinite(y)) return;
+          if (previousY !== undefined && y !== previousY) pageText += "\n";
+          pageText += item.str + (item.hasEOL ? "\n" : "");
+          if (pageText.length > VERIFICATION_TEXT_LIMIT) return;
+          previousY = item.hasEOL ? undefined : y;
+        }
+        const actual = normalize(pageText);
+        if (isPdfTextEmpty(actual)) return;
+        const fragment = (pageNumber === 1 ? "" : " ") + actual;
+        if (!expected.startsWith(fragment, offset)) return;
+        offset += fragment.length;
+        processedPages++;
+      } finally {
+        page.cleanup();
+      }
+    }
+    if (processedPages !== pageCount || offset !== expected.length) return;
+    return {
+      originalPages: pdf.numPages, processedPages,
+      sourceSha256: createHash("sha256").update(buffer).digest("hex"),
+      textSha256: createHash("sha256").update(text).digest("hex"),
+    };
+  } catch {
+    // Verification errors leave the original text available for manual review.
+    return;
+  } finally {
+    await loadingTask?.destroy().catch(() => undefined);
+  }
 }
 
 type SinglePdfPage = { status: "read"; text: string } | { status: "not_single_page" } | { status: "unreadable" };

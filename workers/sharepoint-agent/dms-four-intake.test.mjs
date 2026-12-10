@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { ConnectionError } from './connection.mjs';
-import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
+import { createDmsFourIntakeAdapter, createDmsFourIntakeHandler } from './dms-four-intake.mjs';
+import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourQueueStep } from './dms-four-worker.mjs';
 import { createDmsPilotClient } from './dms-pilot.mjs';
 
 const bytes = Buffer.from('%PDF-1.7\nOriginal fixture\n%%EOF');
@@ -15,6 +16,112 @@ const code = 'A'.repeat(32);
 const scanTime = 1796300000000;
 const checkpoint = { mode: 'delta', deltaCursor: 'original-cursor', folders: [],
   lastReconciledAt: scanTime - 60_000, fullInventory: false, fullInventoryIncomplete: false };
+
+// Reference vector for the reviewed manifest and the independent ERP binding.
+// Serialize with JSON.stringify and no trailing newline. Only the site is folded.
+const hrVector = [
+  'hr_root', 1, 2, 'fixture_hr', '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222',
+  'fixture.sharepoint.com,33333333-3333-4333-8333-333333333333,44444444-4444-4444-8444-444444444444',
+  'fixture-drive', 'root', 'fixture-index', 'fixture-catalog',
+];
+const hrPins = {
+  sourceCommit: 'a'.repeat(40), workerImage: 'fixture/worker@sha256:' + 'b'.repeat(64),
+  intakeArtifactSha256: 'c'.repeat(64), intakeScope: 'hr_root',
+  intakeScopeSha256: 'b77f20283839c21a3e4a5a8fff0cec7611021da17799469b3b138b8347695d8a',
+};
+
+function hrSettings() {
+  return {
+    DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify(hrPins),
+    DMS_FOUR_INTAKE_SCOPE: 'hr_root', DMS_FOUR_INTAKE_SOURCE_KEY: 'fixture_hr',
+    DMS_FOUR_WORKER_COMPANY_ID: '1', DMS_FOUR_WORKER_BRANCH_ID: '2',
+    GRAPH_TENANT_ID: hrVector[4], GRAPH_CLIENT_ID: hrVector[5], GRAPH_SITE_ID: hrVector[6].toUpperCase(),
+    GRAPH_DRIVE_ID: 'fixture-drive', GRAPH_SOURCE_FOLDER_ID: 'root', GRAPH_HR_ROOT_FOLDER_ID: 'root',
+    GRAPH_INDEX_FOLDER_ID: 'fixture-index', GRAPH_CATALOG_FOLDER_ID: 'fixture-catalog',
+    GRAPH_CLIENT_SECRET: 'fixture-only',
+  };
+}
+
+function boundIntake(env, overrides = {}) {
+  return createDmsFourIntakeHandler({ ...config, env, client: {}, allowCanonicalLiveOrigins: true, ...overrides });
+}
+
+test('HR binds the Graph identity, three folder IDs and logical ERP source to the reviewed scope digest', () => {
+  assert.equal(createHash('sha256').update(JSON.stringify(hrVector), 'utf8').digest('hex'), hrPins.intakeScopeSha256);
+  const handler = boundIntake(hrSettings());
+  assert.equal(handler.source.intakeScope, 'hr_root');
+  assert.equal(handler.source.intakeScopeSha256, hrPins.intakeScopeSha256);
+  assert.ok(Object.isFrozen(handler.source));
+  handler.assertIntakeScope();
+  for (const changed of [
+    { GRAPH_TENANT_ID: hrVector[5] }, { GRAPH_CLIENT_ID: hrVector[4] },
+    { GRAPH_SITE_ID: hrVector[6].replace('fixture.', 'sibling.') }, { GRAPH_DRIVE_ID: 'Fixture-drive' },
+    { GRAPH_SOURCE_FOLDER_ID: 'other', GRAPH_HR_ROOT_FOLDER_ID: 'other' },
+    { GRAPH_INDEX_FOLDER_ID: 'sibling' }, { GRAPH_CATALOG_FOLDER_ID: 'sibling' },
+    { GRAPH_INDEX_FOLDER_ID: 'fixture-catalog', GRAPH_CATALOG_FOLDER_ID: 'fixture-index' },
+    { DMS_FOUR_INTAKE_SOURCE_KEY: 'pilot' }, { DMS_FOUR_INTAKE_SOURCE_KEY: undefined },
+  ]) {
+    assert.throws(() => boundIntake({ ...hrSettings(), ...changed }), /dms_intake_scope_unverified/);
+  }
+  for (const changed of [{ companyId: 3 }, { branchId: 3 }]) {
+    assert.throws(() => boundIntake(hrSettings(), changed), /dms_intake_scope_unverified/);
+  }
+});
+
+test('HR refuses a missing, malformed, ambiguous or mismatched manifest before Graph access', () => {
+  for (const raw of [
+    undefined, '', '{', 'null', JSON.stringify({ ...hrPins, intakeScope: 'pilot' }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: undefined }), JSON.stringify({ ...hrPins, workerImage: 'latest' }),
+    JSON.stringify({ ...hrPins, sourceCommit: '' }), JSON.stringify({ ...hrPins, intakeArtifactSha256: '0'.repeat(64) }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: '0'.repeat(64) }),
+    JSON.stringify({ ...hrPins, intakeScopeSha256: hrPins.intakeScopeSha256.toUpperCase() }),
+    JSON.stringify(hrPins).replace('{', '{"intakeScopeSha256":"ignored",'),
+  ]) {
+    assert.throws(() => boundIntake({ ...hrSettings(), DMS_FOUR_WORKER_RELEASE_MANIFEST: raw }),
+      /dms_intake_scope_unverified/);
+  }
+});
+
+test('a changed HR binding stops scans and recovery across lease checks until a fresh handler starts', async () => {
+  const settings = hrSettings();
+  const handler = boundIntake(settings);
+  const original = settings.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  delete settings.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  await assert.rejects(handler.scan({ job: { checkpoint }, assertCurrent: async () => assert.fail('stale scope') }),
+    /dms_intake_scope_changed/);
+  settings.DMS_FOUR_WORKER_RELEASE_MANIFEST = original;
+  assert.throws(() => handler.assertIntakeScope(), /dms_intake_scope_changed/);
+
+  const job = { ...config, stage: 'intake', reconcile: true, sourceItem: item, sourceVersion: item.version,
+    operationId, effectReceipt: { originalHash, byteCount: item.size, mime: item.mime } };
+  const fresh = boundIntake(settings);
+  await assert.rejects(fresh.intake({ job, assertCurrent: async () => { settings.GRAPH_CATALOG_FOLDER_ID = 'sibling'; },
+    recoverIntake: async () => assert.fail('binding changed during lease check') }), /dms_intake_scope_changed/);
+
+  const rotated = hrSettings();
+  const inFlight = boundIntake(rotated);
+  await assert.rejects(inFlight.intake({ job, assertCurrent: async () => {}, recoverIntake: async () => {
+    const next = [...hrVector];
+    next[3] = 'replacement';
+    rotated.DMS_FOUR_INTAKE_SOURCE_KEY = 'replacement';
+    rotated.DMS_FOUR_WORKER_RELEASE_MANIFEST = JSON.stringify({ ...hrPins,
+      intakeScopeSha256: createHash('sha256').update(JSON.stringify(next)).digest('hex') });
+    return { status: 'uploaded', intakeId: 123, ...job.effectReceipt };
+  } }), /dms_intake_scope_changed/);
+  boundIntake(rotated).assertIntakeScope();
+});
+
+test('explicit pilot scope still runs without any HR release or source-key pins', () => {
+  const env = hrSettings();
+  for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID',
+    'DMS_FOUR_INTAKE_SOURCE_KEY']) delete env[key];
+  env.GRAPH_PILOT_FOLDER_ID = env.GRAPH_SOURCE_FOLDER_ID;
+  env.DMS_FOUR_INTAKE_SCOPE = 'pilot';
+  env.DMS_FOUR_WORKER_RELEASE_MANIFEST = JSON.stringify({ ...hrPins, intakeScope: 'pilot', intakeScopeSha256: undefined });
+  const { source } = boundIntake(env);
+  assert.equal(source.intakeScope, 'pilot');
+  assert.equal(Object.hasOwn(source, 'intakeScopeSha256'), false);
+});
 
 function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime } = {}) {
   const calls = [];
@@ -215,6 +322,116 @@ test('an incomplete full inventory stays incomplete across delta and moved-folde
   assert.equal(full.checkpoint.lastReconciledAt, scanTime);
 });
 
+test('an incomplete walk retries after fifteen minutes and another incomplete walk restarts the delay', async () => {
+  let time = scanTime;
+  const f = fixture({ now: () => time, graph: { inventoryWindowUnchanged: async () => false } });
+  const step = checkpoint => f.adapter.scan({ checkpoint, fence: async () => true });
+  const initial = await step(null);
+  assert.equal(initial.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(initial.checkpoint.lastReconciledAt, scanTime);
+
+  time += 15 * 60 * 1000 - 1;
+  const early = await step(initial.checkpoint);
+  assert.equal(early.more, false);
+  assert.equal(early.checkpoint.mode, 'delta');
+  assert.equal(early.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(early.checkpoint.lastReconciledAt, scanTime);
+
+  time++;
+  const retry = await step(early.checkpoint);
+  assert.deepEqual(retry, {
+    checkpoint: { ...early.checkpoint, mode: 'inventory', folders: [{ id: 'root', cursor: null }],
+      fullInventory: true, fullInventoryIncomplete: false },
+    changes: [], more: true,
+  });
+  const failed = await step(retry.checkpoint);
+  assert.equal(failed.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(failed.checkpoint.lastReconciledAt, time);
+  const drained = await step(failed.checkpoint);
+  assert.equal(drained.more, false);
+  assert.equal(drained.checkpoint.mode, 'delta');
+  assert.equal(drained.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(f.calls.filter(call => call[0] === 'inventory').length, 2);
+});
+
+test('an overdue incomplete walk drains delta and moved folders before opening a fresh inventory generation', async () => {
+  const overdue = { ...checkpoint, fullInventoryIncomplete: true, lastReconciledAt: scanTime - 25 * 60 * 60 * 1000 };
+  const pages = [
+    { cursor: 'continuation', more: true, changes: [] },
+    { cursor: 'after-move', more: false, changes: [{ kind: 'folder', id: 'moved' }] },
+    { cursor: 'after-file', more: false, changes: [{ kind: 'file', ...item }] },
+    { cursor: 'quiet', more: false, changes: [] },
+  ];
+  const cursors = [];
+  const f = fixture({ graph: { readChangePage: async cursor => {
+    cursors.push(cursor);
+    return pages.shift();
+  } } });
+  const step = checkpoint => f.adapter.scan({ checkpoint, fence: async () => true });
+  const first = await step(overdue);
+  assert.equal(first.more, true);
+  assert.equal(first.checkpoint.mode, 'delta');
+  const moved = await step(first.checkpoint);
+  assert.deepEqual(moved.checkpoint.folders, [{ id: 'moved', cursor: null }]);
+  assert.equal(moved.checkpoint.fullInventory, false);
+  const subtree = await step(moved.checkpoint);
+  assert.equal(subtree.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(subtree.checkpoint.lastReconciledAt, overdue.lastReconciledAt);
+  const file = await step(subtree.checkpoint);
+  assert.deepEqual(file.changes, [{ kind: 'file', ...item }]);
+  assert.equal(file.checkpoint.mode, 'delta');
+  assert.equal(file.checkpoint.fullInventoryIncomplete, true);
+  const retry = await step(file.checkpoint);
+  assert.deepEqual(cursors, [checkpoint.deltaCursor, 'continuation', 'after-move', 'after-file']);
+  assert.deepEqual(retry, {
+    checkpoint: { ...overdue, mode: 'inventory', deltaCursor: 'quiet', folders: [{ id: 'root', cursor: null }],
+      fullInventory: true, fullInventoryIncomplete: false },
+    changes: [], more: true,
+  });
+  const completed = await step(retry.checkpoint);
+  assert.deepEqual(completed.checkpoint, { ...checkpoint, deltaCursor: 'quiet', lastReconciledAt: scanTime });
+  assert.deepEqual(f.calls.filter(call => call[0] === 'inventory'), [
+    ['inventory', 'root', 'moved', null], ['inventory', 'root', 'root', null],
+  ]);
+});
+
+test('reserved queue entries, discovery metadata and stale Intake jobs never reach an upload', async () => {
+  const graph = {
+    verifySource: async () => {},
+    readReconciliationFile: async () => assert.fail('reserved bytes must not be requested'),
+  };
+  const adapter = createDmsFourIntakeAdapter({
+    graph, client: {}, config: { ...config, indexId: 'private-index', catalogId: 'private-catalog' }, now: () => scanTime,
+  });
+  const fence = async () => true;
+  for (const id of ['private-index', 'private-catalog']) {
+    const protectedFile = { ...item, id: 'moved-file', ancestors: ['nested', id, config.sourceId] };
+    const visible = { ...item, ancestors: [config.sourceId] };
+    const changes = [
+      { kind: 'unavailable', id: protectedFile.id, reason: 'source_location_unconfirmed' },
+      { kind: 'file', ...visible },
+    ];
+    graph.readReconciliationPage = async (_root, folder) => {
+      assert.equal(folder, config.sourceId);
+      return { entries: [{ folder: id }, { file: protectedFile }, { file: visible }, { folder: 'ordinary' }], next: null };
+    };
+    graph.readChangePage = async () => ({ cursor: 'next', more: false, changes: [
+      { id, kind: 'folder' }, { ...protectedFile, kind: 'file' }, { ...visible, kind: 'file' }, { id: 'ordinary', kind: 'folder' },
+    ] });
+    const stale = await adapter.scan({ checkpoint: { ...checkpoint, mode: 'inventory', fullInventory: true,
+      folders: [{ id, cursor: null }, { id: config.sourceId, cursor: null }] }, fence });
+    assert.deepEqual(stale.changes, []);
+    assert.equal(stale.checkpoint.fullInventoryIncomplete, true);
+    for (const saved of [stale.checkpoint, checkpoint]) {
+      const page = await adapter.scan({ checkpoint: saved, fence });
+      assert.deepEqual(page.changes, changes);
+      assert.deepEqual(page.checkpoint.folders, [{ id: 'ordinary', cursor: null }]);
+    }
+    const held = await adapter.intake({ item: protectedFile, operationId, fence });
+    assert.deepEqual(held, { outcome: 'held', receipt: { reason: 'native_intake_source_unavailable' } });
+  }
+});
+
 test('an inconclusive transient probe or a lost lease leaves the last full inventory page available for retry', async () => {
   const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor: 'last-page' }] };
   for (const loseLease of [false, true]) {
@@ -325,4 +542,181 @@ test('custom local ERP login is single-flight and refuses nonlocal upload or leg
   assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://erp.algt.net' }), { message: 'loopback_origin_invalid' });
   assert.throws(() => createDmsPilotClient(config, { erpOrigin: 'https://other.example', allowCanonicalLiveOrigins: true }),
     { message: 'pilot_origin_invalid' });
+});
+
+test('classifies size boundaries before fetching an original or reserving an upload', async () => {
+  const limit = 50 * 1024 * 1024;
+  const sizes = [3 * 1024 * 1024 + 1, limit, limit + 1];
+  const entries = sizes.map((size, i) => ({ file: { ...item, id: 'sample-' + i, size } }));
+  const f = fixture({ graph: { readReconciliationPage: async () => ({ entries, next: null }) } });
+  const page = await f.adapter.scan({ checkpoint: null, fence: async () => true });
+  assert.deepEqual(page.changes.map(c => c.kind), ['file', 'file', 'unsupported']);
+  const result = await f.adapter.intake({ ...f.intakeArgs, item: page.changes[2] });
+  assert.deepEqual(result, { outcome: 'held', receipt: { reason: 'source_size_exceeded' } });
+  assert.ok(!f.calls.some(call => ['source', 'begin', 'admit', 'upload'].includes(call[0])));
+});
+
+test('rejects a bound size mismatch before the first upload effect', async () => {
+  const f = fixture();
+  const result = await f.adapter.intake({ ...f.intakeArgs, item: { ...item, size: 50 * 1024 * 1024 } });
+  assert.equal(result.outcome, 'held');
+  assert.equal(result.receipt.reason, 'source_binding_changed');
+  assert.ok(!f.calls.some(call => ['begin', 'admit', 'upload'].includes(call[0])));
+});
+
+// Exercise the same heartbeat and lease checks used by the live worker loop.
+const workerState = {
+  workerBound: true, workerBuild: 'worker-build', enabled: true, paused: false,
+  revision: 4, acknowledgedRevision: 4, mode: 'recommend',
+};
+
+test('work starts only after a valid bound heartbeat and an acknowledged revision, including revision zero', async () => {
+  const calls = [];
+  let state = { ...workerState, revision: 0, acknowledgedRevision: null };
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    return state;
+  }, workerState.workerBuild);
+  assert.equal(await control.begin(), undefined);
+  await control.heartbeat();
+  assert.equal(await control.begin(), undefined);
+  state.acknowledgedRevision = 0;
+  await control.heartbeat();
+  assert.deepEqual(calls, [['heartbeat', undefined], ['heartbeat', 0]]);
+  assert.equal(await control.begin(), 0);
+  control.end();
+
+  for (const change of [{ enabled: false }, { paused: true }, { mode: 'observe' }, { acknowledgedRevision: 3 }]) {
+    state = { ...workerState, ...change };
+    await control.heartbeat();
+    assert.equal(await control.begin(), undefined);
+    for (const action of ['claim', 'cycle_claim', 'scan_claim']) {
+      await assert.rejects(control.request(action), /claim_superseded/);
+    }
+  }
+  for (const change of [{ workerBuild: 'other' }, { workerBound: false }, { paused: 'false' },
+    { revision: 3, acknowledgedRevision: 3 }, { acknowledgedRevision: 5 }, { acknowledgedRevision: undefined }]) {
+    state = { ...workerState };
+    await control.heartbeat();
+    state = { ...workerState, ...change };
+    await assert.rejects(control.heartbeat(), /heartbeat_unconfirmed/);
+    assert.equal(await control.begin(), undefined);
+  }
+  assert.ok(calls.every(([action]) => action === 'heartbeat'));
+});
+
+async function scheduledReviewStep(control, controlVersion) {
+  assert.equal(await control.begin(), controlVersion);
+  try {
+    return await runDmsFourQueueStep({
+      request: control.request, signal: new AbortController().signal, agent: 'review',
+      cycle: { trigger: 'scheduled', remaining: 1, lease: { runId: operationId, leaseToken: config.authUserId, controlVersion } },
+      env: { DMS_FOUR_SERVICE_FILING: 'enabled' }, reportRetry: () => {},
+    });
+  } finally {
+    control.end();
+  }
+}
+
+test('an empty claim after pause cannot trigger filing, and a resumed cycle can recover a retained receipt', async () => {
+  let state = workerState;
+  const calls = [];
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    if (action === 'heartbeat') return state;
+    if (action === 'claim') {
+      if (state.revision === 4) state = { ...workerState, revision: 5, paused: true };
+      return null;
+    }
+    if (action === 'service_file') return { status: 'filed' };
+    if (action === 'cycle_finish') return { status: details.success ? 'completed' : 'failed' };
+    throw new Error(action);
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  assert.deepEqual(await scheduledReviewStep(control, 4), { processed: false, cycle: null });
+  assert.deepEqual(calls, [['heartbeat', undefined], ['claim', undefined], ['heartbeat', undefined]]);
+  state = { ...state, acknowledgedRevision: 5 };
+  await control.heartbeat();
+  assert.deepEqual(calls.at(-1), ['heartbeat', 5]);
+  assert.equal(await control.begin(), undefined);
+  state = { ...state, revision: 6, paused: false };
+  await control.heartbeat();
+  assert.equal(await control.begin(), undefined);
+  state = { ...state, acknowledgedRevision: 6 };
+  await control.heartbeat();
+  await scheduledReviewStep(control, 6);
+  assert.deepEqual(calls.slice(-4), [['claim', undefined], ['heartbeat', undefined],
+    ['service_file', undefined], ['cycle_finish', undefined]]);
+});
+
+test('an in-flight filing settles once, without acknowledging a pause early or sending a stale cycle finish', async () => {
+  let state = workerState;
+  const calls = [];
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    if (action === 'heartbeat') return state;
+    if (action === 'claim') return null;
+    if (action === 'service_file') {
+      state = { ...workerState, revision: 5, paused: true };
+      await control.heartbeat();
+      return { status: 'filed' };
+    }
+    throw new Error(action);
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  await scheduledReviewStep(control, 4);
+  assert.deepEqual(calls.map(([action]) => action), ['heartbeat', 'claim', 'heartbeat', 'service_file', 'heartbeat']);
+  assert.equal(calls.at(-1)[1], undefined);
+  await control.heartbeat();
+  assert.deepEqual(calls.at(-1), ['heartbeat', 5]);
+});
+
+test('a stop while acquiring an actor token prevents dispatch in every worker mode', async () => {
+  for (const [agent, action] of [['intake', 'begin_effect'], ['ai_fill', 'execute'], ['review', 'service_file'], ['lifecycle', 'execute']]) {
+    let state = workerState;
+    let tokenRequests = 0;
+    const actions = [];
+    const transport = createDmsFourWorkerClient({ identity: { agent, buildRevision: workerState.workerBuild } }, {
+      signal: new AbortController().signal,
+      getAccessToken: async () => {
+        // Review also performs a read-only heartbeat before requesting the filing token.
+        if (++tokenRequests === (action === 'service_file' ? 3 : 2)) {
+          state = { ...workerState, revision: 5, paused: true };
+          await control.heartbeat();
+        }
+        return 'synthetic-token';
+      },
+      fetcher: async (_url, { body }) => {
+        actions.push(JSON.parse(body).action);
+        return Response.json({ success: true, data: state });
+      },
+    });
+    const control = createDmsFourWorkerControl(transport, workerState.workerBuild);
+    await control.heartbeat();
+    assert.equal(await control.begin(), 4);
+    await assert.rejects(control.request(action, { controlVersion: 4 }), /claim_superseded/);
+    assert.deepEqual(actions, action === 'service_file' ? ['heartbeat', 'heartbeat', 'heartbeat'] : ['heartbeat', 'heartbeat']);
+    control.end();
+  }
+});
+
+test('a failed heartbeat or a superseded claim stops the whole step until an idle heartbeat', async () => {
+  let unavailable = false;
+  const control = createDmsFourWorkerControl(async action => {
+    if (action === 'claim') return { controlVersion: 5, jobId: 8, fence: 2 };
+    if (unavailable) throw new Error('unavailable');
+    return workerState;
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  assert.equal(await control.begin(), 4);
+  await assert.rejects(control.request('claim'), /claim_superseded/);
+  await control.heartbeat();
+  await assert.rejects(control.request('execute', { controlVersion: 4 }), /claim_superseded/);
+  control.end();
+  await control.heartbeat();
+  assert.equal(await control.begin(), 4);
+  unavailable = true;
+  await assert.rejects(control.heartbeat(), /unavailable/);
+  await assert.rejects(control.request('scan_commit', { controlVersion: 4 }), /claim_superseded/);
+  control.end();
 });

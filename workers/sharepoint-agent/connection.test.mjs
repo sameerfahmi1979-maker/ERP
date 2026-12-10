@@ -10,6 +10,11 @@ const env = {
   GRAPH_SOURCE_FOLDER_ID: 'source-folder',
   GRAPH_INDEX_FOLDER_ID: 'index-folder',
 };
+const fixtureSite = 'fixture.sharepoint.com,11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222';
+const pilotEnv = { ...env, GRAPH_SITE_ID: fixtureSite, DMS_FOUR_INTAKE_SCOPE: 'pilot',
+  GRAPH_PILOT_FOLDER_ID: env.GRAPH_SOURCE_FOLDER_ID };
+const hrEnv = { ...env, GRAPH_SITE_ID: fixtureSite, DMS_FOUR_INTAKE_SCOPE: 'hr_root',
+  GRAPH_HR_ROOT_FOLDER_ID: env.GRAPH_SOURCE_FOLDER_ID, GRAPH_CATALOG_FOLDER_ID: 'catalog-folder' };
 const root = `https://graph.microsoft.com/v1.0/drives/${env.GRAPH_DRIVE_ID}`;
 const delta = `${root}/root/delta?token=latest&%24select=id%2CparentReference%2Cdeleted`;
 const cursor = `${root}/root/delta(token=opaque-fixture-token)`;
@@ -242,16 +247,16 @@ const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
 
 function reconciliationFixture({
   mime = 'image/png', bytes = pngBytes, after = {}, before = {}, redirect = privateURL,
-  nested = {}, downloaded = bytes, downloadStatus = 200, cTag = '"bytes"',
+  nested = {}, downloaded = bytes, downloadStatus = 200, cTag = '"bytes"', fourWorkerIntake = false,
 } = {}) {
-  const config = readConnectionConfig(env);
+  const config = fourWorkerIntake ? readConnectionConfig(pilotEnv, { intakeOnly: true }) : readConnectionConfig(env);
   const record = { id: reconciliationId, version: cTag ? `c:${cTag}` : 'e:"metadata"', etag: '"metadata"', mime, size: bytes.length };
   const parent = id => ({ driveId: config.driveId, id });
   const itemMetadata = { id: record.id, name: 'original', file: { mimeType: mime },
     eTag: record.etag, cTag, size: record.size, parentReference: parent('nested') };
   const remoteCalls = [];
   let metadataReads = 0;
-  const connection = createSharePointConnection(config, { fetch: async (input, options) => {
+  const connection = createSharePointConnection(config, { fourWorkerIntake, fetch: async (input, options) => {
     const url = new URL(input);
     if (url.hostname === 'login.microsoftonline.com') return Response.json({
       access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600,
@@ -356,5 +361,169 @@ test('refuses to follow reconciliation redirects outside the approved private or
     const f = reconciliationFixture({ redirect });
     await assert.rejects(f.read(), /pilot_download_destination_invalid/);
     assert.ok(f.remoteCalls.every(call => call.url !== redirect));
+  }
+});
+
+test('only dedicated intake accepts bound 50 MiB originals, with no oversize network read', async () => {
+  const limit = 50 * 1024 * 1024;
+  for (const size of [3 * 1024 * 1024 + 1, limit]) {
+    const bytes = Buffer.alloc(size, 7);
+    pngBytes.copy(bytes);
+    const f = reconciliationFixture({ bytes, fourWorkerIntake: true });
+    const original = await f.read();
+    assert.ok(original.bytes.equals(bytes));
+    const legacy = reconciliationFixture({ bytes });
+    await assert.rejects(legacy.read(), /reconciliation_file_binding_invalid/);
+    assert.equal(legacy.remoteCalls.length, 0);
+  }
+  const f = reconciliationFixture({ fourWorkerIntake: true });
+  await assert.rejects(f.connection.readReconciliationFile(
+    { ...f.record, size: limit + 1 }, reconciliationFolder), /reconciliation_file_binding_invalid/);
+  assert.equal(f.remoteCalls.length, 0);
+  const overrun = reconciliationFixture({ fourWorkerIntake: true, downloaded: Buffer.alloc(pngBytes.length + 1) });
+  await assert.rejects(overrun.read(), /pilot_size_changed/);
+});
+
+test('a deep drive sibling cannot stall the DMS feed or authorize an out-of-scope download', async () => {
+  const config = readConnectionConfig(env);
+  const parent = id => ({ driveId: config.driveId, id });
+  const graph = createSharePointConnection(config, { fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') {
+      return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (url.href === cursor) return Response.json({
+      value: [{ id: 'sibling' }, { id: 'ready' }], '@odata.deltaLink': cursor.replace('opaque', 'final'),
+    });
+    const id = url.pathname.split('/').at(-1);
+    if (id === 'sibling' || id === 'ready') return Response.json({
+      id, file: { mimeType: 'application/pdf' }, name: 'test.pdf', size: 32, eTag: 'v1',
+      parentReference: parent(id === 'ready' ? config.sourceId : 'ancestor-1'),
+    });
+    assert.match(id, /^ancestor-\d+$/);
+    return Response.json({ id, folder: {}, parentReference: parent('ancestor-' + (Number(id.slice(9)) + 1)) });
+  } });
+  const page = await graph.readChangePage(cursor, undefined, { includeAllFiles: true });
+  assert.equal(page.more, false);
+  assert.deepEqual(page.changes[0], { id: 'sibling', kind: 'unavailable', reason: 'source_location_unconfirmed' });
+  assert.equal(page.changes[1].id, 'ready');
+  assert.equal(page.changes[1].kind, 'file');
+  assert.deepEqual(page.changes[1].ancestors, [config.sourceId]);
+});
+
+test('live Intake requires a matching root pin and never downgrades a partial HR configuration to pilot', () => {
+  const connect = (settings, loopbackOrigin) => createSharePointConnection(
+    readConnectionConfig(settings, { intakeOnly: true }), { fourWorkerIntake: true, loopbackOrigin });
+  const legacy = { ...env, GRAPH_SITE_ID: fixtureSite };
+  assert.throws(() => connect(legacy), /dms_intake_scope_invalid/);
+  assert.throws(() => connect(legacy, 'https://graph.microsoft.com'), /loopback_origin_invalid/);
+  assert.ok(connect(legacy, 'http://127.0.0.1:24521'));
+  assert.ok(connect({ ...pilotEnv, GRAPH_INDEX_FOLDER_ID: undefined }));
+  assert.ok(connect(hrEnv));
+  for (const invalid of [
+    { ...hrEnv, DMS_FOUR_INTAKE_SCOPE: undefined }, { ...hrEnv, DMS_FOUR_INTAKE_SCOPE: 'pilot' },
+    { ...hrEnv, DMS_FOUR_INTAKE_SCOPE: 'hr' }, { ...hrEnv, GRAPH_HR_ROOT_FOLDER_ID: undefined },
+    { ...hrEnv, GRAPH_INDEX_FOLDER_ID: undefined }, { ...hrEnv, GRAPH_CATALOG_FOLDER_ID: '' },
+    { ...hrEnv, GRAPH_PILOT_FOLDER_ID: 'pilot' }, { ...hrEnv, GRAPH_SOURCE_FOLDER_ID: 'wrong-root' },
+    { ...hrEnv, GRAPH_INDEX_FOLDER_ID: hrEnv.GRAPH_CATALOG_FOLDER_ID },
+    { ...hrEnv, GRAPH_CATALOG_FOLDER_ID: hrEnv.GRAPH_SOURCE_FOLDER_ID },
+    { ...pilotEnv, GRAPH_PILOT_FOLDER_ID: undefined }, { ...pilotEnv, GRAPH_SOURCE_FOLDER_ID: 'other' },
+    { ...pilotEnv, GRAPH_HR_ROOT_FOLDER_ID: 'other' }, { ...pilotEnv, GRAPH_CATALOG_FOLDER_ID: 'catalog' },
+  ]) {
+    assert.throws(() => connect(invalid), /dms_intake_scope_invalid|invalid_GRAPH_/);
+    assert.throws(() => connect(invalid, 'http://localhost:24521'), /dms_intake_scope_invalid|invalid_GRAPH_/);
+  }
+});
+
+function hrFixture() {
+  const config = readConnectionConfig(hrEnv, { intakeOnly: true });
+  const { sourceId, indexId, driveId, siteId } = config;
+  const catalogId = hrEnv.GRAPH_CATALOG_FOLDER_ID;
+  const parent = id => ({ id, driveId, siteId });
+  const folder = (id, owner) => ({ id, name: 'same-display-name', folder: {}, parentReference: parent(owner) });
+  const file = (id, owner) => ({ id, name: id + '.png', file: { mimeType: 'image/png' },
+    size: pngBytes.length, eTag: 'v1', parentReference: parent(owner) });
+  const rows = [folder(sourceId, 'library'), folder(indexId, sourceId), folder(catalogId, sourceId),
+    folder('sibling', sourceId), folder('nested', sourceId), file('leaf', 'nested'), file('visible', sourceId)];
+  const items = new Map(rows.map(entry => [entry.id, entry]));
+  const f = { items, parent, sourceId, reserved: [indexId, catalogId], listings: [], downloads: 0 };
+  f.graph = createSharePointConnection(config, { fourWorkerIntake: true, fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') {
+      return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (url.href === cursor) {
+      return Response.json({ value: rows.map(({ id }) => ({ id })), '@odata.deltaLink': cursor.replace('opaque', 'next') });
+    }
+    const [, , , , , id, action] = url.pathname.split('/');
+    if (action === 'children') {
+      f.listings.push(id);
+      const result = Response.json({ value: rows.filter(row => row.parentReference.id === id) });
+      f.afterList?.();
+      return result;
+    }
+    if (action === 'content') {
+      f.downloads++;
+      f.afterRead?.();
+      return new Response(pngBytes);
+    }
+    return items.has(id) ? Response.json(items.get(id)) : new Response(null, { status: 404 });
+  } });
+  f.page = folderId => f.graph.readReconciliationPage(sourceId, folderId, null, undefined, { includeUnavailable: true });
+  f.move = owner => { items.get('nested').parentReference = parent(owner); };
+  f.read = () => f.graph.readReconciliationFile({ id: 'leaf', version: 'e:v1', etag: 'v1', mime: 'image/png',
+    size: pngBytes.length, ancestors: ['nested', sourceId] }, sourceId);
+  return f;
+}
+
+test('HR verifies both reserved folders as non-remote direct children on the pinned drive and site', async () => {
+  await hrFixture().graph.verifySource();
+  for (const id of hrFixture().reserved) {
+    for (const change of ['moved', 'drive', 'site', 'remote', 'removed']) {
+      const f = hrFixture();
+      const row = f.items.get(id);
+      if (change === 'moved') row.parentReference.id = 'sibling';
+      if (change === 'drive') row.parentReference.driveId = 'elsewhere';
+      if (change === 'site') row.parentReference.siteId = 'elsewhere';
+      if (change === 'remote') row.remoteItem = {};
+      if (change === 'removed') f.items.delete(id);
+      await assert.rejects(f.graph.verifySource(), /(?:index|catalog)_(?:folder_mismatch|metadata_http_404)/);
+      assert.deepEqual(f.listings, []);
+    }
+  }
+});
+
+test('HR excludes reserved IDs, rejects queued and concurrent moves and retains same-name siblings in delta', async () => {
+  for (const reserved of hrFixture().reserved) {
+    const f = hrFixture();
+    const rootPage = await f.page(f.sourceId);
+    assert.deepEqual(rootPage.entries.map(entry => entry.folder ?? entry.file.id), ['sibling', 'nested', 'visible']);
+    await assert.rejects(f.page(reserved), /reconciliation_folder_out_of_scope/);
+    f.move(reserved);
+    await assert.rejects(f.page('nested'), /reconciliation_folder_out_of_scope/);
+    assert.deepEqual(f.listings, [f.sourceId]);
+    const deltaPage = await f.graph.readChangePage(cursor, undefined, { includeAllFiles: true });
+    assert.deepEqual(deltaPage.changes.map(change => [change.id, change.kind]), [
+      ['sibling', 'folder'], ['nested', 'unavailable'], ['leaf', 'unavailable'], ['visible', 'file'],
+    ]);
+    assert.ok(deltaPage.changes.filter(change => change.kind === 'unavailable').every(change => !('name' in change)));
+    f.move(f.sourceId);
+    f.afterList = () => f.move(reserved);
+    await assert.rejects(f.page('nested'), /reconciliation_folder_out_of_scope/);
+  }
+});
+
+test('HR blocks a move below either reserved folder before download and discards bytes after a mid-read move', async () => {
+  const allowed = hrFixture();
+  assert.deepEqual(await allowed.read(), { name: 'leaf.png', bytes: pngBytes });
+  for (const reserved of allowed.reserved) {
+    const f = hrFixture();
+    f.move(reserved);
+    await assert.rejects(f.read(), /reconciliation_file_unverified/);
+    assert.equal(f.downloads, 0);
+    f.move(f.sourceId);
+    f.afterRead = () => f.move(reserved);
+    await assert.rejects(f.read(), /reconciliation_file_changed/);
+    assert.equal(f.downloads, 1);
   }
 });

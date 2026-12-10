@@ -25,7 +25,7 @@
 
 import type { IOcrProvider } from "./types";
 import type { IDmsAiProvider } from "@/lib/dms/ai/types";
-import { extractFileContent } from "@/lib/dms/file-content-extractor";
+import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { traceSpan } from '@/lib/performance/trace';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -56,6 +56,8 @@ export interface OcrRouterInput {
   gptProvider?: IDmsAiProvider | null;
   /** Ignore an unreliable embedded PDF text layer and use page-image OCR. */
   forceVision?: boolean;
+  /** Only the local digital text path can supply this proof. */
+  verifyPdfTextCoverage?: boolean;
 }
 
 export interface OcrRouterResult {
@@ -71,6 +73,7 @@ export interface OcrRouterResult {
   confidence?: number | null;
   /** Page count if available. */
   pageCount?: number | null;
+  pdfTextCoverage?: ExtractedContent["pdfTextCoverage"];
   /** Detected language if available. */
   language?: string | null;
   /** How the source document was classified. */
@@ -153,6 +156,7 @@ export async function routeOcr(input: OcrRouterInput): Promise<OcrRouterResult> 
     const content = await extractFileContent(buffer, mime, fileName, {
       skipPdfPageRendering: azureUsable,
       forcePdfVision: input.forceVision,
+      ...(input.verifyPdfTextCoverage && { verifyPdfTextCoverage: true }),
     });
 
     if (content.method === "pdf-text-layer") {
@@ -163,7 +167,8 @@ export async function routeOcr(input: OcrRouterInput): Promise<OcrRouterResult> 
         providerCode: "pdf_text",
         model: "pdf-parse@text-layer",
         method: "pdf-text-layer",
-        pageCount: null,
+        pageCount: input.verifyPdfTextCoverage ? content.pageCount ?? null : null,
+        ...(input.verifyPdfTextCoverage && content.pdfTextCoverage && { pdfTextCoverage: content.pdfTextCoverage }),
         sourceKind: "digital",
         fallbackUsed: false,
         warnings: [],

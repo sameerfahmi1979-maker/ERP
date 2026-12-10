@@ -30,6 +30,7 @@ const ocrReceipt = z.strictObject({ text: z.string().max(100000), provider: z.st
 const targetSchema = z.strictObject({ documentTypeId: z.number().int().positive(), typeCode: z.string(), typeName: z.string(), categoryId: z.number().int().positive(), categoryName: z.string().nullable(),
   profile: preparationSnapshotSchema.shape.profile, profileHash: preparationSnapshotSchema.shape.profileHash, schemaHash: preparationSnapshotSchema.shape.profileHash, fields: preparationSnapshotSchema.shape.fields, canApply: z.boolean(), holdReason: z.string().nullable() });
 
+const maximumClassificationTypes = 200;
 const promptHash = (prompt: ReturnType<typeof preparationPrompt>) =>
   createHash("sha256").update(prompt.system).update(prompt.user).digest("hex");
 
@@ -62,6 +63,15 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
     const source = { ...context.source, files: context.source.files.filter(f => context.fileIds.includes(f.id)).map(f => ({ ...f })) };
     if (source.files.length !== context.fileIds.length) throw Error("selected_source_unavailable");
     const portrait = isPortraitPreparation(source);
+    // A partial catalogue cannot qualify a classification. Hold before OCR or model spend.
+    // Deterministic portraits do not classify, but keep their original prompt for receipt replay.
+    const catalogue = await db.from("dms_document_types").select("type_code,name_en").eq("is_active", true).is("deleted_at", null).order("id").limit(maximumClassificationTypes + 1);
+    if (catalogue.error || !catalogue.data) throw Error("database_error");
+    const truncated = catalogue.data.length > maximumClassificationTypes;
+    if (!portrait && (truncated || catalogue.data.length === 0)) throw Error("quality_evaluation_held");
+    const types = truncated
+      ? [{ code: source.typeCode ?? "", name: source.typeName ?? "Current type" }]
+      : catalogue.data.map(t => ({ code: t.type_code, name: t.name_en }));
     const originals = new Map<number, Awaited<ReturnType<typeof readVerifiedIntakeSource>>>();
     const readOriginal = (file: typeof source.files[number]) => {
       if (!file.bucket || !file.path) throw Error("source_location_unavailable");
@@ -96,9 +106,6 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
       }
     }
     if (!portrait && source.files.some(f => !f.text?.trim())) throw Error("source_text_unavailable");
-    const catalogue = await db.from("dms_document_types").select("type_code,name_en").eq("is_active", true).is("deleted_at", null).order("id").limit(201);
-    if (catalogue.error || !catalogue.data) throw Error("type_catalogue_unavailable");
-    const types = catalogue.data.length > 200 ? [{ code: source.typeCode ?? "", name: source.typeName ?? "Current type" }] : catalogue.data.map(t => ({ code: t.type_code, name: t.name_en }));
     const analyze = async (stage: string, input: typeof source, candidates: typeof types) => {
       const prompt = preparationPrompt(input, candidates), inputHash = promptHash(prompt);
       const selected=portrait?null:await getDmsAiProvider();
@@ -134,7 +141,11 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
     let analyzed = await analyze("analysis", source, types), working = source;
     let target = context.target ?? null;
     const code = analyzed.output.documentTypeCode;
-    const suggestedType = code && code !== source.typeCode && types.some(t => t.code === code) ? code : null;
+    // A null response means unknown. Even the existing type must still be registered.
+    // Keep the analysis receipt for reconciliation without binding or publishing guesses.
+    const qualified = portrait ? code === source.typeCode : !!code && types.some(t => t.code === code);
+    if (!qualified) throw Error("preparation_outcome_unconfirmed");
+    const suggestedType = code && code !== source.typeCode ? code : null;
     const reread = context.mode === "reread_files";
     const trainingCandidate = reread ? trainingType(ALGT_DMS_PREVIEW_COMPANY, code, source.typeCode) : undefined;
     const cicpaPreview = reread && cicpaWordingPreviewEnabled() && [source.typeCode, target?.typeCode, suggestedType].some(isCicpaPassType);
@@ -171,7 +182,7 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
       if (target.canApply) {
         working = { ...source, documentTypeId: target.documentTypeId, categoryId: target.categoryId, typeName: target.typeName, typeCode: target.typeCode, fields: target.fields, profile: target.profile, profileHash: target.profileHash };
         analyzed = await analyze(`analysis:${target.documentTypeId}`, working, [{ code: target.typeCode, name: target.typeName }]);
-        if (analyzed.output.documentTypeCode && analyzed.output.documentTypeCode !== target.typeCode) throw Error("type_comparison_unresolved");
+        if (analyzed.output.documentTypeCode !== target.typeCode) throw Error("preparation_outcome_unconfirmed");
       }
     }
     let reviewed: ReturnType<typeof applySavedTrainingReview> | undefined;
@@ -210,14 +221,13 @@ async function prepareDocument(documentId: number, claim: NonNullable<ReturnType
     if (approvedSaved) candidate.values = candidate.values.filter(value =>
       value.key.startsWith("metadata:") || value.key === "issue_date" || value.key === "expiry_date",
     );
-    if(catalogue.data.length>200)candidate.warnings.push("The registered catalogue exceeds the bounded classification limit. This review used the current type only; it does not claim an app-wide type search.");
     candidate.profileHash = context.source.profileHash;
     if (reviewed?.held) candidate.values = candidate.values.filter(value => value.key.startsWith("metadata:") && value.proposed === (value.current ?? ""));
     if (target) {
       const descriptor = {documentTypeId:target.documentTypeId,typeCode:target.typeCode,typeName:target.typeName,categoryId:target.categoryId,categoryName:target.categoryName,profileHash:target.profileHash,schemaHash:target.schemaHash,canApply:target.canApply,holdReason:target.holdReason};
       candidate.proposedType = descriptor;
       if (target.canApply) candidate.values.unshift({ key: "document_type_id", label: "Document type and registered category", current: String(source.documentTypeId), proposed: String(target.documentTypeId), evidence: [], confidence: null });
-    } else if (!approvedSaved && !reviewed && code && code !== source.typeCode) candidate.warnings.push("The suggested type was not in the verified catalogue. The existing type is retained.");
+    }
     if (source.files.some(f => (f.text?.length ?? 0) > 24000)) candidate.warnings.push("Analysis used bounded source excerpts. Review the original for material outside those excerpts.");
     const receipt = z.strictObject({ success: z.literal(true), resultId: z.number().int().positive(), replayed: z.boolean() });
     const published = await traceSpan('dms.publish', async () => receipt.parse(await rpc("publish", { candidate,

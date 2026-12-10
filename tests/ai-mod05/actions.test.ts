@@ -1,5 +1,6 @@
 import {beforeEach,expect,it,vi}from 'vitest';
 import {qualityWrite,qualityFiltersSchema}from '@/server/ai/quality';
+import {retainedCandidateSchema} from '@/lib/ai/quality/contracts';
 import {getAiQualitySnapshot,submitAiFeedback,saveAiEvaluationDataset,saveAiOperationControl,runAiQualityEvaluation}from '@/server/actions/ai/quality';
 const m=vi.hoisted(()=>({rpc:vi.fn(),auth:vi.fn(),client:vi.fn()}));
 vi.mock('@/lib/supabase/server',()=>({createClient:m.client}));vi.mock('@/lib/rbac/check',()=>({getAuthContext:m.auth,canUseApplication:(c:{profile:unknown})=>!!c.profile}));
@@ -67,3 +68,78 @@ it('sends exact observation labels to the native scorer', async () => {
     p_data: expect.objectContaining({observations}),
   });
 });
+
+const reviewedCandidate = {
+  mode: 'reviewed_provider_results', model: 'SYN-MODEL', promptVersion: 'syn/1', rulesVersion: 'syn/2',
+  documentTypeId: 7, profileRulesHash: 'a'.repeat(64), schemaHash: 'b'.repeat(64), approvalReference: 'SYN-ONLY',
+} as const;
+const fill = {configurationId: 11, revision: '2026-12-01T00:00:00.123456+04:00', resultId: 21};
+const review = {configurationId: 12, revision: '2026-12-01T10:00:00Z', receiptId: 22};
+const execution = {fill, review, evidenceSha256: 'c'.repeat(64)};
+const retained = {...reviewedCandidate, providerExecution: execution};
+
+it('reads exact native execution references alongside legacy reviewed and synthetic candidates', async () => {
+  const synthetic = {
+    ...reviewedCandidate, mode: 'synthetic_contract', model: null, documentTypeId: null,
+    profileRulesHash: null, schemaHash: null, approvalReference: null,
+  };
+  const evaluations = [retained, reviewedCandidate, synthetic].map((candidate, index) => ({
+    id: 30 - index, reference: 'SYN-' + index, datasetId: 14, candidate, state: 'draft',
+    canApprove: false, createdAt: '2026-12-02T00:00:00Z', reviewedAt: null,
+    result: {total: 1, passed: 0, criticalFailures: 1, regressions: [], cases: [{caseId: 'SYN', passed: false}],
+      eligible: false, measurement: candidate.mode},
+  }));
+  m.rpc.mockImplementation(async (name: string) => {
+    if (name === 'f03_current_session_valid') return {data: true, error: null};
+    if (name === 'ai_mod05_snapshot') return {data: {feedback: [], datasets: [], evaluations, canOperate: false, canEvaluate: true}, error: null};
+    return {data: null, error: {code: '42501'}};
+  });
+  const result = await getAiQualitySnapshot();
+  expect(result.success && result.data.evaluations).toEqual(evaluations);
+  expect(m.rpc.mock.calls.map(([name]) => name)).toEqual([
+    'f03_current_session_valid', 'ai_mod05_snapshot', 'ai_mod05_operations', 'f03_current_session_valid',
+  ]);
+});
+
+it('rejects client-supplied execution references before any RPC and still accepts ordinary provider observations', async () => {
+  const run = {datasetId: 14, baselineId: null, requestId: request.requestId, observations: [{caseId: 'SYN', actual: 'hold', evidence: []}]};
+  expect(await runAiQualityEvaluation({...run, candidate: retained})).toMatchObject({success: false, uncertain: false});
+  expect(m.client).not.toHaveBeenCalled();
+  expect(m.rpc).not.toHaveBeenCalled();
+  expect(await runAiQualityEvaluation({...run, candidate: reviewedCandidate})).toMatchObject({success: true});
+  expect(m.rpc).toHaveBeenCalledWith('ai_mod05_evaluate', {p_action: 'run', p_data: {...run, candidate: reviewedCandidate}});
+});
+
+it.each([
+  {mode: 'synthetic_contract'}, {documentTypeId: null}, {profileRulesHash: null}, {schemaHash: null},
+  {model: null}, {approvalReference: ' '}, {extra: true}, {providerExecution: null},
+  {providerExecution: {...execution, extra: true}},
+  {providerExecution: {...execution, evidenceSha256: 'A'.repeat(64)}},
+  {providerExecution: {...execution, evidenceSha256: 'a'.repeat(63)}},
+  {providerExecution: {...execution, fill: review}}, {providerExecution: {...execution, review: fill}},
+  {providerExecution: {...execution, fill: {...fill, receiptId: 22}}},
+  {providerExecution: {...execution, review: {...review, resultId: 21}}},
+  {providerExecution: {...execution, fill: {...fill, resultId: 0}}},
+  {providerExecution: {...execution, review: {...review, configurationId: '12'}}},
+  {providerExecution: {...execution, fill: {...fill, configurationId: 1.5}}},
+  {providerExecution: {...execution, review: {...review, receiptId: Number.MAX_SAFE_INTEGER + 1}}},
+])('rejects invalid retained execution membership %#', patch => {
+  expect(retainedCandidateSchema.safeParse({...retained, ...patch}).success).toBe(false);
+});
+
+it.each([
+  '0000-01-01T00:00:00Z', '2026-02-29T00:00:00Z', '2026-12-01T00:00Z', '2026-12-01T12:00:00',
+  '2026-12-01T00:00:00.1234567Z', '2026-12-01T00:00:00+16:00', '2026-12-01T24:00:00.000001Z',
+  '2026-12-01T23:59:61Z', '2026-12-01T23:59:60.000001Z', '2026-12-01T00:00:00Z ',
+])('rejects malformed or lossy provider revisions %s', revision => {
+  const providerExecution = {...execution, review: {...review, revision}};
+  expect(retainedCandidateSchema.safeParse({...retained, providerExecution}).success).toBe(false);
+});
+
+it.each(['2024-02-29T00:00:00-15:59', '2026-12-01T23:58:60.999999Z', '2026-12-01T24:00:00.000000Z'])(
+  'preserves native timestamp precision and valid boundary values %s',
+  revision => {
+    const value = {...retained, providerExecution: {...execution, fill: {...fill, revision}}};
+    expect(retainedCandidateSchema.parse(value)).toEqual(value);
+  },
+);

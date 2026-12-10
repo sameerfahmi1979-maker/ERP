@@ -7,6 +7,7 @@ const mock = vi.hoisted(() => ({
   claim: vi.fn(), record: vi.fn(), intake: vi.fn(), analyze: vi.fn(), prepare: vi.fn(), confirm: vi.fn(),
   approve: vi.fn(), recover: vi.fn(), notify: vi.fn(), info: vi.fn(), type: vi.fn(), from: vi.fn(),
   exactClaim: vi.fn(), exactBegin: vi.fn(), exactRecord: vi.fn(), readOriginal: vi.fn(), sourcePlan: vi.fn(),
+  activeProvider: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -28,12 +29,7 @@ const rpcs = {
   dms_intake_agent_begin_exact: mock.exactBegin,
   dms_intake_agent_record_exact: mock.exactRecord,
 };
-vi.mock("@/lib/dms/ai/factory", () => ({
-  getDmsAiProvider: async () => ({
-    configId: 3, configUpdatedAt: "provider-revision",
-    provider: { modelId: "review-test", isConfigured: () => true, analyze: mock.analyze },
-  }),
-}));
+vi.mock("@/lib/dms/ai/factory", () => ({ getDmsAiProvider: mock.activeProvider }));
 vi.mock("@/lib/dms/ai/load-metadata-fields", () => ({
   loadMetadataFieldsForDocumentType: async () => [{ fieldCode: "holder_name", isRequired: true }],
 }));
@@ -51,7 +47,7 @@ vi.mock("@/server/dms-intake-source-attestation", () => ({
     bytes: Buffer.from("synthetic PDF"),
     proof: { sha256: "a".repeat(64), mime: "application/pdf" },
     plan: { actorId: 55, source: { company: 1, branch: null, path: "fixture.pdf" } },
-    object: { id: "fixture", version: "1", lastModified: "2026-12-03" },
+    object: sourceObject,
   }),
 }));
 vi.mock("@/server/dms-verified-intake-source", () => ({ readVerifiedIntakeSource: mock.readOriginal }));
@@ -71,12 +67,28 @@ const exactActor: AuthContext = { ...actor, roleAssignments: [{
 }] };
 const target = { ...scope, sessionId: 7, resultId: 8, sourceHash: "a".repeat(64),
   workerId: "33333333-3333-4333-8333-333333333333", controlVersion: 11, jobId: 51, fence: 2, operationId };
+const sourceObject = {
+  id: "55555555-5555-4555-8555-555555555555", version: "1", lastModified: "2026-12-03T00:00:00.123Z",
+};
+const sourcePlan = {
+  actorId: 55, authSessionId: "44444444-4444-4444-8444-444444444444",
+  source: { id: 7, company: 1, branch: null, path: "fixture.pdf", sha256: target.sourceHash },
+};
+const providerRevision = "2026-12-03T00:00:00.123456+00:00";
+const reviewProvider = {
+  configId: 3, configUpdatedAt: providerRevision,
+  provider: { modelId: "review-test", isConfigured: () => true, analyze: mock.analyze },
+};
+const retainedReceipt = {
+  sourceHash: target.sourceHash, sourceObject, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
+  revision: "dms-intake-review/3", providerId: 3, model: "review-test", providerRevision,
+};
 const claim = { id: 1, sessionId: 7, resultId: 8, operationId: null };
 const originalType = { id: 9, type_code: "CERTIFICATE", name_en: "Certificate", requires_approval: false };
 const row = {
   status: "uploaded", intake_status: "review_pending", document_id: null, ai_result_id: 8,
   owning_company_id: 1, owning_branch_id: null, draft_values: [], draft_snapshot: "version",
-  mime_type: "application/pdf", file_size_bytes: 100,
+  mime_type: "application/pdf", file_size_bytes: Buffer.byteLength("synthetic PDF"),
   ai_result: {
     id: 8, upload_session_id: 7, suggested_document_type_id: 9, suggested_title: "Synthetic certificate",
     extracted_fields_json: { holder_name: "Synthetic Employee" }, issue_date_suggestion: null, expiry_date_suggestion: null,
@@ -112,25 +124,25 @@ beforeEach(() => {
     DMS_REVIEW_AGENT_BRANCH_ID: "company", DMS_REVIEW_AGENT_PROVIDER_ID: "3", DMS_REVIEW_AGENT_MODEL: "review-test",
     DMS_REVIEW_AGENT_FILE_ENABLED: "0", DMS_REVIEW_AGENT_EXACT_ONLY: "0",
   })) vi.stubEnv(name, value);
+  mock.activeProvider.mockResolvedValue(reviewProvider);
   mock.claim.mockResolvedValue({ data: claim });
   mock.record.mockResolvedValue({ data: true });
   mock.exactClaim.mockResolvedValue({ data: claim });
   mock.exactBegin.mockResolvedValue({ data: true });
   mock.exactRecord.mockResolvedValue({ data: true });
-  mock.sourcePlan.mockResolvedValue({ actorId: 55, authSessionId: "44444444-4444-4444-8444-444444444444",
-    source: { company: 1, branch: null, path: "fixture.pdf" } });
+  mock.sourcePlan.mockResolvedValue(sourcePlan);
   mock.readOriginal.mockResolvedValue({ bytes: Buffer.from("synthetic PDF"), proof: { sha256: target.sourceHash, mime: "application/pdf" },
-    object: { id: "fixture", version: "1", lastModified: "2026-12-03" } });
+    object: sourceObject });
   mock.intake.mockResolvedValue({ success: true, data: row });
   mock.analyze.mockResolvedValue(observed);
-  mock.info.mockResolvedValue({ data: { id: "fixture", version: "1", lastModified: "2026-12-03" } });
+  mock.info.mockResolvedValue({ data: sourceObject });
   mock.notify.mockResolvedValue({ inserted: true, itemId: 2 });
   mock.type.mockReturnValue(originalType);
   mock.from.mockImplementation((table: string) => fakeRead({
     dms_upload_sessions: { session_code: "source-key", uploaded_by: 91 },
     dms_document_types: [mock.type()],
     dms_metadata_definitions: [{ id: 30, field_code: "holder_name", field_type: "text", is_required: true }],
-    erp_ai_provider_configs: { requires_human_review: false, updated_at: "provider-revision" },
+    erp_ai_provider_configs: { requires_human_review: false, updated_at: providerRevision },
   }[table as "dms_upload_sessions"]));
 });
 
@@ -147,6 +159,7 @@ describe("independent intake review", () => {
       p_state: "verified", p_receipt: expect.objectContaining({ verifiedFields: ["holder_name"] }),
     }));
     expect(JSON.stringify(mock.record.mock.calls)).not.toContain("Synthetic Employee");
+    expect(mock.record.mock.calls[0][0].p_receipt).not.toHaveProperty("sourceObject");
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
@@ -190,8 +203,8 @@ describe("independent intake review", () => {
       metadataValues: [{ definitionId: 30, fieldType: "text", rawValue: "Synthetic Employee" }],
     };
     const body = Buffer.from(JSON.stringify({
-      companyId: 1, branchId: null, actorId: 55, providerId: 3, model: "review-test", providerRevision: "provider-revision",
-      revision: "dms-intake-review/1", expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      companyId: 1, branchId: null, actorId: 55, providerId: 3, model: "review-test", providerRevision,
+      revision: "dms-intake-review/3", expiresAt: new Date(Date.now() + 60_000).toISOString(),
       cases: [{ operationId, sha256: "a".repeat(64), comparison: "new_credential_verified", input, review }],
     }));
     const keys = generateKeyPairSync("ed25519");
@@ -285,19 +298,56 @@ describe("four-agent independent review", () => {
   });
 
   it("preserves a retained exact receipt without repeating the provider call", async () => {
-    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: {
-      sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
-      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
-    } } });
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: retainedReceipt } });
     expect(await runExact()).toMatchObject({ status: "verified", reviewId: 1, verifiedFields: ["holder_name"] });
+    expect(mock.info).toHaveBeenCalledWith(sourcePlan.source.path);
+    expect(mock.sourcePlan).toHaveBeenCalledTimes(2);
+    expect(mock.activeProvider).toHaveBeenCalledOnce();
+    expect(mock.readOriginal).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, null, "", "2026-12-03T00:00:00.123+00:00", "2026-12-03T00:00:00.123455+00:00"])(
+    "holds a missing, truncated or stale retained provider revision %#", async revision => {
+      mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true,
+        receipt: { ...retainedReceipt, providerRevision: revision } } });
+      expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+      expect(mock.analyze).not.toHaveBeenCalled();
+      expect(mock.exactRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { ...reviewProvider, configId: 4 },
+    { ...reviewProvider, provider: { ...reviewProvider.provider, modelId: "other-model" } },
+    { ...reviewProvider, provider: { ...reviewProvider.provider, isConfigured: () => false } },
+    { ...reviewProvider, configUpdatedAt: null },
+    { ...reviewProvider, configUpdatedAt: "2026-12-03T00:00:00.123457+00:00" },
+  ])("refuses replay if the active Review provider, model or exact revision changed %#", async selected => {
+    mock.activeProvider.mockResolvedValue(selected);
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: retainedReceipt } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+
+  it("does not promote retained evidence during a provider configuration outage", async () => {
+    mock.activeProvider.mockRejectedValue(new Error("synthetic provider read failure"));
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: retainedReceipt } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+
+  it.each([null, "unversioned"])("stops a fresh unpinned Review before provider dispatch %#", async revision => {
+    mock.activeProvider.mockResolvedValue({ ...reviewProvider, configUpdatedAt: revision });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["approved_review_provider_unavailable"] });
+    expect(mock.exactBegin).not.toHaveBeenCalled();
     expect(mock.analyze).not.toHaveBeenCalled();
   });
 
   it("keeps legacy evidence outside a positive four-agent decision", async () => {
-    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: false, receipt: {
-      sourceHash: target.sourceHash, verifiedFields: ["holder_name"], reasons: ["automatic_filing_release_required"],
-      revision: "dms-intake-review/1", providerId: 3, model: "review-test",
-    } } });
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: false, receipt: retainedReceipt } });
     expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
     expect(mock.analyze).not.toHaveBeenCalled();
   });
@@ -316,5 +366,114 @@ describe("four-agent independent review", () => {
     mock.analyze.mockImplementationOnce(async () => { abort.abort(); return observed; });
     expect(await runExact(abort.signal)).toMatchObject({ status: "unconfirmed", reasons: ["review_interrupted"] });
     expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+});
+
+describe("exact storage identity", () => {
+  it("persists only the verified object identity alongside the exact hash", async () => {
+    mock.readOriginal.mockResolvedValue({
+      bytes: Buffer.from("synthetic PDF"), proof: { sha256: target.sourceHash, mime: row.mime_type },
+      object: { ...sourceObject, path: "private-path", metadata: { private: "excluded" } },
+    });
+    const result = await runExact();
+    expect(result.status).toBe("verified");
+    expect(result).not.toHaveProperty("sourceObject");
+    const receipt = mock.exactRecord.mock.calls[0][0].p_receipt;
+    expect(receipt.sourceObject).toEqual(sourceObject);
+    expect(receipt.sourceHash).toBe(target.sourceHash);
+    expect(receipt.providerRevision).toBe(providerRevision);
+    expect(receipt).not.toHaveProperty("physicalEvidence");
+    expect(receipt).not.toHaveProperty("eidRoleCitationRevision");
+    expect(receipt).not.toHaveProperty("scopedEvidenceProfileRevision");
+    expect(mock.info).toHaveBeenCalledWith(sourcePlan.source.path);
+  });
+
+  it.each([undefined, { ...sourceObject, id: "invalid" }, { ...sourceObject, version: " " },
+    { ...sourceObject, lastModified: "2026-12-03" }])("holds incomplete byte-read proof before paid review %#", async object => {
+    mock.readOriginal.mockResolvedValue({ bytes: Buffer.from("synthetic PDF"),
+      proof: { sha256: target.sourceHash, mime: row.mime_type }, object });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["original_object_unverified"] });
+    expect(mock.exactBegin).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held" }));
+  });
+
+  it.each([
+    { data: { ...sourceObject, id: operationId } }, { data: { ...sourceObject, version: "2" } },
+    { data: { ...sourceObject, lastModified: "2026-12-03T00:00:00.124Z" } }, { data: null },
+    { data: sourceObject, error: { message: "unavailable" } },
+  ])("stops fresh and retained verification when object proof changes or disappears %#", async response => {
+    mock.info.mockResolvedValue(response);
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["intake_or_original_changed"] });
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held" }));
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: retainedReceipt } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).toHaveBeenCalledOnce();
+    expect(mock.exactRecord).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the original object revision pinned if a shared response changes in place", async () => {
+    const object = { ...sourceObject };
+    mock.readOriginal.mockResolvedValue({ bytes: Buffer.from("synthetic PDF"),
+      proof: { sha256: target.sourceHash, mime: row.mime_type }, object });
+    mock.info.mockResolvedValue({ data: object });
+    mock.analyze.mockImplementationOnce(async () => { object.version = "2"; return observed; });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["intake_or_original_changed"] });
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held" }));
+  });
+
+  it("rejects a different source hash before claiming", async () => {
+    mock.sourcePlan.mockResolvedValue({ ...sourcePlan, source: { ...sourcePlan.source, sha256: "e".repeat(64) } });
+    expect(await runExact()).toMatchObject({ status: "refused" });
+    expect(mock.exactClaim).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("holds when the source revision changes after the original read", async () => {
+    mock.sourcePlan.mockResolvedValueOnce(sourcePlan).mockResolvedValueOnce({
+      ...sourcePlan, source: { ...sourcePlan.source, path: "replacement.pdf" },
+    });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["original_scope_changed"] });
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held" }));
+  });
+
+  it("cannot promote a retained verified receipt without object proof", async () => {
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true,
+      receipt: { ...retainedReceipt, sourceObject: undefined } } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on a storage error during retained recovery", async () => {
+    mock.exactClaim.mockResolvedValue({ data: { status: "verified", id: 1, exactJob: true, receipt: retainedReceipt } });
+    mock.info.mockRejectedValue(new Error("synthetic read failure"));
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["retained_review_evidence_unconfirmed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
+    expect(mock.exactRecord).not.toHaveBeenCalled();
+  });
+});
+
+describe("dedicated review original size and provenance", () => {
+  it("accepts an exact 50 MiB stored original through the independent check", async () => {
+    const size = 50 * 1024 * 1024;
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: size } });
+    mock.readOriginal.mockResolvedValue({ bytes: Buffer.alloc(size), proof: { sha256: target.sourceHash, mime: row.mime_type },
+      object: sourceObject });
+    expect(await runExact()).toMatchObject({ status: "verified" });
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 0.5, 50 * 1024 * 1024 + 1])("holds invalid byte length %i before downloading", async size => {
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: size } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["original_outside_review_limits"] });
+    expect(mock.readOriginal).not.toHaveBeenCalled();
+    expect(mock.analyze).not.toHaveBeenCalled();
+  });
+
+  it("stops when the stored original has changed size since admission", async () => {
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: row.file_size_bytes + 1 } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["intake_or_original_changed"] });
+    expect(mock.analyze).not.toHaveBeenCalled();
   });
 });

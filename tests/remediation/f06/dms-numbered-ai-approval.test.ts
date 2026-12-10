@@ -13,6 +13,8 @@ vi.mock('@/lib/dms/ai/factory',()=>({getDmsAiProvider:m.provider,getAzureDocumen
 vi.mock('@/server/actions/dms/standard-file-name',()=>({resolveStandardFileNameForIntakeApprove:m.name}));
 import {approveAiIntakeAndCreateDocument} from '@/server/actions/dms/ai-intake';
 import {aiApprovalInputSchema} from '@/lib/dms/numbered-ai-approval';
+import {approveDmsFourNumberedIntake} from '@/server/numbered-ai-approval';
+import {withMobileToken} from '@/lib/supabase/mobile-request';
 import {syntheticPdf} from '../f07/document-fixtures';
 const pdf=syntheticPdf();
 const blob=new Blob([pdf],{type:'application/pdf'});
@@ -82,4 +84,110 @@ it.each(['recheck','attest','finish'].flatMap(stage=>['40003','08007','40000','4
  expect(m.rpc.mock.calls.filter(([name])=>name==='reserve_numbered_ai_intake')).toHaveLength(2);expect(m.from).not.toHaveBeenCalled();expect(m.provider).not.toHaveBeenCalled();expect(m.orchestrate).not.toHaveBeenCalled();expect(m.cache).not.toHaveBeenCalled();
  if(stage==='recheck')expect(m.attest).not.toHaveBeenCalled();
  if(stage!=='finish')expect(m.rpc.mock.calls.some(([name])=>name==='finish_numbered_ai_intake')).toBe(false);
+});
+
+const filingInput={...input,aiResultId:27,links:[],allowDuplicate:false};
+const filingSnapshot={
+ ...snapshot,analysis_result_id:27,analysis_fingerprint:'d'.repeat(64),
+ source:{...snapshot.source,uploaded_by:19,owning_company_id:4,owning_branch_id:5,ai_result_id:27,sha256_hash:sha},
+};
+const filingRequest={...filingInput,prepared:{...filingSnapshot,content_sha256:sha}};
+const filingGrants=['dms.documents.upload','dms.documents.view','dms.documents.preview','dms.documents.review_ai','dms.documents.view.hr'];
+const filingContext={
+ profile:{id:11,must_change_password:false},isAccountActive:true,
+ roleAssignments:[{ownerCompanyId:4,branchId:5,permissionCodes:filingGrants}],
+};
+function asWorker(value:unknown,fence=7,operation=contract.operationId){
+ return withMobileToken('synthetic-scoped-worker',()=>approveDmsFourNumberedIntake(value,operation,fence));
+}
+function workerTransport(){
+ m.auth.mockResolvedValue(filingContext);
+ m.permission.mockImplementation((_ctx,code)=>filingGrants.includes(code));
+ const attempts=vi.fn();
+ const reply=(data:unknown,error:unknown=null)=>({retry:(enabled:boolean)=>{
+  attempts(enabled);
+  return Promise.resolve({data,error});
+ }});
+ m.rpc.mockImplementation((name:string)=>{
+  if(name==='dms_four_prepare_numbered_ai_intake')return reply(filingSnapshot);
+  if(name==='dms_four_reserve_numbered_ai_intake')return reply(plan);
+  if(name==='dms_four_finish_numbered_ai_intake')return reply(receipt());
+  throw Error('Unexpected filing RPC');
+ });
+ m.attest.mockReturnValue(reply(null));
+ return {attempts,reply};
+}
+
+it('uses the same fenced actor for both worker passes, copy recheck and commit without OCR or human post-approval dispatch',async()=>{
+ const {attempts}=workerTransport();
+ const first=await asWorker(filingInput);
+ expect(first).toEqual({success:false,prepared:{operation_id:contract.operationId,snapshot:filingRequest.prepared}});
+ if(first.success||!first.prepared)throw Error('Expected a verified preparation');
+ expect(m.upload).not.toHaveBeenCalled();
+ const next={...filingInput,prepared:first.prepared.snapshot};
+ expect(await asWorker(next)).toEqual({success:true,data:receipt()});
+ const args={p_operation:contract.operationId,p_fence:7,p_request:aiApprovalInputSchema.parse(next)};
+ expect(m.rpc.mock.calls).toEqual([
+  ['dms_four_prepare_numbered_ai_intake',{...args,p_request:aiApprovalInputSchema.parse(filingInput)}],
+  ['dms_four_reserve_numbered_ai_intake',args],['dms_four_reserve_numbered_ai_intake',args],
+  ['dms_four_finish_numbered_ai_intake',{...args,p_file_name:input.standardFileName}],
+ ]);
+ expect(m.auth).toHaveBeenCalledTimes(2);
+ expect(m.upload).toHaveBeenCalledExactlyOnceWith(plan.storage_path,blob,{contentType:'application/pdf',upsert:false});
+ expect(m.download).toHaveBeenCalledTimes(3);
+ expect(m.attest).toHaveBeenCalledExactlyOnceWith('attest_numbered_ai_intake',{
+  p_actor:plan.actor_id,p_session:plan.auth_session_id,p_operation:contract.operationId,p_request:args.p_request,
+  p_object:object.id,p_version:object.version,p_updated_at:object.lastModified,p_sha256:sha,p_size:blob.size,p_file_name:input.standardFileName,
+ });
+ expect(attempts.mock.calls).toEqual([[false],[false],[false],[false],[false]]);
+ expect(m.provider).not.toHaveBeenCalled();
+ expect(m.orchestrate).not.toHaveBeenCalled();
+});
+it('rejects worker calls without a token, operation or positive integer fence before opening clients',async()=>{
+ expect(await approveDmsFourNumberedIntake(filingInput,contract.operationId,7)).toMatchObject({success:false});
+ for(const fence of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,NaN]){
+  expect(await asWorker(filingInput,fence)).toMatchObject({success:false});
+ }
+ expect(await asWorker(filingInput,7,'bad')).toMatchObject({success:false});
+ expect(m.auth).not.toHaveBeenCalled();expect(m.client).not.toHaveBeenCalled();expect(m.admin).not.toHaveBeenCalled();
+});
+it.each(['wrong-branch','no-hr','inactive','numbering','override','digest','same-uploader'])('blocks worker %s before native or storage access',async kind=>{
+ workerTransport();
+ const grants=filingContext.roleAssignments[0];
+ if(kind==='wrong-branch')m.auth.mockResolvedValue({...filingContext,roleAssignments:[{...grants,branchId:6}]});
+ if(kind==='no-hr')m.auth.mockResolvedValue({...filingContext,roleAssignments:[{...grants,permissionCodes:filingGrants.slice(0,-1)}]});
+ if(kind==='inactive')m.auth.mockResolvedValue({...filingContext,isAccountActive:false});
+ if(kind==='numbering')m.permission.mockReturnValue(true);
+ const changed={...filingRequest,allowDuplicate:kind==='override',prepared:{...filingRequest.prepared,
+  content_sha256:kind==='digest'?'e'.repeat(64):sha,source:{...filingSnapshot.source,uploaded_by:kind==='same-uploader'?11:19}}};
+ expect(await asWorker(changed)).toMatchObject({success:false});
+ expect(m.rpc).not.toHaveBeenCalled();expect(m.admin).not.toHaveBeenCalled();
+});
+it('rejects a cross-branch preparation before opening privileged storage',async()=>{
+ const {reply}=workerTransport();
+ m.rpc.mockReturnValueOnce(reply({...filingSnapshot,source:{...filingSnapshot.source,owning_branch_id:6}}));
+ expect(await asWorker(filingInput)).toMatchObject({success:false});
+ expect(m.admin).not.toHaveBeenCalled();expect(m.rpc).toHaveBeenCalledOnce();
+});
+it.each(['fence','session','object','attestation','receipt','transport'])('keeps worker reservation on %s failure without officer fallback',async kind=>{
+ const {reply}=workerTransport();
+ const denied=reply(null,{code:'42501',message:'private failure'});
+ if(kind==='fence')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(denied);
+ if(kind==='session')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(reply({...plan,auth_session_id:object.id}));
+ if(kind==='object')m.info.mockResolvedValueOnce({data:object}).mockResolvedValueOnce({data:{...object,version:'changed'}});
+ if(kind==='attestation')m.attest.mockReturnValueOnce(denied);
+ if(kind==='receipt'||kind==='transport')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(reply(plan)).mockReturnValueOnce(
+  kind==='receipt'?reply({...receipt(),approve_run_id:99}):{retry:vi.fn().mockRejectedValue(Error('private failure'))});
+ const result=await asWorker(filingRequest);
+ expect(result).toMatchObject({success:false,uncertain:true,retained:{documentId:plan.documentId,documentNo:plan.documentNo}});
+ expect(JSON.stringify(result)).not.toContain('private failure');
+ const names=m.rpc.mock.calls.map(([name])=>name);
+ expect(names).toEqual(['dms_four_reserve_numbered_ai_intake','dms_four_reserve_numbered_ai_intake',
+  ...(kind==='receipt'||kind==='transport'?['dms_four_finish_numbered_ai_intake']:[])]);
+ expect(m.provider).not.toHaveBeenCalled();expect(m.orchestrate).not.toHaveBeenCalled();
+});
+it('keeps an officer on the original RPCs even inside a token-bound request',async()=>{
+ expect(await withMobileToken('synthetic-officer',()=>approveAiIntakeAndCreateDocument(request,contract))).toEqual({success:true,data:receipt()});
+ expect(m.rpc.mock.calls.map(([name])=>name)).toEqual(['reserve_numbered_ai_intake','reserve_numbered_ai_intake','finish_numbered_ai_intake']);
+ expect(m.provider).toHaveBeenCalledOnce();expect(m.orchestrate).toHaveBeenCalledOnce();
 });

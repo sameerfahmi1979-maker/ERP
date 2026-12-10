@@ -27,6 +27,12 @@ const configSchema = z.object({
 });
 const claimSchema = z.strictObject({ id, sessionId: id, resultId: id, operationId: z.uuid().nullable() });
 const sourceHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+// Match readVerifiedIntakeSource's storage identity and retain only these
+// three fields, never the path, file name, metadata or document contents.
+const sourceObjectSchema = z.object({
+  id: z.uuid(), version: z.string().regex(/\S/), lastModified: z.iso.datetime({ offset: true }),
+});
+type SourceObject = z.infer<typeof sourceObjectSchema>;
 export const exactReviewTargetSchema = z.strictObject({
   companyId: id, branchId: id.nullable(), sessionId: id, resultId: id, sourceHash: sourceHashSchema,
   workerId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), controlVersion: z.int().nonnegative(),
@@ -38,9 +44,10 @@ const retainedReviewSchema = z.object({
   receipt: z.object({
     reasons: z.array(reviewCode).max(40),
     revision: z.literal(INTAKE_AGENT_REVIEW_REVISION).optional(),
-    sourceHash: sourceHashSchema.optional(),
+    sourceHash: sourceHashSchema.optional(), sourceObject: sourceObjectSchema.optional(),
     verifiedFields: z.array(reviewCode).max(200).optional(),
     providerId: id.optional(), model: z.string().max(120).optional(),
+    providerRevision: z.string().max(100).nullish(),
   }),
 });
 const releaseSchema = z.strictObject({
@@ -62,6 +69,7 @@ type ReviewReceipt = {
   model?: string;
   providerRevision?: string;
   sourceHash?: string;
+  sourceObject?: SourceObject;
   typeId?: number;
 };
 
@@ -112,9 +120,34 @@ export async function runIndependentDmsReview(
   const client = await createClient();
   const sourcePlan = exactTarget ? await prepareIntakeSource(client, exactTarget.sessionId).catch(() => null) : null;
   if (exactTarget && (!sourcePlan || sourcePlan.actorId !== actor.id || sourcePlan.source.company !== config.company ||
-      sourcePlan.source.branch !== config.branch || sourcePlan.source.owner === actor.id)) {
+      sourcePlan.source.branch !== config.branch || sourcePlan.source.owner === actor.id ||
+      sourcePlan.source.sha256?.toLowerCase() !== exactTarget.sourceHash)) {
     return { status: "refused" } as const;
   }
+  // Use the same active, configured analysis provider for new and retained
+  // reviews. Its DB timestamp is opaque: Date would discard microseconds.
+  const activeReviewProvider = async () => {
+    const selected = await getDmsAiProvider();
+    if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
+        !selected.provider.isConfigured() ||
+        (exactTarget && !z.iso.datetime({ offset: true }).safeParse(selected.configUpdatedAt).success)) return null;
+    return selected;
+  };
+  const sourceRevision = JSON.stringify(sourcePlan);
+  const sourcePlanCurrent = async () => {
+    if (!exactTarget || !sourcePlan || signal.aborted) return false;
+    const current = await prepareIntakeSource(client, exactTarget.sessionId).catch(() => null);
+    return current !== null && JSON.stringify(current) === sourceRevision;
+  };
+  const objectCurrent = async (path: string, expected: SourceObject) => {
+    try {
+      const { data, error } = await admin.storage.from("dms-temp").info(path);
+      return !error && data?.id === expected.id && data?.version === expected.version &&
+        data?.lastModified === expected.lastModified;
+    } catch {
+      return false;
+    }
+  };
   if (signal.aborted) return { status: "unconfirmed" } as const;
   const token = randomUUID();
   const claimParams = {
@@ -142,7 +175,10 @@ export async function runIndependentDmsReview(
       const { id: reviewId, status, receipt, exactJob } = retained.data;
       if (status === "verified" && (!exactJob || receipt.sourceHash !== exactTarget.sourceHash ||
           receipt.revision !== INTAKE_AGENT_REVIEW_REVISION || !receipt.verifiedFields?.length ||
-          receipt.providerId !== config.provider || receipt.model !== config.model)) {
+          receipt.providerId !== config.provider || receipt.model !== config.model || !receipt.providerRevision ||
+          !receipt.sourceObject || !sourcePlan || !await sourcePlanCurrent() ||
+          (await activeReviewProvider().catch(() => null))?.configUpdatedAt !== receipt.providerRevision ||
+          !await objectCurrent(sourcePlan.source.path, receipt.sourceObject) || signal.aborted)) {
         return { status: "held", reasons: ["retained_review_evidence_unconfirmed"] } as const;
       }
       return { status, sessionId: exactTarget.sessionId, resultId: exactTarget.resultId,
@@ -226,7 +262,8 @@ export async function runIndependentDmsReview(
     if (current.is_duplicate) return hold("duplicate_document_candidate");
     if (!result.suggested_document_type_id) return hold("document_type_unresolved");
     if (!["application/pdf", "image/jpeg", "image/png"].includes(current.mime_type) ||
-        current.file_size_bytes > 3 * 1024 * 1024) return hold("original_outside_review_limits");
+        !Number.isSafeInteger(current.file_size_bytes) || current.file_size_bytes < 1 ||
+        current.file_size_bytes > (exactTarget ? 50 : 3) * 1024 * 1024) return hold("original_outside_review_limits");
 
     const catalog = await client.from("dms_document_types")
       .select("id,type_code,name_en,description,requires_expiry_tracking,requires_approval")
@@ -242,15 +279,21 @@ export async function runIndependentDmsReview(
       : await verifyAndAttestIntakeSource(client, admin, claim.sessionId);
     if (original.plan.actorId !== actor.id || original.plan.source.company !== config.company ||
         original.plan.source.branch !== config.branch) return hold("original_scope_changed");
+    // Snapshot the identity verified around the byte read before provider work.
+    const sourceObject = exactTarget ? sourceObjectSchema.safeParse(original.object).data : original.object;
+    if (!sourceObject) return hold("original_object_unverified");
     if (exactTarget && original.proof.sha256 !== exactTarget.sourceHash) return hold("intake_or_original_changed");
+    if (exactTarget && (original.bytes.byteLength !== current.file_size_bytes || original.proof.mime !== current.mime_type)) {
+      return hold("intake_or_original_changed");
+    }
     const content = await extractFileContent(original.bytes, original.proof.mime, "original");
     if (!content.hasContent || content.text.length > 60_000 || content.images.length > 4 ||
         (content.images.length > 0 && original.proof.mime === "application/pdf" &&
           (!content.pageCount || content.pageCount !== content.images.length))) return hold("original_content_incomplete");
 
-    const selected = await getDmsAiProvider();
-    if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
-        !selected.provider.isConfigured()) return hold("approved_review_provider_unavailable");
+    const selected = await activeReviewProvider();
+    if (!selected) return hold("approved_review_provider_unavailable");
+    const providerRevision = selected.configUpdatedAt;
     if (signal.aborted) return hold("review_interrupted");
     if (exactTarget) {
       const admitted = await admin.rpc("dms_intake_agent_begin_exact", {
@@ -276,17 +319,13 @@ export async function runIndependentDmsReview(
       bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
     }], observed) : null;
     const fresh = await readCurrent();
-    const info = await admin.storage.from("dms-temp").info(original.plan.source.path);
-    if (exactTarget && JSON.stringify(await prepareIntakeSource(client, claim.sessionId)) !== JSON.stringify(original.plan)) {
-      return hold("original_scope_changed");
-    }
+    if (exactTarget && !await sourcePlanCurrent()) return hold("original_scope_changed");
     if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
-        info.error || info.data?.id !== original.object.id || info.data?.version !== original.object.version ||
-        info.data?.lastModified !== original.object.lastModified) return hold("intake_or_original_changed");
+        !await objectCurrent(original.plan.source.path, sourceObject)) return hold("intake_or_original_changed");
 
     const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
     const release = exactTarget ? undefined : readFilingRelease(config, actor.id);
-    const exact = release && release.providerRevision === selected.configUpdatedAt ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
+    const exact = release && release.providerRevision === providerRevision ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
       item.input.uploadSessionId === claim.sessionId && item.input.aiResultId === claim.resultId) : undefined;
     const fieldById = new Map(definitions.data.map(item => [item.id, item]));
     const releaseFields = exact?.input.metadataValues.map(item => fieldById.get(item.definitionId)?.field_code ?? "") ?? [];
@@ -298,8 +337,8 @@ export async function runIndependentDmsReview(
     }, observed, content.text, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
-      providerId: config.provider, model: config.model, providerRevision: selected.configUpdatedAt ?? undefined,
-      revision: INTAKE_AGENT_REVIEW_REVISION };
+      providerId: config.provider, model: config.model, providerRevision: providerRevision ?? undefined,
+      revision: INTAKE_AGENT_REVIEW_REVISION, ...(exactTarget && { sourceObject }) };
     if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
     if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
       receipt.reasons.push("automatic_filing_release_required");
@@ -309,7 +348,7 @@ export async function runIndependentDmsReview(
     const configured = await admin.from("erp_ai_provider_configs").select("requires_human_review,updated_at")
       .eq("id", config.provider).eq("is_active", true).eq("is_enabled", true).is("deleted_at", null).maybeSingle();
     if (configured.error || configured.data?.requires_human_review !== false ||
-        configured.data.updated_at !== selected.configUpdatedAt) return hold("provider_requires_officer_review");
+        configured.data.updated_at !== providerRevision) return hold("provider_requires_officer_review");
     const { input, review, operationId } = exact;
     const metadataMatches = input.metadataValues.every(item => {
       const definition = fieldById.get(item.definitionId);

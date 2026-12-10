@@ -14,15 +14,19 @@ vi.mock("@/lib/dms/ai-jobs/claim-scope",async importOriginal=>{
 vi.mock("@/lib/ai/common/provider-bridge",()=>({callCommonAiStructuredCompletion:m.complete}));vi.mock("@/server/dms-verified-intake-source",()=>({readVerifiedIntakeSource:m.bytes}));vi.mock("@/lib/dms/ocr/ocr-router",()=>({routeOcr:m.ocr}));vi.mock("@/lib/dms/ai/factory",()=>({getDmsAiProvider:m.provider}));
 const hash="a".repeat(64),stage=new Map<string,unknown>();let context:any,published:any,failPublication=false,rpc:ReturnType<typeof vi.fn>;
 let companyId: number, targetType: string;
+let catalogueOverride: { type_code: string; name_en: string }[] | undefined;
+const catalogueRows = (size: number) => Array.from({ length: size }, (_, i) => ({
+  type_code: i === size - 1 ? "CERTIFICATE" : `TYPE_${i}`, name_en: `Synthetic type ${i}`,
+}));
 const controlAction = (action: string) => rpc.mock.calls.filter(([,args]) => args.p_action === action);
 function enableApprovedPreview() {
   vi.stubEnv("DMS_ALGT_APPROVED_PROFILE_PREVIEW_FILE", "missing-synthetic-witness.json");
   vi.stubEnv("DMS_ALGT_APPROVED_PROFILE_PREVIEW_SHA256", hash);
 }
-const output=(code="CERTIFICATE")=>({documentTypeCode:code,title:"SYNTHETIC certificate",description:null,summary:"SYNTHETIC source summary",issueDate:null,expiryDate:null,fields:[{code:"number",value:"ABC",confidence:0.9,fileId:2,snippet:"ABC"}],tagNames:[],warnings:[],bundle:"single"});
-const response=(code="CERTIFICATE")=>({success:true,rawJson:JSON.stringify(output(code)),providerCode:"SYNTHETIC",model:"SYNTHETIC",configId:9,promptTokens:10,completionTokens:10,durationMs:1});
+const output=(code: string | null = "CERTIFICATE")=>({documentTypeCode:code,title:"SYNTHETIC certificate",description:null,summary:"SYNTHETIC source summary",issueDate:null,expiryDate:null,fields:[{code:"number",value:"ABC",confidence:0.9,fileId:2,snippet:"ABC"}],tagNames:[],warnings:[],bundle:"single"});
+const response=(code: string | null = "CERTIFICATE")=>({success:true,rawJson:JSON.stringify(output(code)),providerCode:"SYNTHETIC",model:"SYNTHETIC",configId:9,promptTokens:10,completionTokens:10,durationMs:1});
 beforeEach(()=>{vi.resetAllMocks();stage.clear();published=null;failPublication=false;m.claim.mockReturnValue({jobId:10,token:"00000000-0000-4000-8000-000000000001"});
- companyId=1;targetType="OTHER";
+ companyId=1;targetType="OTHER";catalogueOverride=undefined;
  vi.stubEnv("DMS_ALGT_APPROVED_PROFILE_PREVIEW_FILE", "");
  vi.stubEnv("DMS_ALGT_APPROVED_PROFILE_PREVIEW_SHA256", "");
  vi.stubEnv("DMS_ALGT_TRAINING_PROFILE_PREVIEW", "");
@@ -38,7 +42,7 @@ beforeEach(()=>{vi.resetAllMocks();stage.clear();published=null;failPublication=
   }
   published=p;context.resultId=99;context.state="review_required";if(failPublication)throw Error("lost after commit");return {data:{success:true,resultId:99,replayed:false}};
  }throw Error(action);});
- const data=(table:string)=>table==="erp_ai_feature_flags"?[{feature_code:"DMS_OCR",is_enabled:true},{feature_code:"DMS_OCR_ROUTER",is_enabled:true}]:[{type_code:"CERTIFICATE",name_en:"Certificate"},{type_code:targetType,name_en:"Other"}];
+ const data=(table:string)=>table==="erp_ai_feature_flags"?[{feature_code:"DMS_OCR",is_enabled:true},{feature_code:"DMS_OCR_ROUTER",is_enabled:true}]:catalogueOverride ?? [{type_code:"CERTIFICATE",name_en:"Certificate"},{type_code:targetType,name_en:"Other"}];
  m.db.mockReturnValue({rpc,storage:{from:vi.fn(()=>({}))},from:(table:string)=>{const chain:any={select:()=>chain,eq:()=>chain,is:()=>chain,order:()=>chain,limit:async()=>({data:data(table),error:null}),in:async()=>({data:data(table),error:null}),maybeSingle:async()=>({data:{owning_company_id:companyId},error:null})};return chain;}});
  m.complete.mockResolvedValue(response());m.provider.mockResolvedValue({provider:{providerCode:"SYNTHETIC",modelId:"SYNTHETIC"}});m.bytes.mockResolvedValue({bytes:Buffer.from("synthetic"),proof:{sha256:hash}});m.ocr.mockResolvedValue({success:true,text:"SYNTHETIC ABC fresh text",providerCode:"SYNTHETIC",model:"SYNTHETIC",method:"synthetic",pageCount:1});
 });
@@ -219,6 +223,63 @@ describe("document preparation worker adoption",()=>{
  it("never OCRs or pays to infer identity from portraits",async()=>{context.mode="reread_files";context.source.typeCode="EMPLOYEE_PHOTO";context.source.typeName="Employee photo";context.source.subject={kind:"employee",id:1,name:"SYNTHETIC person"};expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.ocr).not.toHaveBeenCalled();expect(m.complete).not.toHaveBeenCalled();expect(published.candidate.applicability).toBe("portrait");});
  it("recovers a lost publication response without another model pass",async()=>{failPublication=true;expect((await runDocumentPreparationJob(1))?.success).toBe(false);expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.complete).toHaveBeenCalledTimes(1);});
  it("never repeats an uncertain paid stage",async()=>{m.complete.mockRejectedValue(Error("provider transport lost"));expect((await runDocumentPreparationJob(1))?.success).toBe(false);expect((await runDocumentPreparationJob(1))?.success).toBe(false);expect(m.complete).toHaveBeenCalledTimes(1);expect(published).toBeNull();});
+ it.each([0, 201])("holds a catalogue of %i rows before OCR, classification or publication", async size => {
+  context.mode = "reread_files";
+  catalogueOverride = catalogueRows(size);
+  expect(await runDocumentPreparationJob(1)).toMatchObject({ success: false, errorCode: "quality_evaluation_held", retryable: false });
+  expect(m.bytes).not.toHaveBeenCalled();
+  expect(m.ocr).not.toHaveBeenCalled();
+  expect(m.complete).not.toHaveBeenCalled();
+  expect(controlAction("begin")).toHaveLength(0);
+  expect(controlAction("bind_type")).toHaveLength(0);
+  expect(controlAction("publish")).toHaveLength(0);
+ });
+ it("keeps deterministic portrait preparation available above the classification limit", async () => {
+  catalogueOverride = catalogueRows(201);
+  context.source.typeCode = "EMPLOYEE_PHOTO";
+  context.source.typeName = "Employee photo";
+  expect(await runDocumentPreparationJob(1)).toMatchObject({ success: true });
+  expect(m.complete).not.toHaveBeenCalled();
+  expect(controlAction("bind_type")).toHaveLength(0);
+  expect(published.candidate.applicability).toBe("portrait");
+ });
+ it("accepts an active type at the 200-row boundary without rebinding it", async () => {
+  catalogueOverride = catalogueRows(200);
+  expect(await runDocumentPreparationJob(1)).toMatchObject({ success: true });
+  expect(controlAction("bind_type")).toHaveLength(0);
+  expect(controlAction("publish")).toHaveLength(1);
+  expect(m.complete).toHaveBeenCalledOnce();
+ });
+ it.each([null, "  ", "PRIVATE_UNREGISTERED"])("holds an unresolved first classification (%s) and reuses its receipt", async code => {
+  m.complete.mockResolvedValue(response(code));
+  for (let attempt = 0; attempt < 2; attempt++) {
+   const held = await runDocumentPreparationJob(1);
+   expect(held).toMatchObject({ success: false, errorCode: "preparation_outcome_unconfirmed", retryable: false });
+   expect(JSON.stringify(held)).not.toContain("PRIVATE_UNREGISTERED");
+  }
+  expect(stage.get("analysis")).toMatchObject({ receiptVersion: 2 });
+  expect(controlAction("bind_type")).toHaveLength(0);
+  expect(controlAction("publish")).toHaveLength(0);
+  expect(m.complete).toHaveBeenCalledOnce();
+ });
+ it("holds a current type that is no longer active", async () => {
+  catalogueOverride = [{ type_code: "OTHER", name_en: "Other" }];
+  expect(await runDocumentPreparationJob(1)).toMatchObject({ success: false, errorCode: "preparation_outcome_unconfirmed", retryable: false });
+  expect(controlAction("bind_type")).toHaveLength(0);
+  expect(controlAction("publish")).toHaveLength(0);
+ });
+ it.each([null, "CERTIFICATE", "UNREGISTERED"])("requires the targeted pass to confirm its binding (%s)", async code => {
+  m.complete.mockResolvedValueOnce(response("OTHER")).mockResolvedValueOnce(response(code));
+  const held = { success: false, errorCode: "preparation_outcome_unconfirmed", retryable: false };
+  expect(await runDocumentPreparationJob(1)).toMatchObject(held);
+  const binding = context.target;
+  expect(binding).toMatchObject({ typeCode: "OTHER" });
+  expect(stage.get("analysis:7")).toMatchObject({ receiptVersion: 2 });
+  expect(await runDocumentPreparationJob(1)).toMatchObject(held);
+  expect(context.target).toBe(binding);
+  expect(controlAction("publish")).toHaveLength(0);
+  expect(m.complete).toHaveBeenCalledTimes(2);
+ });
  it("admits at most one targeted pass for a different verified registered type",async()=>{m.complete.mockResolvedValue(response("OTHER"));expect((await runDocumentPreparationJob(1))?.success).toBe(true);expect(m.complete).toHaveBeenCalledTimes(2);expect(published.candidate.proposedType.typeCode).toBe("OTHER");expect(published.candidate.values.some((v:any)=>v.key==="document_type_id")).toBe(true);});
  it("keeps a scoped approved-profile preview on the existing type when the model suggests a different registered type",async()=>{
   enableApprovedPreview();

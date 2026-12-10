@@ -48,7 +48,7 @@ jobs:
       - if: matrix.suite == 'audit'
         run: |
           status=0
-          npm audit --package-lock-only --json > "$RUNNER_TEMP/public-audit.json" || status=$?
+          npm audit --package-lock-only --audit-level=high --json > "$RUNNER_TEMP/public-audit.json" || status=$?
           node - "$RUNNER_TEMP/public-audit.json" <<'JS'
           const audit = require(process.argv[2]);
           if (!audit.vulnerabilities) throw Error("Missing dependency report");
@@ -62,6 +62,6 @@ jobs:
       - if: matrix.suite == 'focus'
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          ./node_modules/.bin/vitest run src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts
+          ./node_modules/.bin/vitest run src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts tests/ai-mod04/preparation-worker.test.ts tests/remediation/f02-repair/packages.test.ts tests/remediation/f08/export-contract.test.ts tests/performance/p04-expiry-artifacts.test.ts
       - if: always() && matrix.suite == 'focus'
-        run: ./node_modules/.bin/tsc --noEmit --pretty false
+        run: node --max-old-space-size=10500 ./node_modules/typescript/bin/tsc --noEmit --pretty false

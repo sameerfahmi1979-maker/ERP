@@ -31,12 +31,25 @@ export interface DmsAiUsageInput {
   durationMs?: number | null;
   errorMessage?: string | null;
   documentId?: number | null;
+  /** Foreign key to dms_ai_job_queue only. */
   aiJobId?: number | null;
+  /** dms_ai_extraction_jobs ID, paired with the upload session in intake logs. */
+  extractionJobId?: number | null;
   uploadSessionId?: number | null;
   createdBy?: number | null;
   metadata?: Record<string, unknown> | null;
   /** Optional provider_type hint for cost rate lookup when providerConfigId is absent. */
   providerTypeHint?: string | null;
+}
+
+const intakeExtractionOperations = new Set([
+  "intake_classify_extract_pass1",
+  "intake_extract_pass2",
+  "intake_h2s_outcome_image",
+]);
+
+function isPositiveId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 // ── Cost estimation ───────────────────────────────────────────────────────────
@@ -109,6 +122,16 @@ async function estimateCost(
  */
 export async function logDmsAiUsage(input: DmsAiUsageInput): Promise<number | null> {
   try {
+    const { aiJobId, extractionJobId, uploadSessionId } = input;
+    // The two job tables have independent ID sequences. Even a matching number
+    // in the queue cannot establish a link to an intake extraction.
+    const intakePass = input.featureArea === "dms_intake" && intakeExtractionOperations.has(input.operationType);
+    if (intakePass || extractionJobId != null) {
+      if (aiJobId != null || !isPositiveId(extractionJobId) || !isPositiveId(uploadSessionId)) return null;
+    } else if (aiJobId != null && !isPositiveId(aiJobId)) {
+      return null;
+    }
+
     const db = createAdminClient();
 
     // Resolve provider_type for cost estimation
@@ -136,8 +159,10 @@ export async function logDmsAiUsage(input: DmsAiUsageInput): Promise<number | nu
       input.outputTokenCount
     );
 
-    // Sanitize metadata
-    const safeMetadata = buildSafeMetadata(input.metadata ?? null);
+    // Only the validated numeric argument may supply this correlation key.
+    const safeMetadata: Record<string, unknown> = buildSafeMetadata(input.metadata) ?? {};
+    delete safeMetadata.extraction_job_id;
+    if (extractionJobId != null) safeMetadata.extraction_job_id = extractionJobId;
 
     // Sanitize error message
     const safeError = sanitizeErrorMessage(input.errorMessage);
@@ -158,8 +183,8 @@ export async function logDmsAiUsage(input: DmsAiUsageInput): Promise<number | nu
         metadata_json:      { ...safeMetadata, cost_currency: estimatedCost === null ? null : "USD" },
         created_by:         input.createdBy ?? null,
         document_id:        input.documentId ?? null,
-        ai_job_id:          input.aiJobId ?? null,
-        upload_session_id:  input.uploadSessionId ?? null,
+        ai_job_id:          aiJobId ?? null,
+        upload_session_id:  uploadSessionId ?? null,
       })
       .select("id")
       .single();

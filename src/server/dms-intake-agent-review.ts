@@ -27,6 +27,12 @@ const configSchema = z.object({
 });
 const claimSchema = z.strictObject({ id, sessionId: id, resultId: id, operationId: z.uuid().nullable() });
 const sourceHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+// Match readVerifiedIntakeSource's storage identity and retain only these
+// three fields, never the path, file name, metadata or document contents.
+const sourceObjectSchema = z.object({
+  id: z.uuid(), version: z.string().regex(/\S/), lastModified: z.iso.datetime({ offset: true }),
+});
+type SourceObject = z.infer<typeof sourceObjectSchema>;
 export const exactReviewTargetSchema = z.strictObject({
   companyId: id, branchId: id.nullable(), sessionId: id, resultId: id, sourceHash: sourceHashSchema,
   workerId: z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), controlVersion: z.int().nonnegative(),
@@ -38,7 +44,7 @@ const retainedReviewSchema = z.object({
   receipt: z.object({
     reasons: z.array(reviewCode).max(40),
     revision: z.literal(INTAKE_AGENT_REVIEW_REVISION).optional(),
-    sourceHash: sourceHashSchema.optional(),
+    sourceHash: sourceHashSchema.optional(), sourceObject: sourceObjectSchema.optional(),
     verifiedFields: z.array(reviewCode).max(200).optional(),
     providerId: id.optional(), model: z.string().max(120).optional(),
   }),
@@ -62,6 +68,7 @@ type ReviewReceipt = {
   model?: string;
   providerRevision?: string;
   sourceHash?: string;
+  sourceObject?: SourceObject;
   typeId?: number;
 };
 
@@ -112,9 +119,25 @@ export async function runIndependentDmsReview(
   const client = await createClient();
   const sourcePlan = exactTarget ? await prepareIntakeSource(client, exactTarget.sessionId).catch(() => null) : null;
   if (exactTarget && (!sourcePlan || sourcePlan.actorId !== actor.id || sourcePlan.source.company !== config.company ||
-      sourcePlan.source.branch !== config.branch || sourcePlan.source.owner === actor.id)) {
+      sourcePlan.source.branch !== config.branch || sourcePlan.source.owner === actor.id ||
+      sourcePlan.source.sha256?.toLowerCase() !== exactTarget.sourceHash)) {
     return { status: "refused" } as const;
   }
+  const sourceRevision = JSON.stringify(sourcePlan);
+  const sourcePlanCurrent = async () => {
+    if (!exactTarget || !sourcePlan || signal.aborted) return false;
+    const current = await prepareIntakeSource(client, exactTarget.sessionId).catch(() => null);
+    return current !== null && JSON.stringify(current) === sourceRevision;
+  };
+  const objectCurrent = async (path: string, expected: SourceObject) => {
+    try {
+      const { data, error } = await admin.storage.from("dms-temp").info(path);
+      return !error && data?.id === expected.id && data?.version === expected.version &&
+        data?.lastModified === expected.lastModified;
+    } catch {
+      return false;
+    }
+  };
   if (signal.aborted) return { status: "unconfirmed" } as const;
   const token = randomUUID();
   const claimParams = {
@@ -142,7 +165,9 @@ export async function runIndependentDmsReview(
       const { id: reviewId, status, receipt, exactJob } = retained.data;
       if (status === "verified" && (!exactJob || receipt.sourceHash !== exactTarget.sourceHash ||
           receipt.revision !== INTAKE_AGENT_REVIEW_REVISION || !receipt.verifiedFields?.length ||
-          receipt.providerId !== config.provider || receipt.model !== config.model)) {
+          receipt.providerId !== config.provider || receipt.model !== config.model ||
+          !receipt.sourceObject || !sourcePlan || !await sourcePlanCurrent() ||
+          !await objectCurrent(sourcePlan.source.path, receipt.sourceObject) || signal.aborted)) {
         return { status: "held", reasons: ["retained_review_evidence_unconfirmed"] } as const;
       }
       return { status, sessionId: exactTarget.sessionId, resultId: exactTarget.resultId,
@@ -243,6 +268,9 @@ export async function runIndependentDmsReview(
       : await verifyAndAttestIntakeSource(client, admin, claim.sessionId);
     if (original.plan.actorId !== actor.id || original.plan.source.company !== config.company ||
         original.plan.source.branch !== config.branch) return hold("original_scope_changed");
+    // Snapshot the identity verified around the byte read before provider work.
+    const sourceObject = exactTarget ? sourceObjectSchema.safeParse(original.object).data : original.object;
+    if (!sourceObject) return hold("original_object_unverified");
     if (exactTarget && original.proof.sha256 !== exactTarget.sourceHash) return hold("intake_or_original_changed");
     if (exactTarget && (original.bytes.byteLength !== current.file_size_bytes || original.proof.mime !== current.mime_type)) {
       return hold("intake_or_original_changed");
@@ -280,13 +308,9 @@ export async function runIndependentDmsReview(
       bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
     }], observed) : null;
     const fresh = await readCurrent();
-    const info = await admin.storage.from("dms-temp").info(original.plan.source.path);
-    if (exactTarget && JSON.stringify(await prepareIntakeSource(client, claim.sessionId)) !== JSON.stringify(original.plan)) {
-      return hold("original_scope_changed");
-    }
+    if (exactTarget && !await sourcePlanCurrent()) return hold("original_scope_changed");
     if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
-        info.error || info.data?.id !== original.object.id || info.data?.version !== original.object.version ||
-        info.data?.lastModified !== original.object.lastModified) return hold("intake_or_original_changed");
+        !await objectCurrent(original.plan.source.path, sourceObject)) return hold("intake_or_original_changed");
 
     const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
     const release = exactTarget ? undefined : readFilingRelease(config, actor.id);
@@ -303,7 +327,7 @@ export async function runIndependentDmsReview(
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
       providerId: config.provider, model: config.model, providerRevision: selected.configUpdatedAt ?? undefined,
-      revision: INTAKE_AGENT_REVIEW_REVISION };
+      revision: INTAKE_AGENT_REVIEW_REVISION, ...(exactTarget && { sourceObject }) };
     if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
     if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
       receipt.reasons.push("automatic_filing_release_required");

@@ -75,6 +75,22 @@ describe("fenced native AI Fill adapter", () => {
     expect(mocks.start).not.toHaveBeenCalled();
   });
 
+  it("holds a prior unconfirmed provider reservation without retrying or starting another fill", async () => {
+    const reason = "native_provider_outcome_unconfirmed";
+    mocks.rpc.mockReturnValueOnce(state({ state: "held", reason }));
+    await expect(runDmsFourAiFill({ ...claim, retryFailed: true })).resolves.toEqual({ status: "held", reason });
+    expect(mocks.rpc).toHaveBeenCalledTimes(1);
+    expect(mocks.retry).not.toHaveBeenCalled();
+    expect(mocks.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps ordinary holds and refuses unknown native reason codes", async () => {
+    mocks.rpc.mockReturnValueOnce(state({ state: "held" })).mockReturnValueOnce(state({ state: "held", reason: "unknown" }));
+    await expect(runDmsFourAiFill(claim)).resolves.toEqual({ status: "held", reason: "native_intake_ineligible" });
+    await expect(runDmsFourAiFill(claim)).resolves.toEqual({ status: "retryable", reason: "native_intake_unconfirmed" });
+    expect(mocks.start).not.toHaveBeenCalled();
+  });
+
   it("retries a known failed revision only when the native fence reports it safe", async () => {
     const updatedAt = "2026-12-03T11:21:00+00:00";
     mocks.rpc.mockReturnValueOnce(state({ state: "failed", updatedAt, canRetry: false }))

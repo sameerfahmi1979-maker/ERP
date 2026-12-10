@@ -67,8 +67,19 @@ function enqueueFolders(existing, ids) {
 
 export function createDmsFourIntakeAdapter({ graph, client, config, signal, now = Date.now }) {
   const { sourceId, authUserId, companyId, branchId } = config;
+  const reserved = new Set([config.indexId, config.catalogId].filter(Boolean));
   if (!itemId.test(sourceId ?? '') || !uuid.test(authUserId ?? '') || !validId(companyId) ||
       (branchId !== null && !validId(branchId))) throw new ConnectionError('dms_intake_configuration_invalid');
+
+  function inReservedFolder(file) {
+    return reserved.has(file.id) || file.ancestors.some(id => reserved.has(id));
+  }
+
+  function discoveryChange(record) {
+    const file = readDiscoveryFile(record, sourceId);
+    // Retire any earlier discovery after a move without publishing protected metadata.
+    return inReservedFolder(file) ? { kind: 'unavailable', id: file.id, reason: 'source_location_unconfirmed' } : file;
+  }
 
   async function ensureCurrent(fence) {
     if (signal?.aborted || typeof fence !== 'function' || await fence() !== true || signal?.aborted) {
@@ -109,6 +120,9 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
           Boolean(current.fullInventoryIncomplete || (current.fullInventory && incomplete)));
       }
       await ensureCurrent(fence);
+      if (reserved.has(folder.id)) {
+        return { checkpoint: inventoryCheckpoint(rest, true), changes: [], more: rest.length > 0 || !reconcile };
+      }
       let page;
       try {
         page = await graph.readReconciliationPage(sourceId, folder.id, folder.cursor, signal, { includeUnavailable: true });
@@ -137,7 +151,8 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       const changes = [];
       const children = [];
       for (const entry of page.entries) {
-        if (entry.file) changes.push(readDiscoveryFile(entry.file, sourceId));
+        if (reserved.has(entry.folder) || reserved.has(entry.file?.id) || reserved.has(entry.unavailable)) continue;
+        if (entry.file) changes.push(discoveryChange(entry.file));
         else if (itemId.test(entry.unavailable ?? '') && entry.unavailable !== folder.id && entry.unavailable !== sourceId) {
           changes.push({ kind: 'unavailable', id: entry.unavailable, reason: entry.reason });
         } else if (itemId.test(entry.folder ?? '') && entry.folder !== folder.id && entry.folder !== sourceId) {
@@ -178,9 +193,10 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     const changes = [];
     for (const change of page.changes) {
       if (!itemId.test(change?.id ?? '') || change.id === sourceId) throw new ConnectionError('dms_intake_delta_entry_invalid');
+      if (reserved.has(change.id)) continue;
       if (change.kind === 'folder') folders.push(change.id);
       else if (change.kind === 'unavailable') changes.push({ kind: 'unavailable', id: change.id, ...(change.reason ? { reason: change.reason } : {}) });
-      else if (change.kind === 'file') changes.push(readDiscoveryFile(change, sourceId));
+      else if (change.kind === 'file') changes.push(discoveryChange(change));
       else throw new ConnectionError('dms_intake_delta_entry_invalid');
     }
     await ensureCurrent(fence);
@@ -199,6 +215,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     admitIntake, ackIntake, sourceAvailable = true,
   }) {
     const file = readDiscoveryFile(item, sourceId);
+    if (inReservedFolder(file)) sourceAvailable = false;
     if (!uuid.test(operationId ?? '')) throw new ConnectionError('dms_intake_operation_invalid');
     const sourceUnavailable = { outcome: 'held', receipt: { reason: 'native_intake_source_unavailable' } };
     if (reconcile) {
@@ -317,7 +334,8 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   }
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
-    config: { sourceId: graphConfig.sourceId, companyId, branchId, authUserId } });
+    config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
+      companyId, branchId, authUserId } });
   const fence = assertCurrent => async () => {
     await assertCurrent();
     return true;

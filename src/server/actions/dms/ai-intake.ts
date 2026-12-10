@@ -34,7 +34,7 @@ import { FOREIGN_IMMIGRATION_TYPE, readQatarWorkResidencyPermit } from "@/lib/dm
 import { EMPLOYMENT_CONTRACT_TYPE, isMohreEmploymentContract, mohreEmploymentOwnershipWarning } from "@/lib/dms/ai/mohre-employment-contract";
 import { getAzureDocumentIntelligenceProvider, getDmsAiProvider } from "@/lib/dms/ai/factory";
 import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
-import { hashOcrText, PROMPT_VERSION } from "@/lib/dms/ai/prompt-builders";
+import { hashOcrText, SOURCE_ROLE_PROMPT_VERSION } from "@/lib/dms/ai/prompt-builders";
 import type {
   DmsAiImageFile,
   DmsAiMetadataField,
@@ -248,6 +248,22 @@ export async function startAiIntakeFromUploadSession(
   return traceOperation('dms.intake', () => runAiIntake(parsed.data), dmsTraceId(`upload:${parsed.data.uploadSessionId}`));
 }
 
+// Read only the first page's text to obtain the original PDF's total page count.
+// A provider-reported count by itself cannot establish full source coverage.
+async function matchesWorkerPdfPageCount(buffer: Buffer, reported: number | null | undefined) {
+  if (!Number.isSafeInteger(reported) || (reported ?? 0) < 1) return false;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const parse = require("pdf-parse/lib/pdf-parse.js") as (
+      bytes: Uint8Array, options: { max: number }
+    ) => Promise<{ numpages: number }>;
+    const original = await parse(new Uint8Array(buffer), { max: 1 });
+    return original.numpages === reported;
+  } catch {
+    return false;
+  }
+}
+
 async function runAiIntake(
   input: z.output<typeof StartIntakeSchema>,
   reset?: { sessionCode: string; updatedAt: string },
@@ -445,6 +461,16 @@ async function runAiIntake(
       };
     }
 
+    // Pin the exact source-role execution before any worker dispatch. Keep the
+    // database timestamp verbatim, including its sub-millisecond precision.
+    const execution = {
+      providerConfigId: configId, providerRevision: configUpdatedAt, promptVersion: SOURCE_ROLE_PROMPT_VERSION,
+    };
+    if (worker && (!z.int().positive().safeParse(configId).success ||
+        !z.iso.datetime({ offset: true }).safeParse(configUpdatedAt).success || !provider.modelId?.trim())) {
+      return attemptUnconfirmed();
+    }
+
     const catalogUnavailable = { success: false, error: "The document catalog could not be loaded. Retry AI Fill." };
     // Workers can retry a catalog outage without taking an OCR claim.
     const workerCatalog = worker ? await loadClassificationCandidateData(supabase).catch(() => null) : null;
@@ -510,6 +536,10 @@ async function runAiIntake(
     let ocrText = "";
     const imageFiles: DmsAiImageFile[] = [];
     let contentExtracted = false;
+    // Missing coverage still permits a native manual review. Only a complete
+    // source can carry a profile revision into the downstream worker queue.
+    let workerEvidenceComplete = false;
+    const workerOcrLimit = 48_000;
     let verifiedSource:Awaited<ReturnType<typeof verifyAndAttestIntakeSource>>|undefined;
 
     try {
@@ -543,6 +573,14 @@ async function runAiIntake(
         }));
 
         ocrText = routerResult.text;
+        if (worker) {
+          workerEvidenceComplete = routerResult.warnings?.length === 0 && (
+            mimeType === "application/pdf"
+              ? (routerResult.sourceKind === "digital" || routerResult.sourceKind === "scanned") &&
+                await matchesWorkerPdfPageCount(buffer, routerResult.pageCount)
+              : ["image/jpeg", "image/png"].includes(mimeType) && routerResult.sourceKind === "image"
+          );
+        }
         // imageFiles left empty — router already performed OCR and returned text.
         logger.info(`[ai-intake] OCR router: method=${routerResult.method} provider=${routerResult.providerCode} text=${ocrText.length} chars`);
       } else {
@@ -551,6 +589,14 @@ async function runAiIntake(
         logger.info(`[ai-intake] content extraction method: ${extracted.method} (text=${extracted.text.length} chars, images=${extracted.images.length})`);
 
         ocrText = extracted.text;
+        if (worker) {
+          const pages = extracted.pageCount;
+          workerEvidenceComplete = extracted.hasContent && (mimeType === "application/pdf"
+            ? Number.isSafeInteger(pages) && (pages ?? 0) > 0 && (extracted.images.length
+              ? extracted.method === "pdf-rendered-images" && pages === extracted.images.length
+              : extracted.method === "pdf-text-layer")
+            : ["image/jpeg", "image/png"].includes(mimeType) && extracted.images.length === 1);
+        }
         for (const img of extracted.images) {
           imageFiles.push({ fileName: img.fileName, base64: img.base64, mimeType: img.mimeType });
         }
@@ -558,6 +604,10 @@ async function runAiIntake(
 
       // Never classify an unreadable/partially rendered file as if it was read.
       if (!ocrText.trim() && imageFiles.length === 0) throw new Error("No readable document content");
+      // buildCombinedPrompt samples longer text and attaches at most four images.
+      if (worker && (ocrText.length > workerOcrLimit || imageFiles.length > 4 || imageFiles.some(img => !img.base64))) {
+        workerEvidenceComplete = false;
+      }
       contentExtracted = true;
     } catch (err) {
       if(modern || worker)logger.warn("[ai-intake] content extraction unavailable",{uploadSessionId});
@@ -593,8 +643,8 @@ async function runAiIntake(
         status: "pending",
         run_source: "ai_intake",
         input_text_hash: inputHash,
-        prompt_version: PROMPT_VERSION,
-        provider_config_id: configId ?? null,
+        prompt_version: execution.promptVersion,
+        provider_config_id: execution.providerConfigId,
         created_by: ctx.profile.id,
       })
       .select("id")
@@ -632,8 +682,7 @@ async function runAiIntake(
     let workerProfileTypeId: number | null = null;
     let workerProfileRevision: string | null = null;
     const modelInputDigest = (fields: DmsAiMetadataField[]) => createHash("sha256").update(JSON.stringify({
-      provider: provider.providerCode, model: provider.modelId, configId, configUpdatedAt,
-      promptVersion: PROMPT_VERSION, fields,
+      provider: provider.providerCode, model: provider.modelId, ...execution, fields,
     })).digest("hex");
     const earlyLayout = detectIntakeSourceLayout(ocrText);
     const earlyTypeCode = earlyLayout.state === "verified" ? earlyLayout.code
@@ -708,10 +757,10 @@ async function runAiIntake(
       outputTokenCount: aiOutput?.completionTokens ?? null,
       durationMs,
       errorMessage: aiError,
-      aiJobId: jobId,
+      extractionJobId: jobId,
       uploadSessionId,
       createdBy: ctx.profile.id,
-      metadata: { ocr_chars: ocrText.length, image_count: imageFiles.length, prompt_version: PROMPT_VERSION },
+      metadata: { ocr_chars: ocrText.length, image_count: imageFiles.length, prompt_version: execution.promptVersion },
     });
 
     if (aiError || !aiOutput) {
@@ -737,6 +786,11 @@ async function runAiIntake(
 
     const pass1Transcription =
       aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
+
+    if (worker && (pass1Transcription.length > workerOcrLimit ||
+        (imageFiles.length > 0 && !ocrText.trim() && !pass1Transcription.trim()))) {
+      workerEvidenceComplete = false;
+    }
 
     const firstSuggestion = aiOutput.classification.suggestedTypeCode;
     const laterLayout = detectIntakeSourceLayout(pass1Transcription);
@@ -850,10 +904,10 @@ async function runAiIntake(
             inputTokenCount: extractOutput.promptTokens ?? null,
             outputTokenCount: extractOutput.completionTokens ?? null,
             durationMs: Date.now() - pass2StartMs,
-            aiJobId: jobId,
+            extractionJobId: jobId,
             uploadSessionId,
             createdBy: ctx.profile.id,
-            metadata: { resolved_type_code: suggestedTypeCode, prompt_version: PROMPT_VERSION },
+            metadata: { resolved_type_code: suggestedTypeCode, prompt_version: execution.promptVersion },
           });
           // Merge pass-2 extraction; keep pass-1 classification + transcription
           aiOutput.extraction.fields = extractOutput.extraction.fields;
@@ -880,6 +934,7 @@ async function runAiIntake(
             aiOutput.detectedEntities = extractOutput.detectedEntities;
           }
         } catch (err) {
+          if (worker) workerEvidenceComplete = false;
           logger.warn("[ai-intake] pass-2 type-specific extraction failed (non-fatal)", {
             typeCode: suggestedTypeCode,
             err: modern ? "Metadata extraction unavailable" : String(err).slice(0, 200),
@@ -1021,7 +1076,7 @@ async function runAiIntake(
             providerConfigId: configId ?? null, featureArea: "dms_intake", operationType: "intake_h2s_outcome_image",
             modelId: provider.modelId ?? null, status: "success", inputTokenCount: visual.promptTokens,
             outputTokenCount: visual.completionTokens, durationMs: Date.now() - visualStarted,
-            aiJobId: jobId, uploadSessionId, createdBy: ctx.profile.id,
+            extractionJobId: jobId, uploadSessionId, createdBy: ctx.profile.id,
           });
         }
         if (visual?.field) {
@@ -1035,6 +1090,7 @@ async function runAiIntake(
         logger.warn("[ai-intake] H2S completion image read was unavailable", { uploadSessionId });
       }
       if (!h2sOutcomeFromImage) {
+        if (worker) workerEvidenceComplete = false;
         aiOutput.warnings = [...(aiOutput.warnings ?? []), "Check the printed H2S completion statement on the original PDF."];
       }
     }
@@ -1058,6 +1114,10 @@ async function runAiIntake(
       }
       aiOutput.classification.needsHumanReview = true;
       aiOutput.classification.reviewReason = "Verify the applicant declaration and supporting references on the original.";
+    }
+    if (worker && !workerEvidenceComplete) {
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason ||= "Verify the complete original before accepting the extracted fields.";
     }
     const restrictIntroduction = introductionLayout || introduction;
     // ── Build extracted fields JSON ────────────────────────────────────────
@@ -1183,7 +1243,8 @@ async function runAiIntake(
           ...(trainingReview && { warnings: aiOutput.warnings, trainingProfile: { profileId: trainingReview.profileId, state: trainingReview.prepared ? "verified" : "held", reasons: trainingReview.reasons } }),
           ...(employerWarning && { warnings: aiOutput.warnings }),
           ...(worker && { dmsFourFill: {
-            profileRevision: suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
+            ...execution,
+            profileRevision: workerEvidenceComplete && suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
             firstInputDigest: workerFirstInputDigest, secondInputDigest: workerSecondInputDigest,
           } }),
         },

@@ -8,10 +8,19 @@ DO $$ BEGIN
   END IF;
 END $$;
 SET LOCAL "TimeZone"='UTC';
+INSERT INTO public.roles VALUES(91,true);
+INSERT INTO public.user_roles VALUES(901,91,5,6,true);
+INSERT INTO public.permissions VALUES(92,'dms.documents.view.hr',true);
+INSERT INTO public.role_permissions VALUES(91,92);
 INSERT INTO public.user_profiles(id,auth_user_id,status,must_change_password) VALUES
   (901,'00000000-0000-4000-8000-000000000901','active',false);
 INSERT INTO public.dms_document_types(id,type_code,is_active,requires_approval)
   VALUES (7,'EMIRATES_ID',true,false);
+INSERT INTO erp_private.ai_mod04_profile_revisions(document_type_id,revision,configuration,profile_hash,schema_hash)
+  SELECT 7,5,cfg,encode(sha256(convert_to(cfg::text,'UTF8')),'hex'),repeat('e',64)
+  FROM (SELECT '{"promptVersion":"prep1","evaluationReference":"AI-EV-000003","status":"active"}'::jsonb AS cfg) v;
+UPDATE public.dms_document_types SET ai_active_preparation_profile=jsonb_build_object('revision',5,'status','active',
+  'hash',(SELECT profile_hash FROM erp_private.ai_mod04_profile_revisions)) WHERE id=7;
 INSERT INTO erp_private.dms_pipeline_agent_controls(company_id,branch_id,stage_key,worker_id,worker_auth_user_id,
     enabled,paused,control_version,acknowledged_version)
   VALUES(5,6,'review','review-unit','00000000-0000-4000-8000-000000000901',true,false,8,8);
@@ -25,8 +34,12 @@ INSERT INTO public.erp_ai_provider_configs(id,model_id,is_enabled,is_active,requ
 INSERT INTO erp_private.ai_mod05_evaluations(id,state,dataset_id,candidate,result)
   VALUES (2,'approved',1,jsonb_build_object('documentTypeId',7,'schemaHash',repeat('e',64),
     'profileRulesHash',repeat('f',64),'rulesVersion','r1','promptVersion','p1','model','sample',
-    'providerExecution',jsonb_build_object('fill',jsonb_build_object('resultId',201,'configurationId',4,'revision',now()),
+    'mode','reviewed_provider_results','providerExecution',jsonb_build_object('evidenceSha256',repeat('c',64),'fill',jsonb_build_object('resultId',201,'configurationId',4,'revision',now()),
        'review',jsonb_build_object('receiptId',301,'configurationId',8,'revision',now()))),'{"eligible":true,"criticalFailures":0,"regressions":[],"total":7,"passed":7}');
+INSERT INTO erp_private.ai_mod05_evaluations(id,state,dataset_id,candidate,result)
+  SELECT 3,'approved',1,jsonb_set(candidate,'{promptVersion}','"prep1"'),result FROM erp_private.ai_mod05_evaluations WHERE id=2;
+INSERT INTO public.dms_upload_sessions(id,ai_result_id,owning_company_id,owning_branch_id,sha256_hash,file_size_bytes,status,intake_status,is_duplicate)
+  SELECT 100+n,200+n,5,6,repeat(n::text,64),600,'uploaded','review_pending',false FROM generate_series(1,2) n;
 INSERT INTO erp_private.dms_pipeline_cases(id,company_id,branch_id,intake_id,result_id,source_key,source_binding,
   source_version,profile_managed,profile_revision,policy_revision,source_available,source_item,original_hash)
 SELECT 1000+n,5,6,100+n,200+n,jsonb_build_array('namespace','item-'||n)::text,'namespace','version-'||n,
@@ -37,19 +50,24 @@ INSERT INTO public.dms_ai_extraction_results(id,upload_session_id,suggested_docu
 UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_build_object('dmsFourFill',
   jsonb_build_object('profileRevision',repeat('a',64),'providerConfigId',4,'providerRevision',now()));
 INSERT INTO erp_private.dms_intake_agent_reviews(id,intake_id,result_id,company_id,branch_id,actor_id,state,exact_source_sha256,receipt)
-SELECT 300+n,100+n,200+n,5,6,901,'verified',repeat(n::text,64),jsonb_build_object('revision','review-v1','scopedEvidenceProfileRevision',repeat('a',64),
+SELECT 300+n,100+n,200+n,5,6,901,'verified',repeat(n::text,64),jsonb_build_object('revision','dms-intake-review/2','scopedEvidenceProfileRevision',repeat('a',64),
   'providerId',8,'providerRevision',now(),
-  'physicalEvidence',jsonb_build_object('layout','sample-layout','sourceHash',repeat(n::text,64)))
+  'sourceHash',repeat(n::text,64),'eidRoleCitationRevision','eid-role-citations/1',
+  'verifiedFields',jsonb_build_array('emirates_id_number'),
+  'physicalEvidence',jsonb_build_object('revision','eid-physical-original/1',
+    'fields','{"emirates_id_number":{"side":"front"}}'::jsonb,'layout','sample-layout','sourceHash',repeat(n::text,64)))
   FROM generate_series(1,2) n;
 INSERT INTO erp_private.dms_pipeline_jobs(id,case_id,company_id,branch_id,stage_key,revision_id,operation_id,
     status,fence,lease_owner,control_version,lease_until)
 SELECT 500+n,1000+n,5,6,'lifecycle',200+n,('00000000-0000-4000-8000-00000000040'||n)::uuid,
-    'processing',4,'lifecycle-unit',9,now()+interval '10 minutes' FROM generate_series(1,2) n;
+    'completed',4,NULL,9,NULL FROM generate_series(1,2) n;
+UPDATE erp_private.dms_pipeline_jobs SET outcome='clear',
+  receipt='{"reason":"lifecycle_no_company_credential_match_unlinked","documentId":null}';
 CREATE FUNCTION pg_temp.try_claim() RETURNS jsonb LANGUAGE sql AS $$
   SELECT public.dms_four_claim_service_filing(5,6,'review-unit',8,'00000000-0000-4000-8000-000000000700',
     '00000000-0000-4000-8000-000000000800')
 $$;
-CREATE FUNCTION pg_temp.try_compare(p_n int, token int DEFAULT 4) RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE FUNCTION pg_temp.try_compare(p_n int, token int DEFAULT 5) RETURNS jsonb LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM set_config('test.snapshot',jsonb_build_object('typeCode','EMIRATES_ID','typeId',7,'fileSize',600,
     'originId',null,'originType',null,'hasOfficerDraft',false,'intakeId',100+p_n,'resultId',200+p_n,
@@ -67,7 +85,7 @@ DECLARE
     'sourceRootSha256',encode(sha256(convert_to('root','UTF8')),'hex'),'layout','sample-layout',
     'pipelineRevision','pipeline','datasetId',1,'datasetRevision',9,'datasetSha256',encode(sha256(convert_to('{}','UTF8')),'hex'),'evaluationId',2,
     'rulesHash',repeat('f',64),'schemaHash',repeat('e',64),'rulesVersion','r1','promptVersion','p1',
-    'reviewVersion','review-v1','providerModel','sample','fillProviderId',4,'reviewProviderId',8,
+    'reviewVersion','dms-intake-review/2','providerModel','sample','fillProviderId',4,'reviewProviderId',8,
     'fillProviderRevision',now(),'reviewProviderRevision',now());
   op uuid := gen_random_uuid();
   revoke_op uuid := gen_random_uuid();
@@ -109,6 +127,24 @@ BEGIN
     '00000000-0000-4000-8000-000000000800')->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'wrong scope'; END IF;
   IF public.dms_four_claim_service_filing(5,6,'review-unit',7,'00000000-0000-4000-8000-000000000700',
     '00000000-0000-4000-8000-000000000800')->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'stale version'; END IF;
+  PERFORM set_config('test.numbering','yes',true);
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'numbering worker elevated'; END IF;
+  PERFORM set_config('test.numbering','no',true);
+  UPDATE public.user_roles SET branch_id=8;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'wrong HR scope'; END IF;
+  UPDATE public.user_roles SET branch_id=6;
+  UPDATE public.dms_upload_sessions SET is_duplicate=true WHERE id=101;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'duplicate accepted'; END IF;
+  UPDATE public.dms_upload_sessions SET is_duplicate=false WHERE id=101;
+  UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,
+    '{physicalEvidence,fields,emirates_id_number,side}','"back"') WHERE id=301;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'bad source side'; END IF;
+  UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,
+    '{physicalEvidence,fields,emirates_id_number,side}','"front"') WHERE id=301;
+  PERFORM set_config('test.decline','yes',true);
+  IF pg_temp.try_claim() IS NOT NULL OR EXISTS(SELECT FROM erp_private.dms_four_service_bindings)
+    OR EXISTS(SELECT FROM erp_private.dms_four_filing_enrollments) THEN RAISE EXCEPTION 'decline left authority'; END IF;
+  PERFORM set_config('test.decline','no',true);
   PERFORM set_config('test.controls','no',true);
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'claim without native controls'; END IF;
   IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings) OR EXISTS(SELECT FROM erp_private.dms_four_filing_enrollments)
@@ -129,7 +165,31 @@ BEGIN
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'lifecycle_rearmed' THEN RAISE EXCEPTION 'unlinked rearm failed'; END IF;
   IF pg_temp.try_claim() IS NOT NULL OR (SELECT count(*) FROM erp_private.dms_four_filing_lifecycle_rearms)<>1
     THEN RAISE EXCEPTION 'duplicate rearm or premature filing'; END IF;
-  UPDATE erp_private.dms_pipeline_jobs SET status='processing',outcome=NULL WHERE id=501;
+  UPDATE erp_private.dms_pipeline_jobs SET status='processing',fence=fence+1,lease_owner='lifecycle-unit',
+    lease_until=now()+interval '10 minutes',outcome=NULL WHERE id=501 AND status='retry';
+  IF NOT FOUND THEN RAISE EXCEPTION 'retry was not available'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM NULL OR pg_temp.try_claim() ? 'called'
+    THEN RAISE EXCEPTION 'claim before comparison'; END IF;
+  PERFORM set_config('test.actor','902',true);
+  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000902',true);
+  PERFORM set_config('test.verdict','clear',true);
+  IF pg_temp.try_compare(1,4) IS NOT NULL THEN RAISE EXCEPTION 'old fence accepted'; END IF;
+  PERFORM set_config('test.adapter','no',true);
+  IF pg_temp.try_compare(1) IS DISTINCT FROM jsonb_build_object('comparison','not_applicable','intakeId',101,'resultId',201,
+    'originalHash',repeat('1',64)) THEN RAISE EXCEPTION 'native fallback lacks binding'; END IF;
+  PERFORM set_config('test.adapter','yes',true);
+  UPDATE erp_private.ai_mod05_evaluations SET state='rejected' WHERE id=3;
+  IF pg_temp.try_compare(1) IS NOT NULL THEN RAISE EXCEPTION 'revoked baseline'; END IF;
+  UPDATE erp_private.ai_mod05_evaluations SET state='approved' WHERE id=3;
+  PERFORM set_config('test.verdict','held',true);
+  IF pg_temp.try_compare(1)->>'comparison' IS DISTINCT FROM 'held' THEN RAISE EXCEPTION 'suppressed hold'; END IF;
+  PERFORM set_config('test.verdict','clear',true);
+  IF pg_temp.try_compare(1)->>'comparison' IS DISTINCT FROM 'clear' THEN RAISE EXCEPTION 'comparison missing'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET status='completed',outcome='clear',lease_owner=NULL,lease_until=NULL,
+    receipt='{"reason":"lifecycle_no_company_credential_match_unlinked","documentId":null}' WHERE id=501;
+  IF pg_temp.try_compare(1) IS NOT NULL THEN RAISE EXCEPTION 'closed lease reused'; END IF;
+  PERFORM set_config('test.actor','901',true);
+  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'no native claim for evaluated original'; END IF;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR
     (SELECT count(*) FROM erp_private.dms_four_service_bindings)<>1 THEN RAISE EXCEPTION 'enrollment replay'; END IF;
@@ -152,13 +212,6 @@ BEGIN
   UPDATE erp_private.dms_pipeline_cases SET source_item=jsonb_set(source_item,'{ancestors}','["outside"]') WHERE id=1001;
   IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'wrong root'; END IF;
   UPDATE erp_private.dms_pipeline_cases SET source_item=jsonb_set(source_item,'{ancestors}','["root"]') WHERE id=1001;
-  PERFORM set_config('test.actor','902',true);
-  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000902',true);
-  PERFORM set_config('test.verdict','held',true);
-  IF pg_temp.try_compare(1)->>'comparison' IS DISTINCT FROM 'held' THEN RAISE EXCEPTION 'suppressed hold'; END IF;
-  PERFORM set_config('test.verdict','clear',true);
-  IF pg_temp.try_compare(1,3) IS NOT NULL OR pg_temp.try_compare(2) IS NOT NULL THEN RAISE EXCEPTION 'stale or non-evaluated case'; END IF;
-  IF pg_temp.try_compare(1)->>'comparison' IS DISTINCT FROM 'clear' THEN RAISE EXCEPTION 'comparison missing'; END IF;
   PERFORM set_config('test.actor','900',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000900',true);
   PERFORM public.dms_four_manage_service_policy(revoke_op,rev,NULL);
@@ -174,8 +227,9 @@ BEGIN
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'revoked authority'; END IF;
   INSERT INTO erp_private.dms_four_filing_actions(operation_id,case_id,intake_id,company_id,branch_id,worker_id,
-    enrollment_id,run_id,state,fence,created_at)
-  VALUES ('00000000-0000-4000-8000-000000000095',1001,101,5,6,'review-unit',em.id,gen_random_uuid(),'leased',1,now());
+    enrollment_id,run_id,state,fence,created_at,actor_id,actor_auth_user_id,result_id,original_hash)
+  VALUES ('00000000-0000-4000-8000-000000000095',1001,101,5,6,'review-unit',em.id,gen_random_uuid(),'leased',1,now(),
+    em.actor_id,em.actor_auth_user_id,em.result_id,em.original_hash);
   INSERT INTO erp_private.ai_approval_plans(operation_id)
     VALUES ('00000000-0000-4000-8000-000000000095');
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'lost reservation presented as idle'; END IF;
@@ -186,16 +240,51 @@ BEGIN
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'wrong hold rearmed'; END IF;
   UPDATE erp_private.dms_pipeline_jobs SET receipt='{"reason":"lifecycle_subject_unverified","documentId":null}' WHERE id=502;
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'lifecycle_rearmed' THEN RAISE EXCEPTION 'cohort rearm missing'; END IF;
-  UPDATE erp_private.dms_pipeline_jobs SET status='processing',outcome=NULL WHERE id=502;
+  UPDATE erp_private.dms_pipeline_jobs SET status='processing',fence=fence+1,lease_owner='lifecycle-unit',
+    lease_until=now()+interval '10 minutes',outcome=NULL WHERE id=502 AND status='retry';
+  IF NOT FOUND THEN RAISE EXCEPTION 'retry was not available'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM  'reconciliation_required' OR pg_temp.try_claim() ? 'called'
+    THEN RAISE EXCEPTION 'claim before comparison'; END IF;
+  PERFORM set_config('test.actor','902',true);
+  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000902',true);
+  PERFORM set_config('test.verdict','clear',true);
+  IF pg_temp.try_compare(2,4) IS NOT NULL THEN RAISE EXCEPTION 'old fence accepted'; END IF;
+  
+  IF pg_temp.try_compare(2)->>'comparison' IS DISTINCT FROM 'clear' THEN RAISE EXCEPTION 'comparison missing'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET status='completed',outcome='clear',lease_owner=NULL,lease_until=NULL,
+    receipt='{"reason":"lifecycle_no_company_credential_match_unlinked","documentId":null}' WHERE id=502;
+  IF pg_temp.try_compare(2) IS NOT NULL THEN RAISE EXCEPTION 'closed lease reused'; END IF;
+  PERFORM set_config('test.actor','901',true);
+  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'cohort response missing'; END IF;
   IF NOT EXISTS(
     SELECT FROM erp_private.dms_four_service_bindings b WHERE case_id=1002 AND b.policy_revision=cid)
   THEN RAISE EXCEPTION 'qualified cohort missing'; END IF;
   PERFORM set_config('test.actor','902',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000902',true);
-  IF pg_temp.try_compare(2)->>'comparison' IS DISTINCT FROM 'clear' THEN RAISE EXCEPTION 'missing cohort comparison'; END IF;
+  UPDATE erp_private.dms_pipeline_jobs SET status='processing',lease_until=now()+interval '5 minutes',
+    lease_owner='lifecycle-unit',fence=6 WHERE id=502;
+  IF pg_temp.try_compare(2,6)->>'comparison' IS DISTINCT FROM 'clear' THEN RAISE EXCEPTION 'missing cohort comparison'; END IF;
   UPDATE erp_private.dms_four_service_policies SET starts_at=now()-interval '2 days',
     expires_at=now()-interval '1 day' WHERE revision=cid;
-  IF pg_temp.try_compare(2) IS NOT NULL THEN RAISE EXCEPTION 'expired authority'; END IF;
+  IF pg_temp.try_compare(2,6) IS NOT NULL THEN RAISE EXCEPTION 'expired authority'; END IF;
+  UPDATE erp_private.dms_four_filing_actions SET state='completed',receipt='{"ok":true}';
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT FALSE
+    THEN RAISE EXCEPTION 'wrong actor acknowledged'; END IF;
+  PERFORM set_config('test.actor','901',true);
+  PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
+  IF pg_temp.try_claim()->>'receiptOnly' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'lost receipt'; END IF;
+  PERFORM set_config('test.visibility','no',true);
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT FALSE
+    THEN RAISE EXCEPTION 'invisible acknowledgement'; END IF;
+  PERFORM set_config('test.visibility','yes',true);
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE
+    THEN RAISE EXCEPTION 'receipt not acknowledged'; END IF;
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE
+    THEN RAISE EXCEPTION 'ack replay'; END IF;
+  IF (SELECT count(*) FROM erp_private.dms_four_service_seen)<>1
+    THEN RAISE EXCEPTION 'ack count'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied'
+    THEN RAISE EXCEPTION 'recovery after revocation'; END IF;
 END $$;
 ROLLBACK;

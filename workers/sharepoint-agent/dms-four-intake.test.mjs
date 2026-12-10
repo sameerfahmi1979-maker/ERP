@@ -288,6 +288,43 @@ test('an overdue incomplete walk drains delta and moved folders before opening a
   ]);
 });
 
+test('reserved queue entries, discovery metadata and stale Intake jobs never reach an upload', async () => {
+  const graph = {
+    verifySource: async () => {},
+    readReconciliationFile: async () => assert.fail('reserved bytes must not be requested'),
+  };
+  const adapter = createDmsFourIntakeAdapter({
+    graph, client: {}, config: { ...config, indexId: 'private-index', catalogId: 'private-catalog' }, now: () => scanTime,
+  });
+  const fence = async () => true;
+  for (const id of ['private-index', 'private-catalog']) {
+    const protectedFile = { ...item, id: 'moved-file', ancestors: ['nested', id, config.sourceId] };
+    const visible = { ...item, ancestors: [config.sourceId] };
+    const changes = [
+      { kind: 'unavailable', id: protectedFile.id, reason: 'source_location_unconfirmed' },
+      { kind: 'file', ...visible },
+    ];
+    graph.readReconciliationPage = async (_root, folder) => {
+      assert.equal(folder, config.sourceId);
+      return { entries: [{ folder: id }, { file: protectedFile }, { file: visible }, { folder: 'ordinary' }], next: null };
+    };
+    graph.readChangePage = async () => ({ cursor: 'next', more: false, changes: [
+      { id, kind: 'folder' }, { ...protectedFile, kind: 'file' }, { ...visible, kind: 'file' }, { id: 'ordinary', kind: 'folder' },
+    ] });
+    const stale = await adapter.scan({ checkpoint: { ...checkpoint, mode: 'inventory', fullInventory: true,
+      folders: [{ id, cursor: null }, { id: config.sourceId, cursor: null }] }, fence });
+    assert.deepEqual(stale.changes, []);
+    assert.equal(stale.checkpoint.fullInventoryIncomplete, true);
+    for (const saved of [stale.checkpoint, checkpoint]) {
+      const page = await adapter.scan({ checkpoint: saved, fence });
+      assert.deepEqual(page.changes, changes);
+      assert.deepEqual(page.checkpoint.folders, [{ id: 'ordinary', cursor: null }]);
+    }
+    const held = await adapter.intake({ item: protectedFile, operationId, fence });
+    assert.deepEqual(held, { outcome: 'held', receipt: { reason: 'native_intake_source_unavailable' } });
+  }
+});
+
 test('an inconclusive transient probe or a lost lease leaves the last full inventory page available for retry', async () => {
   const stored = { ...checkpoint, mode: 'inventory', fullInventory: true, folders: [{ id: config.sourceId, cursor: 'last-page' }] };
   for (const loseLease of [false, true]) {

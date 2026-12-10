@@ -6,6 +6,7 @@ const mock = vi.hoisted(() => ({
   methods: {
     dms_four_claim_service_filing: vi.fn(),
     dms_four_read_filing_receipt: vi.fn(),
+    dms_four_ack_service_filing: vi.fn(),
     dms_four_read_filing_input: vi.fn(),
     dms_four_confirm_filing: vi.fn(),
   },
@@ -28,6 +29,7 @@ import { runDmsFourServiceFiling } from "@/server/dms-four-service-filing";
 const {
   dms_four_claim_service_filing: take, dms_four_read_filing_receipt: readReceipt,
   dms_four_read_filing_input: readInput, dms_four_confirm_filing: confirm,
+  dms_four_ack_service_filing: ack,
 } = mock.methods;
 const scope = {
   companyId: 1, branchId: 2, serviceId: "review-test", controlVersion: 17,
@@ -66,6 +68,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   take.mockResolvedValue(ok(claim));
   readReceipt.mockResolvedValueOnce(ok(null)).mockResolvedValue(ok(native));
+  ack.mockResolvedValue(ok(true));
   readInput.mockResolvedValue(ok(request));
   confirm.mockResolvedValue(ok(true));
   mock.approve.mockResolvedValueOnce({ success: false, prepared })
@@ -83,6 +86,7 @@ describe("fenced Review service filing", () => {
       ["dms_four_claim_service_filing", false], ["dms_four_read_filing_receipt", false],
       ["dms_four_read_filing_input", false], ["dms_four_read_filing_input", false],
       ["dms_four_confirm_filing", false], ["dms_four_read_filing_receipt", false],
+      ["dms_four_ack_service_filing", false],
     ]);
     const lease = { p_operation: operationId, p_fence: 4 };
     expect(readInput.mock.calls).toEqual([[lease], [lease]]);
@@ -91,6 +95,7 @@ describe("fenced Review service filing", () => {
       [request, operationId, 4], [{ ...request, prepared: snapshot }, operationId, 4],
     ]);
     expect(readReceipt.mock.calls).toEqual([[{ p_operation: operationId }], [{ p_operation: operationId }]]);
+    expect(ack).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId });
   });
 
   it("recovers an existing native receipt before confirming or approving", async () => {
@@ -100,6 +105,50 @@ describe("fenced Review service filing", () => {
     expect(confirm).not.toHaveBeenCalled();
     expect(mock.approve).not.toHaveBeenCalled();
   });
+
+  it("recovers a lost acknowledgment in a later cycle without re-entering the filing path", async () => {
+    ack.mockRejectedValueOnce(new Error("synthetic lost acknowledgment"));
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(ack).toHaveBeenCalledOnce();
+
+    take.mockResolvedValueOnce(ok({ ...claim, receiptOnly: true }));
+    const next = { ...scope, runId: "44444444-4444-4444-8444-444444444444",
+      leaseToken: "55555555-5555-4555-8555-555555555555" };
+    expect(await runDmsFourServiceFiling(next, new AbortController().signal)).toEqual({ status: "filed" });
+    expect(ack.mock.calls).toEqual([[{ p_operation: operationId }], [{ p_operation: operationId }]]);
+    expect(mock.calls.mock.calls.slice(-3)).toEqual([
+      ["dms_four_claim_service_filing", false], ["dms_four_read_filing_receipt", false],
+      ["dms_four_ack_service_filing", false],
+    ]);
+    expect(readInput).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(mock.approve).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([ok(null), ok({ ...native, operation_id: scope.runId }), { data: null, error: { code: "42501" } }])(
+    "never treats a missing or invalid receipt-only result as filing authority %#", async response => {
+      take.mockResolvedValue(ok({ ...claim, receiptOnly: true }));
+      readReceipt.mockReset().mockResolvedValue(response);
+      expect(await run()).toEqual({ status: "unconfirmed" });
+      expect(ack).not.toHaveBeenCalled();
+      expect(readInput).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([ok(false), ok(null), ok("true"), { data: true, error: { code: "42501" } }])(
+    "requires a literal successful acknowledgment for a recovered receipt %#", async response => {
+      take.mockResolvedValue(ok({ ...claim, receiptOnly: true }));
+      readReceipt.mockReset().mockResolvedValue(ok(native));
+      ack.mockResolvedValue(response);
+      expect(await run()).toEqual({ status: "unconfirmed" });
+      expect(ack).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    },
+  );
 
   it("reports a rearmed lifecycle comparison separately from a filing", async () => {
     take.mockResolvedValueOnce(ok({ status: "lifecycle_rearmed" }));
@@ -126,6 +175,7 @@ describe("fenced Review service filing", () => {
 
   it.each([
     { fence: 0 }, { release: { subjectLinkMode: "linked" } }, { profileRevision: "" }, { sourceHash: "bad" },
+    { receiptOnly: "true" },
   ])("holds invalid claim %# before any approval", async patch => {
     take.mockResolvedValue(ok({ ...claim, ...patch }));
     expect(await run()).toEqual({ status: "held" });
@@ -211,6 +261,7 @@ describe("fenced Review service filing", () => {
     "does not trust a reported success without consistent read-back %#", async value => {
       readReceipt.mockResolvedValue(ok(value));
       expect(await run()).toEqual({ status: "unconfirmed" });
+      expect(ack).not.toHaveBeenCalled();
       expect(mock.approve).toHaveBeenCalledTimes(2);
     },
   );

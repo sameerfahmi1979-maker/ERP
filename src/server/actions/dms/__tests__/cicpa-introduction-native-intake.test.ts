@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { jsPDF } from "jspdf";
 import { describe, expect, it, vi } from "vitest";
+import { extractFileContent } from "@/lib/dms/file-content-extractor";
+import { SOURCE_ROLE_PROMPT_VERSION } from "@/lib/dms/ai/prompt-builders";
 import type { DmsAiOutput, DmsExtractedField } from "@/lib/dms/ai/types";
 import { startAiIntakeFromUploadSession } from "@/server/actions/dms/ai-intake";
 import { withDmsFourFillAuthority, type DmsFourFillAuthority } from "@/server/dms-four-ai-fill-authority";
@@ -10,6 +12,10 @@ const mocks = vi.hoisted(() => ({
   admin: vi.fn(),
   analyze: vi.fn(),
   reviewQueue: vi.fn(),
+  revision: vi.fn((): string | null => "2026-12-03T07:00:00.123456+00:00"),
+  useRouter: vi.fn(() => false),
+  routeOcr: vi.fn(),
+  usage: vi.fn(),
 }));
 
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.client }));
@@ -26,14 +32,20 @@ vi.mock("@/lib/rbac/check", () => ({
 }));
 vi.mock("@/lib/dms/ai/factory", () => ({
   getDmsAiProvider: async () => ({
-    configId: 7,
-    provider: { providerCode: "fixture", isConfigured: () => true, analyze: mocks.analyze },
+    configId: 7, configUpdatedAt: mocks.revision(),
+    provider: { providerCode: "fixture", modelId: "fixture-model", isConfigured: () => true, analyze: mocks.analyze },
   }),
+  getAzureDocumentIntelligenceProvider: async () => ({ provider: null }),
 }));
+vi.mock("@/lib/dms/file-content-extractor", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/lib/dms/file-content-extractor")>();
+  return { ...actual, extractFileContent: vi.fn(actual.extractFileContent) };
+});
 vi.mock("@/lib/dms/ocr/ocr-router", () => ({
-  loadOcrFeatureFlags: async () => ({ dmsOcrRouter: false }),
+  loadOcrFeatureFlags: async () => ({ dmsOcrRouter: mocks.useRouter() }),
+  routeOcr: mocks.routeOcr,
 }));
-vi.mock("@/lib/ai/observability/log-dms-ai-usage", () => ({ logDmsAiUsage: vi.fn() }));
+vi.mock("@/lib/ai/observability/log-dms-ai-usage", () => ({ logDmsAiUsage: mocks.usage }));
 vi.mock("@/lib/dms/review-queue/review-queue-upsert", () => ({
   isDmsAiReviewEnabled: async () => true,
   upsertDmsReviewQueueItem: mocks.reviewQueue,
@@ -127,6 +139,7 @@ function setupIntakeFixture() {
     document_id: null, ai_result_id: null, is_duplicate: false,
   };
   let stored: Record<string, unknown> | undefined;
+  let pendingJob: Record<string, unknown> | undefined;
   const from = vi.fn((table: string) => {
     let write: Record<string, unknown> | undefined;
     const filters = new Map<string, unknown>();
@@ -149,6 +162,7 @@ function setupIntakeFixture() {
         return { data: rows, count: rows.length, error: null };
       }
       if (table === "dms_ai_extraction_jobs" && write) {
+        if (write.status === "pending") pendingJob = write;
         return { data: { id: 71, upload_session_id: session.id, status: write.status }, error: null };
       }
       if (table === "dms_ai_extraction_results" && write) {
@@ -225,7 +239,7 @@ function setupIntakeFixture() {
     reset: vi.fn(),
     publish: vi.fn<DmsFourFillAuthority["publish"]>().mockResolvedValue(false),
   } satisfies DmsFourFillAuthority;
-  return { from, result: () => stored, fillAuthority };
+  return { from, result: () => stored, job: () => pendingJob, fillAuthority };
 }
 
 describe("CICPA Introduction Statement native intake", () => {
@@ -266,6 +280,7 @@ describe("CICPA Introduction Statement native intake", () => {
       residence_visa_expiry_date: visaExpiry,
     });
     expect(JSON.stringify(fixture.result())).not.toContain("Synthetic Contact");
+    expect(fixture.result()?.raw_response_json).not.toHaveProperty("dmsFourFill");
     expect(fixture.from).not.toHaveBeenCalledWith("dms_documents");
     expect(mocks.reviewQueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       uploadSessionId: 17, aiResultId: 72, reviewType: "intake_classification_review",
@@ -285,9 +300,66 @@ describe("CICPA Introduction Statement native intake", () => {
     expect(fillAuthority.publish).not.toHaveBeenCalled();
   });
 
-  it("keeps a completed native result when the worker loses publication authority", async () => {
+  it("does not charge a worker run without a provider revision", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority } = setupIntakeFixture();
+    mocks.revision.mockReturnValueOnce(null);
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+    expect(outcome).toMatchObject({ success: false, uncertain: true });
+    expect(fillAuthority.transition).not.toHaveBeenCalled();
+    expect(fillAuthority.reserveDispatch).not.toHaveBeenCalled();
+    expect(mocks.analyze).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { pages: undefined, rendered: 1, label: "unknown page count" },
+    { pages: 2, rendered: 1, label: "partial rendering" },
+    { pages: 5, rendered: 5, label: "prompt image limit" },
+  ])("keeps $label in manual review without a worker profile", async ({ pages, rendered }) => {
     vi.clearAllMocks();
     const { fillAuthority, result } = setupIntakeFixture();
+    fillAuthority.publish.mockResolvedValue(true);
+    vi.mocked(extractFileContent).mockResolvedValueOnce({
+      text: "", hasContent: true, method: "pdf-rendered-images", pageCount: pages,
+      images: Array.from({ length: rendered }, (_, i) => ({ fileName: `page-${i}.png`, mimeType: "image/png", base64: "AA==" })),
+    });
+    mocks.analyze.mockImplementation(async () => {
+      const output = modelOutput("CICPA_PASS", passportExpiry);
+      output.extraction.fullTextTranscription = fixtureLines.join("\n");
+      return output;
+    });
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+    expect(outcome.data?.status).toBe("review_pending");
+    expect(result()?.raw_response_json).toMatchObject({
+      classification: { needs_human_review: true },
+      dmsFourFill: { profileRevision: null },
+    });
+  });
+
+  it.each([
+    { size: 48_000, pages: 1, warnings: [], eligible: true },
+    { size: 48_001, pages: 1, warnings: [], eligible: false },
+    { size: 400, pages: null, warnings: [], eligible: false },
+    { size: 400, pages: 2, warnings: [], eligible: false },
+    { size: 400, pages: 1, warnings: ["Incomplete OCR"], eligible: false },
+  ])("checks routed OCR before releasing a worker profile ($size characters, $pages pages, $warnings)", async input => {
+    vi.clearAllMocks();
+    const { fillAuthority, result } = setupIntakeFixture();
+    fillAuthority.publish.mockResolvedValue(true);
+    mocks.useRouter.mockReturnValueOnce(true);
+    mocks.routeOcr.mockResolvedValueOnce({
+      text: fixtureLines.join("\n").padEnd(input.size, " x"), method: "azure-di", sourceKind: "scanned",
+      pageCount: input.pages, warnings: input.warnings,
+    });
+    mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+    expect(outcome.data?.status).toBe("review_pending");
+    expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: { profileRevision: input.eligible ? "a".repeat(64) : null } });
+  });
+
+  it("keeps a completed native result when the worker loses publication authority", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority, result, job } = setupIntakeFixture();
     mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
 
     const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
@@ -295,8 +367,21 @@ describe("CICPA Introduction Statement native intake", () => {
     expect(outcome).toMatchObject({ success: false, uncertain: true });
     expect(mocks.analyze).toHaveBeenCalledTimes(1);
     expect(fillAuthority.publish).toHaveBeenCalledTimes(2);
+    const execution = {
+      providerConfigId: 7, providerRevision: "2026-12-03T07:00:00.123456+00:00", promptVersion: SOURCE_ROLE_PROMPT_VERSION,
+    };
+    const input = mocks.analyze.mock.calls[0][0];
+    expect(input.dateEvidenceMode).toBe("source_roles");
+    const firstInputDigest = createHash("sha256").update(JSON.stringify({
+      provider: "fixture", model: "fixture-model", ...execution, fields: input.metadataFields,
+    })).digest("hex");
+    expect(fillAuthority.reserveDispatch).toHaveBeenCalledExactlyOnceWith("analysis_first", expect.any(String), firstInputDigest);
+    expect(job()).toMatchObject({ provider_config_id: 7, prompt_version: execution.promptVersion, model: "fixture-model" });
+    expect(mocks.usage).toHaveBeenCalledWith(expect.objectContaining({
+      extractionJobId: 71, uploadSessionId: 17, metadata: expect.objectContaining({ prompt_version: execution.promptVersion }),
+    }));
     expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: {
-      profileRevision: "a".repeat(64), firstInputDigest: expect.stringMatching(/^[a-f0-9]{64}$/), secondInputDigest: null,
+      ...execution, profileRevision: "a".repeat(64), firstInputDigest, secondInputDigest: null,
     } });
     expect(mocks.reviewQueue).not.toHaveBeenCalled();
   });

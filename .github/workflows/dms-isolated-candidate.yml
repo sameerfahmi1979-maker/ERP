@@ -40,6 +40,7 @@ jobs:
         run: |
           npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
           npm test --prefix workers/sharepoint-agent
+          node --test tooling/schema/dms-release-ledger.test.mjs
           node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
           docker build -q --tag dms-ci --label "org.opencontainers.image.revision=$GITHUB_SHA" workers/sharepoint-agent
           docker run --rm --network none --entrypoint node dms-ci --check worker.mjs
@@ -62,6 +63,8 @@ jobs:
       - if: matrix.suite == 'focus'
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
+          ./node_modules/.bin/vitest run src/lib/ai/observability/__tests__/log-dms-ai-usage.test.ts src/server/actions/dms/__tests__/cicpa-introduction-native-intake.test.ts
+          ./node_modules/.bin/vitest run --config tests/ai-mod05/vitest.config.mts tests/ai-mod05/actions.test.ts
           ./node_modules/.bin/vitest run src/lib/ai-agent-center/__tests__/worker-schedule.test.ts src/lib/ai-agent-center/__tests__/controls.test.ts src/lib/ai-agent-center/__tests__/monitor-aggregate-security.test.ts src/lib/ai-agent-center/__tests__/progress.test.ts src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag
           ./node_modules/.bin/vitest run --config tests/ai-mod04/vitest.config.mts tests/ai-mod04/preparation-worker.test.ts
           ./node_modules/.bin/vitest run --config tests/remediation/f07/compatibility.config.mts tests/remediation/f06/dms-numbered-ai-approval.test.ts

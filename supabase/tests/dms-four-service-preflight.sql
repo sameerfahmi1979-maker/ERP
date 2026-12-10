@@ -3,6 +3,15 @@
 -- requires a fresh comparison before cutover. Returns no user or source data.
 WITH contract(signature, authenticated_execute, definer) AS (
   VALUES
+    ('erp_private.ai_mod04_type_schema_hash(bigint)', false, true),
+    ('erp_private.ai_mod05_quality_execution_shape(jsonb)', true, false),
+    ('erp_private.dms_four_edoc_filing_input(uuid, bigint)', false, false),
+    ('erp_private.dms_four_filed_eid_reference(bigint, bigint, bigint)', false, false),
+    ('erp_private.dms_four_filing_case_current(bigint, erp_private.dms_four_filing_enrollments, uuid, text, boolean)', false, false),
+    ('erp_private.dms_four_fill_profile_revision(bigint)', false, false),
+    ('erp_private.dms_retained_eid_original(bigint, bigint, boolean)', false, false),
+    ('public.dms_four_fill_native(text, bigint, bigint, text, bigint, bigint, bigint, uuid, bigint, text, jsonb)', true, true),
+    ('public.dms_intake_agent_record_exact(bigint, bigint, uuid, text, jsonb, text, boolean, uuid, text, bigint, bigint, bigint, uuid)', false, true),
     ('erp_private.dms_four_cohort_originals_v1(jsonb, bigint, uuid, bigint)', false, false),
     ('erp_private.dms_four_distinct_eid_scope(bigint, bigint, bigint)', false, false),
     ('erp_private.dms_four_eid_company_comparison(bigint, bigint, bigint, bigint, text, bigint)', false, false),
@@ -40,6 +49,7 @@ SELECT count(*) AS expected, count(*) FILTER (WHERE present) AS present,
   count(*) FILTER (WHERE NOT present OR actual_definer IS DISTINCT FROM definer
     OR actual_authenticated IS DISTINCT FROM authenticated_execute OR anonymous_access IS DISTINCT FROM false)
     AS incompatible,
+  (to_regprocedure('public.current_user_has_permission_any_scope(text)') IS NOT NULL) AS any_scope_check_present,
   encode(sha256(convert_to(string_agg(signature||'='||coalesce(implementation,'missing'),
     chr(10) ORDER BY signature COLLATE "C"),'UTF8')),'hex') AS definition_fingerprint,
   (SELECT count(*) FROM supabase_migrations.schema_migrations) AS migration_count,

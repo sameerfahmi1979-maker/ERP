@@ -13,9 +13,30 @@ export default defineRailway(({ projectName }) => {
   if (!projectName) throw new Error('Select the intended Railway project and environment.');
   const workerImage = process.env.DMS_FOUR_WORKER_IMAGE;
   const buildRevision = process.env.DMS_FOUR_WORKER_BUILD_REVISION;
-  if (!workerImage || !/^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$/.test(workerImage) ||
-      !buildRevision || !/^[a-f0-9]{40}$/.test(buildRevision)) {
+  if (!workerImage || !/^[a-z0-9][a-z0-9./:_-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/.test(workerImage) ||
+      !buildRevision || !/^(?!0{40}$)[a-f0-9]{40}$/.test(buildRevision)) {
     throw new Error('Supply the reviewed worker image digest and corresponding source commit.');
+  }
+
+  // Intake reports its artifact digest. The other workers report the source commit.
+  // The release process supplies the reviewed manifest independently of the selected pins.
+  const intakeArtifactSha256 = process.env.DMS_FOUR_INTAKE_ARTIFACT_SHA256;
+  const intakeScope = process.env.DMS_FOUR_INTAKE_SCOPE;
+  if (!intakeArtifactSha256 || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
+      (intakeScope !== 'pilot' && intakeScope !== 'hr_root')) {
+    throw new Error('Supply the reviewed Intake artifact SHA-256 and explicit Intake scope.');
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(process.env.DMS_FOUR_INTAKE_RELEASE_MANIFEST ?? '');
+  } catch {
+    throw new Error('Supply a valid Intake release manifest.');
+  }
+  const expected = { sourceCommit: buildRevision, workerImage, intakeArtifactSha256, intakeScope };
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) ||
+      Object.keys(manifest).length !== Object.keys(expected).length ||
+      Object.entries(expected).some(([key, value]) => !Object.hasOwn(manifest, key) || manifest[key] !== value)) {
+    throw new Error('Intake release manifest does not match the selected commit, image, artifact and scope.');
   }
 
   return project(projectName, {
@@ -32,9 +53,9 @@ export default defineRailway(({ projectName }) => {
       },
       env: {
         AGENT_MODE: mode,
-        DMS_FOUR_WORKER_BUILD_REVISION: buildRevision,
-        DMS_FOUR_WORKER_LIVE_ORIGINS: '1',
-        DMS_FOUR_WORKER_ERP_ORIGIN: 'https://erp.algt.net',
+        DMS_FOUR_WORKER_BUILD_REVISION: mode === 'dms_intake' ? `intake-${intakeArtifactSha256}` : buildRevision,
+        DMS_FOUR_WORKER_LIVE_ORIGINS: preserve(),
+        DMS_FOUR_WORKER_ERP_ORIGIN: preserve(),
         DMS_FOUR_WORKER_TOKEN: preserve(),
         DMS_FOUR_WORKER_COMPANY_ID: preserve(),
         DMS_FOUR_WORKER_BRANCH_ID: preserve(),
@@ -42,11 +63,19 @@ export default defineRailway(({ projectName }) => {
         DMS_FOUR_WORKER_EMAIL: preserve(),
         DMS_FOUR_WORKER_PASSWORD: preserve(),
         ...(mode === 'dms_intake' && {
+          DMS_FOUR_INTAKE_SCOPE: intakeScope,
           DMS_FOUR_WORKER_STORAGE_ORIGIN: preserve(),
           GRAPH_TENANT_ID: preserve(),
           GRAPH_SITE_ID: preserve(),
           GRAPH_DRIVE_ID: preserve(),
           GRAPH_SOURCE_FOLDER_ID: preserve(),
+          ...(intakeScope === 'hr_root' ? {
+            GRAPH_HR_ROOT_FOLDER_ID: preserve(),
+            GRAPH_INDEX_FOLDER_ID: preserve(),
+            GRAPH_CATALOG_FOLDER_ID: preserve(),
+          } : {
+            GRAPH_PILOT_FOLDER_ID: preserve(),
+          }),
           GRAPH_CLIENT_ID: preserve(),
           GRAPH_CLIENT_SECRET: preserve(),
         }),

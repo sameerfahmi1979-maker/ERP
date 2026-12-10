@@ -37,9 +37,11 @@ const documentSchema = z.object({
 const originalSchema = z.object({ id, document_id: id, version_id: id.nullable(), sha256_hash: hash.nullable(), integrity_status: z.string() });
 const subjectLink = z.object({ document_id: id, entity_type: z.enum(["employee", "employee_dependent"]), entity_id: id });
 const preparationSchema = z.object({ sourceHash: hash, typeCode: z.string(), bundle: z.string() });
-const serviceClearanceSchema = z.strictObject({
-  comparison: z.literal("clear"), intakeId: id, resultId: id, originalHash: hash, policyRevision: id,
-});
+const serviceComparisonBinding = { intakeId: id, resultId: id, originalHash: hash };
+const serviceComparisonSchema = z.discriminatedUnion("comparison", [
+  z.strictObject({ comparison: z.literal("clear"), ...serviceComparisonBinding, policyRevision: id }),
+  z.strictObject({ comparison: z.literal("not_applicable"), ...serviceComparisonBinding }),
+]);
 const snapshotSchema = z.object({
   intakeId: id, resultId: id, originalHash: hash, fileSize: id,
   hasOfficerDraft: z.boolean(), duplicateDocumentId: id.nullable(),
@@ -166,10 +168,13 @@ export async function evaluateDmsFourLifecycle(
     const reply = await (signal ? comparison.abortSignal(signal) : comparison);
     if (reply.error) return unavailable();
     if (reply.data === null) return hold("lifecycle_subject_unverified");
-    const clearance = serviceClearanceSchema.safeParse(reply.data);
-    if (!clearance.success || clearance.data.intakeId !== intakeId || clearance.data.resultId !== resultId ||
-        clearance.data.originalHash !== originalHash) return hold("lifecycle_comparison_incomplete");
-    return { outcome: "clear", reason: "lifecycle_no_company_credential_match_unlinked" };
+    const verdict = serviceComparisonSchema.safeParse(reply.data);
+    if (!verdict.success || verdict.data.intakeId !== intakeId || verdict.data.resultId !== resultId ||
+        verdict.data.originalHash !== originalHash) return hold("lifecycle_comparison_incomplete");
+    if (verdict.data.comparison === "clear") {
+      return { outcome: "clear", reason: "lifecycle_no_company_credential_match_unlinked" };
+    }
+    // Only a case-bound not_applicable verdict restores the native scoped comparison below.
   }
   const fields = sourceFields(snapshot);
   const candidate = profile ? credential(fields, profile) : null;

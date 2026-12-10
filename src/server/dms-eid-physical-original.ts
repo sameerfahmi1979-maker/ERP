@@ -135,7 +135,7 @@ async function scanOriginal(bytes: Buffer, signal?: AbortSignal) {
         "--", process.execPath, "--max-old-space-size=192", "--max-semi-space-size=8",
         "--disable-wasm-trap-handler", "--input-type=module", "-e", readerProgram,
       ], {
-        env: {}, shell: false, windowsHide: true, signal, timeout: 30000, killSignal: "SIGKILL",
+        env: { NODE_ENV: "production" }, shell: false, windowsHide: true, signal, timeout: 30000, killSignal: "SIGKILL",
         maxBuffer: 524288, encoding: "utf8",
       }, (error, stdout) => finish(error ? null : stdout));
       child.stdin?.once("error", () => { child.kill("SIGKILL"); });

@@ -95,7 +95,8 @@ describe("independent two-sided Emirates ID evidence", () => {
     const [binary, args, options] = mock.execFile.mock.calls[0];
     expect(binary).toBe("/usr/bin/bwrap");
     expect(args).toEqual(expect.arrayContaining(["--unshare-all", "--die-with-parent", "--clearenv", "/usr/bin/prlimit"]));
-    expect(options).toMatchObject({ shell: false, env: {}, timeout: 30000, killSignal: "SIGKILL", maxBuffer: 524288 });
+    expect(options.env).toEqual({ NODE_ENV: "production" });
+    expect(options).toMatchObject({ shell: false, timeout: 30000, killSignal: "SIGKILL", maxBuffer: 524288 });
     expect(JSON.stringify(args)).not.toContain(fields.full_name_en);
   });
 

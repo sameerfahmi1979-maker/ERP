@@ -39,6 +39,7 @@ policies AS MATERIALIZED (
   SELECT p.*, r.nspname, r.relname
   FROM pg_catalog.pg_policy p JOIN rels r ON r.oid = p.polrelid
 ),
+-- acldefault uses lower-case s for sequences. Upper-case S describes a different object class.
 -- Resolve effective hard-wired defaults for NULL ACLs. Explicit empty ACLs
 -- confer no grants. Schema and database-wide default privileges are separate.
 acl_sources(target, permissions) AS (
@@ -52,7 +53,7 @@ acl_sources(target, permissions) AS (
   FROM app_ns
   UNION ALL
   SELECT jsonb_build_array('relation', nspname, relname),
-         coalesce(relacl, CASE WHEN relkind = 'S' THEN acldefault('S', relowner)
+         coalesce(relacl, CASE WHEN relkind = 'S' THEN acldefault('s', relowner)
                                ELSE acldefault('r', relowner) END)
   FROM rels WHERE relkind <> 'c'
   UNION ALL

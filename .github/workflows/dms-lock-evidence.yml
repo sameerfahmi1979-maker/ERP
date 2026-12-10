@@ -1,0 +1,40 @@
+name: Generate public package lock evidence
+on:
+  push:
+    branches: ['ci/dms-lock-evidence-20261210']
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22.23.4'
+      - run: npm install --global npm@10.9.9
+      - name: Resolve only the ExcelJS archive reader patch and report public lock metadata
+        run: |
+          set -eu
+          cp package-lock.json "$RUNNER_TEMP/before.json"
+          npm pkg set overrides.exceljs.unzipper=0.12.5
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          node - "$RUNNER_TEMP/before.json" <<'JS'
+          const before = require(process.argv[2]).packages, after = require("./package-lock.json").packages;
+          const changes = [...new Set([...Object.keys(before),...Object.keys(after)])].filter(k=>JSON.stringify(before[k])!==JSON.stringify(after[k]));
+          if(changes.length > 70) throw Error("Unexpected lockfile churn");
+          for(const k of changes){
+            if (!k.startsWith("node_modules/")) throw Error("Unexpected manifest change");
+            if(after[k]?.resolved && !after[k].resolved.startsWith("https://registry.npmjs.org/")) throw Error("Unexpected package origin");
+            console.log("LOCK_DELTA "+JSON.stringify([k,after[k]??null]));
+          }
+          JS
+          sha256sum package.json package-lock.json
+          git hash-object package-lock.json
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ls unzipper exceljs
+          npm audit --audit-level=high

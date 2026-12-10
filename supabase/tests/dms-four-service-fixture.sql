@@ -457,4 +457,9 @@ GRANT EXECUTE ON FUNCTION auth.uid(), auth.jwt(), public.current_user_profile_id
   public.f03_current_session_valid(), public.current_user_is_global_admin(),
   public.current_user_has_permission(text) TO authenticated, service_role;
 
+CREATE FUNCTION erp_private.dms_four_distinct_eid_scope(bigint,bigint,bigint)
+RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7); $$;
+CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
+  erp_private.dms_four_filing_enrollments,text,jsonb)
+RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;
 COMMIT;

@@ -18,13 +18,15 @@ INSERT INTO erp_private.dms_pipeline_agent_controls(company_id,branch_id,stage_k
 INSERT INTO erp_private.dms_pipeline_agent_runs(id,company_id,branch_id,stage_key,trigger_kind,status,control_version,lease_token,lease_until)
   VALUES ('00000000-0000-4000-8000-000000000700',5,6,'review','scheduled','running',8,
      '00000000-0000-4000-8000-000000000800',now()+interval '10 minutes');
-INSERT INTO erp_private.ai_mod05_datasets(id,state,revision,sha256)
-  VALUES (1,'approved',9,repeat('d',64));
+INSERT INTO erp_private.ai_mod05_datasets(id,state,revision,definition,sha256)
+  VALUES (1,'approved',9,'{}',encode(sha256(convert_to('{}','UTF8')),'hex'));
+INSERT INTO public.erp_ai_provider_configs(id,model_id,is_enabled,is_active,requires_human_review,updated_at)
+  VALUES(4,'sample',true,true,false,now()),(8,'sample-review',true,true,false,now());
 INSERT INTO erp_private.ai_mod05_evaluations(id,state,dataset_id,candidate,result)
   VALUES (2,'approved',1,jsonb_build_object('documentTypeId',7,'schemaHash',repeat('e',64),
     'profileRulesHash',repeat('f',64),'rulesVersion','r1','promptVersion','p1','model','sample',
-    'providerExecution',jsonb_build_object('fill',jsonb_build_object('resultId',201),
-       'review',jsonb_build_object('receiptId',301))),'{"eligible":true}');
+    'providerExecution',jsonb_build_object('fill',jsonb_build_object('resultId',201,'configurationId',4,'revision',now()),
+       'review',jsonb_build_object('receiptId',301,'configurationId',8,'revision',now()))),'{"eligible":true,"criticalFailures":0,"regressions":[],"total":7,"passed":7}');
 INSERT INTO erp_private.dms_pipeline_cases(id,company_id,branch_id,intake_id,result_id,source_key,source_binding,
   source_version,profile_managed,profile_revision,policy_revision,source_available,source_item,original_hash)
 SELECT 1000+n,5,6,100+n,200+n,jsonb_build_array('namespace','item-'||n)::text,'namespace','version-'||n,
@@ -32,8 +34,11 @@ SELECT 1000+n,5,6,100+n,200+n,jsonb_build_array('namespace','item-'||n)::text,'n
   'id','item-'||n,'ancestors',jsonb_build_array('root')) ,repeat(n::text,64) FROM generate_series(1,2) n;
 INSERT INTO public.dms_ai_extraction_results(id,upload_session_id,suggested_document_type_id,extracted_fields_json)
   VALUES (201,101,7,'{}'),(202,102,7,'{}');
+UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_build_object('dmsFourFill',
+  jsonb_build_object('profileRevision',repeat('a',64),'providerConfigId',4,'providerRevision',now()));
 INSERT INTO erp_private.dms_intake_agent_reviews(id,intake_id,result_id,company_id,branch_id,actor_id,state,exact_source_sha256,receipt)
-SELECT 300+n,100+n,200+n,5,6,901,'verified',repeat(n::text,64),jsonb_build_object('revision','review-v1',
+SELECT 300+n,100+n,200+n,5,6,901,'verified',repeat(n::text,64),jsonb_build_object('revision','review-v1','scopedEvidenceProfileRevision',repeat('a',64),
+  'providerId',8,'providerRevision',now(),
   'physicalEvidence',jsonb_build_object('layout','sample-layout','sourceHash',repeat(n::text,64)))
   FROM generate_series(1,2) n;
 INSERT INTO erp_private.dms_pipeline_jobs(id,case_id,company_id,branch_id,stage_key,revision_id,operation_id,
@@ -60,7 +65,7 @@ DECLARE
     'expiresAt',now()+interval '4 days','subjectLinkMode','deferred','profileRevision',repeat('a',64),
     'scopeBindingSha256',encode(sha256(convert_to('namespace','UTF8')),'hex'),
     'sourceRootSha256',encode(sha256(convert_to('root','UTF8')),'hex'),'layout','sample-layout',
-    'pipelineRevision','pipeline','datasetId',1,'datasetRevision',9,'datasetSha256',repeat('d',64),'evaluationId',2,
+    'pipelineRevision','pipeline','datasetId',1,'datasetRevision',9,'datasetSha256',encode(sha256(convert_to('{}','UTF8')),'hex'),'evaluationId',2,
     'rulesHash',repeat('f',64),'schemaHash',repeat('e',64),'rulesVersion','r1','promptVersion','p1',
     'reviewVersion','review-v1','providerModel','sample','fillProviderId',4,'reviewProviderId',8,
     'fillProviderRevision',now(),'reviewProviderRevision',now());

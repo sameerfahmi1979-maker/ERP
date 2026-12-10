@@ -83,9 +83,8 @@ BEGIN
     UPDATE erp_private.dms_four_service_policies SET revoked_at=clock_timestamp(),revoked_by=operator_id,revocation=p_operation
       WHERE revision=p_revoke AND revoked_at IS NULL RETURNING revision INTO revision_id;
     IF NOT FOUND THEN RAISE EXCEPTION 'Policy not current' USING ERRCODE='PT409'; END IF;
-    UPDATE erp_private.dms_four_filing_enrollments e SET enabled=false
-      FROM erp_private.dms_four_service_bindings b WHERE e.id=b.enrollment_id
-        AND b.policy_revision=revision_id AND e.enabled;
+    -- Service grants are subordinate to this locked policy. Never lock the
+    -- individual enrollment after the policy in the revocation transaction.
     RETURN revision_id;
   END IF;
   IF jsonb_typeof(p_policy) IS DISTINCT FROM 'object' OR octet_length(p_policy::text)>8192
@@ -134,6 +133,7 @@ BEGIN
   JOIN erp_private.ai_mod05_evaluations ev ON ev.id=(p_policy->>'evaluationId')::bigint
   JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.id=(p_policy->>'datasetId')::bigint
   WHERE a.company_id=(p_policy->>'companyId')::bigint AND a.branch_id=(p_policy->>'branchId')::bigint
+    AND erp_private.dms_four_distinct_eid_scope(a.company_id,a.branch_id,t.id) IS TRUE
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
     AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
     AND ds.state='approved' AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
@@ -160,7 +160,7 @@ DECLARE d text;
 BEGIN
   SELECT encode(sha256(convert_to(jsonb_build_array(p.revision,p.policy,p.worker_uid,p.worker_id,
       c.id,c.source_key,c.source_version,c.intake_id,c.result_id,c.original_hash,c.profile_revision,
-      r.extracted_fields_json,r.suggested_document_type_id,v.id,v.receipt,ev.candidate,ev.result,ds.sha256)::text,'UTF8')),'hex')
+      life.operation_id,r.extracted_fields_json,r.suggested_document_type_id,v.id,v.receipt,ev.candidate,ev.result,ds.sha256)::text,'UTF8')),'hex')
     INTO d
     FROM erp_private.dms_four_service_policies p
     JOIN erp_private.dms_pipeline_agent_controls ctrl ON ctrl.company_id=p.company_id AND ctrl.branch_id=p.branch_id
@@ -171,29 +171,55 @@ BEGIN
       AND c.source_key=jsonb_build_array(c.source_binding,c.source_item->>'id')::text
       AND encode(sha256(convert_to(c.source_binding,'UTF8')),'hex')=p.policy->>'scopeBindingSha256'
       AND c.profile_revision=p.policy->>'profileRevision' AND c.policy_revision=p.policy->>'pipelineRevision'
+    JOIN erp_private.dms_pipeline_jobs life ON life.case_id=c.id AND life.company_id=c.company_id
+      AND life.branch_id=c.branch_id AND life.stage_key='lifecycle' AND life.revision_id=c.result_id
+      AND life.operation_id IS NOT NULL
     JOIN public.dms_ai_extraction_results r ON r.id=c.result_id AND r.upload_session_id=c.intake_id
       AND r.suggested_document_type_id=p.type_id
+      AND r.raw_response_json#>>'{dmsFourFill,profileRevision}'=c.profile_revision
+      AND nullif(btrim(r.extracted_fields_json->>'employer'),'') IS NULL
+      AND coalesce(r.suggested_links_json,'[]'::jsonb)='[]'::jsonb
     JOIN erp_private.dms_intake_agent_reviews v ON v.id=p_review AND v.intake_id=c.intake_id
       AND v.result_id=c.result_id AND v.company_id=c.company_id AND v.branch_id=c.branch_id
       AND v.actor_id=p.worker_actor AND v.exact_source_sha256=c.original_hash
       AND v.receipt->>'revision'=p.policy->>'reviewVersion'
+      AND v.receipt->>'scopedEvidenceProfileRevision'=c.profile_revision
+      AND v.state IN ('verified','filed')
+      AND NOT (coalesce(v.receipt->'verifiedFields','[]'::jsonb) ? 'employer')
+      AND NOT (coalesce(v.receipt#>'{physicalEvidence,fields}','{}'::jsonb) ? 'employer')
+    JOIN public.erp_ai_provider_configs fp ON fp.id=(p.policy->>'fillProviderId')::bigint
+      AND fp.model_id=p.policy->>'providerModel' AND fp.is_active AND fp.is_enabled AND fp.deleted_at IS NULL
+      AND fp.requires_human_review IS FALSE AND fp.updated_at=(p.policy->>'fillProviderRevision')::timestamptz
+    JOIN public.erp_ai_provider_configs rp ON rp.id=(p.policy->>'reviewProviderId')::bigint
+      AND rp.is_active AND rp.is_enabled AND rp.deleted_at IS NULL AND rp.requires_human_review IS FALSE
+      AND rp.updated_at=(p.policy->>'reviewProviderRevision')::timestamptz
+      AND v.receipt->'providerId'=to_jsonb(rp.id) AND (v.receipt->>'providerRevision')::timestamptz=rp.updated_at
+      AND r.raw_response_json#>'{dmsFourFill,providerConfigId}'=to_jsonb(fp.id)
+      AND (r.raw_response_json#>>'{dmsFourFill,providerRevision}')::timestamptz=fp.updated_at
       AND v.receipt#>>'{physicalEvidence,layout}'=p.policy->>'layout'
       AND v.receipt#>>'{physicalEvidence,sourceHash}'=c.original_hash
     JOIN erp_private.ai_mod05_evaluations ev ON ev.id=(p.policy->>'evaluationId')::bigint
-      AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
+      AND ev.state='approved' AND ev.result @> '{"eligible":true,"criticalFailures":0,"regressions":[]}'::jsonb
+      AND ev.result->'regressions'='[]'::jsonb AND ev.result->'total'=ev.result->'passed'
+      AND jsonb_typeof(ev.result->'total')='number' AND (ev.result->>'total')::int>0
+      AND ev.candidate#>'{providerExecution,fill,configurationId}'=to_jsonb(fp.id)
+      AND ev.candidate#>'{providerExecution,review,configurationId}'=to_jsonb(rp.id)
+      AND (ev.candidate#>>'{providerExecution,fill,revision}')::timestamptz=fp.updated_at
+      AND (ev.candidate#>>'{providerExecution,review,revision}')::timestamptz=rp.updated_at
       AND ev.candidate->>'schemaHash'=p.policy->>'schemaHash' AND ev.candidate->>'profileRulesHash'=p.policy->>'rulesHash'
       AND ev.candidate->>'promptVersion'=p.policy->>'promptVersion' AND ev.candidate->>'model'=p.policy->>'providerModel'
       AND ev.candidate->>'rulesVersion'=p.policy->>'rulesVersion'
     JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.state='approved'
       AND ds.id=(p.policy->>'datasetId')::bigint AND ds.revision=(p.policy->>'datasetRevision')::int
       AND ds.sha256=p.policy->>'datasetSha256'
+      AND ds.sha256=encode(sha256(convert_to(ds.definition::text,'UTF8')),'hex')
     WHERE p.revision=p_revision AND p.revoked_at IS NULL AND p.starts_at<=clock_timestamp() AND p.expires_at>clock_timestamp()
       AND erp_private.dms_four_standing_owner_grant(p.owner_id)
       AND erp_private.dms_intake49_filing_notice_current(p.notice_actor)
       AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.source_item->'ancestors')='array'
         THEN c.source_item->'ancestors' ELSE '[]'::jsonb END) x
         WHERE encode(sha256(convert_to(x,'UTF8')),'hex')=p.policy->>'sourceRootSha256')
-    FOR SHARE OF p,c,r,v,ev,ds,ctrl;
+    FOR SHARE OF p,c,r,v,ev,ds,ctrl,life,fp,rp;
   RETURN d;
 END $$;
 
@@ -407,13 +433,16 @@ BEGIN
     PERFORM 1 FROM erp_private.dms_four_service_bindings b
       JOIN erp_private.dms_four_filing_enrollments e ON e.id=b.enrollment_id
       JOIN erp_private.ai_mod05_evaluations ev ON ev.id=e.evaluation_id
-      WHERE b.case_id=item.case_id AND b.review_id=item.review_id AND b.policy_revision=item.revision
+      JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id
+      WHERE erp_private.dms_four_quality_authorization_current(e,'ai_quality.dataset',to_jsonb(ds)) IS TRUE
+        AND erp_private.dms_four_quality_authorization_current(e,'ai_quality.evaluation',to_jsonb(ev)) IS TRUE
+        AND b.case_id=item.case_id AND b.review_id=item.review_id AND b.policy_revision=item.revision
         AND b.evidence_digest=e.release_digest AND e.enabled AND e.valid_from<=clock_timestamp() AND e.expires_at>clock_timestamp()
         AND e.result_id=item.result_id AND e.intake_id=item.intake_id AND e.original_hash=item.original_hash
         AND ev.candidate#>>'{providerExecution,fill,resultId}'=item.result_id::text
         AND ev.candidate#>>'{providerExecution,review,receiptId}'=item.review_id::text
         AND e.release_digest=erp_private.dms_four_service_case_digest(item.revision,item.case_id,item.review_id)
-      FOR SHARE OF e,ev;
+      FOR SHARE OF e,ev,ds;
     IF NOT FOUND THEN RETURN NULL; END IF;
   END IF;
   verdict:=erp_private.dms_four_eid_company_comparison(p_company,item.type_id,item.intake_id,item.result_id,

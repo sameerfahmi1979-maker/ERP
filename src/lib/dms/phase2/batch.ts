@@ -3,6 +3,7 @@ import { readQatarWorkResidencyPermit } from "@/lib/dms/ai/qatar-residency-permi
 import { resolveStandardFileName } from "@/lib/dms/resolve-standard-file-name";
 import { PHASE2_CATALOG, type Phase2FieldRule, type Phase2Profile } from "./catalog";
 import { parseCicpaEvidence, type CicpaEvidenceRegion } from "./cicpa";
+import { readH2sLayout } from "./h2s-evidence";
 import { containsMixedIdentityCredentials } from "./mixed-identity";
 import { normalizePassportIssuer, verifyPassportMrz } from "./passport";
 
@@ -125,11 +126,32 @@ function normalizeValue(raw: string, type: Phase2FieldRule["type"], checkedMrzDa
   return verified.size === 1 ? [...verified][0] : null;
 }
 
+const trainingTypes = new Set(["TRAINING_AWARD", "TRAINING_ACTIVITY", "ADNOC_INDUCTION", "ADNOC_OPITO", "H2S_TRAINING_CERTIFICATE", "ADSD"]);
+const monthNames = "january february march april may june july august september october november december".split(" ");
+
+function printedTrainingDate(raw: string) {
+  const named = /^(\d{1,2})(?:st|nd|rd|th)?[ .-]+([a-z]{3,9})[ .-]+(\d{4})$/iu.exec(normalizeDigits(raw.trim()));
+  if (!named) return normalizeValue(raw, "date");
+  const name = named[2].toLowerCase();
+  const month = monthNames.findIndex(value => value === name || value.slice(0, 3) === name) + 1;
+  return month ? normalizeValue([named[3], String(month).padStart(2, "0"), named[1].padStart(2, "0")].join("-"), "date") : null;
+}
+
 function readFields(profile: Phase2Profile, pages: readonly SourcePage[], passport?: NonNullable<ReturnType<typeof verifyPassportMrz>>) {
   const fields: Record<string, FieldEvidence> = {};
   const reasons: string[] = [];
+  const training = trainingTypes.has(profile.typeCode);
   const lines = pages.flatMap(page => page.text.split(/\r?\n/).map((text, index) => ({ page, text, line: index + 1 })));
   for (const rule of profile.fields) {
+    if (profile.id === "h2s-training" && rule.key === "printed_outcome") {
+      // A completion heading does not establish what happened to this participant.
+      const statements = lines.filter(line => /^has (?:(?:attended and|successfully) )?completed\.?$/iu.test(line.text.trim()));
+      if (statements.length === 1) {
+        const { page, line, text } = statements[0];
+        fields[rule.key] = { raw: text.trim(), value: "completed", page: page.page, line, label: "Printed completion statement", method: page.method };
+      } else reasons.push("source:h2s_printed_outcome_unconfirmed");
+      continue;
+    }
     // Side-specific and multiline values require the dedicated region reader.
     if (rule.fixedValue !== undefined) {
       for (const page of pages) {
@@ -143,22 +165,113 @@ function readFields(profile: Phase2Profile, pages: readonly SourcePage[], passpo
     if (rule.side || rule.multiline) continue;
     const values = new Map<string, FieldEvidence>();
     let observed = false;
+    const trainingDate = training && rule.type === "date";
+    let invalidDate = false;
     const checkedDate = rule.key === "expiry_date" ? passport?.expiryDate : rule.key === "date_of_birth" ? passport?.birthDate : undefined;
     for (const line of lines) {
       for (const label of rule.labels) {
+        // A bare "On" needs the dedicated narrative layout to establish a course date.
+        if (trainingDate && label === "On") continue;
         const raw = labelledValue(label, line.text);
         if (raw === null) continue;
         observed = true;
-        const value = normalizeValue(raw, rule.type, checkedDate);
+        const value = trainingDate ? printedTrainingDate(raw) : normalizeValue(raw, rule.type, checkedDate);
+        if (trainingDate && !value) invalidDate = true;
         if (value === null || (rule.valuePattern && !new RegExp(rule.valuePattern, "u").test(value))) continue;
         if (!values.has(value)) values.set(value, { raw, value, page: line.page.page, line: line.line, label, method: line.page.method });
       }
+    }
+    if (invalidDate && values.size) {
+      reasons.push(`conflicting_field:${rule.key}`);
+      continue;
     }
     if (values.size === 1) fields[rule.key] = [...values.values()][0];
     if (values.size > 1) reasons.push(`conflicting_field:${rule.key}`);
     if (observed && values.size === 0) reasons.push(`unverified_field_format:${rule.key}`);
   }
   return { fields, reasons };
+}
+
+function readTrainingCertificate(profile: Phase2Profile, pages: readonly SourcePage[]) {
+  // Each approved training layout represents one credential. Same-page OCR crops
+  // can supplement an original only through a reader that checks their binding.
+  const originals = pages.length === 1 ? pages : pages.filter(page =>
+    page.method !== "tesseract-training-raster-ocr" && page.method !== "tesseract-training-page-ocr");
+  if (originals.length !== 1 || pages.some(page => page.page !== originals[0].page)) {
+    return { fields: {}, reasons: ["mixed_training_packet"] };
+  }
+  const [original] = originals;
+  const proof = pages.length > 1 && profile.id === "h2s-training" ? readH2sLayout(pages, profile.typeCode) : null;
+  const fields: Record<string, FieldEvidence> = proof ? { ...proof.fields } : {};
+  const reasons = [...(proof?.reasons ?? [])];
+  if (!proof) {
+    if (pages.length > 1 && !rankPhase2Profiles(original.text).some(row => row.eligible && row.profile.id === profile.id)) {
+      return { fields, reasons: ["source:training_layout_unconfirmed"] };
+    }
+    const reading = readFields(profile, [original]);
+    Object.assign(fields, reading.fields);
+    reasons.push(...reading.reasons);
+  }
+
+  const negative = /\b(?:attendance only|certificate of (?:attendance|participation)|attendance certificate|not (?:successfully )?(?:completed?|pass(?:ed)?)|fail(?:ed)?|incomplete|attended\s*\/\s*passed)\b/iu;
+  const attendance = /^[ \t]*(?:result|outcome|award outcome|assessment result)\s*:\s*(?:attended|attendance|participated|present|pending)\b/imu;
+  const assessment = /\b(?:passed an assessment|has been assessed|assessment of competence|basic H[2₂]S training)\b/iu;
+  if (profile.typeCode !== "TRAINING_ACTIVITY" && pages.some(page => negative.test(page.text) || attendance.test(page.text)
+    || (profile.id === "h2s-training" && assessment.test(page.text)))) {
+    delete fields.printed_outcome;
+    reasons.push("conflicting_field:printed_outcome");
+  }
+  const expiry = fields.expiry_date?.value;
+  if (expiry && [fields.issue_date, fields.award_date, fields.course_date].some(date => date && date.value >= expiry)) {
+    delete fields.expiry_date;
+    reasons.push("conflicting_field:expiry_date");
+  }
+  return { fields, reasons };
+}
+
+// Mirror the worker's exact, labelled patient and assessment identifiers. The
+// worker still independently requires a verified transcription for each page.
+function medicalReferences(page: SourcePage) {
+  if (page.text.length > 16_384) return null;
+  const patients = new Set<string>(), assessments = new Set<string>();
+  for (const row of page.text.split(/\r?\n/u)) {
+    const match = /^[ \t]*(Assessment|Patient)[ \t]+(?:ID|Reference)[ \t]*:[ \t]*(.*?)[ \t]*$/iu.exec(row);
+    if (!match) continue;
+    if (!/^(?=.*[0-9])[A-Za-z0-9][A-Za-z0-9/-]{1,63}$/u.test(match[2])) return null;
+    (match[1].toLowerCase() === "patient" ? patients : assessments).add(match[2]);
+  }
+  return patients.size === 1 && assessments.size === 1 ? [...patients][0] + ":" + [...assessments][0] : null;
+}
+
+function medicalCertificatePages(pages: readonly SourcePage[], result: BatchResult) {
+  const certificates = pages.filter(page => /medical fitness certificate|medical fitness assessment/iu.test(page.text));
+  const others = pages.filter(page => !certificates.includes(page));
+  const testTitle = /^(?:supporting\s+)?(?:blood test|audiometry|spirometry|ECG|chest x-ray|laboratory (?:test|results?)|pulmonary function test)(?: report)?$/iu;
+  const tests = others.filter(page => testTitle.test(page.text.trimStart().split(/\r?\n/u, 1)[0].trim()));
+  result.packet = { certificatePages: certificates.map(page => page.page), supportingPages: tests.map(page => page.page) };
+  if (certificates.length !== 1) {
+    result.reasons.push("medical_certificate_page_unconfirmed");
+    return [];
+  }
+  const [certificate] = certificates;
+  if (!rankPhase2Profiles(certificate.text).some(row => row.eligible && row.profile.id === "medical-fitness")) {
+    result.reasons.push("medical_certificate_page_unconfirmed");
+  }
+  if (!others.length) return certificates;
+  const link = medicalReferences(certificate);
+  const names = new Set<string>();
+  for (const page of pages) {
+    for (const line of page.text.split(/\r?\n/u)) {
+      const name = labelledValue("Patient Name", line) ?? labelledValue("Employee Name", line) ?? labelledValue("Name", line);
+      if (name) names.add(name.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase());
+    }
+  }
+  if (!link || names.size > 1 || tests.length !== others.length || tests.some(test => medicalReferences(test) !== link)
+    || new Set(pages.map(page => page.page)).size !== pages.length
+    || pages.some(page => !Number.isSafeInteger(page.page) || page.page < 1 || page.page > pages.length)) {
+    result.reasons.push("mixed_medical_support_unverified");
+  }
+  return certificates;
 }
 
 function passportRead(pages: readonly SourcePage[]) {
@@ -192,6 +305,17 @@ export function analyzePhase2Source(source: SourceEntry): BatchResult {
   result.candidates = ranked.slice(0, 6).map(item => item.profile.id);
   const variants = new Set(ranked.filter(item => item.eligible && variantIds.has(item.profile.id)).map(item => item.profile.purposeNumber));
   const eligible = ranked.filter(item => item.eligible && (variantIds.has(item.profile.id) || !variants.has(item.profile.purposeNumber)));
+  const fitness = /medical fitness certificate|medical fitness assessment/iu.test(text);
+  const insurance = eligible.some(row => ["health-insurance-membership-card", "health-insurance-coverage"].includes(row.profile.id))
+    || /^\s*(?:(?:health|medical) insurance(?: certificate| membership card| policy)?|certificate of coverage)\s*$/imu.test(text);
+  if (fitness && insurance) {
+    result.reasons.push("mixed_medical_insurance");
+    return result;
+  }
+  if (eligible.length > 1 && eligible.some(row => trainingTypes.has(row.profile.typeCode) || row.profile.id === "medical-fitness")) {
+    result.reasons.push("mixed_credential_packet", "ambiguous_layout");
+    return result;
+  }
   const qatari = /State of Qatar/iu.test(text) && /Residency Permit/iu.test(text);
   const qatar = qatari ? readQatarWorkResidencyPermit(text) : null;
   const cicpa = !qatari ? parseCicpaEvidence(source.pages) : null;
@@ -237,14 +361,12 @@ export function analyzePhase2Source(source: SourceEntry): BatchResult {
     const strip = result.fields.printed_permit_strip;
     if (strip && cicpa?.variant) result.fields.access_scope = { ...strip, value: cicpa.variant };
     if (cicpa?.status !== "verified") result.reasons.push("cicpa_regions_require_verification");
+  } else if (trainingTypes.has(profile.typeCode)) {
+    const training = readTrainingCertificate(profile, source.pages);
+    result.fields = training.fields;
+    result.reasons.push(...training.reasons);
   } else {
-    let selectedPages = source.pages;
-    if (profile.id === "medical-fitness") {
-      selectedPages = source.pages.filter(page => /medical fitness certificate|medical fitness assessment/iu.test(page.text));
-      const certificatePages = selectedPages.map(page => page.page);
-      result.packet = { certificatePages, supportingPages: source.pages.map(page => page.page).filter(page => !certificatePages.includes(page)) };
-      if (certificatePages.length !== 1) result.reasons.push("medical_certificate_page_unconfirmed");
-    }
+    const selectedPages = profile.id === "medical-fitness" ? medicalCertificatePages(source.pages, result) : source.pages;
     const passport = profile.typeCode === "PASSPORT_COPY" ? passportRead(selectedPages) : undefined;
     const fields = readFields(profile, selectedPages, passport);
     result.fields = fields.fields;

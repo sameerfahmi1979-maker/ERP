@@ -521,6 +521,5 @@ BEGIN
   SET status = 'retry', outcome = 'deferred_link_policy_rearm', due_at = clock_timestamp(), updated_at = clock_timestamp()
   WHERE id = original_job.id;
 END;
-$function$
-
+$function$;
 COMMIT;

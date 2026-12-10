@@ -1,12 +1,15 @@
 import "server-only";
-import { createPublicKey, randomUUID, verify } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { z } from "zod";
 import { canUseApplication, hasPermission, hasPermissionInScope, isGlobalAdmin, type AuthContext } from "@/lib/rbac/check";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getDmsAiProvider } from "@/lib/dms/ai/factory";
+import type { DmsAiMetadataField, DmsExtractedField } from "@/lib/dms/ai/types";
 import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
-import { extractFileContent } from "@/lib/dms/file-content-extractor";
+import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
+import { readSinglePdfPageForVerification, verifyDigitalPdfText } from "@/lib/dms/pdf-to-images";
+import { pdfTextNeedsVisualOcr } from "@/lib/dms/pdf-text-quality";
 import { compareIndependentIntakeReview, INTAKE_AGENT_REVIEW_REVISION } from "@/lib/dms/intake-agent-review";
 import { upsertDmsReviewQueueItem } from "@/lib/dms/review-queue/review-queue-upsert";
 import { intakeReviewConfirmationSchema } from "@/lib/dms/intake-review";
@@ -72,6 +75,48 @@ type ReviewReceipt = {
   sourceObject?: SourceObject;
   typeId?: number;
 };
+
+// Vision input can have an empty text field even for a digital bilingual PDF.
+// Keep the embedded layer local and require an independent, complete page read.
+async function renderedPdfEvidence(bytes: Buffer, sourceHash: string, content: ExtractedContent) {
+  const pages = content.pageCount;
+  if (content.method !== "pdf-rendered-images" || !pages || pages !== content.images.length ||
+      content.images.some(image => !image.base64)) return "";
+  let text = content.pdfEmbeddedText;
+  if (pages === 1) {
+    const page = await readSinglePdfPageForVerification(bytes);
+    if (page.status !== "read") return "";
+    // Parsers may encode Arabic presentation forms differently. Compare their
+    // Unicode equivalents only for agreement, never to derive field values.
+    const comparable = (value: string) => value.replace(/[\uFB50-\uFDFF\uFE70-\uFEFC]/gu, glyph => glyph.normalize("NFKC"))
+      .replace(/\s+/gu, " ").trim();
+    if (text && comparable(text) !== comparable(page.text)) return "";
+    text = page.text;
+  }
+  if (!text?.trim() || text.length > 48_000 || pdfTextNeedsVisualOcr(text.replace(/\p{Script=Arabic}/gu, ""))) return "";
+  const proof = await verifyDigitalPdfText(bytes, text, pages);
+  if (!proof || proof.originalPages !== pages || proof.processedPages !== pages ||
+      proof.sourceSha256 !== sourceHash || proof.textSha256 !== createHash("sha256").update(text).digest("hex")) return "";
+  return text;
+}
+
+// A rejected layer can corroborate a unique printed Latin caption and value.
+// Never use its unreliable glyphs or a model's transcription as proof.
+function printedLatinLine(lines: string[], fields: DmsAiMetadataField[], field: DmsExtractedField) {
+  const line = field.sourceSnippet?.replace(/[ \t]+/gu, " ").trim();
+  const printed = field.value.replace(/[ \t]+/gu, " ").trim();
+  if (!line || !printed || !/^[ -~]+$/u.test(line)) return false;
+  const labelled = /^([A-Za-z][A-Za-z0-9 ./()&-]{0,79}?)(?: *[:#] *| - )(.+)$/u;
+  const match = labelled.exec(line);
+  if (!match || match[2] !== printed || !lines.includes(line)) return false;
+  const caption = match[1].trim().toLowerCase();
+  const labels = (definition: DmsAiMetadataField) => [definition.labelEn, ...(definition.aiPossibleLabelsEn ?? [])]
+    .map(label => label.replace(/\s+/gu, " ").trim().toLowerCase());
+  const roles = fields.filter(definition => labels(definition).includes(caption));
+  if (roles.length !== 1 || roles[0].fieldCode !== field.fieldCode) return false;
+  const aliases = new Set(labels(roles[0]));
+  return lines.filter(item => aliases.has(labelled.exec(item)?.[1].trim().toLowerCase() ?? "")).length === 1;
+}
 
 function readFilingRelease(config: ReviewConfiguration, actorId: number) {
   if (process.env.DMS_REVIEW_AGENT_FILE_ENABLED !== "1") return;
@@ -286,7 +331,9 @@ export async function runIndependentDmsReview(
     if (exactTarget && (original.bytes.byteLength !== current.file_size_bytes || original.proof.mime !== current.mime_type)) {
       return hold("intake_or_original_changed");
     }
-    const content = await extractFileContent(original.bytes, original.proof.mime, "original");
+    const content = await extractFileContent(original.bytes, original.proof.mime, "original", {
+      retainPdfTextForVerification: original.proof.mime === "application/pdf",
+    });
     if (!content.hasContent || content.text.length > 60_000 || content.images.length > 4 ||
         (content.images.length > 0 && original.proof.mime === "application/pdf" &&
           (!content.pageCount || content.pageCount !== content.images.length))) return hold("original_content_incomplete");
@@ -318,6 +365,18 @@ export async function runIndependentDmsReview(
     const training = trainingCode ? await verifyTrainingOriginal(trainingCode, [{
       bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
     }], observed) : null;
+    let sourceText = content.text;
+    let comparison = observed;
+    if (!training && !sourceText.trim() && original.proof.mime === "application/pdf") {
+      sourceText = await renderedPdfEvidence(original.bytes, original.proof.sha256, content);
+      if (sourceText) {
+        const lines = sourceText.split(/\r?\n/u).map(line => line.replace(/[ \t]+/gu, " ").trim());
+        comparison = { ...observed, extraction: { ...observed.extraction,
+          fields: observed.extraction.fields.map(field => printedLatinLine(lines, fields, field)
+            ? field : { ...field, sourceSnippet: null }),
+        } };
+      }
+    }
     const fresh = await readCurrent();
     if (exactTarget && !await sourcePlanCurrent()) return hold("original_scope_changed");
     if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
@@ -334,7 +393,7 @@ export async function runIndependentDmsReview(
       requiredCodes: [...definitions.data.filter(field => field.is_required).map(field => field.field_code), ...releaseFields],
       issueDate: result.issue_date_suggestion, expiryDate: result.expiry_date_suggestion,
       expiryRequired: type.requires_expiry_tracking, formalApproval: type.requires_approval,
-    }, observed, content.text, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
+    }, comparison, sourceText, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
       providerId: config.provider, model: config.model, providerRevision: providerRevision ?? undefined,

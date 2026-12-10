@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
+import { DmsError } from "@/server/mobile/dms-v5/access";
 
 const mocks = vi.hoisted(() => ({
   createClient: vi.fn(), readClaim: vi.fn(), compare: vi.fn(), source: vi.fn(), nativeRpc: vi.fn(), canUse: vi.fn(), inScope: vi.fn(),
@@ -8,7 +9,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/rbac/check", () => ({ canUseApplication: mocks.canUse, hasPermissionInScope: mocks.inScope }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
 vi.mock("@/server/mobile/dms-v5/access", () => ({
-  admitMobileDmsSource: mocks.source, rpc: mocks.nativeRpc, DmsError: class extends Error {},
+  admitMobileDmsSource: mocks.source, rpc: mocks.nativeRpc,
+  DmsError: class extends Error { constructor(readonly status: number) { super(); } },
 }));
 
 const scope = { companyId: 10, branchId: 4 };
@@ -30,11 +32,13 @@ const original = { id: 800, document_id: 8, version_id: 80, sha256_hash: priorHa
 const matchedSubject = { document_id: 8, entity_type: "employee", entity_id: 7 };
 const success = (data: unknown) => ({ data, error: null });
 
-function fixture(options: {
+type FixtureOptions = {
   fields?: Record<string, string>;
   exact?: boolean;
   match?: boolean;
-  subject?: number;
+  subject?: number | null;
+  references?: number[];
+  documentIssue?: string | null;
   otherOwner?: boolean;
   matchKind?: "existing_intake" | "company_document";
   documentBranch?: number;
@@ -45,7 +49,9 @@ function fixture(options: {
   identities?: number[];
   typeCode?: "EMIRATES_ID";
   snapshot?: Record<string, unknown>;
-} = {}) {
+};
+
+function fixture(options: FixtureOptions = {}) {
   const typeCode = options.typeCode ?? "PASSPORT_COPY";
   const nativeFields = typeCode === "EMIRATES_ID" ? {
     emirates_id_number: "784-1980-0000000-1", card_number: "779999999", issuer_country: "AE",
@@ -76,14 +82,16 @@ function fixture(options: {
       switch (table) {
         case "dms_document_files": return success(options.exact ? [file] : []);
         case "dms_documents": return success({ ...sourceDocument, owning_branch_id: options.documentBranch ?? 4,
+          issue_date: options.documentIssue === undefined ? sourceDocument.issue_date : options.documentIssue,
           current_version_id: options.currentVersion ?? 80 });
         case "dms_document_links": return success(filters.has("document_id")
-          ? [{ ...matchedSubject, entity_id: options.subject ?? 7 }] : match ? [matchedSubject] : []);
+          ? options.subject === null ? [] : [{ ...matchedSubject, entity_id: options.subject ?? 7 }] : match ? [matchedSubject] : []);
         case "f03_read_document_files_for_document": return success([file]);
         case "employees": return success({ date_of_birth: priorFields.date_of_birth, full_name_en: priorFields.holder_name, full_name_ar: null });
         case "employee_identity_documents": return success((options.identities ?? []).map(employee_id => ({ employee_id })));
         case "dms_metadata_definitions": return success({ id: 88 });
-        case "dms_document_metadata_values": return success(options.otherOwner ? [{ document_id: 50 }] : []);
+        case "dms_document_metadata_values": return success((options.references ?? (options.otherOwner ? [50] : []))
+          .map(document_id => ({ document_id })));
         default: throw Error(`Missing fixture for ${table}`);
       }
     };
@@ -224,6 +232,122 @@ describe("deferred Emirates ID lifecycle comparison", () => {
     mocks.compare.mockResolvedValueOnce({ error: { code: "42501" }, data });
     await expect(evaluateDmsFourLifecycle(ctx, input)).rejects.toThrow("dms_lifecycle_read_unavailable");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("unassociated credential officer review", () => {
+  const unlinked = { unbound: true, subject: null, references: [8] };
+  const renewal = { passport_number: "P009999", former_passport_number: priorFields.passport_number,
+    issue_date: "2029-01-02", expiry_date: "2039-01-02" };
+
+  beforeEach(() => { vi.stubEnv("DMS_FOUR_SERVICE_FILING", "disabled"); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("flags one alternate passport scan without resolving an employee or disclosing a document", async () => {
+    const calls = fixture(unlinked);
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "likely_duplicate", reason: "lifecycle_unlinked_alternate_scan_officer_review_required",
+    });
+    expect(calls).toContainEqual(["dms_document_metadata_values", "eq", "document.owning_company_id", scope.companyId]);
+    expect(calls).toContainEqual(["dms_document_metadata_values", "eq", "document.owning_branch_id", scope.branchId]);
+    expect(calls).toContainEqual(["dms_document_metadata_values", "eq", "document.document_type_id", 26]);
+    expect(calls).toContainEqual(["dms_document_metadata_values", "eq", "definition_id", 88]);
+    expect(calls).toContainEqual(["dms_document_metadata_values", "limit", 2]);
+    expect(calls).toContainEqual(["dms_document_links", "eq", "document_id", 8]);
+    expect(calls.some(([table, , key]) => table === "employees" || key === "entity_id")).toBe(false);
+    expect(mocks.source).toHaveBeenCalledExactlyOnceWith(ctx, { documentId: 8, versionId: 80, fileId: 800 },
+      ["dms.documents.preview"], undefined);
+    expect(mocks.nativeRpc).toHaveBeenCalledTimes(2);
+    expect(mocks.nativeRpc.mock.calls.every(([, args]) => args.p_action === "metadata")).toBe(true);
+  });
+
+  it("requires an explicit, evidenced prior passport reference and two later dates for a renewal hint", async () => {
+    const calls = fixture({ ...unlinked, fields: renewal });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "renewal_candidate", reason: "lifecycle_unlinked_predecessor_officer_review_required",
+    });
+    expect(calls).toContainEqual(["dms_document_metadata_values", "in", "value_text",
+      expect.arrayContaining([renewal.passport_number, priorFields.passport_number])]);
+    for (const fields of [
+      { ...renewal, former_passport_number: "P002222" },
+      { ...renewal, issue_date: priorFields.issue_date },
+      { ...renewal, expiry_date: priorFields.expiry_date },
+    ]) {
+      fixture({ ...unlinked, fields });
+      await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "held" });
+    }
+  });
+
+  it("uses an explicit out-of-scope verdict and a distinct card on the same EID series only for officer review", async () => {
+    vi.stubEnv("DMS_FOUR_SERVICE_FILING", "enabled");
+    fixture({ ...unlinked, typeCode: "EMIRATES_ID", fields: { card_number: "779999998",
+      issue_date: renewal.issue_date, expiry_date: renewal.expiry_date } });
+    mocks.compare.mockResolvedValueOnce(success({ comparison: "not_applicable",
+      intakeId: input.intakeId, resultId: input.resultId, originalHash }));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "renewal_candidate", reason: "lifecycle_unlinked_predecessor_officer_review_required",
+    });
+    expect(mocks.compare).toHaveBeenCalledOnce();
+  });
+
+  const unconfirmed: FixtureOptions[] = [
+    { references: [] }, { references: [8, 9] }, { references: [8, 8] }, { identities: [7, 9] },
+    { identities: [7, 7, 7] }, { subject: 7 }, { documentBranch: 5 }, { currentVersion: 81 },
+    { documentIssue: null }, { evidence: false }, { exact: true }, { snapshot: { originId: 7 } },
+    { snapshot: { duplicateDocumentId: 8 } }, { snapshot: { hasOfficerDraft: true } },
+    { snapshot: { issueDate: null } }, { fields: { holder_name: "Different holder" } },
+    { fields: { date_of_birth: "1980-08-11" } }, { fields: { issuer_country: "AE" } },
+  ];
+  it.each(unconfirmed)("withholds identity and clearance when evidence is missing, scoped elsewhere or ambiguous %#", async change => {
+    fixture({ ...unlinked, ...change });
+    const result = await evaluateDmsFourLifecycle(ctx, input);
+    expect(result.outcome).toBe("held");
+    expect(result).not.toHaveProperty("documentId");
+  });
+
+  it("requires an original-backed issue date and ignores a former reference without page evidence", async () => {
+    for (const omit of ["issue_date", "former_passport_number"]) {
+      const calls = fixture({ ...unlinked, fields: renewal, snapshot: {
+        fieldConfidence: Object.fromEntries(Object.keys({ ...priorFields, ...renewal })
+          .filter(code => code !== omit).map(code => [code, { source_page: 1 }])),
+      } });
+      await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_subject_unverified" });
+      expect(calls.some(([table]) => table === "dms_document_metadata_values")).toBe(false);
+    }
+  });
+
+  it("holds when authorized original or refreshed metadata no longer corroborates a single match", async () => {
+    fixture(unlinked);
+    mocks.source.mockResolvedValueOnce({ fileSha256: originalHash });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_current_original_unconfirmed" });
+    fixture(unlinked);
+    const first = await mocks.nativeRpc();
+    mocks.nativeRpc.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, snapshot: "f".repeat(64) });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_current_credential_changed" });
+  });
+
+  it("holds after loss of preview access and never treats a denied lookup as an empty comparison", async () => {
+    fixture(unlinked);
+    mocks.source.mockRejectedValueOnce(new DmsError(403, "permission_denied", "Synthetic denial"));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_current_original_unconfirmed" });
+    expect(mocks.nativeRpc).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a changed document binding even when the metadata hashes are unchanged", async () => {
+    fixture(unlinked);
+    const initial = await mocks.nativeRpc();
+    mocks.nativeRpc.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial, source: { ...initial.source, documentId: 99 },
+    });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_current_credential_changed" });
+  });
+
+  it("does not discard a contradictory uncited holder when matching an unassociated credential", async () => {
+    const calls = fixture({ ...unlinked, fields: { full_name: "Another name" }, snapshot: {
+      fieldConfidence: Object.fromEntries(Object.keys(priorFields).map(code => [code, { source_page: 1 }])),
+    } });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_subject_unverified" });
+    expect(calls.some(([table]) => table === "dms_document_metadata_values")).toBe(false);
   });
 });
 

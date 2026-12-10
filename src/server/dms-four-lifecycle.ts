@@ -183,6 +183,7 @@ export async function evaluateDmsFourLifecycle(
   const former = profile === "PASSPORT_COPY" ? identifier(fields.former_passport_number) : null;
   let subjectId = id.safeParse(snapshot.originId).data;
   let subjectType = snapshot.originType;
+  let advisoryOnly = false;
   if (snapshot.originId === null && subjectType === null && profile && candidate && credentialVerified) {
     const references = referenceSpellings(candidate.ref, fields[certificateProfiles[profile].reference], profile);
     if (former) references.push(...referenceSpellings(former, fields.former_passport_number, profile));
@@ -198,9 +199,18 @@ export async function evaluateDmsFourLifecycle(
     if (identitiesInScope.length < 3 && employeeIds.length === 1) {
       subjectId = employeeIds[0];
       subjectType = "employee";
+    } else if (identitiesInScope.length === 0 && snapshot.duplicateDocumentId === null && candidate.issue &&
+        // A second, conflicting holder or issuer must not disappear when uncited values are filtered.
+        credential(snapshot.fields ?? {}, profile) &&
+        (profile !== "PASSPORT_COPY" || snapshot.fields?.former_passport_number == null || (former && former !== candidate.ref))) {
+      // Empty HR results cannot establish ownership. Only a positive,
+      // independently corroborated document comparison can go to an officer.
+      advisoryOnly = true;
     }
   }
-  if (!subjectId || (subjectType !== "employee" && subjectType !== "employee_dependent")) return hold("lifecycle_subject_unverified");
+  if (!advisoryOnly && (!subjectId || (subjectType !== "employee" && subjectType !== "employee_dependent"))) {
+    return hold("lifecycle_subject_unverified");
+  }
 
   // Intake routing alone does not establish identity. Corroborate readable employee credential evidence against HR.
   if (credentialVerified && candidate && subjectType === "employee") {
@@ -230,14 +240,15 @@ export async function evaluateDmsFourLifecycle(
     if (row.error) return unavailable();
     if (!row.data) return null;
     const document = documentSchema.parse(row.data);
-    return document.owning_company_id === companyId && document.owning_branch_id === branchId ? document : null;
+    return document.id === documentId && document.owning_company_id === companyId && document.owning_branch_id === branchId ? document : null;
   }
 
-  async function matchesSubject(documentId: number) {
+  async function consistentSubjectLinks(documentId: number) {
     const rows = await db.from("dms_document_links").select("document_id,entity_type,entity_id").eq("document_id", documentId)
       .in("entity_type", ["employee", "employee_dependent"]).is("deleted_at", null).limit(2);
     if (rows.error) return unavailable();
     const links = z.array(subjectLink).parse(rows.data);
+    if (advisoryOnly) return links.length === 0;
     return links.length === 1 && links[0].document_id === documentId &&
       links[0].entity_type === subjectType && links[0].entity_id === subjectId;
   }
@@ -248,7 +259,7 @@ export async function evaluateDmsFourLifecycle(
         expected.version_id === null || expected.integrity_status !== "verified" || !expected.sha256_hash) return false;
     const original = await visible(admitMobileDmsSource(ctx, { documentId: document.id, versionId: expected.version_id,
       fileId: expected.id }, [...capabilities], signal));
-    return original?.fileSha256 === expected.sha256_hash && await matchesSubject(document.id);
+    return original?.fileSha256 === expected.sha256_hash && await consistentSubjectLinks(document.id);
   }
 
   async function readOriginal(documentId: number, versionId: number) {
@@ -260,6 +271,7 @@ export async function evaluateDmsFourLifecycle(
   }
 
   if (exactRows.length === 1) {
+    if (advisoryOnly) return hold("lifecycle_exact_original_unconfirmed");
     const matched = exactRows[0];
     const document = await readDocument(matched.document_id);
     if (!document || !isCurrent(document) || document.document_type_id !== typeId || document.current_version_id === null ||
@@ -270,18 +282,21 @@ export async function evaluateDmsFourLifecycle(
     }
     return { outcome: "exact_duplicate", reason: "lifecycle_current_original_matches", documentId: document.id };
   }
-  if (subjectType !== "employee" || !profile) return hold("lifecycle_comparison_profile_unavailable");
+  if (!profile || (!advisoryOnly && subjectType !== "employee")) return hold("lifecycle_comparison_profile_unavailable");
   if (!candidate || !credentialVerified) return hold("lifecycle_credential_evidence_unverified");
 
-  const linked = db.from("dms_document_links")
-    .select("document_id,document:dms_documents!inner(owning_company_id,owning_branch_id,document_type_id)")
-    .eq("entity_type", "employee").eq("entity_id", subjectId).is("deleted_at", null)
-    .eq("document.document_type_id", typeId).eq("document.owning_company_id", companyId).is("document.deleted_at", null);
-  const existing = await (branchId === null ? linked.is("document.owning_branch_id", null) : linked.eq("document.owning_branch_id", branchId))
-    .order("document_id").limit(maximumCandidates + 1);
-  if (existing.error) return unavailable();
-  const ids = [...new Set(z.array(z.object({ document_id: id })).parse(existing.data).map(row => row.document_id))];
-  if (existing.data.length > maximumCandidates) return hold("lifecycle_comparison_incomplete");
+  const ids: number[] = [];
+  if (subjectId) {
+    const linked = db.from("dms_document_links")
+      .select("document_id,document:dms_documents!inner(owning_company_id,owning_branch_id,document_type_id)")
+      .eq("entity_type", "employee").eq("entity_id", subjectId).is("deleted_at", null)
+      .eq("document.document_type_id", typeId).eq("document.owning_company_id", companyId).is("document.deleted_at", null);
+    const existing = await (branchId === null ? linked.is("document.owning_branch_id", null) : linked.eq("document.owning_branch_id", branchId))
+      .order("document_id").limit(maximumCandidates + 1);
+    if (existing.error) return unavailable();
+    if (existing.data.length > maximumCandidates) return hold("lifecycle_comparison_incomplete");
+    ids.push(...new Set(z.array(z.object({ document_id: id })).parse(existing.data).map(row => row.document_id)));
+  }
 
   // Look for the same scoped identifier on another current record, including records without an employee link.
   const referenceCode = certificateProfiles[profile].reference;
@@ -299,11 +314,17 @@ export async function evaluateDmsFourLifecycle(
     .in("document.status", ["active", "approved", "expired"]).eq("document.is_archived", false)
     .is("document.deleted_at", null).is("document.superseded_by_document_id", null);
   const referencesInScope = await (branchId === null ? conflicting.is("document.owning_branch_id", null) : conflicting.eq("document.owning_branch_id", branchId))
-    .order("document_id").limit(maximumCandidates + 1);
+    .order("document_id").limit(advisoryOnly ? 2 : maximumCandidates + 1);
   if (referencesInScope.error) return unavailable();
   const referenced = z.array(z.object({ document_id: id })).parse(referencesInScope.data);
   if (referenced.length > maximumCandidates) return hold("lifecycle_comparison_incomplete");
-  if (referenced.some(row => !ids.includes(row.document_id))) return hold("lifecycle_credential_ownership_conflicts");
+  if (advisoryOnly) {
+    if (!referenced.length) return hold("lifecycle_subject_unverified");
+    if (referenced.length !== 1) return hold("lifecycle_multiple_current_candidates");
+    ids.push(referenced[0].document_id);
+  } else if (referenced.some(row => !ids.includes(row.document_id))) {
+    return hold("lifecycle_credential_ownership_conflicts");
+  }
 
   const possible: LifecycleDecision[] = [];
   let activeDocuments = 0;
@@ -323,7 +344,8 @@ export async function evaluateDmsFourLifecycle(
     const existingFields = Object.fromEntries(metadata.fields.map(field => [field.code, field.value]));
     if (Object.keys(existingFields).length !== metadata.fields.length) return hold("lifecycle_existing_credential_conflicts");
     const prior = credential(existingFields, profile);
-    if (!prior || (prior.issue && document.issue_date && prior.issue !== document.issue_date) || prior.expiry !== document.expiry_date ||
+    if (!prior || (advisoryOnly && (!prior.issue || prior.issue !== document.issue_date)) ||
+        (prior.issue && document.issue_date && prior.issue !== document.issue_date) || prior.expiry !== document.expiry_date ||
         prior.holder !== candidate.holder || prior.birth !== candidate.birth || prior.issuer !== candidate.issuer) {
       return hold("lifecycle_existing_credential_conflicts");
     }
@@ -342,13 +364,22 @@ export async function evaluateDmsFourLifecycle(
       return hold("lifecycle_current_original_unconfirmed");
     }
     const refreshed = await readMetadata();
-    if (!refreshed || refreshed.source.sourceHash !== metadata.source.sourceHash || refreshed.snapshot !== metadata.snapshot) {
+    if (!refreshed || refreshed.source.documentId !== documentId || refreshed.source.documentVersionId !== document.current_version_id ||
+        refreshed.documentTypeId !== typeId || refreshed.source.sourceHash !== metadata.source.sourceHash || refreshed.snapshot !== metadata.snapshot) {
       return hold("lifecycle_current_credential_changed");
+    }
+    if (advisoryOnly) {
+      // The single visible reference is a lead only. Both outcomes block
+      // filing and deliberately omit the document and any employee identity.
+      return renewal
+        ? { outcome: "renewal_candidate", reason: "lifecycle_unlinked_predecessor_officer_review_required" }
+        : { outcome: "likely_duplicate", reason: "lifecycle_unlinked_alternate_scan_officer_review_required" };
     }
     possible.push(renewal
       ? { outcome: "renewal_candidate", reason: "lifecycle_predecessor_officer_review_required", documentId }
       : { outcome: "likely_duplicate", reason: "lifecycle_alternate_scan_officer_review_required", documentId });
   }
+  if (advisoryOnly) return hold("lifecycle_subject_unverified");
   if (activeDocuments > 1) return hold("lifecycle_multiple_current_candidates");
   if (!possible.length && former && former !== candidate.ref) return hold("lifecycle_predecessor_unconfirmed");
   return possible[0] ?? { outcome: "clear", reason: "lifecycle_no_current_scoped_comparison_match" };

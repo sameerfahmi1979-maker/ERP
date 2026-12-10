@@ -173,6 +173,41 @@ describe("unfamiliar document proposals", () => {
     expect(buildCatalogProposal({ ...base, sourceText: "A standalone line\nRef: AB-1", catalog, resolvedTypeId: 42, checkPrintedType: true })).toBeNull();
   });
 
+  it("keeps a preview without replay keys until the reader confirms one complete document", () => {
+    const header = "Document type: Synthetic site permit\nZone: SAMPLE\n";
+    const sourceText = header + "x".repeat(100_000 - header.length);
+    expect(buildCatalogProposal({ ...base, sourceText })).toMatchObject({
+      reason: "review_family_and_layout", source: { readerTextSha256: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+      familyKey: expect.any(String), layoutKey: expect.any(String),
+    });
+    for (const draft of [
+      buildCatalogProposal({ ...base, sourceText: header, bundle: "unknown" }),
+      buildCatalogProposal({ ...base, sourceText: sourceText + "x" }),
+    ]) {
+      expect(draft).toMatchObject({
+        status: "catalog_review_required", reason: "incomplete_document_evidence",
+        configurationPreview: { name: "Synthetic site permit", fieldLabels: ["Zone"] },
+      });
+      expect(draft).not.toHaveProperty("familyKey");
+      expect(draft).not.toHaveProperty("layoutKey");
+    }
+  });
+
+  it("cannot reuse a heading alone or silently drop an empty or oversized field from a layout", () => {
+    const heading = "Document type: Synthetic site permit";
+    const complete = heading + "\nZone: SAMPLE";
+    expect(buildCatalogProposal({ ...base, sourceText: complete })).toHaveProperty("layoutKey");
+    for (const sourceText of [heading, complete + "\nArea: ", complete + "\nArea: " + "x".repeat(510)]) {
+      const draft = buildCatalogProposal({ ...base, sourceText });
+      expect(draft).toMatchObject({
+        status: "catalog_review_required", reason: "incomplete_printed_layout",
+        configurationPreview: { name: "Synthetic site permit" },
+      });
+      expect(draft).not.toHaveProperty("familyKey");
+      expect(draft).not.toHaveProperty("layoutKey");
+    }
+  });
+
   it("drops a partially read trailing line and preserves distinct printed roles", () => {
     const text = "Document type: State permit\nIssue date: 2026-02-01\nPassport expiry: 2029-02-01\n" + " ".repeat(99_897) + "\nExpiry date: 2027-02-01 additional text that exceeds the limit";
     const draft = buildCatalogProposal({ ...base, sourceText: text });

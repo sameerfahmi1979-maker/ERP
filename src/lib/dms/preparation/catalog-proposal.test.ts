@@ -118,6 +118,37 @@ describe("unfamiliar document proposals", () => {
     expect(c && "layoutKey" in c && c.layoutKey).not.toEqual(a && "layoutKey" in a && a.layoutKey);
   });
 
+
+
+  it("cannot hide a conflicting printed type in a line rejected by the bounded preview", () => {
+    const input = { ...base, checkPrintedType: true, resolvedTypeId: 7 };
+    for (const line of [
+      "Document type: " + " ".repeat(510) + "Permit",
+      "نوع الوثيقة：" + "ا".repeat(510),
+      "Document title:\t ",
+    ]) {
+      const result = buildCatalogProposal({ ...input, sourceText: "Ordinary line\n" + line });
+      expect(result).toMatchObject({ reason: "unusable_printed_heading", conflictingSuggestion: true });
+      expect(result).not.toHaveProperty("familyKey");
+    }
+    expect(buildCatalogProposal({ ...input, sourceText: "Description: " + "a".repeat(510) })).toBeNull();
+  });
+
+  it("accepts bilingual headings only when every label resolves uniquely to the same registered type", () => {
+    const sourceText = "Document type: Load Test\nنوع المستند: اختبار الحمل\nLoad: 8 t";
+    const type = { id: 7, type_code: "LOAD_TEST", name_en: "Load Test", name_ar: "اختبار الحمل" };
+    const input = { ...base, sourceText, resolvedTypeId: 7, checkPrintedType: true, catalog: [type] };
+    expect(buildCatalogProposal(input)).toBeNull();
+    for (const unsafe of [
+      { ...input, resolvedTypeId: 8 },
+      { ...input, sourceText: sourceText + "\nDocument title: Unknown type" },
+      { ...input, sourceText: sourceText + "\nDocument type: Permit" },
+      { ...input, catalog: [type, { ...type, id: 8, type_code: "SECOND", name_en: "Other" }] },
+    ]) {
+      expect(buildCatalogProposal(unsafe)).toMatchObject({ conflictingSuggestion: true });
+    }
+  });
+
   it("holds conflicting headings or fields and never treats an AI-only transcription as a source citation", () => {
     const conflict = buildCatalogProposal({ ...base, sourceText: base.sourceText + "\nنوع المستند: Different document\nRef: OTHER" });
     expect(conflict).toMatchObject({ reason: "printed_document_heading_required", citation: { heading: null, conflictingLabelCount: 2 } });

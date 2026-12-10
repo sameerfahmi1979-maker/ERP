@@ -107,6 +107,14 @@ export function buildCatalogProposal(input: ProposalInput) {
   };
   const envelope = { version: 1 as const, source, status: "catalog_review_required" as const };
   if (input.conflictingLayouts || input.bundle === "possibly_multiple") return { ...envelope, reason: "conflicting_or_mixed_pages" as const, conflictingSuggestion: input.resolvedTypeId !== null };
+  // Validate explicit labels before sourceLines discards overlong rows.
+  // Neither preview truncation nor a missing value can clear a conflicting type.
+  if (readerText.slice(0, sourceLimit).split(/\r\n|[\r\n\f]/u).some(raw => {
+    const line = raw.trim();
+    const label = /^([^:：\t]{1,100})[:：\t]/u.exec(line);
+    return label && typeLabel.test(label[1].trim()) &&
+      (line.length > 500 || !line.slice(label[0].length).trim());
+  })) return { ...envelope, reason: "unusable_printed_heading" as const, conflictingSuggestion: input.resolvedTypeId !== null };
   const lines = sourceLines(readerText);
   if (!lines.length) return checkExisting ? null : { ...envelope, reason: "independent_source_text_required" as const };
 
@@ -114,6 +122,19 @@ export function buildCatalogProposal(input: ProposalInput) {
   const explicitType = [...observed.keys()].some(label => typeLabel.test(label));
   if (checkExisting && !explicitType) return null;
   const heading = printedHeading(lines, observed, input.extraction.suggestedTitle);
+  // A bilingual original may label the same type twice. Suppress a false
+  // conflict only when every explicit title has one and the same catalog ID.
+  if (checkExisting && !heading && explicitType) {
+    const labels = [...observed].filter(([key]) => typeLabel.test(key));
+    if (labels.length >= 2 && labels.length <= 4 && labels.every(([, entry]) => {
+      if (!entry || !usableHeading(entry.value)) return false;
+      const key = catalogLabelKey(entry.value);
+      const exact = input.catalog.filter(type => catalogMatch(key, [
+        type.name_en, type.name_ar ?? "", type.type_code, ...input.aliases(type.type_code),
+      ]) === "name_or_alias");
+      return exact.length === 1 && exact[0].id === input.resolvedTypeId;
+    })) return null;
+  }
   const candidates = new Set(input.extraction.additionalFields.map(entry => normalized(entry.label) + "\u0000" + entry.value.normalize("NFC").trim()));
   const fields = [...observed].flatMap(([label, entry]) => {
     if (!entry || typeLabel.test(label)) return [];

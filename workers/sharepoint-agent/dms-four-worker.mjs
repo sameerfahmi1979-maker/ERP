@@ -129,7 +129,7 @@ async function sendHeartbeats(request, signal, report, state) {
   }
 }
 
-export async function runDmsFourWorkerTick({ request, signal, intake }) {
+export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycle }) {
   const job = await request('claim');
   if (job === null) return false;
   if (!Number.isSafeInteger(job?.jobId) || job.jobId < 1 ||
@@ -140,7 +140,8 @@ export async function runDmsFourWorkerTick({ request, signal, intake }) {
   signal.throwIfAborted();
   const lease = { jobId: job.jobId, fence: job.fence, controlVersion: job.controlVersion };
   if (!intake) {
-    await request('execute', lease, 360_000);
+    const result = await request('execute', lease, 360_000);
+    if (reviewCycle && !['accepted', 'held'].includes(result?.status)) reviewCycle.unconfirmed = true;
     return true;
   }
 
@@ -181,6 +182,37 @@ export async function runDmsFourWorkerTick({ request, signal, intake }) {
   signal.throwIfAborted();
   await request('complete', { ...lease, outcome, receipt, intakeId });
   return true;
+}
+
+export async function runDmsFourQueueStep({ request, signal, intake, cycle, agent, env, reportRetry }) {
+  if (signal.aborted) return { processed: undefined, cycle: null };
+  const canFile = agent === 'review' && cycle?.trigger === 'scheduled' &&
+    env.DMS_FOUR_SERVICE_FILING === 'enabled';
+  let processed;
+  try {
+    processed = await runDmsFourWorkerTick({ request, signal, intake, reviewCycle: canFile ? cycle : undefined });
+  } catch (error) {
+    reportRetry(error);
+  }
+
+  if (!cycle || signal.aborted) return { processed, cycle: null };
+  if (processed && --cycle.remaining > 0) return { processed, cycle };
+
+  // An empty queue can still have retained approvals. A failed tick cannot authorize filing.
+  const { runId, leaseToken, controlVersion } = cycle.lease;
+  const lease = { runId, leaseToken, controlVersion };
+  let success = processed !== undefined && !cycle.unconfirmed;
+  if (canFile && success) {
+    try {
+      const result = await request('service_file', lease, 360_000);
+      success = ['idle', 'filed', 'held'].includes(result?.status);
+    } catch {
+      success = false;
+    }
+  }
+  // Never replay a filing request when either its response or the final acknowledgement is lost.
+  if (!signal.aborted) await request('cycle_finish', { ...lease, success }).catch(reportRetry);
+  return { processed, cycle: null };
 }
 
 export async function runDmsFourIntakeScan({ request, signal, scan, continuation }) {
@@ -273,6 +305,7 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
               if (run && Number.isSafeInteger(run.batchLimit) && run.batchLimit > 0) {
                 cycle = {
                   lease: { runId: run.runId, leaseToken: run.leaseToken, controlVersion: run.controlVersion },
+                  trigger: run.trigger,
                   remaining: run.batchLimit,
                 };
               }
@@ -283,23 +316,12 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
           }
 
           if (signal.aborted) break;
-          let processed;
-          try {
-            processed = await runDmsFourWorkerTick({ request, signal, intake: handler?.intake });
-            if (processed) waitMs = activeQueueIntervalMs;
-          } catch (error) {
-            reportRetry(error);
-            waitMs = retryIntervalMs;
-          }
-
-          if (cycle && !signal.aborted) {
-            if (processed) cycle.remaining--;
-            if (!processed || cycle.remaining === 0) {
-              const { lease } = cycle;
-              cycle = null;
-              await request('cycle_finish', { ...lease, success: processed !== undefined }).catch(reportRetry);
-            }
-          }
+          const step = await runDmsFourQueueStep({
+            request, signal, intake: handler?.intake, cycle, agent: config.identity.agent, env, reportRetry,
+          });
+          cycle = step.cycle;
+          if (step.processed) waitMs = activeQueueIntervalMs;
+          if (step.processed === undefined) waitMs = retryIntervalMs;
         } finally {
           state.inFlight = false;
         }

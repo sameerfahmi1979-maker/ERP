@@ -64,5 +64,6 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           ./node_modules/.bin/vitest run src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag
           ./node_modules/.bin/vitest run --config tests/ai-mod04/vitest.config.mts tests/ai-mod04/preparation-worker.test.ts
+          ./node_modules/.bin/vitest run --config tests/remediation/f07/compatibility.config.mts tests/remediation/f06/dms-numbered-ai-approval.test.ts
       - if: always() && matrix.suite == 'focus'
         run: npm run typecheck

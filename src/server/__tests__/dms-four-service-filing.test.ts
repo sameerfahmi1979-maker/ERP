@@ -1,0 +1,209 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AiApprovalInput, AiApprovalReceipt } from "@/lib/dms/numbered-ai-approval";
+
+const mock = vi.hoisted(() => ({
+  calls: vi.fn(), approve: vi.fn(),
+  methods: {
+    dms_four_claim_service_filing: vi.fn(),
+    dms_four_read_filing_receipt: vi.fn(),
+    dms_four_read_filing_input: vi.fn(),
+    dms_four_confirm_filing: vi.fn(),
+  },
+}));
+vi.mock("server-only", () => ({}));
+vi.mock("@/lib/supabase/server", () => ({
+  createClient: async () => ({
+    rpc: (name: keyof typeof mock.methods, params: unknown) => ({
+      retry: (enabled: boolean) => {
+        mock.calls(name, enabled);
+        return mock.methods[name](params);
+      },
+    }),
+  }),
+}));
+vi.mock("@/server/numbered-ai-approval", () => ({ approveDmsFourNumberedIntake: mock.approve }));
+
+import { runDmsFourServiceFiling } from "@/server/dms-four-service-filing";
+
+const {
+  dms_four_claim_service_filing: take, dms_four_read_filing_receipt: readReceipt,
+  dms_four_read_filing_input: readInput, dms_four_confirm_filing: confirm,
+} = mock.methods;
+const scope = {
+  companyId: 1, branchId: 2, serviceId: "review-test", controlVersion: 17,
+  runId: "11111111-1111-4111-8111-111111111111", leaseToken: "22222222-2222-4222-8222-222222222222",
+};
+const operationId = "33333333-3333-4333-8333-333333333333";
+const sourceHash = "a".repeat(64);
+const claim = {
+  operationId, fence: 4, intakeId: 10, resultId: 11, sourceHash, typeId: 12, profileRevision: "b".repeat(64),
+  release: { subjectLinkMode: "deferred" },
+};
+const request = {
+  uploadSessionId: 10, aiResultId: 11, documentTypeId: 12, owningCompanyId: 1, owningBranchId: 2,
+  title: "Synthetic certificate", issueDate: "2026-01-01", expiryDate: "2027-01-01",
+  links: [], tagIds: [], metadataValues: [], allowDuplicate: false,
+} satisfies AiApprovalInput;
+const snapshot = {
+  source: {
+    id: 10, session_code: "synthetic", uploaded_by: 80, owning_company_id: 1, owning_branch_id: 2,
+    temp_storage_path: "fixture/synthetic.pdf", original_filename: "synthetic.pdf", mime_type: "application/pdf",
+    file_size_bytes: 512, sha256_hash: sourceHash, ai_result_id: 11,
+  },
+  type: { id: 12, category_id: 3, type_code: "CERTIFICATE", default_confidentiality: "hr", requires_expiry_tracking: true },
+  source_fingerprint: "c".repeat(64), context_fingerprint: "d".repeat(64), analysis_result_id: 11,
+  analysis_fingerprint: "e".repeat(64), storage_year: 2026, content_sha256: sourceHash,
+} satisfies NonNullable<AiApprovalInput["prepared"]>;
+const prepared = { operation_id: operationId, snapshot };
+const native = {
+  documentId: 13, documentNo: "SYNTHETIC-13", upload_session_id: 10, operation_id: operationId,
+  approve_run_id: 14, file_id: 15, completed: true, replayed: true,
+} satisfies AiApprovalReceipt;
+const ok = (data: unknown) => ({ data, error: null });
+const run = (signal = new AbortController().signal) => runDmsFourServiceFiling(scope, signal);
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  take.mockResolvedValue(ok(claim));
+  readReceipt.mockResolvedValueOnce(ok(null)).mockResolvedValue(ok(native));
+  readInput.mockResolvedValue(ok(request));
+  confirm.mockResolvedValue(ok(true));
+  mock.approve.mockResolvedValueOnce({ success: false, prepared })
+    .mockResolvedValue({ success: true, data: { ...native, replayed: false } });
+});
+
+describe("fenced Review service filing", () => {
+  it("passes the authenticated cycle, confirms two matching reads and verifies the commit immediately", async () => {
+    expect(await run()).toEqual({ status: "filed" });
+    expect(take).toHaveBeenCalledWith({
+      p_company: 1, p_branch: 2, p_worker: "review-test", p_control_version: 17,
+      p_run: scope.runId, p_run_token: scope.leaseToken,
+    });
+    expect(mock.calls.mock.calls).toEqual([
+      ["dms_four_claim_service_filing", false], ["dms_four_read_filing_receipt", false],
+      ["dms_four_read_filing_input", false], ["dms_four_read_filing_input", false],
+      ["dms_four_confirm_filing", false], ["dms_four_read_filing_receipt", false],
+    ]);
+    const lease = { p_operation: operationId, p_fence: 4 };
+    expect(readInput.mock.calls).toEqual([[lease], [lease]]);
+    expect(confirm).toHaveBeenCalledWith({ ...lease, p_request: request });
+    expect(mock.approve.mock.calls).toEqual([
+      [request, operationId, 4], [{ ...request, prepared: snapshot }, operationId, 4],
+    ]);
+    expect(readReceipt.mock.calls).toEqual([[{ p_operation: operationId }], [{ p_operation: operationId }]]);
+  });
+
+  it("recovers an existing native receipt before confirming or approving", async () => {
+    readReceipt.mockReset().mockResolvedValue(ok(native));
+    expect(await run()).toEqual({ status: "filed" });
+    expect(readInput).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("returns idle for an empty claim and stops on permission denial", async () => {
+    take.mockResolvedValueOnce(ok(null)).mockResolvedValueOnce({ data: null, error: { code: "42501" } });
+    expect(await run()).toEqual({ status: "idle" });
+    expect(await run()).toEqual({ status: "held" });
+    expect(readReceipt).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { fence: 0 }, { release: { subjectLinkMode: "linked" } }, { profileRevision: "" }, { sourceHash: "bad" },
+  ])("holds invalid claim %# before any approval", async patch => {
+    take.mockResolvedValue(ok({ ...claim, ...patch }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ok({ ...native, operation_id: scope.runId }), ok({ ...native, upload_session_id: 20 }),
+    ok({ ...native, completed: false }), { data: null, error: { code: "08006" } },
+  ])("never treats an unreadable or mismatched receipt as absent %#", async response => {
+    readReceipt.mockReset().mockResolvedValue(response);
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(readInput).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { owningCompanyId: 2 }, { owningBranchId: 3 }, { uploadSessionId: 20 }, { aiResultId: 21 },
+    { documentTypeId: 22 }, { allowDuplicate: true }, { partyId: 42 },
+    { links: [{ entityType: "employee", entityId: 42 }] }, { prepared: snapshot },
+  ])("refuses a substituted or unsafe filing request %#", async patch => {
+    readInput.mockResolvedValue(ok({ ...request, ...patch }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("holds if the second authorized input has changed", async () => {
+    readInput.mockResolvedValueOnce(ok(request)).mockResolvedValueOnce(ok({ ...request, title: "Changed" }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("requires literal confirmation before preparation", async () => {
+    confirm.mockResolvedValue(ok(false));
+    expect(await run()).toEqual({ status: "held" });
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { operation_id: scope.runId }, { snapshot: { ...snapshot, content_sha256: "0".repeat(64) } },
+    { snapshot: { ...snapshot, analysis_result_id: 21 } },
+    { snapshot: { ...snapshot, type: { ...snapshot.type, id: 22 } } },
+    ...[{ id: 20 }, { ai_result_id: 21 }, { owning_company_id: 2 }, { owning_branch_id: 3 },
+      { sha256_hash: "0".repeat(64) }].map(patch => ({
+      snapshot: { ...snapshot, source: { ...snapshot.source, ...patch } },
+    })),
+  ])("does not dispatch a write for a mismatched preparation %#", async patch => {
+    mock.approve.mockReset().mockResolvedValue({ success: false, prepared: { ...prepared, ...patch } });
+    expect(await run()).toEqual({ status: "held" });
+    expect(mock.approve).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers an uncertain commit from the native receipt without resubmitting", async () => {
+    mock.approve.mockResolvedValue({ success: false, uncertain: true, error: "synthetic private detail" });
+    expect(await run()).toEqual({ status: "filed" });
+    expect(mock.approve).toHaveBeenCalledTimes(2);
+    expect(readReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("still checks the receipt after losing the commit response and caller connection", async () => {
+    const controller = new AbortController();
+    mock.approve.mockImplementation(async () => {
+      controller.abort();
+      throw new Error("synthetic lost response");
+    });
+    expect(await run(controller.signal)).toEqual({ status: "filed" });
+    expect(mock.approve).toHaveBeenCalledTimes(2);
+    expect(readReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("never repeats an uncertain preparation or exposes its error", async () => {
+    mock.approve.mockReset().mockResolvedValue({ success: false, uncertain: true, prepared, error: "private" });
+    readReceipt.mockResolvedValue(ok(null));
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(mock.approve).toHaveBeenCalledTimes(1);
+    expect(readReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([null, { ...native, file_id: 99 }, { ...native, operation_id: scope.runId }])(
+    "does not trust a reported success without consistent read-back %#", async value => {
+      readReceipt.mockResolvedValue(ok(value));
+      expect(await run()).toEqual({ status: "unconfirmed" });
+      expect(mock.approve).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not claim a new operation after cancellation", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    expect(await run(controller.signal)).toEqual({ status: "unconfirmed" });
+    expect(take).not.toHaveBeenCalled();
+  });
+});

@@ -37,6 +37,9 @@ const documentSchema = z.object({
 const originalSchema = z.object({ id, document_id: id, version_id: id.nullable(), sha256_hash: hash.nullable(), integrity_status: z.string() });
 const subjectLink = z.object({ document_id: id, entity_type: z.enum(["employee", "employee_dependent"]), entity_id: id });
 const preparationSchema = z.object({ sourceHash: hash, typeCode: z.string(), bundle: z.string() });
+const serviceClearanceSchema = z.strictObject({
+  comparison: z.literal("clear"), intakeId: id, resultId: id, originalHash: hash, policyRevision: id,
+});
 const snapshotSchema = z.object({
   intakeId: id, resultId: id, originalHash: hash, fileSize: id,
   hasOfficerDraft: z.boolean(), duplicateDocumentId: id.nullable(),
@@ -131,10 +134,11 @@ export async function evaluateDmsFourLifecycle(
       !hasPermissionInScope(ctx, "dms.documents.preview", companyId, branchId)) return hold("lifecycle_scope_unavailable");
   signal?.throwIfAborted();
   const db = await createClient();
-  const read = db.rpc("dms_four_lifecycle_claim_snapshot", {
+  const claim = {
     p_company: companyId, p_branch: branchId, p_worker: input.workerId, p_control_version: input.controlVersion,
     p_job: input.jobId, p_fence: input.fence, p_operation: input.operationId,
-  }).retry(false);
+  };
+  const read = db.rpc("dms_four_lifecycle_claim_snapshot", claim).retry(false);
   const fetched = await (signal ? read.abortSignal(signal) : read);
   if (fetched.error) return unavailable();
   if (fetched.data === null) return hold("lifecycle_intake_changed");
@@ -153,6 +157,20 @@ export async function evaluateDmsFourLifecycle(
   const typeCode = preparation.data.typeCode;
   const profile = (typeCode === "PASSPORT_COPY" || typeCode === "EMIRATES_ID") && preparation.data.bundle === "single" &&
     snapshot.typeCode === typeCode ? typeCode : null;
+  if (process.env.DMS_FOUR_SERVICE_FILING === "enabled" && profile === "EMIRATES_ID" &&
+      snapshot.originType === null && snapshot.originId === null) {
+    if (snapshot.duplicateDocumentId !== null) return hold("lifecycle_exact_original_unconfirmed");
+    // The authenticated RPC verifies the original and compares company-wide evidence without inferring an HR link.
+    signal?.throwIfAborted();
+    const comparison = db.rpc("dms_four_service_eid_comparison", claim).retry(false);
+    const reply = await (signal ? comparison.abortSignal(signal) : comparison);
+    if (reply.error) return unavailable();
+    if (reply.data === null) return hold("lifecycle_subject_unverified");
+    const clearance = serviceClearanceSchema.safeParse(reply.data);
+    if (!clearance.success || clearance.data.intakeId !== intakeId || clearance.data.resultId !== resultId ||
+        clearance.data.originalHash !== originalHash) return hold("lifecycle_comparison_incomplete");
+    return { outcome: "clear", reason: "lifecycle_no_company_credential_match_unlinked" };
+  }
   const fields = sourceFields(snapshot);
   const candidate = profile ? credential(fields, profile) : null;
   const credentialVerified = candidate && (!candidate.issue || snapshot.issueDate === candidate.issue) &&

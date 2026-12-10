@@ -54,6 +54,7 @@ const command = z.discriminatedUnion("action", [
     checkDuplicate: z.literal(true).optional(),
     effect: z.strictObject({ originalHash: hash, byteCount: intakeBytes, mime: z.string().min(1).max(255) }),
   }),
+  z.strictObject({ ...scope, ...scanLease, agent: z.literal("review"), action: z.literal("service_file") }),
   z.strictObject({ ...scope, ...scanLease, action: z.literal("cycle_finish"), success: z.boolean() }),
   z.strictObject({ ...scope, ...lease, action: z.literal("intake_admit"), request: singleUploadRequestSchema }),
   z.strictObject({

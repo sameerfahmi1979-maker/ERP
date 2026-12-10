@@ -84,6 +84,22 @@ async function advance(
   if (!canUseApplication(ctx) || isGlobalAdmin(ctx) || ctx.profile?.id !== actorId ||
       !capabilities[cmd.agent].every(code => permissions.includes(code))) throw new WorkerError(403);
 
+  // Only the user's authenticated, branch-bound Review session may ask for work.
+  // The database chooses the case. Never accept a caller-provided intake, policy or decision.
+  if (cmd.action === "service_file") {
+    if (process.env.DMS_FOUR_SERVICE_FILING !== "enabled" ||
+        !permissions.includes("dms.documents.view.hr") ||
+        ctx.roleAssignments?.some(a => a.permissionCodes.includes("numbering.rules.generate"))) {
+      throw new WorkerError(403);
+    }
+    signal.throwIfAborted();
+    const { runDmsFourServiceFiling } = await import("@/server/dms-four-service-filing");
+    return runDmsFourServiceFiling({
+      companyId: cmd.companyId, branchId: cmd.branchId, serviceId: cmd.serviceId,
+      controlVersion: cmd.controlVersion, runId: cmd.runId, leaseToken: cmd.leaseToken,
+    }, signal);
+  }
+
   const db = createAdminClient();
   async function rpc(name: string, params: Record<string, unknown>) {
     signal.throwIfAborted();

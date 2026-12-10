@@ -98,3 +98,16 @@ describe("DMS internal worker identity", () => {
     })).toBeNull();
   });
 });
+
+describe("scheduled filing admission", () => {
+  const lease = { ...command, agent: "review", serviceId: review.serviceId, action: "service_file",
+    runId: "10000000-0000-4000-8000-000000000001", leaseToken: "20000000-0000-4000-8000-000000000002",
+    controlVersion: 8 };
+  it("requires the review binding and a complete cycle lease", () => {
+    expect(parseDmsFourWorkerCommand(lease)).toEqual(lease);
+    for (const change of [
+      { agent: "intake" }, { agent: "ai_fill" }, { agent: "lifecycle" }, { runId: undefined },
+      { controlVersion: -1 }, { leaseToken: "expired" }, { intakeId: 7 }, { allowDuplicate: true },
+    ]) expect(parseDmsFourWorkerCommand({ ...lease, ...change })).toBeNull();
+  });
+});

@@ -82,7 +82,7 @@ BEGIN
   THEN RAISE EXCEPTION 'authority exposed'; END IF;
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
-  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'claim before authority'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'claim before authority'; END IF;
   BEGIN
     PERFORM public.dms_four_manage_service_policy(op,NULL,p);
     RAISE EXCEPTION 'worker self-enrolled';
@@ -99,16 +99,16 @@ BEGIN
     PERFORM public.dms_four_manage_service_policy(op,NULL,p||'{"branchId":8}');
     RAISE EXCEPTION 'changed operation accepted';
   EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
-  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'administrator claimed service work'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'administrator claimed service work'; END IF;
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   UPDATE erp_private.dms_pipeline_agent_runs SET trigger_kind='manual';
-  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'manual cycle filed'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'manual cycle filed'; END IF;
   UPDATE erp_private.dms_pipeline_agent_runs SET trigger_kind='scheduled';
   IF public.dms_four_claim_service_filing(5,7,'review-unit',8,'00000000-0000-4000-8000-000000000700',
-    '00000000-0000-4000-8000-000000000800') IS NOT NULL THEN RAISE EXCEPTION 'wrong scope'; END IF;
+    '00000000-0000-4000-8000-000000000800')->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'wrong scope'; END IF;
   IF public.dms_four_claim_service_filing(5,6,'review-unit',7,'00000000-0000-4000-8000-000000000700',
-    '00000000-0000-4000-8000-000000000800') IS NOT NULL THEN RAISE EXCEPTION 'stale version'; END IF;
+    '00000000-0000-4000-8000-000000000800')->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'stale version'; END IF;
   PERFORM set_config('test.controls','no',true);
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'claim without native controls'; END IF;
   IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings) OR EXISTS(SELECT FROM erp_private.dms_four_filing_enrollments)
@@ -124,6 +124,14 @@ BEGIN
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR
     (SELECT count(*) FROM erp_private.dms_four_service_bindings)<>1 THEN RAISE EXCEPTION 'enrollment replay'; END IF;
   SELECT * INTO STRICT em FROM erp_private.dms_four_filing_enrollments;
+  IF erp_private.dms_four_filing_claim_issuer_guard(5,6,'review-unit',8,NULL,NULL,em.release_digest,NULL,NULL) IS NOT NULL
+    OR erp_private.dms_four_filing_claim_issuer_guard(5,6,'review-unit',8,NULL,NULL,repeat('0',64),NULL,NULL) IS DISTINCT FROM '{"legacy":true}'::jsonb
+    OR has_function_privilege('authenticated','erp_private.dms_four_legacy_issuer_claim(bigint,bigint,text,bigint,uuid,uuid,text,text,text)','EXECUTE')
+    THEN RAISE EXCEPTION 'legacy entry point isolation'; END IF;
+  IF public.dms_four_unlinked_eid_comparison(5,6,'lifecycle-unit',8,501,1,NULL,em.release_digest) IS NOT NULL
+    OR public.dms_four_unlinked_eid_comparison(5,6,'lifecycle-unit',8,501,1,NULL,repeat('0',64)) IS DISTINCT FROM '{"legacy":true}'::jsonb
+    OR has_function_privilege('authenticated','erp_private.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text)','EXECUTE')
+    THEN RAISE EXCEPTION 'legacy entry point isolation'; END IF;
   IF em.intake_id<>101 OR pg_temp.try_compare(1) IS NOT NULL THEN RAISE EXCEPTION 'reviewer cannot act as lifecycle'; END IF;
   UPDATE erp_private.dms_pipeline_cases SET original_hash=repeat('b',64) WHERE id=1001;
   IF erp_private.dms_four_filing_enrollment_current(em) OR pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'hash drift'; END IF;
@@ -149,6 +157,14 @@ BEGIN
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'revoked authority'; END IF;
+  INSERT INTO erp_private.dms_four_filing_actions(operation_id,case_id,intake_id,company_id,branch_id,worker_id,
+    enrollment_id,run_id,state,fence,created_at)
+  VALUES ('00000000-0000-4000-8000-000000000095',1001,101,5,6,'review-unit',em.id,gen_random_uuid(),'leased',1,now());
+  INSERT INTO erp_private.ai_approval_plans(operation_id)
+    VALUES ('00000000-0000-4000-8000-000000000095');
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'reconciliation_required' THEN RAISE EXCEPTION 'lost reservation presented as idle'; END IF;
+  IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings WHERE policy_revision=cid) THEN RAISE EXCEPTION 'reserved number bypassed'; END IF;
+  DELETE FROM erp_private.ai_approval_plans WHERE operation_id='00000000-0000-4000-8000-000000000095';
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'cohort response missing'; END IF;
   IF NOT EXISTS(
     SELECT FROM erp_private.dms_four_service_bindings b WHERE case_id=1002 AND b.policy_revision=cid)

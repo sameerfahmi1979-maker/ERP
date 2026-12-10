@@ -291,12 +291,12 @@ BEGIN
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
     OR public.current_user_has_permission('numbering.rules.generate') IS DISTINCT FROM false
     OR erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token) IS NULL
-  THEN RETURN NULL; END IF;
+  THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM 1 FROM erp_private.dms_pipeline_agent_runs a
     WHERE a.id=p_run AND a.company_id=p_company AND a.branch_id=p_branch AND a.stage_key='review'
       AND a.control_version=p_control_version AND a.lease_token=p_run_token AND a.status='running'
       AND a.lease_until>clock_timestamp() AND a.trigger_kind='scheduled' FOR SHARE;
-  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF NOT FOUND THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch||':'||p_worker,0));
   -- Resolve a previous reservation before any new write. Never replace the operation id.
   FOR active_op IN SELECT a.* FROM erp_private.dms_four_filing_actions a
@@ -328,6 +328,12 @@ BEGIN
     response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,e.release_digest);
     RETURN coalesce(response,jsonb_build_object('status','reconciliation_required'));
   END LOOP;
+  IF NOT EXISTS (SELECT 1 FROM erp_private.dms_four_service_policies s
+    WHERE s.company_id=p_company AND s.branch_id=p_branch AND s.worker_id=p_worker
+      AND s.worker_actor=public.current_user_profile_id() AND s.worker_uid=auth.uid()
+      AND s.revoked_at IS NULL AND s.starts_at<=clock_timestamp() AND s.expires_at>clock_timestamp())
+    THEN RETURN jsonb_build_object('status',CASE WHEN unresolved THEN 'reconciliation_required' ELSE 'denied' END);
+  END IF;
   FOR p IN SELECT * FROM erp_private.dms_four_service_policies s
     WHERE s.company_id=p_company AND s.branch_id=p_branch AND s.worker_id=p_worker
       AND s.worker_actor=public.current_user_profile_id() AND s.worker_uid=auth.uid()
@@ -500,4 +506,29 @@ GRANT EXECUTE ON FUNCTION public.dms_four_manage_service_policy(uuid,bigint,json
   public.dms_four_claim_service_filing(bigint,bigint,text,bigint,uuid,uuid),
   public.dms_four_service_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid)
   TO authenticated;
+-- Legacy callers keep their original authority for legacy releases alone.
+-- A service digest is valid exclusively in the scheduled service path.
+ALTER FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) RENAME TO dms_four_legacy_issuer_claim;
+REVOKE ALL ON FUNCTION erp_private.dms_four_legacy_issuer_claim(bigint,bigint,text,bigint,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid, p_release_digest text, p_public_key_sha256 text, p_release_signature_sha256 text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET "TimeZone"='UTC' AS $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM erp_private.dms_four_service_bindings b WHERE b.evidence_digest=p_release_digest)
+  THEN RETURN NULL; END IF;
+  RETURN erp_private.dms_four_legacy_issuer_claim($1,$2,$3,$4,$5,$6,$7,$8,$9);
+END $$;
+REVOKE ALL ON FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION erp_private.dms_four_filing_claim_issuer_guard(bigint,bigint,text,bigint,uuid,uuid,text,text,text) TO authenticated;
+ALTER FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) RENAME TO dms_four_legacy_eid_comparison;
+ALTER FUNCTION public.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) SET SCHEMA erp_private;
+REVOKE ALL ON FUNCTION erp_private.dms_four_legacy_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET "TimeZone"='UTC' AS $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM erp_private.dms_four_service_bindings b WHERE b.evidence_digest=p_release_digest)
+  THEN RETURN NULL; END IF;
+  RETURN erp_private.dms_four_legacy_eid_comparison($1,$2,$3,$4,$5,$6,$7,$8);
+END $$;
+REVOKE ALL ON FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.dms_four_unlinked_eid_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid,text) TO authenticated;
 COMMIT;

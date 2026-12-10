@@ -463,4 +463,8 @@ CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
   erp_private.dms_four_filing_enrollments,text,jsonb)
 RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;
 CREATE TABLE erp_private.ai_approval_plans(operation_id uuid PRIMARY KEY,result jsonb);
+CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid, p_release_digest text, p_public_key_sha256 text, p_release_signature_sha256 text)
+RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
+CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)
+RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
 COMMIT;

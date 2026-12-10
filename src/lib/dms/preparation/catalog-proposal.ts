@@ -25,7 +25,6 @@ const sourceLimit = 100_000;
 const maxPreviewFields = 20;
 const maxPreviewMatches = 12;
 
-
 function normalized(text: string) {
   return text.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
 }
@@ -52,12 +51,25 @@ function catalogMatch(headingKey: string, labels: readonly string[]) {
   return overlap ? "name_overlap" as const : null;
 }
 
-function sourceLines(text: string): CitedLine[] {
+function sourceLines(text: string) {
   const truncated = text.length > sourceLimit;
-  const lines = text.slice(0, sourceLimit).split(/\r\n|[\r\n\f]/u);
-  if (truncated) lines.pop();
-  return lines.map((line, i) => ({ number: i + 1, text: line.trim() }))
-    .filter(line => line.text.length > 0 && line.text.length <= 500);
+  const rows = text.slice(0, sourceLimit).split(/\r\n|[\r\n\f]/u);
+  const lines: CitedLine[] = [];
+  let omittedField = false;
+  for (const [index, raw] of rows.entries()) {
+    const line = raw.trim();
+    if (!line) continue;
+    // Validate labels before dropping oversized or partially read lines.
+    const label = /^([^:：\t]{1,100})[:：\t]/u.exec(line);
+    if (label && /\p{L}/u.test(label[1]) && (line.length > 500 || !line.slice(label[0].length).trim())) {
+      if (typeLabel.test(label[1].trim())) return null;
+      omittedField = true;
+    }
+    if (line.length <= 500 && !(truncated && index === rows.length - 1)) {
+      lines.push({ number: index + 1, text: line });
+    }
+  }
+  return { lines, omittedField };
 }
 
 function readPrintedFields(lines: CitedLine[]) {
@@ -107,15 +119,9 @@ export function buildCatalogProposal(input: ProposalInput) {
   };
   const envelope = { version: 1 as const, source, status: "catalog_review_required" as const };
   if (input.conflictingLayouts || input.bundle === "possibly_multiple") return { ...envelope, reason: "conflicting_or_mixed_pages" as const, conflictingSuggestion: input.resolvedTypeId !== null };
-  // Validate explicit labels before sourceLines discards overlong rows.
-  // Neither preview truncation nor a missing value can clear a conflicting type.
-  if (readerText.slice(0, sourceLimit).split(/\r\n|[\r\n\f]/u).some(raw => {
-    const line = raw.trim();
-    const label = /^([^:：\t]{1,100})[:：\t]/u.exec(line);
-    return label && typeLabel.test(label[1].trim()) &&
-      (line.length > 500 || !line.slice(label[0].length).trim());
-  })) return { ...envelope, reason: "unusable_printed_heading" as const, conflictingSuggestion: input.resolvedTypeId !== null };
-  const lines = sourceLines(readerText);
+  const reading = sourceLines(readerText);
+  if (!reading) return { ...envelope, reason: "unusable_printed_heading" as const, conflictingSuggestion: input.resolvedTypeId !== null };
+  const { lines, omittedField } = reading;
   if (!lines.length) return checkExisting ? null : { ...envelope, reason: "independent_source_text_required" as const };
 
   const observed = readPrintedFields(lines);
@@ -167,6 +173,10 @@ export function buildCatalogProposal(input: ProposalInput) {
   // printed label would also give it the same layout as a document missing that label.
   if (exact.length > 1) return { ...proposal, reason: "ambiguous_catalog_match" as const };
   if (citation.conflictingLabelCount > 0) return { ...proposal, reason: "conflicting_printed_fields" as const };
+  // Keep the preview available for review. A partial or empty label set could
+  // otherwise share replay keys with a different layout bearing the same title.
+  if (input.bundle !== "single" || !source.readerTextSha256) return { ...proposal, reason: "incomplete_document_evidence" as const };
+  if (omittedField || !fields.length) return { ...proposal, reason: "incomplete_printed_layout" as const };
   // Only printed headings feed the stable family reference. Each retained original is assessed separately.
   const familyKey = createHash("sha256").update("dms-catalog-heading-v1\n" + normalized(heading.text)).digest("hex");
   const layoutKey = createHash("sha256").update(JSON.stringify(["dms-catalog-layout-v1", familyKey, fields.map(field => normalized(field.label)).sort()])).digest("hex");

@@ -1,4 +1,6 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { jsPDF } from "jspdf";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { DmsAiOutput } from "@/lib/dms/ai/types";
@@ -7,7 +9,7 @@ const mock = vi.hoisted(() => ({
   claim: vi.fn(), record: vi.fn(), intake: vi.fn(), analyze: vi.fn(), prepare: vi.fn(), confirm: vi.fn(),
   approve: vi.fn(), recover: vi.fn(), notify: vi.fn(), info: vi.fn(), type: vi.fn(), from: vi.fn(),
   exactClaim: vi.fn(), exactBegin: vi.fn(), exactRecord: vi.fn(), readOriginal: vi.fn(), sourcePlan: vi.fn(),
-  activeProvider: vi.fn(),
+  activeProvider: vi.fn(), extract: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -31,11 +33,11 @@ const rpcs = {
 };
 vi.mock("@/lib/dms/ai/factory", () => ({ getDmsAiProvider: mock.activeProvider }));
 vi.mock("@/lib/dms/ai/load-metadata-fields", () => ({
-  loadMetadataFieldsForDocumentType: async () => [{ fieldCode: "holder_name", isRequired: true }],
+  loadMetadataFieldsForDocumentType: async () => [
+    { fieldCode: "holder_name", labelEn: "Holder name", aiPossibleLabelsEn: ["Holder"], isRequired: true },
+  ],
 }));
-vi.mock("@/lib/dms/file-content-extractor", () => ({
-  extractFileContent: async () => ({ text: "Holder: Synthetic Employee", images: [], hasContent: true }),
-}));
+vi.mock("@/lib/dms/file-content-extractor", () => ({ extractFileContent: mock.extract }));
 vi.mock("@/lib/dms/review-queue/review-queue-upsert", () => ({ upsertDmsReviewQueueItem: mock.notify }));
 vi.mock("@/server/actions/dms/ai-intake", () => ({ getAiIntakeSession: mock.intake }));
 vi.mock("@/server/actions/dms/intake-review", () => ({
@@ -125,6 +127,7 @@ beforeEach(() => {
     DMS_REVIEW_AGENT_FILE_ENABLED: "0", DMS_REVIEW_AGENT_EXACT_ONLY: "0",
   })) vi.stubEnv(name, value);
   mock.activeProvider.mockResolvedValue(reviewProvider);
+  mock.extract.mockResolvedValue({ text: "Holder: Synthetic Employee", images: [], hasContent: true });
   mock.claim.mockResolvedValue({ data: claim });
   mock.record.mockResolvedValue({ data: true });
   mock.exactClaim.mockResolvedValue({ data: claim });
@@ -367,6 +370,90 @@ describe("four-agent independent review", () => {
     expect(await runExact(abort.signal)).toMatchObject({ status: "unconfirmed", reasons: ["review_interrupted"] });
     expect(mock.exactRecord).not.toHaveBeenCalled();
   });
+});
+
+describe("digital original evidence for rendered PDF review", () => {
+  const heading = "Synthetic certificate for digital verification only";
+  const caption = "Holder: Synthetic Employee";
+  const image = { fileName: "page.png", mimeType: "image/png", base64: "c3ludGhldGlj" };
+
+  async function reviewPdf(options: {
+    lines?: string[]; embedded?: string; raster?: boolean; wrongHash?: boolean; secondPage?: boolean; bilingual?: boolean;
+  } = {}) {
+    const pdf = new jsPDF();
+    pdf.text([heading, ...(options.lines ?? [caption])], 12, 20);
+    if (options.bilingual) {
+      pdf.addFileToVFS("Arabic.ttf", readFileSync("public/fonts/noto-sans-arabic-400.ttf").toString("base64"));
+      pdf.addFont("Arabic.ttf", "Arabic", "normal");
+      pdf.setFont("Arabic").text("اختبار", 12, 65);
+    }
+    if (options.secondPage) pdf.addPage().text("A complete second page with independent evidence", 12, 20);
+    if (options.raster) pdf.addImage({
+      data: new Uint8ClampedArray([255, 0, 0, 255]), width: 1, height: 1,
+    }, "RGBA", 12, 50, 30, 30);
+    const bytes = Buffer.from(pdf.output("arraybuffer"));
+    const sha256 = options.wrongHash ? target.sourceHash : createHash("sha256").update(bytes).digest("hex");
+    mock.sourcePlan.mockResolvedValue({ ...sourcePlan, source: { ...sourcePlan.source, sha256 } });
+    mock.readOriginal.mockResolvedValue({ bytes, proof: { sha256, mime: row.mime_type }, object: sourceObject });
+    mock.intake.mockResolvedValue({ success: true, data: { ...row, file_size_bytes: bytes.length } });
+    if (options.bilingual) {
+      const extractor = await vi.importActual<typeof import("@/lib/dms/file-content-extractor")>("@/lib/dms/file-content-extractor");
+      mock.extract.mockImplementation(extractor.extractFileContent);
+    } else mock.extract.mockResolvedValue({
+      text: "", method: "pdf-rendered-images", images: options.secondPage ? [image, image] : [image],
+      hasContent: true, pageCount: options.secondPage ? 2 : 1, pdfEmbeddedText: options.embedded,
+    });
+    return runDmsFourReview(exactActor, { ...target, sourceHash: sha256 }, new AbortController().signal);
+  }
+
+  it("recovers a missing text layer locally without changing the provider input or disclosing text", async () => {
+    expect(await reviewPdf()).toMatchObject({ status: "verified", verifiedFields: ["holder_name"] });
+    expect(mock.extract).toHaveBeenCalledWith(expect.any(Buffer), row.mime_type, "original",
+      { retainPdfTextForVerification: true });
+    expect(mock.analyze).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ocrText: "", imageFiles: [image] }));
+    expect(JSON.stringify(mock.exactRecord.mock.calls)).not.toContain("Synthetic");
+    expect(mock.approve).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("checks a Latin caption in a real rendered bilingual PDF while retaining image-only provider input", async () => {
+    expect(await reviewPdf({ bilingual: true })).toMatchObject({ status: "verified", verifiedFields: ["holder_name"] });
+    expect(mock.analyze).toHaveBeenCalledWith(expect.objectContaining({ ocrText: "", imageFiles: [expect.any(Object)] }));
+    expect(JSON.stringify(mock.analyze.mock.calls)).not.toContain(heading);
+  }, 30_000);
+
+  it("accepts a printed field after verifying every page of the retained digital layer", async () => {
+    const embedded = [heading, caption, "A complete second page with independent evidence"].join("\n");
+    expect(await reviewPdf({ secondPage: true, embedded })).toMatchObject({ status: "verified" });
+    expect(JSON.stringify(mock.analyze.mock.calls)).not.toContain(heading);
+  }, 30_000);
+
+  it.each([
+    { name: "a mismatched original hash", wrongHash: true },
+    { name: "a raster overlay", raster: true },
+    { name: "an omitted second page", secondPage: true, embedded: [heading, caption].join("\n") },
+    { name: "a fabricated embedded field", lines: ["Holder: Someone Else"], embedded: [heading, caption].join("\n") },
+    { name: "conflicting printed captions", lines: [caption, "Holder: Someone Else"] },
+    { name: "a conflicting caption with changed spacing and case", lines: [caption, "HOLDER : Someone Else"] },
+    { name: "a conflicting registered alias", lines: [caption, "Holder name: Someone Else"] },
+    { name: "an unlabelled value", lines: ["Synthetic Employee"] },
+  ])("holds $name despite a matching model transcription", async options => {
+    mock.analyze.mockResolvedValue({ ...observed, extraction: { ...observed.extraction,
+      fullTextTranscription: [heading, caption].join("\n") } });
+    expect(await reviewPdf(options)).toMatchObject({
+      status: "held", reasons: expect.arrayContaining(["required_field_evidence_missing"]),
+    });
+    expect(mock.exactRecord).toHaveBeenCalledWith(expect.objectContaining({ p_state: "held" }));
+    expect(mock.approve).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("rejects an exact source quote for the wrong registered role", async () => {
+    const snippet = "Issuer: Synthetic Employee";
+    mock.analyze.mockResolvedValue({ ...observed, extraction: { ...observed.extraction,
+      fields: [{ ...observed.extraction.fields[0], sourceSnippet: snippet }] } });
+    expect(await reviewPdf({ lines: [snippet] })).toMatchObject({
+      status: "held", reasons: ["required_field_evidence_missing"],
+    });
+  }, 30_000);
 });
 
 describe("exact storage identity", () => {

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { ConnectionError } from './connection.mjs';
 import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
+import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourQueueStep } from './dms-four-worker.mjs';
 import { createDmsPilotClient } from './dms-pilot.mjs';
 
 const bytes = Buffer.from('%PDF-1.7\nOriginal fixture\n%%EOF');
@@ -455,4 +456,161 @@ test('rejects a bound size mismatch before the first upload effect', async () =>
   assert.equal(result.outcome, 'held');
   assert.equal(result.receipt.reason, 'source_binding_changed');
   assert.ok(!f.calls.some(call => ['begin', 'admit', 'upload'].includes(call[0])));
+});
+
+// Exercise the same heartbeat and lease checks used by the live worker loop.
+const workerState = {
+  workerBound: true, workerBuild: 'worker-build', enabled: true, paused: false,
+  revision: 4, acknowledgedRevision: 4, mode: 'recommend',
+};
+
+test('work starts only after a valid bound heartbeat and an acknowledged revision, including revision zero', async () => {
+  const calls = [];
+  let state = { ...workerState, revision: 0, acknowledgedRevision: null };
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    return state;
+  }, workerState.workerBuild);
+  assert.equal(await control.begin(), undefined);
+  await control.heartbeat();
+  assert.equal(await control.begin(), undefined);
+  state.acknowledgedRevision = 0;
+  await control.heartbeat();
+  assert.deepEqual(calls, [['heartbeat', undefined], ['heartbeat', 0]]);
+  assert.equal(await control.begin(), 0);
+  control.end();
+
+  for (const change of [{ enabled: false }, { paused: true }, { mode: 'observe' }, { acknowledgedRevision: 3 }]) {
+    state = { ...workerState, ...change };
+    await control.heartbeat();
+    assert.equal(await control.begin(), undefined);
+    for (const action of ['claim', 'cycle_claim', 'scan_claim']) {
+      await assert.rejects(control.request(action), /claim_superseded/);
+    }
+  }
+  for (const change of [{ workerBuild: 'other' }, { workerBound: false }, { paused: 'false' },
+    { revision: 3, acknowledgedRevision: 3 }, { acknowledgedRevision: 5 }, { acknowledgedRevision: undefined }]) {
+    state = { ...workerState };
+    await control.heartbeat();
+    state = { ...workerState, ...change };
+    await assert.rejects(control.heartbeat(), /heartbeat_unconfirmed/);
+    assert.equal(await control.begin(), undefined);
+  }
+  assert.ok(calls.every(([action]) => action === 'heartbeat'));
+});
+
+async function scheduledReviewStep(control, controlVersion) {
+  assert.equal(await control.begin(), controlVersion);
+  try {
+    return await runDmsFourQueueStep({
+      request: control.request, signal: new AbortController().signal, agent: 'review',
+      cycle: { trigger: 'scheduled', remaining: 1, lease: { runId: operationId, leaseToken: config.authUserId, controlVersion } },
+      env: { DMS_FOUR_SERVICE_FILING: 'enabled' }, reportRetry: () => {},
+    });
+  } finally {
+    control.end();
+  }
+}
+
+test('an empty claim after pause cannot trigger filing, and a resumed cycle can recover a retained receipt', async () => {
+  let state = workerState;
+  const calls = [];
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    if (action === 'heartbeat') return state;
+    if (action === 'claim') {
+      if (state.revision === 4) state = { ...workerState, revision: 5, paused: true };
+      return null;
+    }
+    if (action === 'service_file') return { status: 'filed' };
+    if (action === 'cycle_finish') return { status: details.success ? 'completed' : 'failed' };
+    throw new Error(action);
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  assert.deepEqual(await scheduledReviewStep(control, 4), { processed: false, cycle: null });
+  assert.deepEqual(calls, [['heartbeat', undefined], ['claim', undefined], ['heartbeat', undefined]]);
+  state = { ...state, acknowledgedRevision: 5 };
+  await control.heartbeat();
+  assert.deepEqual(calls.at(-1), ['heartbeat', 5]);
+  assert.equal(await control.begin(), undefined);
+  state = { ...state, revision: 6, paused: false };
+  await control.heartbeat();
+  assert.equal(await control.begin(), undefined);
+  state = { ...state, acknowledgedRevision: 6 };
+  await control.heartbeat();
+  await scheduledReviewStep(control, 6);
+  assert.deepEqual(calls.slice(-4), [['claim', undefined], ['heartbeat', undefined],
+    ['service_file', undefined], ['cycle_finish', undefined]]);
+});
+
+test('an in-flight filing settles once, without acknowledging a pause early or sending a stale cycle finish', async () => {
+  let state = workerState;
+  const calls = [];
+  const control = createDmsFourWorkerControl(async (action, details) => {
+    calls.push([action, details.observedVersion]);
+    if (action === 'heartbeat') return state;
+    if (action === 'claim') return null;
+    if (action === 'service_file') {
+      state = { ...workerState, revision: 5, paused: true };
+      await control.heartbeat();
+      return { status: 'filed' };
+    }
+    throw new Error(action);
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  await scheduledReviewStep(control, 4);
+  assert.deepEqual(calls.map(([action]) => action), ['heartbeat', 'claim', 'heartbeat', 'service_file', 'heartbeat']);
+  assert.equal(calls.at(-1)[1], undefined);
+  await control.heartbeat();
+  assert.deepEqual(calls.at(-1), ['heartbeat', 5]);
+});
+
+test('a stop while acquiring an actor token prevents dispatch in every worker mode', async () => {
+  for (const [agent, action] of [['intake', 'begin_effect'], ['ai_fill', 'execute'], ['review', 'service_file'], ['lifecycle', 'execute']]) {
+    let state = workerState;
+    let tokenRequests = 0;
+    const actions = [];
+    const transport = createDmsFourWorkerClient({ identity: { agent, buildRevision: workerState.workerBuild } }, {
+      signal: new AbortController().signal,
+      getAccessToken: async () => {
+        // Review also performs a read-only heartbeat before requesting the filing token.
+        if (++tokenRequests === (action === 'service_file' ? 3 : 2)) {
+          state = { ...workerState, revision: 5, paused: true };
+          await control.heartbeat();
+        }
+        return 'synthetic-token';
+      },
+      fetcher: async (_url, { body }) => {
+        actions.push(JSON.parse(body).action);
+        return Response.json({ success: true, data: state });
+      },
+    });
+    const control = createDmsFourWorkerControl(transport, workerState.workerBuild);
+    await control.heartbeat();
+    assert.equal(await control.begin(), 4);
+    await assert.rejects(control.request(action, { controlVersion: 4 }), /claim_superseded/);
+    assert.deepEqual(actions, action === 'service_file' ? ['heartbeat', 'heartbeat', 'heartbeat'] : ['heartbeat', 'heartbeat']);
+    control.end();
+  }
+});
+
+test('a failed heartbeat or a superseded claim stops the whole step until an idle heartbeat', async () => {
+  let unavailable = false;
+  const control = createDmsFourWorkerControl(async action => {
+    if (action === 'claim') return { controlVersion: 5, jobId: 8, fence: 2 };
+    if (unavailable) throw new Error('unavailable');
+    return workerState;
+  }, workerState.workerBuild);
+  await control.heartbeat();
+  assert.equal(await control.begin(), 4);
+  await assert.rejects(control.request('claim'), /claim_superseded/);
+  await control.heartbeat();
+  await assert.rejects(control.request('execute', { controlVersion: 4 }), /claim_superseded/);
+  control.end();
+  await control.heartbeat();
+  assert.equal(await control.begin(), 4);
+  unavailable = true;
+  await assert.rejects(control.heartbeat(), /unavailable/);
+  await assert.rejects(control.request('scan_commit', { controlVersion: 4 }), /claim_superseded/);
+  control.end();
 });

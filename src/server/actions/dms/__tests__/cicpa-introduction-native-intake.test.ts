@@ -336,25 +336,51 @@ describe("CICPA Introduction Statement native intake", () => {
     });
   });
 
+  it("retains the matching source and processed page counts from the real digital router", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority, result } = setupIntakeFixture();
+    const router = await vi.importActual<typeof import("@/lib/dms/ocr/ocr-router")>("@/lib/dms/ocr/ocr-router");
+    fillAuthority.publish.mockResolvedValue(true);
+    mocks.useRouter.mockReturnValueOnce(true);
+    mocks.routeOcr.mockImplementationOnce(router.routeOcr);
+    mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+    expect(outcome.data?.status).toBe("review_pending");
+    expect(mocks.analyze).toHaveBeenCalledTimes(1);
+    expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: {
+      profileRevision: "a".repeat(64),
+      pdfTextCoverage: { originalPages: 1, processedPages: 1, sourceSha256: fillAuthority.sourceSha256,
+        textSha256: createHash("sha256").update(mocks.analyze.mock.calls[0][0].ocrText).digest("hex") },
+    } });
+  }, 30_000);
+
   it.each([
-    { size: 48_000, pages: 1, warnings: [], eligible: true },
-    { size: 48_001, pages: 1, warnings: [], eligible: false },
-    { size: 400, pages: null, warnings: [], eligible: false },
-    { size: 400, pages: 2, warnings: [], eligible: false },
-    { size: 400, pages: 1, warnings: ["Incomplete OCR"], eligible: false },
-  ])("checks routed OCR before releasing a worker profile ($size characters, $pages pages, $warnings)", async input => {
+    "complete", "sampled", "unknown count", "partial", "missing proof", "changed source", "changed text",
+    "warning", "azure-di", "gpt-vision",
+  ])("checks digital text coverage before releasing a worker profile (%s)", async scenario => {
     vi.clearAllMocks();
     const { fillAuthority, result } = setupIntakeFixture();
     fillAuthority.publish.mockResolvedValue(true);
     mocks.useRouter.mockReturnValueOnce(true);
+    const text = fixtureLines.join("\n").padEnd(scenario === "sampled" ? 48_001 : 48_000, " x");
+    const external = scenario === "azure-di" || scenario === "gpt-vision";
     mocks.routeOcr.mockResolvedValueOnce({
-      text: fixtureLines.join("\n").padEnd(input.size, " x"), method: "azure-di", sourceKind: "scanned",
-      pageCount: input.pages, warnings: input.warnings,
+      text, providerCode: external ? "vision" : "pdf_text", fallbackUsed: false,
+      method: external ? scenario : "pdf-text-layer", sourceKind: "digital",
+      pageCount: scenario === "unknown count" ? null : 1, warnings: scenario === "warning" ? ["Incomplete OCR"] : [],
+      pdfTextCoverage: scenario === "missing proof" ? undefined : {
+        originalPages: 1, processedPages: scenario === "partial" ? 0 : 1,
+        sourceSha256: scenario === "changed source" ? "0".repeat(64) : fillAuthority.sourceSha256,
+        textSha256: createHash("sha256").update(scenario === "changed text" ? text.slice(1) : text).digest("hex"),
+      },
     });
     mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
     const outcome = await withDmsFourFillAuthority(fillAuthority, () => startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
     expect(outcome.data?.status).toBe("review_pending");
-    expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: { profileRevision: input.eligible ? "a".repeat(64) : null } });
+    expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: {
+      profileRevision: scenario === "complete" ? "a".repeat(64) : null,
+    } });
+    if (scenario !== "complete") expect(result()?.raw_response_json).not.toHaveProperty("dmsFourFill.pdfTextCoverage");
   });
 
   it("keeps a completed native result when the worker loses publication authority", async () => {
@@ -382,6 +408,7 @@ describe("CICPA Introduction Statement native intake", () => {
     }));
     expect(result()?.raw_response_json).toMatchObject({ dmsFourFill: {
       ...execution, profileRevision: "a".repeat(64), firstInputDigest, secondInputDigest: null,
+      pdfTextCoverage: { sourceSha256: fillAuthority.sourceSha256, originalPages: 1, processedPages: 1 },
     } });
     expect(mocks.reviewQueue).not.toHaveBeenCalled();
   });

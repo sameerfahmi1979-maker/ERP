@@ -45,7 +45,7 @@ import type {
 import { approveNumberedAiIntake } from "@/server/numbered-ai-approval";
 import type { AiApprovalInput, AiApprovalResult } from "@/lib/dms/numbered-ai-approval";
 import type { WorkspaceSaveContract } from "@/lib/workspace/save-contract";
-import { extractFileContent } from "@/lib/dms/file-content-extractor";
+import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { AzureOcrProvider } from "@/lib/dms/ocr/azure-ocr-provider";
 import { loadOcrFeatureFlags, routeOcr } from "@/lib/dms/ocr/ocr-router";
 import { isDmsAiReviewEnabled, upsertDmsReviewQueueItem } from "@/lib/dms/review-queue/review-queue-upsert";
@@ -248,20 +248,13 @@ export async function startAiIntakeFromUploadSession(
   return traceOperation('dms.intake', () => runAiIntake(parsed.data), dmsTraceId(`upload:${parsed.data.uploadSessionId}`));
 }
 
-// Read only the first page's text to obtain the original PDF's total page count.
-// A provider-reported count by itself cannot establish full source coverage.
-async function matchesWorkerPdfPageCount(buffer: Buffer, reported: number | null | undefined) {
-  if (!Number.isSafeInteger(reported) || (reported ?? 0) < 1) return false;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const parse = require("pdf-parse/lib/pdf-parse.js") as (
-      bytes: Uint8Array, options: { max: number }
-    ) => Promise<{ numpages: number }>;
-    const original = await parse(new Uint8Array(buffer), { max: 1 });
-    return original.numpages === reported;
-  } catch {
-    return false;
-  }
+function completeDigitalPdfText(
+  sourceHash: string, read: Pick<ExtractedContent, "text" | "pdfTextCoverage"> & { pageCount?: number | null },
+) {
+  const proof = read.pdfTextCoverage;
+  return !!proof && Number.isSafeInteger(read.pageCount) && (read.pageCount ?? 0) > 0 &&
+    proof.originalPages === read.pageCount && proof.processedPages === read.pageCount &&
+    proof.sourceSha256 === sourceHash && proof.textSha256 === createHash("sha256").update(read.text).digest("hex");
 }
 
 async function runAiIntake(
@@ -539,6 +532,7 @@ async function runAiIntake(
     // Missing coverage still permits a native manual review. Only a complete
     // source can carry a profile revision into the downstream worker queue.
     let workerEvidenceComplete = false;
+    let workerPdfCoverage: ExtractedContent["pdfTextCoverage"];
     const workerOcrLimit = 48_000;
     let verifiedSource:Awaited<ReturnType<typeof verifyAndAttestIntakeSource>>|undefined;
 
@@ -568,6 +562,7 @@ async function runAiIntake(
           mimeType,
           fileName: originalFilename,
           featureFlags,
+          ...(worker && mimeType === "application/pdf" && { verifyPdfTextCoverage: true }),
           azureProvider,
           gptProvider: gptProvider.isConfigured() ? gptProvider : null,
         }));
@@ -576,16 +571,20 @@ async function runAiIntake(
         if (worker) {
           workerEvidenceComplete = routerResult.warnings?.length === 0 && (
             mimeType === "application/pdf"
-              ? (routerResult.sourceKind === "digital" || routerResult.sourceKind === "scanned") &&
-                await matchesWorkerPdfPageCount(buffer, routerResult.pageCount)
+              ? routerResult.sourceKind === "digital" && routerResult.method === "pdf-text-layer" &&
+                routerResult.providerCode === "pdf_text" && routerResult.fallbackUsed === false &&
+                completeDigitalPdfText(worker.sourceSha256, routerResult)
               : ["image/jpeg", "image/png"].includes(mimeType) && routerResult.sourceKind === "image"
           );
+          if (workerEvidenceComplete && mimeType === "application/pdf") workerPdfCoverage = routerResult.pdfTextCoverage;
         }
         // imageFiles left empty — router already performed OCR and returned text.
         logger.info(`[ai-intake] OCR router: method=${routerResult.method} provider=${routerResult.providerCode} text=${ocrText.length} chars`);
       } else {
         // Legacy path: extractFileContent produces text and/or rendered images for GPT.
-        const extracted = await extractFileContent(buffer, mimeType, originalFilename);
+        const extracted = worker && mimeType === "application/pdf"
+          ? await extractFileContent(buffer, mimeType, originalFilename, { verifyPdfTextCoverage: true })
+          : await extractFileContent(buffer, mimeType, originalFilename);
         logger.info(`[ai-intake] content extraction method: ${extracted.method} (text=${extracted.text.length} chars, images=${extracted.images.length})`);
 
         ocrText = extracted.text;
@@ -594,8 +593,9 @@ async function runAiIntake(
           workerEvidenceComplete = extracted.hasContent && (mimeType === "application/pdf"
             ? Number.isSafeInteger(pages) && (pages ?? 0) > 0 && (extracted.images.length
               ? extracted.method === "pdf-rendered-images" && pages === extracted.images.length
-              : extracted.method === "pdf-text-layer")
+              : extracted.method === "pdf-text-layer" && completeDigitalPdfText(worker.sourceSha256, extracted))
             : ["image/jpeg", "image/png"].includes(mimeType) && extracted.images.length === 1);
+          if (workerEvidenceComplete && extracted.method === "pdf-text-layer") workerPdfCoverage = extracted.pdfTextCoverage;
         }
         for (const img of extracted.images) {
           imageFiles.push({ fileName: img.fileName, base64: img.base64, mimeType: img.mimeType });
@@ -784,8 +784,9 @@ async function runAiIntake(
     // ── Pass 2: type-specific metadata extraction (only when the resolved
     //    type differs from the one whose fields Pass 1 already extracted) ────
 
-    const pass1Transcription =
-      aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
+    // Keep the verified full digital text for both passes. A model transcription
+    // may omit material and is only needed for other source methods.
+    const pass1Transcription = workerPdfCoverage ? ocrText : aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
 
     if (worker && (pass1Transcription.length > workerOcrLimit ||
         (imageFiles.length > 0 && !ocrText.trim() && !pass1Transcription.trim()))) {
@@ -1244,6 +1245,7 @@ async function runAiIntake(
           ...(employerWarning && { warnings: aiOutput.warnings }),
           ...(worker && { dmsFourFill: {
             ...execution,
+            ...(workerEvidenceComplete && workerPdfCoverage && { pdfTextCoverage: workerPdfCoverage }),
             profileRevision: workerEvidenceComplete && suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
             firstInputDigest: workerFirstInputDigest, secondInputDigest: workerSecondInputDigest,
           } }),

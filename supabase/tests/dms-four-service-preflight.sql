@@ -3,6 +3,8 @@
 -- requires a fresh comparison before cutover. Returns no user or source data.
 WITH contract(signature, authenticated_execute, definer) AS (
   VALUES
+    ('erp_private.dms_four_filing_capture_completion()', false, true),
+    ('erp_private.dms_four_filing_permit()', false, true),
     ('erp_private.ai_mod04_type_schema_hash(bigint)', false, true),
     ('erp_private.ai_mod05_quality_execution_shape(jsonb)', true, false),
     ('erp_private.dms_four_edoc_filing_input(uuid, bigint)', false, false),
@@ -49,7 +51,13 @@ SELECT count(*) AS expected, count(*) FILTER (WHERE present) AS present,
   count(*) FILTER (WHERE NOT present OR actual_definer IS DISTINCT FROM definer
     OR actual_authenticated IS DISTINCT FROM authenticated_execute OR anonymous_access IS DISTINCT FROM false)
     AS incompatible,
-  (to_regprocedure('public.current_user_has_permission_any_scope(text)') IS NOT NULL) AS any_scope_check_present,
+  (EXISTS(SELECT 1 FROM pg_catalog.pg_proc p
+      WHERE p.oid=to_regprocedure('public.current_user_has_permission_any_scope(text)')
+      AND p.prorettype='boolean'::regtype AND p.prosecdef
+      AND encode(sha256(convert_to(pg_get_functiondef(p.oid),'UTF8')),'hex')='113c58e3b7b731d4ec678d0b6dbd1f5b5b11cb0212d4f93861fafe6e68df9cf8')) AS any_scope_check_current,
+  (EXISTS(SELECT 1 FROM pg_catalog.pg_proc p
+      WHERE p.oid=to_regprocedure('erp_private.dms_four_cohort_originals_v1(jsonb,bigint,uuid,bigint)')
+      AND encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')='3f2ccd07f0fbb3bb09868ed5640baa186050b43f83f61712be06223e0db874ce')) AS reviewed_cohort_body,
   encode(sha256(convert_to(string_agg(signature||'='||coalesce(implementation,'missing'),
     chr(10) ORDER BY signature COLLATE "C"),'UTF8')),'hex') AS definition_fingerprint,
   (SELECT count(*) FROM supabase_migrations.schema_migrations) AS migration_count,

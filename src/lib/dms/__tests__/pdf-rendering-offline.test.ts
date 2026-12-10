@@ -1,10 +1,53 @@
 import { expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { jsPDF } from "jspdf";
 import type { IDmsAiProvider } from "../ai/types";
-import { convertPdfPagesToImages } from "../pdf-to-images";
+import { convertPdfPagesToImages, verifyDigitalPdfText } from "../pdf-to-images";
 import { routeOcr } from "../ocr/ocr-router";
+
+function digitalPdf(second: "text" | "blank" | "mixed") {
+  const doc = new jsPDF();
+  doc.text("Synthetic first page with a complete digital text layer", 12, 20);
+  doc.addPage();
+  if (second !== "blank") doc.text("Synthetic second page with different searchable text", 12, 20);
+  if (second === "mixed") {
+    doc.addImage({ data: new Uint8ClampedArray([255, 0, 0, 255]), width: 1, height: 1 }, "RGBA", 12, 50, 30, 30);
+  }
+  return Buffer.from(doc.output("arraybuffer"));
+}
+
+function digitalRead(buffer: Buffer) {
+  return routeOcr({
+    buffer, fileName: "synthetic-only.pdf", mimeType: "application/pdf", verifyPdfTextCoverage: true,
+    featureFlags: { dmsOcr: true, dmsOcrRouter: true, dmsOcrAzure: false, dmsOcrGptVisionFallback: false },
+  });
+}
+
+it("verifies each original digital page and binds the exact unsampled text", async () => {
+  const buffer = digitalPdf("text");
+  const sourceSha256 = createHash("sha256").update(buffer).digest("hex");
+  const result = await digitalRead(buffer);
+  expect(result.text).toContain("Synthetic first page");
+  expect(result.text).toContain("Synthetic second page");
+  expect(result).toMatchObject({
+    providerCode: "pdf_text", method: "pdf-text-layer", pageCount: 2,
+    pdfTextCoverage: { originalPages: 2, processedPages: 2, sourceSha256,
+      textSha256: createHash("sha256").update(result.text).digest("hex") },
+  });
+  expect(await verifyDigitalPdfText(buffer, result.text, 1)).toBeUndefined();
+  expect(await verifyDigitalPdfText(buffer, result.text.split("Synthetic second")[0], 2)).toBeUndefined();
+  expect(await verifyDigitalPdfText(buffer, result.text.padEnd(48_001, " x"), 2)).toBeUndefined();
+  expect(createHash("sha256").update(buffer).digest("hex")).toBe(sourceSha256);
+}, 30_000);
+
+it.each(["blank", "mixed"] as const)("keeps a %s second page out of digital-only verification", async second => {
+  const result = await digitalRead(digitalPdf(second));
+  expect(result.method).toBe("pdf-text-layer");
+  expect(result.text).toContain("Synthetic first page");
+  expect(result.pdfTextCoverage).toBeUndefined();
+}, 30_000);
 
 function syntheticPdf() {
   const doc = new jsPDF({ format: [100, 120] });

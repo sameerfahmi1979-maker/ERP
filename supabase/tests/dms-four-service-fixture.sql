@@ -454,7 +454,18 @@ CREATE FUNCTION erp_private.dms_four_cohort_originals_v1(
          encode(sha256(convert_to(c.source_key, 'UTF8')), 'hex'),
          encode(sha256(convert_to(c.source_version, 'UTF8')), 'hex')
   FROM erp_private.dms_pipeline_cases AS c
-  WHERE c.id = 1002 AND c.id > coalesce(p_after_case, 0) AND p_policy->>'datasetId' = '1';
+  CROSS JOIN jsonb_to_record(p_policy) AS p("rulesVersion" text,"promptVersion" text,"typeId" bigint)
+  JOIN erp_private.ai_mod04_profile_revisions profile ON profile.document_type_id=p."typeId"
+  JOIN erp_private.ai_mod05_evaluations baseline ON baseline.id=3
+  JOIN erp_private.ai_mod05_evaluations ev ON ev.id=2
+  CROSS JOIN (VALUES('p1'::text)) j(prompt_version)
+  WHERE c.id = 1002 AND c.id > coalesce(p_after_case, 0) AND p_policy->>'datasetId' = '1'
+    AND profile.configuration->>'promptVersion'=p."promptVersion"
+    AND baseline.candidate->>'promptVersion'=p."promptVersion"
+    AND ev.candidate->>'promptVersion'=p."promptVersion"
+    AND j.prompt_version=p."promptVersion"
+    AND NOT EXISTS(SELECT FROM public.dms_upload_sessions held_test WHERE held_test.id=999
+      AND held_test.owning_company_id=c.company_id AND lower(held_test.sha256_hash)=c.original_hash);
 $$;
 CREATE FUNCTION erp_private.dms_four_eid_company_comparison(
   p_company bigint, p_type bigint, p_intake bigint, p_result bigint, p_hash text, p_size bigint
@@ -486,7 +497,17 @@ RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7) AND coalesce(curren
 CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
   erp_private.dms_four_filing_enrollments,text,jsonb)
 RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;
-CREATE TABLE erp_private.ai_approval_plans(operation_id uuid PRIMARY KEY,result jsonb);
+ALTER TABLE public.dms_upload_sessions ADD COLUMN approve_run_id bigint;
+CREATE TABLE erp_private.ai_approval_plans(operation_id uuid PRIMARY KEY,result jsonb,request_hash text,
+  request_json jsonb,actor_id bigint,upload_session_id bigint,document_id bigint,document_no text,approve_run_id bigint);
+CREATE TABLE public.dms_documents(id bigint PRIMARY KEY,document_no text,created_by bigint,deleted_at timestamptz,
+  status text,owning_company_id bigint,owning_branch_id bigint,document_type_id bigint);
+CREATE TABLE erp_private.ai_approval_verified_copies(operation_id uuid PRIMARY KEY,actor_id bigint,request_hash text,content_sha256 text);
+CREATE TABLE erp_private.dms_four_filing_permits (operation_id uuid,fence bigint,actor_auth_user_id uuid,
+  request_hash text,phase text,subject_link_mode text,transaction_id xid8);
+CREATE FUNCTION erp_private.dms_four_filing_permit() RETURNS erp_private.dms_four_filing_permits
+  LANGUAGE sql STABLE AS $$ SELECT * FROM erp_private.dms_four_filing_permits
+    WHERE actor_auth_user_id=auth.uid() AND transaction_id=pg_current_xact_id_if_assigned(); $$;
 CREATE FUNCTION erp_private.dms_four_filing_claim_issuer_guard(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid, p_run_token uuid, p_release_digest text, p_public_key_sha256 text, p_release_signature_sha256 text)
 RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"legacy":true}'::jsonb $$;
 CREATE FUNCTION public.dms_four_unlinked_eid_comparison(p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_job bigint, p_fence bigint, p_operation uuid, p_release_digest text)

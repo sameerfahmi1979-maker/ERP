@@ -52,6 +52,62 @@ REVOKE ALL ON erp_private.dms_four_service_policies,erp_private.dms_four_service
 REVOKE ALL ON SEQUENCE erp_private.dms_four_service_policies_revision_seq
   FROM PUBLIC,anon,authenticated,service_role;
 
+-- Preserve the installed execution-only exclusions, permissions and live
+-- evidence predicates. The native cohort conflates preparation and extraction
+-- prompt revisions. Build a versioned companion from the owner-controlled SQL
+-- body with only these two bindings separated. Never mutate the legacy routine.
+-- Pin the full source fingerprint in the external preflight as well.
+CREATE TABLE erp_private.dms_four_service_excluded_references (
+  intake_id bigint PRIMARY KEY CHECK(intake_id>0)
+);
+ALTER TABLE erp_private.dms_four_service_excluded_references ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON erp_private.dms_four_service_excluded_references FROM PUBLIC,anon,authenticated,service_role;
+DO $install$
+DECLARE
+  src text;
+  prior_ref bigint;
+  part text;
+BEGIN
+  SELECT proc.prosrc INTO STRICT src FROM pg_catalog.pg_proc proc
+    JOIN pg_catalog.pg_language lang ON lang.oid=proc.prolang
+    WHERE proc.oid='erp_private.dms_four_cohort_originals_v1(jsonb,bigint,uuid,bigint)'::regprocedure
+      AND proc.proowner=current_user::regrole AND NOT proc.prosecdef
+      AND proc.provolatile='s' AND proc.proretset AND lang.lanname='sql';
+  -- Resolve the existing negative control once, including copies of its
+  -- original even after the retained upload is subsequently retired.
+  prior_ref:=(regexp_match(src,'held_test[.]id=([0-9]+)'))[1]::bigint;
+  IF prior_ref IS NULL OR regexp_count(src,'held_test[.]id=[0-9]+')<>1 THEN
+    RAISE EXCEPTION 'Reconcile the native held reference before service installation';
+  END IF;
+  INSERT INTO erp_private.dms_four_service_excluded_references(intake_id) VALUES(prior_ref);
+  FOREACH part IN ARRAY ARRAY[
+    '"rulesVersion" text,"promptVersion" text,',
+    'profile.configuration->>''promptVersion''=p."promptVersion"',
+    'baseline.candidate->>''promptVersion''=p."promptVersion"',
+    'ev.candidate->>''promptVersion''=p."promptVersion"',
+    'j.prompt_version=p."promptVersion"'
+  ] LOOP
+    IF array_length(string_to_array(src,part),1) IS DISTINCT FROM 2 THEN
+      RAISE EXCEPTION 'Unrecognized native cohort prompt contract';
+    END IF;
+  END LOOP;
+  src:=replace(src,'"rulesVersion" text,"promptVersion" text,',
+    '"rulesVersion" text,"promptVersion" text,"preparationPromptVersion" text,');
+  src:=replace(src,'profile.configuration->>''promptVersion''=p."promptVersion"',
+    'profile.configuration->>''promptVersion''=p."preparationPromptVersion" AND p."preparationPromptVersion"=''dms-preparation/1''');
+  src:=replace(src,'baseline.candidate->>''promptVersion''=p."promptVersion"',
+    'baseline.candidate->>''promptVersion''=p."preparationPromptVersion"');
+  EXECUTE format($create$
+    CREATE FUNCTION erp_private.dms_four_service_cohort(
+      p_policy jsonb,p_after_case bigint DEFAULT 0,p_operation uuid DEFAULT NULL,p_lifecycle_job bigint DEFAULT NULL)
+    RETURNS TABLE(case_id bigint,intake_id bigint,result_id bigint,review_id bigint,lifecycle_operation uuid,
+      source_sha256 text,source_key_sha256 text,source_version_sha256 text)
+    LANGUAGE sql STABLE SECURITY INVOKER SET search_path='' SET "TimeZone"='UTC'
+      SET join_collapse_limit='1' SET from_collapse_limit='1' SET jit='off' AS %L
+  $create$,src);
+END $install$;
+REVOKE ALL ON FUNCTION erp_private.dms_four_service_cohort(jsonb,bigint,uuid,bigint) FROM PUBLIC,anon,authenticated,service_role;
+
 -- Policies are versioned by issuance. Replacement is an explicit revocation
 -- followed by a new issue. Preserve the original business actor and content.
 CREATE FUNCTION public.dms_four_manage_service_policy(
@@ -92,12 +148,14 @@ BEGIN
      OR p_policy->>'subjectLinkMode' IS DISTINCT FROM 'deferred'
      OR p_policy->>'schemaVersion' IS DISTINCT FROM 'dms-service/1'
      OR p_policy->>'authorization' IS NULL OR p_policy->>'authorization' NOT IN ('evaluated_original','qualified_cohort')
+     OR p_policy->>'preparationPromptVersion' IS DISTINCT FROM 'dms-preparation/1'
+     OR p_policy->>'promptVersion' IS NOT DISTINCT FROM p_policy->>'preparationPromptVersion'
      OR jsonb_typeof(p_policy->'expiresAt') IS DISTINCT FROM 'string'
      OR NOT coalesce((p_policy->>'expiresAt')::timestamptz>clock_timestamp(),false)
      OR p_policy - ARRAY['schemaVersion','action','subjectLinkMode','authorization','companyId','branchId','typeId',
         'workerId','workerService','noticeOfficerId','expiresAt','scopeBindingSha256','sourceRootSha256',
         'layout','pipelineRevision','profileRevision','datasetId','datasetRevision','datasetSha256','evaluationId',
-        'rulesHash','schemaHash','rulesVersion','promptVersion','reviewVersion','providerModel','fillProviderId',
+        'rulesHash','schemaHash','rulesVersion','preparationPromptVersion','promptVersion','reviewVersion','providerModel','fillProviderId',
         'reviewProviderId','fillProviderRevision','reviewProviderRevision'] <> '{}'::jsonb
   THEN RAISE EXCEPTION 'Invalid service policy' USING ERRCODE='22023'; END IF;
   FOREACH fld IN ARRAY ARRAY['companyId','branchId','typeId','workerId','noticeOfficerId','datasetId',
@@ -134,6 +192,25 @@ BEGIN
   JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.id=(p_policy->>'datasetId')::bigint
   WHERE a.company_id=(p_policy->>'companyId')::bigint AND a.branch_id=(p_policy->>'branchId')::bigint
     AND erp_private.dms_four_distinct_eid_scope(a.company_id,a.branch_id,t.id) IS TRUE
+    AND EXISTS(SELECT 1 FROM erp_private.ai_mod04_profile_revisions pr
+      JOIN erp_private.ai_mod05_evaluations be ON be.id=CASE WHEN pr.configuration->>'evaluationReference' ~ '^AI-EV-[0-9]{1,16}$'
+        THEN substring(pr.configuration->>'evaluationReference' FROM 7)::bigint END
+      JOIN erp_private.ai_mod05_datasets bd ON bd.id=be.dataset_id
+      WHERE pr.document_type_id=t.id AND pr.revision::text=t.ai_active_preparation_profile->>'revision'
+        AND pr.profile_hash=t.ai_active_preparation_profile->>'hash' AND pr.configuration->>'status'='active'
+        AND t.ai_active_preparation_profile->>'status'='active'
+        AND pr.configuration->>'promptVersion'=p_policy->>'preparationPromptVersion'
+        AND pr.schema_hash=p_policy->>'schemaHash' AND pr.schema_hash=erp_private.ai_mod04_type_schema_hash(t.id)
+        AND pr.profile_hash=encode(sha256(convert_to(pr.configuration::text,'UTF8')),'hex')
+        AND erp_private.dms_four_fill_profile_revision(t.id)=p_policy->>'profileRevision'
+        AND be.candidate->>'promptVersion'=p_policy->>'preparationPromptVersion'
+        AND be.candidate->>'documentTypeId'=t.id::text AND be.candidate->>'schemaHash'=pr.schema_hash
+        AND be.candidate->>'profileRulesHash'=p_policy->>'rulesHash'
+        AND be.state='approved' AND be.result->'eligible'='true'::jsonb AND bd.state='approved'
+        AND (p_policy->>'authorization'='evaluated_original' OR (
+           be.reviewed_at IS NOT NULL AND be.reviewer<>be.actor AND be.reviewer<>u.id
+           AND bd.reviewed_at IS NOT NULL AND bd.reviewer<>bd.actor AND bd.reviewer<>u.id))
+      FOR SHARE OF pr,be,bd)
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
     AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
     AND ev.candidate->>'mode'='reviewed_provider_results'
@@ -235,12 +312,39 @@ BEGIN
       AND c.source_key=jsonb_build_array(c.source_binding,c.source_item->>'id')::text
       AND encode(sha256(convert_to(c.source_binding,'UTF8')),'hex')=p.policy->>'scopeBindingSha256'
       AND c.profile_revision=p.policy->>'profileRevision' AND c.policy_revision=p.policy->>'pipelineRevision'
+      AND p.policy->>'preparationPromptVersion'='dms-preparation/1'
+      AND p.policy->>'promptVersion'<>p.policy->>'preparationPromptVersion'
     JOIN erp_private.dms_pipeline_jobs life ON life.case_id=c.id AND life.company_id=c.company_id
       AND life.branch_id=c.branch_id AND life.stage_key='lifecycle' AND life.revision_id=c.result_id
       AND life.operation_id IS NOT NULL
     JOIN public.dms_upload_sessions i ON i.id=c.intake_id AND i.ai_result_id=c.result_id
       AND (i.owning_company_id,i.owning_branch_id)=(c.company_id,c.branch_id)
-      AND i.deleted_at IS NULL AND i.document_id IS NULL AND i.status='uploaded' AND i.intake_status='review_pending'
+      AND i.deleted_at IS NULL
+      AND ((i.document_id IS NULL AND i.status='uploaded' AND i.intake_status='review_pending')
+        OR (i.document_id IS NOT NULL AND i.status='completed' AND i.intake_status='approved' AND EXISTS (
+          -- Native finish has already updated the upload when the receipt trigger
+          -- revalidates this digest. Accept that exact transaction only.
+          SELECT FROM erp_private.dms_four_filing_permit() permit
+          JOIN erp_private.dms_four_filing_actions act
+            ON act.operation_id=permit.operation_id AND act.fence=permit.fence
+            AND act.actor_id=public.current_user_profile_id()
+            AND act.actor_auth_user_id=permit.actor_auth_user_id AND act.actor_auth_user_id=auth.uid()
+            AND act.state='leased' AND act.lease_until>clock_timestamp()
+          JOIN erp_private.dms_four_service_bindings bind ON bind.enrollment_id=act.enrollment_id
+            AND bind.case_id=act.case_id AND bind.review_id=p_review AND bind.policy_revision=p_revision
+          JOIN erp_private.ai_approval_plans plan ON plan.operation_id=act.operation_id AND plan.actor_id=act.actor_id
+            AND plan.upload_session_id=act.intake_id AND plan.request_hash=permit.request_hash
+            AND act.input_hash=encode(sha256(convert_to((plan.request_json-'prepared')::text,'UTF8')),'hex')
+          JOIN public.dms_documents doc ON doc.id=plan.document_id AND doc.document_no=plan.document_no
+            AND doc.status='active' AND doc.created_by=act.actor_id AND doc.deleted_at IS NULL
+          JOIN erp_private.ai_approval_verified_copies cp ON cp.operation_id=plan.operation_id AND cp.actor_id=plan.actor_id
+            AND cp.request_hash=plan.request_hash AND cp.content_sha256=act.original_hash
+          WHERE permit.phase='finish' AND permit.subject_link_mode='deferred'
+            AND act.case_id=c.id AND act.intake_id=i.id AND act.result_id=c.result_id AND act.original_hash=c.original_hash
+            AND act.actor_id=p.worker_actor AND act.worker_id=p.worker_id
+            AND (act.company_id,act.branch_id,act.type_id)=(p.company_id,p.branch_id,p.type_id)
+            AND i.approve_run_id=plan.approve_run_id AND i.document_id=plan.document_id
+            AND (doc.owning_company_id,doc.owning_branch_id,doc.document_type_id)=(p.company_id,p.branch_id,p.type_id))))
       AND i.is_duplicate IS NOT TRUE AND i.duplicate_document_id IS NULL
       AND lower(i.sha256_hash)=c.original_hash AND i.file_size_bytes>0
     JOIN public.dms_ai_extraction_results r ON r.id=c.result_id AND r.upload_session_id=c.intake_id
@@ -289,6 +393,11 @@ BEGIN
       AND ds.sha256=p.policy->>'datasetSha256'
       AND ds.sha256=encode(sha256(convert_to(ds.definition::text,'UTF8')),'hex')
     WHERE p.revision=p_revision AND p.revoked_at IS NULL AND p.starts_at<=clock_timestamp() AND p.expires_at>clock_timestamp()
+      AND EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references)
+      AND NOT EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references denied
+        LEFT JOIN public.dms_upload_sessions quarantined ON quarantined.id=denied.intake_id
+        WHERE denied.intake_id=c.intake_id OR (quarantined.owning_company_id=c.company_id
+          AND lower(quarantined.sha256_hash)=c.original_hash AND quarantined.file_size_bytes=i.file_size_bytes))
       AND NOT EXISTS(SELECT FROM public.dms_upload_sessions other
         WHERE other.owning_company_id=i.owning_company_id AND other.id<>i.id
           AND lower(other.sha256_hash)=c.original_hash AND other.file_size_bytes=i.file_size_bytes
@@ -354,7 +463,7 @@ BEGIN
   END IF;
   SELECT operation_id INTO op FROM erp_private.dms_four_filing_actions
     WHERE enrollment_id=b.enrollment_id AND state='leased';
-  RETURN EXISTS(SELECT 1 FROM erp_private.dms_four_cohort_originals_v1(p.policy,b.case_id-1,op) x
+  RETURN EXISTS(SELECT 1 FROM erp_private.dms_four_service_cohort(p.policy,b.case_id-1,op) x
     WHERE (x.case_id,x.intake_id,x.result_id,x.review_id,x.source_sha256) =
       (b.case_id,p_enrollment.intake_id,p_enrollment.result_id,b.review_id,p_enrollment.original_hash)
       AND x.source_key_sha256=encode(sha256(convert_to(p_enrollment.source_key,'UTF8')),'hex')
@@ -520,7 +629,7 @@ BEGIN
           AND ((p.policy->>'authorization'='evaluated_original'
                   AND erp_private.dms_four_filing_enrollment_current(e) IS TRUE)
             OR (p.policy->>'authorization'='qualified_cohort'
-              AND EXISTS (SELECT FROM erp_private.dms_four_cohort_originals_v1(p.policy,candidate.id-1,NULL,j.id) allowed
+              AND EXISTS (SELECT FROM erp_private.dms_four_service_cohort(p.policy,candidate.id-1,NULL,j.id) allowed
             WHERE (allowed.case_id,allowed.intake_id,allowed.result_id,allowed.review_id,allowed.lifecycle_operation,
               allowed.source_sha256,allowed.source_key_sha256,allowed.source_version_sha256)=
               (candidate.id,candidate.intake_id,candidate.result_id,candidate.review_id,j.operation_id,candidate.original_hash,
@@ -603,7 +712,7 @@ BEGIN
     ORDER BY p.revision FOR SHARE OF j,c,p,v
   LOOP
   IF item.policy->>'authorization'='qualified_cohort' THEN
-    IF NOT EXISTS(SELECT FROM erp_private.dms_four_cohort_originals_v1(item.policy,item.case_id-1,NULL,p_job) approved
+    IF NOT EXISTS(SELECT FROM erp_private.dms_four_service_cohort(item.policy,item.case_id-1,NULL,p_job) approved
       WHERE (approved.case_id,approved.intake_id,approved.result_id,approved.review_id,approved.lifecycle_operation,
         approved.source_sha256,approved.source_key_sha256,approved.source_version_sha256)
       =(item.case_id,item.intake_id,item.result_id,item.review_id,p_operation,item.original_hash,
@@ -620,6 +729,7 @@ BEGIN
         AND pr.revision::text=typ.ai_active_preparation_profile->>'revision'
         AND pr.profile_hash=typ.ai_active_preparation_profile->>'hash'
         AND pr.configuration->>'status'='active'
+        AND pr.configuration->>'promptVersion'=item.policy->>'preparationPromptVersion'
         AND pr.profile_hash=encode(sha256(convert_to(pr.configuration::text,'UTF8')),'hex')
         AND pr.schema_hash=erp_private.ai_mod04_type_schema_hash(typ.id)
         AND pr.schema_hash=item.policy->>'schemaHash'

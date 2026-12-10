@@ -47,6 +47,7 @@ const retainedReviewSchema = z.object({
     sourceHash: sourceHashSchema.optional(), sourceObject: sourceObjectSchema.optional(),
     verifiedFields: z.array(reviewCode).max(200).optional(),
     providerId: id.optional(), model: z.string().max(120).optional(),
+    providerRevision: z.string().max(100).nullish(),
   }),
 });
 const releaseSchema = z.strictObject({
@@ -123,6 +124,15 @@ export async function runIndependentDmsReview(
       sourcePlan.source.sha256?.toLowerCase() !== exactTarget.sourceHash)) {
     return { status: "refused" } as const;
   }
+  // Use the same active, configured analysis provider for new and retained
+  // reviews. Its DB timestamp is opaque: Date would discard microseconds.
+  const activeReviewProvider = async () => {
+    const selected = await getDmsAiProvider();
+    if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
+        !selected.provider.isConfigured() ||
+        (exactTarget && !z.iso.datetime({ offset: true }).safeParse(selected.configUpdatedAt).success)) return null;
+    return selected;
+  };
   const sourceRevision = JSON.stringify(sourcePlan);
   const sourcePlanCurrent = async () => {
     if (!exactTarget || !sourcePlan || signal.aborted) return false;
@@ -165,8 +175,9 @@ export async function runIndependentDmsReview(
       const { id: reviewId, status, receipt, exactJob } = retained.data;
       if (status === "verified" && (!exactJob || receipt.sourceHash !== exactTarget.sourceHash ||
           receipt.revision !== INTAKE_AGENT_REVIEW_REVISION || !receipt.verifiedFields?.length ||
-          receipt.providerId !== config.provider || receipt.model !== config.model ||
+          receipt.providerId !== config.provider || receipt.model !== config.model || !receipt.providerRevision ||
           !receipt.sourceObject || !sourcePlan || !await sourcePlanCurrent() ||
+          (await activeReviewProvider().catch(() => null))?.configUpdatedAt !== receipt.providerRevision ||
           !await objectCurrent(sourcePlan.source.path, receipt.sourceObject) || signal.aborted)) {
         return { status: "held", reasons: ["retained_review_evidence_unconfirmed"] } as const;
       }
@@ -280,9 +291,9 @@ export async function runIndependentDmsReview(
         (content.images.length > 0 && original.proof.mime === "application/pdf" &&
           (!content.pageCount || content.pageCount !== content.images.length))) return hold("original_content_incomplete");
 
-    const selected = await getDmsAiProvider();
-    if (selected.configId !== config.provider || selected.provider.modelId !== config.model ||
-        !selected.provider.isConfigured()) return hold("approved_review_provider_unavailable");
+    const selected = await activeReviewProvider();
+    if (!selected) return hold("approved_review_provider_unavailable");
+    const providerRevision = selected.configUpdatedAt;
     if (signal.aborted) return hold("review_interrupted");
     if (exactTarget) {
       const admitted = await admin.rpc("dms_intake_agent_begin_exact", {
@@ -314,7 +325,7 @@ export async function runIndependentDmsReview(
 
     const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
     const release = exactTarget ? undefined : readFilingRelease(config, actor.id);
-    const exact = release && release.providerRevision === selected.configUpdatedAt ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
+    const exact = release && release.providerRevision === providerRevision ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
       item.input.uploadSessionId === claim.sessionId && item.input.aiResultId === claim.resultId) : undefined;
     const fieldById = new Map(definitions.data.map(item => [item.id, item]));
     const releaseFields = exact?.input.metadataValues.map(item => fieldById.get(item.definitionId)?.field_code ?? "") ?? [];
@@ -326,7 +337,7 @@ export async function runIndependentDmsReview(
     }, observed, content.text, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
-      providerId: config.provider, model: config.model, providerRevision: selected.configUpdatedAt ?? undefined,
+      providerId: config.provider, model: config.model, providerRevision: providerRevision ?? undefined,
       revision: INTAKE_AGENT_REVIEW_REVISION, ...(exactTarget && { sourceObject }) };
     if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
     if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
@@ -337,7 +348,7 @@ export async function runIndependentDmsReview(
     const configured = await admin.from("erp_ai_provider_configs").select("requires_human_review,updated_at")
       .eq("id", config.provider).eq("is_active", true).eq("is_enabled", true).is("deleted_at", null).maybeSingle();
     if (configured.error || configured.data?.requires_human_review !== false ||
-        configured.data.updated_at !== selected.configUpdatedAt) return hold("provider_requires_officer_review");
+        configured.data.updated_at !== providerRevision) return hold("provider_requires_officer_review");
     const { input, review, operationId } = exact;
     const metadataMatches = input.metadataValues.every(item => {
       const definition = fieldById.get(item.definitionId);

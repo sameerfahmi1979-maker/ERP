@@ -12,7 +12,7 @@ const hr={...shared,DMS_FOUR_INTAKE_SCOPE:'hr_root',GRAPH_SOURCE_FOLDER_ID:'root
 const live={...hr,AGENT_MODE:'dms_intake',DMS_HR_INVENTORY_ENABLED:'1',DMS_FOUR_WORKER_LIVE_ORIGINS:'1'};
 const scope=bindInventory(s,env);const origin='https://graph.microsoft.com/v1.0/drives/drive/items/root/delta?';
 const signal=new AbortController().signal;
-function mockGraph({value=[],pinSwap=false,graphCode=200,pinCode=200,tokenRoles=['Files.SelectedOperations.Selected'],next,final=origin+'token=done',retryAfter}={}) {
+function mockGraph({value=[],pinSwap=false,pinSiteUrl='https://example.sharepoint.com/sites/fixture',graphCode=200,pinCode=200,tokenRoles=['Files.SelectedOperations.Selected'],next,final=origin+'token=done',retryAfter}={}) {
  const requests=[];
  const appToken='fake.'+Buffer.from(JSON.stringify({tid:tenant,appid:client,aud:'https://graph.microsoft.com',roles:tokenRoles})).toString('base64url')+'.fixture';
  const fetchImpl=async(input,init)=>{
@@ -20,12 +20,12 @@ function mockGraph({value=[],pinSwap=false,graphCode=200,pinCode=200,tokenRoles=
    if(url.hostname==='login.microsoftonline.com')return Response.json({token_type:'bearer',expires_in:1200,access_token:appToken});
    if(url.pathname.endsWith('/delta')){
      if(graphCode!==200)return new Response('',{status:graphCode,headers:retryAfter?{'Retry-After':retryAfter}:{}});
-     return Response.json({value,...(next?{'@odata.nextLink':next}:{}),...(final?{'@odata.deltaLink':final}:{})});
+     return Response.json({value,...(next!=null?{'@odata.nextLink':next}:{}),...(final!=null?{'@odata.deltaLink':final}:{})});
    }
    if(pinCode!==200)return new Response('',{status:pinCode});
    const id=url.pathname.split('/').at(-1),name={root:'Human Resources',pilot:'Employee directory',index:'_AgentIndex',catalog:'_Document_Catalog'}[id];
    return Response.json({id,name,folder:{},parentReference:{driveId:'drive',id:pinSwap&&id==='index'?'elsewhere':'root'},
-     sharepointIds:{siteId:site,webId:web,siteUrl:'https://example.sharepoint.com/sites/fixture'}});
+     sharepointIds:{siteId:site,webId:web,siteUrl:pinSiteUrl}});
  };
  return {graph:makeInventoryGraph(env,{fetchImpl}),requests,fetchImpl};
 }
@@ -73,9 +73,47 @@ test('delta rows with foreign site/drive, broken version or wrong terminal URL c
  await assert.rejects(mockGraph({next:origin+'$skiptoken=a'}).graph.page(scope,signal),/invalid_graph_page/);
  await assert.rejects(mockGraph({final:origin+'$skiptoken=a'}).graph.page(scope,signal),/bound_delta_cursor_invalid/);
 });
+test('a repeating continuation defers the page without advancing the checkpoint',async()=>{
+ const cursor=origin+'$skiptoken=unchanged';
+ const calls=[];
+ const db=async op=>{calls.push(op);return op==='claim'?{...s,state:'claimed',cursor}:{state:'deferred'};};
+ const {graph}=mockGraph({value:[file('repeated')],next:cursor,final:null});
+ const ack=await inventoryTick({db,graph,env,signal});
+ assert.deepEqual(calls,['claim','retry']);
+ assert.deepEqual(ack,{state:'deferred',reason:'invalid_graph_page'});
+ await assert.rejects(mockGraph({next:''}).graph.page(scope,signal),/invalid_graph_page/);
+ const advanced=await mockGraph({next:origin+'$skiptoken=new',final:null}).graph.page({...scope,cursor},signal);
+ assert.equal(advanced.terminal,false);
+ assert.equal(advanced.cursor,origin+'$skiptoken=new');
+ const idle=await mockGraph().graph.page({...scope,cursor:origin+'token=done'},signal);
+ assert.equal(idle.terminal,true);
+ assert.equal(idle.cursor,origin+'token=done');
+});
+test('explicit tenant, site reference and HTTPS origin must match even on otherwise valid rows',async()=>{
+ for(const pinSiteUrl of ['http://example.sharepoint.com/sites/fixture','https://example.sharepoint.com:8443/sites/fixture',
+   'blob:https://example.sharepoint.com/fixture'])
+   await assert.rejects(mockGraph({pinSiteUrl}).graph.page(scope,signal),/source_folder_mismatch/);
+ const ids={tenantId:tenant,siteId:site,webId:web,siteUrl:'https://example.sharepoint.com/sites/fixture'};
+ const record={...file('current'),sharepointIds:ids};
+ for(const siteId of [site,s.site.toUpperCase()]){
+   const row={...record,parentReference:{...record.parentReference,siteId}};
+   const page=await mockGraph({value:[row]}).graph.page(scope,signal);
+   assert.equal(page.items[0].kind,'file');
+ }
+ for(const change of [
+   {parentReference:{...record.parentReference,siteId:tenant}},
+   {sharepointIds:{...ids,tenantId:client}},
+   {sharepointIds:{...ids,siteUrl:'https://another.sharepoint.com/sites/fixture'}},
+   {sharepointIds:{...ids,siteUrl:'broken'}},
+ ]) await assert.rejects(mockGraph({value:[{...record,...change}]}).graph.page(scope,signal),/source_item_scope_mismatch/);
+});
 test('a foreign tombstone prevents publishing the entire delta page',async()=>{
  for(const foreign of [
    {parentReference:{driveId:'other-drive'}},
+   {parentReference:{driveId:s.drive,siteId:client}},
+   {parentReference:{siteId:'elsewhere.sharepoint.com,'+site+','+web}},
+   {sharepointIds:{tenantId:client}},
+   {sharepointIds:{siteUrl:'https://another.sharepoint.com/sites/fixture'}},
    {sharepointIds:{siteId:tenant,webId:web}},
    {sharepointIds:{siteId:site,webId:client}},
  ]){

@@ -315,6 +315,14 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
         'reconciliation_file_unverified', 'reconciliation_file_changed', 'reconciliation_file_signature_invalid',
         'pilot_size_changed',
       ].includes(error.message)) throw error;
+      // Both metadata checks can fail on a temporary Graph 403/404. A held
+      // job would strand a pending upload even after the original is readable
+      // again. Keep the existing effect and let the queue bound the retries.
+      if (reconcile && (error.message === 'reconciliation_file_unverified' ||
+          error.message === 'reconciliation_file_changed')) {
+        await ensureCurrent(fence);
+        return { outcome: 'reconcile', receipt: { reason: error.message } };
+      }
       return { outcome: 'held', receipt: { reason: error.message } };
     }
     if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== file.name) {

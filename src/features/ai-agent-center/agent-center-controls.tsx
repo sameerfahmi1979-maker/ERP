@@ -134,6 +134,7 @@ function schedulePayload(schedule: ScheduleDraft) {
 function ScheduleFields({ value, disabled, onChange }: {
   value: ScheduleDraft; disabled: boolean; onChange: (value: ScheduleDraft) => void;
 }) {
+  const alwaysOn = !value.dailyTime && !value.windowStart && !value.windowEnd;
   return <fieldset className="ac-worker-schedule-fields" disabled={disabled}>
     <legend>Schedule and limits</legend>
     <label>Mode
@@ -153,6 +154,15 @@ function ScheduleFields({ value, disabled, onChange }: {
         ...value, timeZone: event.target.value,
       })} />
     </label>
+    <div className="ac-control-actions" style={{ gridColumn: "1 / -1" }}>
+      <button type="button" disabled={alwaysOn}
+        onClick={() => onChange({ ...value, dailyTime: "", windowStart: "", windowEnd: "" })}>
+        Always On
+      </button>
+      <span className="ac-status" aria-live="polite">{alwaysOn
+        ? "The interval applies all day. Worker mode and activation stay unchanged."
+        : "Clear the daily time and working window while keeping the interval."}</span>
+    </div>
     <label>Daily run time
       <input type="time" value={value.dailyTime} onChange={event => onChange({ ...value, dailyTime: event.target.value })} />
     </label>

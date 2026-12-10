@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210']
+    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210', 'codex/dms-global-operation-20261210']
 permissions:
   contents: read
 concurrency:
@@ -138,7 +138,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           ./node_modules/.bin/vitest run src/lib/dms/__tests__/pdf-rendering-offline.test.ts src/lib/ai/observability/__tests__/log-dms-ai-usage.test.ts src/server/actions/dms/__tests__/cicpa-introduction-native-intake.test.ts
           ./node_modules/.bin/vitest run --config tests/ai-mod05/vitest.config.mts tests/ai-mod05/actions.test.ts
-          ./node_modules/.bin/vitest run src/lib/ai-agent-center/__tests__/worker-schedule.test.ts src/lib/ai-agent-center/__tests__/controls.test.ts src/lib/ai-agent-center/__tests__/monitor-aggregate-security.test.ts src/lib/ai-agent-center/__tests__/progress.test.ts src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-eid-physical-original src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag
+          ./node_modules/.bin/vitest run src/lib/dms/preparation/catalog-proposal.test.ts src/lib/ai-agent-center/__tests__/live-monitor-controls.test.ts src/lib/ai-agent-center/__tests__/worker-schedule.test.ts src/lib/ai-agent-center/__tests__/controls.test.ts src/lib/ai-agent-center/__tests__/monitor-aggregate-security.test.ts src/lib/ai-agent-center/__tests__/progress.test.ts src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-eid-physical-original src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag
           ./node_modules/.bin/vitest run --config tests/ai-mod04/vitest.config.mts tests/ai-mod04/preparation-worker.test.ts
           ./node_modules/.bin/vitest run --config tests/remediation/f07/compatibility.config.mts tests/remediation/f06/dms-numbered-ai-approval.test.ts
       - if: always() && matrix.suite == 'focus'

@@ -63,15 +63,30 @@ export function scopedCursor(value, scope, terminal) {
   return value;
 }
 
+// Graph can omit identity fields on deletions. When supplied, each must agree
+// with the registered site, including both forms of the parent site reference.
+function matchesSource(item, scope) {
+  const parent = item.parentReference ?? {};
+  const ids = item.sharepointIds ?? {};
+  const matches = (value, expected) => typeof value === 'string' && value.toLowerCase() === expected;
+  if (parent.driveId != null && parent.driveId !== scope.drive) return false;
+  if (parent.siteId != null && !matches(parent.siteId, scope.tenantSite) &&
+      !matches(parent.siteId, scope.site.toLowerCase())) return false;
+  if ((ids.tenantId != null && !matches(ids.tenantId, scope.tenant.toLowerCase())) ||
+      (ids.siteId != null && !matches(ids.siteId, scope.tenantSite)) ||
+      (ids.webId != null && !matches(ids.webId, scope.tenantWeb))) return false;
+  if (ids.siteUrl == null) return true;
+  if (typeof ids.siteUrl !== 'string' || !URL.canParse(ids.siteUrl)) return false;
+  const url = new URL(ids.siteUrl);
+  return url.protocol === 'https:' && url.origin === 'https://' + scope.host && !url.username && !url.password;
+}
+
 function toRow(item, scope) {
   const id = item?.id;
   requireThat(typeof id==='string' && itemId.test(id), 'source_item_invalid');
   const row = { id:digest(id),parent:null,kind:'deleted',version:null,name:null,bytes:0 };
   const p = item.parentReference ?? {};
-  const sp = item.sharepointIds ?? {};
-  requireThat((!p.driveId || p.driveId === scope.drive) && (!sp.siteId || sp.siteId.toLowerCase() === scope.tenantSite) &&
-    (!sp.webId || sp.webId.toLowerCase() === scope.tenantWeb), 'source_item_scope_mismatch');
-  // Deletions can omit metadata, but any supplied scope must match before a live row is retired.
+  requireThat(matchesSource(item, scope), 'source_item_scope_mismatch');
   if (item.deleted) return row;
   if (id!==scope.root) {
     requireThat(typeof p.id === 'string' && itemId.test(p.id), 'source_parent_invalid');
@@ -157,10 +172,8 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
         const row=await fetchJson(itemBase+s[key]+'?$select=id,name,folder,remoteItem,parentReference,sharepointIds',
           {method:'GET',headers,signal},'graph_pin',256000,assertCurrent);
         const sp=row.sharepointIds||{};
-        let siteHost;
-        try { siteHost=new URL(sp.siteUrl).hostname; } catch { throw new ObservationError('source_folder_mismatch'); }
         requireThat(row.id===s[key] && row.folder && !row.remoteItem && row.parentReference?.driveId===s.drive &&
-          sp.siteId?.toLowerCase()===s.tenantSite && sp.webId?.toLowerCase()===s.tenantWeb && siteHost===s.host &&
+          sp.siteId != null && sp.webId != null && sp.siteUrl != null && matchesSource(row, s) &&
           (key==='root'||row.parentReference.id===s.root) &&
           (key!=='root'||row.name==='Human Resources') && (key!=='index'||row.name?.toLowerCase()==='_agentindex') &&
           (key!=='catalog'||row.name?.toLowerCase()==='_document_catalog'),'source_folder_mismatch');
@@ -168,9 +181,11 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
       const url=s.cursor===null ? itemBase+s.root+'/delta?$select='+selection : scopedCursor(s.cursor,s);
       const page=await fetchJson(url,{method:'GET',headers,signal},'graph',4194304,assertCurrent);
       const next=page['@odata.nextLink'],final=page['@odata.deltaLink'];
-      requireThat(Array.isArray(page.value) && page.value.length<=600 && Boolean(next)!==Boolean(final),'invalid_graph_page');
-      const terminal=Boolean(final);
-      const cursor=scopedCursor(next||final,s,terminal);
+      const terminal=final!=null;
+      requireThat(Array.isArray(page.value) && page.value.length<=600 && (next!=null)!==terminal,'invalid_graph_page');
+      const cursor=scopedCursor(terminal ? final : next,s,terminal);
+      // An unchanged terminal cursor is valid on an idle poll. A next page must advance.
+      requireThat(terminal || cursor!==s.cursor,'invalid_graph_page');
       const latest=new Map();
       for(const item of page.value) {
         const row=toRow(item,s);

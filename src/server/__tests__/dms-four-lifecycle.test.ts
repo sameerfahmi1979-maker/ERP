@@ -117,7 +117,9 @@ beforeEach(() => {
 
 describe("deferred Emirates ID lifecycle comparison", () => {
   const unlinked = { typeCode: "EMIRATES_ID", unbound: true } as const;
-  const clearance = { comparison: "clear", intakeId: input.intakeId, resultId: input.resultId, originalHash, policyRevision: 1 };
+  const binding = { intakeId: input.intakeId, resultId: input.resultId, originalHash };
+  const clearance = { comparison: "clear", ...binding, policyRevision: 1 };
+  const outsideScope = { comparison: "not_applicable", ...binding };
 
   beforeEach(() => {
     vi.stubEnv("DMS_FOUR_SERVICE_FILING", "enabled");
@@ -138,11 +140,36 @@ describe("deferred Emirates ID lifecycle comparison", () => {
     expect(calls).toEqual([]);
   });
 
-  it.each([undefined, "disabled", "true"])("requires explicit enablement, received %s", async value => {
+  it.each([undefined, "disabled", "true"])("preserves the native comparison when service filing is %s", async value => {
     vi.stubEnv("DMS_FOUR_SERVICE_FILING", value);
-    fixture(unlinked);
-    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "held" });
+    fixture({ ...unlinked, identities: [7] });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "likely_duplicate", documentId: 8 });
     expect(mocks.compare).not.toHaveBeenCalled();
+  });
+
+  it("detects a native scoped duplicate only after the RPC confirms the original is outside service scope", async () => {
+    const calls = fixture({ ...unlinked, identities: [7] });
+    mocks.compare.mockResolvedValueOnce(success(outsideScope));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "likely_duplicate", reason: "lifecycle_alternate_scan_officer_review_required", documentId: 8,
+    });
+    expect(mocks.compare).toHaveBeenCalledTimes(1);
+    expect(calls).toContainEqual(["employee_identity_documents", "eq", "employee.owner_company_id", input.companyId]);
+    expect(calls).toContainEqual(["employee_identity_documents", "eq", "employee.branch_id", input.branchId]);
+  });
+
+  it("keeps an out-of-scope original held when native subject evidence is absent", async () => {
+    fixture(unlinked);
+    mocks.compare.mockResolvedValueOnce(success(outsideScope));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_subject_unverified" });
+  });
+
+  it("keeps native clearance distinct from service authorization", async () => {
+    fixture({ ...unlinked, identities: [7], match: false });
+    mocks.compare.mockResolvedValueOnce(success(outsideScope));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "clear", reason: "lifecycle_no_current_scoped_comparison_match",
+    });
   });
 
   it("does not read the claim or compare if preview is denied", async () => {
@@ -182,6 +209,9 @@ describe("deferred Emirates ID lifecycle comparison", () => {
     { ...clearance, intakeId: input.intakeId + 1 }, { ...clearance, resultId: input.resultId + 1 },
     { ...clearance, originalHash: priorHash }, { ...clearance, policyRevision: 0 }, { ...clearance, policyRevision: 1.5 },
     { ...clearance, policyRevision: "1" }, { ...clearance, unexpected: true },
+    { comparison: "not_applicable" }, { ...outsideScope, intakeId: input.intakeId + 1 },
+    { ...outsideScope, resultId: input.resultId + 1 }, { ...outsideScope, originalHash: priorHash },
+    { ...outsideScope, policyRevision: 1 }, { ...outsideScope, unexpected: true },
   ])("never falls through to HR or clears on an absent, held, stale or malformed reply %o", async reply => {
     const calls = fixture({ ...unlinked, identities: [7], match: false });
     mocks.compare.mockResolvedValueOnce(success(reply));
@@ -189,9 +219,9 @@ describe("deferred Emirates ID lifecycle comparison", () => {
     expect(calls).toEqual([]);
   });
 
-  it("fails closed on an RPC error even when the payload looks clear", async () => {
-    const calls = fixture(unlinked);
-    mocks.compare.mockResolvedValueOnce({ error: { code: "42501" }, data: clearance });
+  it.each([clearance, outsideScope])("fails closed on an RPC error even with a valid payload %o", async data => {
+    const calls = fixture({ ...unlinked, identities: [7] });
+    mocks.compare.mockResolvedValueOnce({ error: { code: "42501" }, data });
     await expect(evaluateDmsFourLifecycle(ctx, input)).rejects.toThrow("dms_lifecycle_read_unavailable");
     expect(calls).toEqual([]);
   });

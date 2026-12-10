@@ -15,11 +15,12 @@ const scopeSchema = z.object({
 });
 const claimSchema = z.object({
   operationId: z.uuid(), fence: id, intakeId: id, resultId: id, sourceHash: digest,
+  receiptOnly: z.boolean().optional(),
   typeId: id, profileRevision: digest, release: z.object({ subjectLinkMode: z.literal("deferred") }),
 });
 type Scope = z.infer<typeof scopeSchema>;
 type Claim = z.infer<typeof claimSchema>;
-type Outcome = { status: "idle" | "filed" | "held" | "unconfirmed" };
+type Outcome = { status: "idle" | "filed" | "held" | "unconfirmed" | "denied" | "lifecycle_rearmed" };
 const held = { status: "held" } as const;
 const unconfirmed = { status: "unconfirmed" } as const;
 
@@ -47,7 +48,8 @@ function boundSnapshot(value: unknown, claim: Claim, scope: Scope) {
 }
 
 function failure(error: unknown): Outcome {
-  return z.object({ code: z.enum(["42501", "22023", "PT409"]) }).safeParse(error).success ? held : unconfirmed;
+  if (z.object({ code: z.literal("42501") }).safeParse(error).success) return { status: "denied" };
+  return z.object({ code: z.enum(["22023", "PT409"]) }).safeParse(error).success ? held : unconfirmed;
 }
 
 /** Called inside the authenticated Review request. Only the database can select
@@ -70,15 +72,20 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
       p_run: runId, p_run_token: leaseToken,
     });
     if (acquired === null) return { status: "idle" };
+    const nonFiling = z.strictObject({ status: z.enum(["denied", "lifecycle_rearmed"]) }).safeParse(acquired);
+    if (nonFiling.success) return nonFiling.data;
+    if (z.object({ status: z.literal("reconciliation_required") }).strict().safeParse(acquired).success) return unconfirmed;
     const parsed = claimSchema.safeParse(acquired);
-    if (!parsed.success) return held;
+    if (!parsed.success) {
+      return z.object({ receiptOnly: z.literal(true) }).safeParse(acquired).success ? unconfirmed : held;
+    }
     const claim = parsed.data;
     const { operationId, fence } = claim;
     const lease = { p_operation: operationId, p_fence: fence };
 
-    // A missing receipt and an unreadable receipt have different meanings.
-    // Complete this read even if the caller disconnected during a native write.
-    async function readReceipt(reported?: AiApprovalResult): Promise<Outcome | null> {
+    // Acknowledge only a verified native receipt, including after a lost response.
+    // A disconnect during a native write must not interrupt this reconciliation.
+    async function readAndAcknowledgeReceipt(reported?: AiApprovalResult): Promise<Outcome | null> {
       try {
         const value = await rpc("dms_four_read_filing_receipt", { p_operation: operationId });
         if (value === null) return null;
@@ -93,14 +100,17 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
               !isDeepStrictEqual({ ...acknowledged.data, replayed: receipt.replayed }, receipt)) return unconfirmed;
         } else if (reported?.retained && (reported.retained.documentId !== receipt.documentId ||
                    reported.retained.documentNo !== receipt.documentNo)) return unconfirmed;
+        if (await rpc("dms_four_ack_service_filing", { p_operation: operationId }) !== true) return unconfirmed;
         return { status: "filed" };
       } catch {
         return unconfirmed;
       }
     }
 
-    const recovered = await readReceipt();
+    const recovered = await readAndAcknowledgeReceipt();
     if (recovered) return recovered;
+    // Completed operations confer no authority to read inputs or repeat filing.
+    if (claim.receiptOnly) return unconfirmed;
     const readInput = async () => {
       signal.throwIfAborted();
       return boundInput(await rpc("dms_four_read_filing_input", lease), claim, scope.data);
@@ -120,11 +130,11 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
         signal.throwIfAborted();
         result = await approveDmsFourNumberedIntake({ ...request, prepared: snapshot }, operationId, fence);
       }
-      const observed = await readReceipt(result);
+      const observed = await readAndAcknowledgeReceipt(result);
       if (observed) return observed;
       return result.success || result.uncertain || result.retained || result.recoveryRequired ? unconfirmed : held;
     } catch (error) {
-      return await readReceipt() ?? failure(error);
+      return await readAndAcknowledgeReceipt() ?? failure(error);
     }
   } catch (error) {
     return failure(error);

@@ -72,9 +72,11 @@ export function readDmsFourWorkerConfig(env, mode) {
 }
 
 export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch }) {
-  return async function request(action, details = {}, timeoutMs = 20_000) {
+  return async function request(action, details = {}, timeoutMs = 20_000, beforeDispatch) {
     signal.throwIfAborted();
     const actorToken = await getAccessToken();
+    signal.throwIfAborted();
+    beforeDispatch?.();
     const deadline = AbortSignal.timeout(timeoutMs);
     let response;
     try {
@@ -110,16 +112,83 @@ export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetc
   };
 }
 
-async function sendHeartbeats(request, signal, report, state) {
+// A heartbeat can observe a newer revision while work is in flight. Only an
+// idle worker may acknowledge it. Never reopen a stopped step under a new lease.
+export function createDmsFourWorkerControl(transport, buildRevision) {
+  let observedVersion;
+  let permittedVersion;
+  let inFlight = false;
+  let pending;
+
+  async function observe() {
+    try {
+      const control = await transport('heartbeat', { observedVersion: inFlight ? undefined : observedVersion }, 10_000);
+      const revision = control?.revision;
+      const acknowledged = control?.acknowledgedRevision;
+      if (!Number.isSafeInteger(revision) || revision < 0 || (observedVersion !== undefined && revision < observedVersion) ||
+          !(acknowledged === null || (Number.isSafeInteger(acknowledged) && acknowledged >= 0 && acknowledged <= revision)) ||
+          control.workerBound !== true || control.workerBuild !== buildRevision ||
+          typeof control.enabled !== 'boolean' || typeof control.paused !== 'boolean' ||
+          !['observe', 'recommend'].includes(control.mode)) {
+        throw new ConnectionError('dms_four_worker_heartbeat_unconfirmed');
+      }
+      observedVersion = revision;
+      const ready = control.enabled && !control.paused && control.mode === 'recommend' && acknowledged === revision;
+      permittedVersion = ready && (!inFlight || permittedVersion === revision) ? revision : undefined;
+    } catch (error) {
+      permittedVersion = undefined;
+      throw error;
+    }
+  }
+
+  function heartbeat() {
+    pending ??= observe().finally(() => { pending = undefined; });
+    return pending;
+  }
+
+  async function begin() {
+    // Wait for an idle acknowledgement to settle before marking the step busy.
+    if (pending) await pending.catch(() => {});
+    if (inFlight || permittedVersion === undefined) return undefined;
+    inFlight = true;
+    return permittedVersion;
+  }
+
+  async function request(action, details = {}, timeoutMs) {
+    const claiming = ['claim', 'scan_claim', 'cycle_claim'].includes(action);
+    function assertCurrent() {
+      if (!inFlight || permittedVersion === undefined || (!claiming && details.controlVersion !== permittedVersion)) {
+        throw new ConnectionError('dms_four_worker_claim_superseded');
+      }
+    }
+    assertCurrent();
+    if (action === 'service_file') {
+      // A null queue claim can also mean paused. Read again after the claim
+      // even if an earlier background heartbeat is still settling.
+      if (pending) await pending;
+      assertCurrent();
+      await heartbeat();
+      assertCurrent();
+    }
+    const result = await transport(action, details, timeoutMs, assertCurrent);
+    // Let a submitted filing resolve. Never retry it on a heartbeat change.
+    if (action === 'service_file' || action === 'cycle_finish') return result;
+    assertCurrent();
+    if (claiming && result !== null && result?.controlVersion !== permittedVersion) {
+      permittedVersion = undefined;
+      throw new ConnectionError('dms_four_worker_claim_superseded');
+    }
+    return result;
+  }
+
+  return { heartbeat, begin, request, end() { inFlight = false; } };
+}
+
+async function sendHeartbeats(control, signal, report) {
   while (!signal.aborted) {
     const started = performance.now();
     try {
-      const observedVersion = state.inFlight ? undefined : state.observedVersion;
-      const control = await request('heartbeat', { observedVersion }, 10_000);
-      if (Number.isSafeInteger(control?.revision) && control.revision >= 0) {
-        state.observedVersion = control.revision;
-        state.acceptsWork = control.enabled === true && control.paused === false && control.mode === 'recommend';
-      }
+      await control.heartbeat();
     } catch {
       if (!signal.aborted) report('dms_four_worker_heartbeat_unconfirmed');
     }
@@ -205,7 +274,7 @@ export async function runDmsFourQueueStep({ request, signal, intake, cycle, agen
   if (canFile && success) {
     try {
       const result = await request('service_file', lease, 360_000);
-      success = ['idle', 'filed', 'held'].includes(result?.status);
+      success = ['idle', 'filed', 'held', 'lifecycle_rearmed'].includes(result?.status);
     } catch {
       success = false;
     }
@@ -257,7 +326,9 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
     fourWorkerIntake: config.identity.agent === 'intake',
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
   });
-  const request = createDmsFourWorkerClient(config, { signal, getAccessToken: client.getAccessToken });
+  const transport = createDmsFourWorkerClient(config, { signal, getAccessToken: client.getAccessToken });
+  const control = createDmsFourWorkerControl(transport, config.identity.buildRevision);
+  const { request } = control;
   let handler;
   if (config.identity.agent === 'intake') {
     const { createDmsFourIntakeHandler } = await import('./dms-four-intake.mjs');
@@ -277,17 +348,26 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
     }
   }
 
-  const state = { inFlight: false, observedVersion: undefined, acceptsWork: undefined };
   await Promise.all([
-    sendHeartbeats(request, signal, report, state),
+    sendHeartbeats(control, signal, report),
     (async () => {
       let scanContinuation = null;
       let nextScan = 0;
       let cycle = null;
       let nextCycle = 0;
       while (!signal.aborted) {
-        state.inFlight = true;
-        let waitMs = state.acceptsWork === false ? retryIntervalMs : idleQueueIntervalMs;
+        const revision = await control.begin();
+        if (revision === undefined) {
+          cycle = null;
+          scanContinuation = null;
+          await delay(idleQueueIntervalMs, undefined, { signal }).catch(error => {
+            if (!signal.aborted) throw error;
+          });
+          continue;
+        }
+        if (cycle && cycle.lease.controlVersion !== revision) cycle = null;
+        if (scanContinuation && scanContinuation.controlVersion !== revision) scanContinuation = null;
+        let waitMs = idleQueueIntervalMs;
         try {
           if (handler && performance.now() >= nextScan) {
             try {
@@ -323,7 +403,7 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
           if (step.processed) waitMs = activeQueueIntervalMs;
           if (step.processed === undefined) waitMs = retryIntervalMs;
         } finally {
-          state.inFlight = false;
+          control.end();
         }
         await delay(waitMs - Math.floor(Math.random() * 500), undefined, { signal }).catch(error => {
           if (!signal.aborted) throw error;

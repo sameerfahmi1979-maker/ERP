@@ -13,7 +13,7 @@
  * Never throws — callers must handle the empty case gracefully.
  */
 
-import { convertPdfPagesToImages, isPdfTextEmpty } from "./pdf-to-images";
+import { convertPdfPagesToImages, isPdfTextEmpty, verifyDigitalPdfText, type DigitalPdfTextCoverage } from "./pdf-to-images";
 import { logger } from "@/lib/logger";
 import { pdfTextNeedsVisualOcr } from "./pdf-text-quality";
 import { traceSpan } from '@/lib/performance/trace';
@@ -37,6 +37,8 @@ export interface ExtractedContent {
   pdfTextRejected?: boolean;
   /** Actual PDF page count reported by the renderer, not the capped image count. */
   pageCount?: number;
+  /** Available only for a fully verified local text layer. */
+  pdfTextCoverage?: DigitalPdfTextCoverage;
   /** Opt-in embedded PDF text for a caller verifying specific printed labels. */
   pdfEmbeddedText?: string;
 }
@@ -133,6 +135,8 @@ export interface ExtractFileContentOptions {
    * falls back to a vision model.
    */
   skipPdfPageRendering?: boolean;
+  /** Require independent per-page verification before automated worker review. */
+  verifyPdfTextCoverage?: boolean;
   /** Explicit user request to ignore the embedded layer and read page images. */
   forcePdfVision?: boolean;
   /** The same input buffer has already failed the embedded text check. */
@@ -173,7 +177,11 @@ export async function extractFileContent(
       ? { pdfEmbeddedText: text.slice(0, 100_000) }
       : {};
     if (!isPdfTextEmpty(text) && !pdfTextRejected) {
-      return { text, images: [], hasContent: true, method: "pdf-text-layer", pageCount };
+      const pdfTextCoverage = options?.verifyPdfTextCoverage && pageCount
+        ? await verifyDigitalPdfText(buffer, text, pageCount)
+        : undefined;
+      return { text, images: [], hasContent: true, method: "pdf-text-layer", pageCount,
+        ...(pdfTextCoverage && { pdfTextCoverage }) };
     }
 
     // No text layer — scanned PDF.

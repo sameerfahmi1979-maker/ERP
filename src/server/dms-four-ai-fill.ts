@@ -36,7 +36,10 @@ const stateSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("uploaded") }),
   z.strictObject({ state: z.literal("failed"), updatedAt: timestamp, canRetry: z.boolean() }),
   z.strictObject({ state: z.literal("processing") }),
-  z.strictObject({ state: z.literal("held") }),
+  z.strictObject({
+    state: z.literal("held"),
+    reason: z.literal("native_provider_outcome_unconfirmed").optional(),
+  }),
 ]);
 
 export type DmsFourAiFillInput = z.infer<typeof inputSchema>;
@@ -45,7 +48,7 @@ export type DmsFourAiFillOutcome =
   | { status: "review_pending"; uploadSessionId: number; resultId: number; sourceSha256: string; extractionRevision: string; profileRevision: string }
   | { status: "processing"; reason: "native_processing" }
   | { status: "retryable"; reason: "native_intake_unconfirmed" | "native_fill_unavailable" }
-  | { status: "held"; reason: "invalid_fill_claim" | "fill_actor_unavailable" | "native_intake_ineligible" | "native_fill_requires_reconciliation" | "native_profile_unpinned" };
+  | { status: "held"; reason: "invalid_fill_claim" | "fill_actor_unavailable" | "native_intake_ineligible" | "native_fill_requires_reconciliation" | "native_profile_unpinned" | "native_provider_outcome_unconfirmed" };
 
 function observedState(state: FillRead, input: DmsFourAiFillInput): DmsFourAiFillOutcome {
   switch (state.state) {
@@ -54,7 +57,7 @@ function observedState(state: FillRead, input: DmsFourAiFillInput): DmsFourAiFil
       return { status: "review_pending", uploadSessionId: input.uploadSessionId, resultId: state.resultId,
         sourceSha256: input.sourceSha256, extractionRevision: state.extractionRevision, profileRevision: state.profileRevision };
     case "processing": return { status: "processing", reason: "native_processing" };
-    case "held": return { status: "held", reason: "native_intake_ineligible" };
+    case "held": return { status: "held", reason: state.reason ?? "native_intake_ineligible" };
     case "failed": return state.canRetry ? { status: "retryable", reason: "native_fill_unavailable" }
       : { status: "held", reason: "native_fill_requires_reconciliation" };
     case "uploaded": return { status: "retryable", reason: "native_fill_unavailable" };

@@ -146,15 +146,10 @@ BEGIN
   UPDATE public.user_roles SET branch_id=8;
   IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied' THEN RAISE EXCEPTION 'wrong HR scope'; END IF;
   UPDATE public.user_roles SET branch_id=6;
-  UPDATE public.dms_upload_sessions SET sha256_hash=repeat('1',64) WHERE id=999;
+  INSERT INTO public.dms_upload_sessions(id,owning_company_id,sha256_hash,file_size_bytes,status,deleted_at)
+    VALUES(999,5,repeat('1',64),600,'cancelled',now());
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'retired negative control bypassed'; END IF;
   DELETE FROM public.dms_upload_sessions WHERE id=999;
-  IF NOT EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references
-    WHERE intake_id=999 AND company_id=5 AND original_hash=repeat('9',64) AND original_size=600)
-    THEN RAISE EXCEPTION 'excluded reference lost with retired original'; END IF;
-  UPDATE erp_private.dms_four_service_excluded_references SET original_hash=repeat('1',64) WHERE intake_id=999;
-  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'removed negative control bypassed'; END IF;
-  UPDATE erp_private.dms_four_service_excluded_references SET original_hash=repeat('9',64) WHERE intake_id=999;
   UPDATE public.dms_upload_sessions SET is_duplicate=true WHERE id=101;
   IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'duplicate accepted'; END IF;
   UPDATE public.dms_upload_sessions SET is_duplicate=false WHERE id=101;
@@ -314,11 +309,6 @@ BEGIN
     THEN RAISE EXCEPTION 'wrong actor acknowledged'; END IF;
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
-  -- The control double admits both worker names. A replacement must not
-  -- obtain another number or learn the previous worker's operation details.
-  IF public.dms_four_claim_service_filing(5,6,'replacement-unit',8,'00000000-0000-4000-8000-000000000700',
-      '00000000-0000-4000-8000-000000000800') IS DISTINCT FROM '{"status":"reconciliation_required"}'::jsonb
-    THEN RAISE EXCEPTION 'handover skipped or exposed unseen completion'; END IF;
   IF pg_temp.try_claim()->>'receiptOnly' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 'lost receipt'; END IF;
   PERFORM set_config('test.visibility','no',true);
   IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT FALSE

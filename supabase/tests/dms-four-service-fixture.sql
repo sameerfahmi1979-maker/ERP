@@ -565,7 +565,4 @@ BEGIN
   WHERE id = original_job.id;
 END;
 $function$;
--- Snapshot before installation so the exclusion survives a removed original.
-INSERT INTO public.dms_upload_sessions(id,owning_company_id,sha256_hash,file_size_bytes,status,deleted_at)
-  VALUES(999,5,repeat('9',64),600,'cancelled',now());
 COMMIT;

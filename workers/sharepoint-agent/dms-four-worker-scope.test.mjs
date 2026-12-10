@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { createDmsFourWorkerClient, readDmsFourWorkerConfig, runDmsFourQueueStep, runDmsFourWorkerTick } from './dms-four-worker.mjs';
 
@@ -156,7 +159,7 @@ test('scheduled Review files at most once after the last ordinary job, with the 
 });
 
 test('idle scheduled Review checks retained approvals and accepts only resolved filing outcomes', async () => {
-  for (const status of ['idle', 'filed', 'held']) {
+  for (const status of ['idle', 'filed', 'held', 'lifecycle_rearmed']) {
     const { context, calls, actions } = reviewFixture({ claim: () => null, service_file: () => ({ status }) });
     context.cycle.remaining = 9;
     const result = await runDmsFourQueueStep(context);
@@ -199,7 +202,7 @@ test('failed or inconclusive Review work blocks filing for the entire batch', as
 
 test('unconfirmed, malformed and lost filing responses fail the cycle without replay', async () => {
   for (const service_file of [
-    () => ({ status: 'unconfirmed' }), () => ({ status: 'unknown' }), () => null,
+    () => ({ status: 'unconfirmed' }), () => ({ status: 'denied' }), () => ({ status: 'unknown' }), () => null,
     () => { throw new Error('transport unconfirmed'); },
   ]) {
     const { context, calls, actions, errors } = reviewFixture({ service_file });
@@ -231,5 +234,101 @@ test('shutdown before, during or after Review work prevents further effects', as
     assert.equal(result.cycle, null);
     assert.deepEqual(fixture.actions(), action === 'execute'
       ? ['claim', 'execute'] : ['claim', 'execute', 'service_file']);
+  }
+});
+
+// Exercise the real plan against an isolated, synthetic environment. No Railway SDK or live credentials are required.
+const railwaySource = stripTypeScriptTypes(readFileSync(new URL('./.railway/railway.ts', import.meta.url), 'utf8'))
+  .replace(/^import .* from 'railway\/iac';$/m, '')
+  .replace('export const partial', 'const partial')
+  .replace('export default defineRailway', 'defineRailway');
+const preserved = Symbol('existing Railway reference');
+
+function renderWorkerPlan(release) {
+  return runInNewContext(railwaySource, {
+    process: { env: release },
+    defineRailway: define => define({ projectName: 'synthetic-project' }),
+    project: (_name, options) => options.resources,
+    service: (name, options) => ({ name, ...options }),
+    image: digest => digest,
+    preserve: () => preserved,
+  });
+}
+
+function releaseFixture(intakeScope = 'pilot') {
+  const sourceCommit = 'a'.repeat(40);
+  const workerImage = 'registry.example.invalid/worker@sha256:' + 'b'.repeat(64);
+  const intakeArtifactSha256 = 'c'.repeat(64);
+  return {
+    DMS_FOUR_WORKER_BUILD_REVISION: sourceCommit,
+    DMS_FOUR_WORKER_IMAGE: workerImage,
+    DMS_FOUR_INTAKE_ARTIFACT_SHA256: intakeArtifactSha256,
+    DMS_FOUR_INTAKE_SCOPE: intakeScope,
+    DMS_FOUR_INTAKE_RELEASE_MANIFEST: JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope }),
+  };
+}
+
+test('Railway binds only Intake to its reviewed artifact and scopes the preserved Graph references', () => {
+  for (const scope of ['pilot', 'hr_root']) {
+    const release = releaseFixture(scope);
+    const workers = renderWorkerPlan(release);
+    assert.deepEqual(Array.from(workers, worker => worker.env.AGENT_MODE),
+      ['dms_intake', 'dms_ai_fill', 'dms_review', 'dms_lifecycle']);
+    for (const { source, env: runtime } of workers) {
+      const intake = runtime.AGENT_MODE === 'dms_intake';
+      assert.equal(source, release.DMS_FOUR_WORKER_IMAGE);
+      assert.equal(runtime.DMS_FOUR_WORKER_BUILD_REVISION,
+        intake ? 'intake-' + release.DMS_FOUR_INTAKE_ARTIFACT_SHA256 : release.DMS_FOUR_WORKER_BUILD_REVISION);
+      assert.equal(runtime.DMS_FOUR_WORKER_ERP_ORIGIN, preserved);
+      assert.equal(runtime.DMS_FOUR_WORKER_LIVE_ORIGINS, preserved);
+      assert.equal(runtime.DMS_FOUR_WORKER_TOKEN, preserved);
+      assert.equal(runtime.DMS_FOUR_WORKER_PASSWORD, preserved);
+      assert.equal(runtime.DMS_FOUR_INTAKE_SCOPE, intake ? scope : undefined);
+      assert.equal(runtime.DMS_FOUR_INTAKE_RELEASE_MANIFEST, undefined);
+      assert.equal(runtime.DMS_FOUR_INTAKE_ARTIFACT_SHA256, undefined);
+      assert.equal(runtime.GRAPH_CLIENT_SECRET, intake ? preserved : undefined);
+      assert.equal(runtime.GRAPH_SOURCE_FOLDER_ID, intake ? preserved : undefined);
+      assert.equal(runtime.GRAPH_PILOT_FOLDER_ID, intake && scope === 'pilot' ? preserved : undefined);
+      for (const key of ['GRAPH_HR_ROOT_FOLDER_ID', 'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID']) {
+        assert.equal(runtime[key], intake && scope === 'hr_root' ? preserved : undefined);
+      }
+    }
+  }
+});
+
+test('Railway rejects missing or malformed source, image, Intake digest and scope inputs', () => {
+  const release = releaseFixture();
+  for (const key of Object.keys(release)) {
+    const incomplete = { ...release };
+    delete incomplete[key];
+    assert.throws(() => renderWorkerPlan(incomplete), /Supply/);
+  }
+  for (const [key, value] of [
+    ['DMS_FOUR_WORKER_BUILD_REVISION', 'a'.repeat(39)],
+    ['DMS_FOUR_WORKER_BUILD_REVISION', '0'.repeat(40)],
+    ['DMS_FOUR_WORKER_IMAGE', 'registry.example.invalid/worker:latest'],
+    ['DMS_FOUR_INTAKE_ARTIFACT_SHA256', 'c'.repeat(40)],
+    ['DMS_FOUR_INTAKE_ARTIFACT_SHA256', '0'.repeat(64)],
+    ['DMS_FOUR_INTAKE_ARTIFACT_SHA256', 'intake-' + 'c'.repeat(64)],
+    ['DMS_FOUR_INTAKE_SCOPE', 'automatic'],
+    ['DMS_FOUR_INTAKE_RELEASE_MANIFEST', '{'],
+  ]) {
+    assert.throws(() => renderWorkerPlan({ ...release, [key]: value }), /Supply/);
+  }
+});
+
+test('Railway refuses a manifest from another commit, image, artifact or Intake scope', () => {
+  const release = releaseFixture();
+  const expected = JSON.parse(release.DMS_FOUR_INTAKE_RELEASE_MANIFEST);
+  for (const manifest of [
+    null, [], {},
+    { ...expected, sourceCommit: 'd'.repeat(40) },
+    { ...expected, workerImage: 'registry.example.invalid/worker@sha256:' + 'e'.repeat(64) },
+    { ...expected, intakeArtifactSha256: 'f'.repeat(64) },
+    { ...expected, intakeScope: 'hr_root' },
+  ]) {
+    assert.throws(() => renderWorkerPlan({
+      ...release, DMS_FOUR_INTAKE_RELEASE_MANIFEST: JSON.stringify(manifest),
+    }), /manifest does not match/);
   }
 });

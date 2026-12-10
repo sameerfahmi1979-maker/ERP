@@ -118,7 +118,7 @@ function workerTransport(){
  return {attempts,reply};
 }
 
-it('uses the same fenced actor for both worker passes, copy recheck and commit without a separate OCR dispatch',async()=>{
+it('uses the same fenced actor for both worker passes, copy recheck and commit without OCR or human post-approval dispatch',async()=>{
  const {attempts}=workerTransport();
  const first=await asWorker(filingInput);
  expect(first).toEqual({success:false,prepared:{operation_id:contract.operationId,snapshot:filingRequest.prepared}});
@@ -141,8 +141,7 @@ it('uses the same fenced actor for both worker passes, copy recheck and commit w
  });
  expect(attempts.mock.calls).toEqual([[false],[false],[false],[false],[false]]);
  expect(m.provider).not.toHaveBeenCalled();
- expect(m.orchestrate).toHaveBeenCalledExactlyOnceWith({sessionCode:filingSnapshot.source.session_code,documentId:plan.documentId,
-  uploadSessionId:input.uploadSessionId,approveRunId:plan.approve_run_id,source:'single_file_approve'});
+ expect(m.orchestrate).not.toHaveBeenCalled();
 });
 it('rejects worker calls without a token, operation or positive integer fence before opening clients',async()=>{
  expect(await approveDmsFourNumberedIntake(filingInput,contract.operationId,7)).toMatchObject({success:false});

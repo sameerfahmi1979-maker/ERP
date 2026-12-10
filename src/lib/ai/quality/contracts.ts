@@ -43,6 +43,37 @@ export type QualityDataset=z.infer<typeof datasetSchema>;
 const hash=z.string().regex(/^[a-f0-9]{64}$/).nullable();
 export const candidateSchema=z.strictObject({mode:z.enum(['synthetic_contract','reviewed_provider_results']),model:label.nullable(),promptVersion:label,rulesVersion:label,documentTypeId:id.nullable(),profileRulesHash:hash,schemaHash:hash,approvalReference:label.nullable()}).superRefine((v,c)=>{if(v.mode==='reviewed_provider_results'&&(!v.model||!v.approvalReference))c.addIssue({code:'custom',message:'Record the actual model and approved sample/budget reference.'});if(v.documentTypeId!==null&&(!v.profileRulesHash||!v.schemaHash))c.addIssue({code:'custom',message:'The exact profile rules and schema are required.'});});
 export type QualityCandidate=z.infer<typeof candidateSchema>;
+
+// Stored membership is a reference to native records. Only the database can verify
+// it against the original fill, review and dataset. Never accept it on client runs.
+const revisionDate = z.iso.date();
+const revisionPattern = /^(?!0000)(\d{4}-\d{2}-\d{2})T(\d{2}):([0-5]\d):(\d{2})(?:\.(\d{1,6}))?(?:Z|[+-](?:0\d|1[0-5]):[0-5]\d)$/;
+const providerRevision = z.string().refine(value => {
+  const parts = revisionPattern.exec(value);
+  if (!parts || !revisionDate.safeParse(parts[1]).success) return false;
+  // Match PostgreSQL's timestamp bounds without rounding microseconds through Date.
+  const [, , hour, minute, second, fraction] = parts;
+  const seconds = Number(hour) * 3600 + Number(minute) * 60 + Number(second);
+  return Number(second) <= 60 && (seconds < 86_400 || (seconds === 86_400 && Number(fraction ?? 0) === 0));
+});
+const providerPin = {configurationId: id, revision: providerRevision};
+const retainedProviderExecutionSchema = z.strictObject({
+  fill: z.strictObject({...providerPin, resultId: id}),
+  review: z.strictObject({...providerPin, receiptId: id}),
+  evidenceSha256: hash.unwrap(),
+});
+const retainedExecutionCandidate = candidateSchema.safeExtend({
+  mode: z.literal('reviewed_provider_results'),
+  documentTypeId: id,
+  model: label,
+  approvalReference: label,
+  profileRulesHash: hash.unwrap(),
+  schemaHash: hash.unwrap(),
+  providerExecution: retainedProviderExecutionSchema,
+});
+export const retainedCandidateSchema = z.union([candidateSchema, retainedExecutionCandidate]);
+export type RetainedQualityCandidate = z.infer<typeof retainedCandidateSchema>;
+
 function observationsWithLabels(text: z.ZodString) {
   return z.array(z.strictObject({caseId: text, actual: text, evidence: z.array(text).max(20)})).min(1).max(100);
 }
@@ -53,7 +84,7 @@ export const operationControlSchema=z.strictObject({feature:z.enum(['assistant',
 export type OperationControl=z.infer<typeof operationControlSchema>;
 export interface QualityFeedback {id:number;reference:string;source:QualitySource;category:typeof feedbackCategories[number];correction:string;state:'pending'|'accepted'|'disagreed'|'rejected';createdAt:string;canReview:boolean;provenance:Record<string,unknown>}
 export interface QualityDatasetRow {id:number;reference:string;definition:QualityDataset;state:'draft'|'approved';sha256:string;canApprove:boolean}
-export interface QualityEvaluationRow {id:number;reference:string;datasetId:number;candidate:QualityCandidate;result:QualityEvaluationResult;state:'draft'|'approved';canApprove:boolean;createdAt:string;reviewedAt:string|null}
+export interface QualityEvaluationRow {id:number;reference:string;datasetId:number;candidate:RetainedQualityCandidate;result:QualityEvaluationResult;state:'draft'|'approved';canApprove:boolean;createdAt:string;reviewedAt:string|null}
 export interface QualityEvaluationResult {total:number;passed:number;criticalFailures:number;regressions:string[];cases:Array<{caseId:string;passed:boolean}>;eligible:boolean;measurement:'synthetic_contract'|'reviewed_provider_results'}
 export interface QualitySnapshot {feedback:QualityFeedback[];datasets:QualityDatasetRow[];evaluations:QualityEvaluationRow[];hasMore:{feedback:boolean;datasets:boolean;evaluations:boolean};canOperate:boolean;canEvaluate:boolean;operations:QualityOperations|null}
 export interface QualityOperations {asOf:string;controls:Array<{feature:'assistant'|'dms_jobs';companyId:number|null;companyName:string|null;revision:number;paused:boolean;dailyLimit:number|null;dailyUsd:number|null}>;versions:{contract:string;preparation:string};queue:Record<string,number>;usage:{calls:number;knownCostUsd:number;unknownCostCalls:number;inputTokens:number|null;outputTokens:number|null;unknownTokenCalls:number;latencySample:number;averageLatencyMs:number|null};profiles:{active:number;draft:number;stale:number};companies:Array<{id:number;name:string}>;models:Array<{code:string;model:string|null;enabled:boolean;purpose:string}>;freshness:{lastIndexUpdate:string|null;pendingChunks:number;failedChunks:number;pendingReviews:number};heldTurns:Array<{id:number;reference:string;state:string;createdAt:string}>}

@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/dms-evidence-recovery-20261210']
+    branches: ['codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210']
 permissions:
   contents: read
 concurrency:
@@ -40,7 +40,7 @@ jobs:
         run: |
           npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
           npm test --prefix workers/sharepoint-agent
-          node --test tooling/schema/dms-release-ledger.test.mjs
+          node --test tooling/schema/dms-release-ledger.test.mjs tooling/release/dms-railway-pins.test.mjs
           node --test tooling/dms/hr-inventory-reconciliation.test.mjs tooling/dms/hr-verified-review-bindings.test.mjs
           docker build -q --tag dms-ci --label "org.opencontainers.image.revision=$GITHUB_SHA" workers/sharepoint-agent
           docker run --rm --network none --entrypoint node dms-ci --check worker.mjs
@@ -81,6 +81,16 @@ jobs:
               };
               assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
               const identity = readDmsFourWorkerConfig(env,mode).identity;
+              const nativeImage = 'fixture.railway-registry.com/' + env.RAILWAY_SERVICE_ID + '@sha256:' + 'a'.repeat(64);
+              const rail = {...env, DMS_FOUR_RELEASE_TRANSPORT:'railway_git',
+                DMS_FOUR_WORKER_IMAGE:nativeImage, DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify({...pins, workerImage:nativeImage})};
+              assert.deepEqual(readDmsFourWorkerConfig(rail,mode).identity,identity);
+              assert.throws(()=>readDmsFourWorkerConfig({...rail,RAILWAY_GIT_COMMIT_SHA:undefined},mode));
+              assert.throws(()=>readDmsFourWorkerConfig({...rail,DMS_FOUR_RELEASE_TRANSPORT:undefined},mode));
+              assert.throws(()=>readDmsFourWorkerConfig({...rail,RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555554'},mode));
+              const changed='b'.repeat(64);
+              assert.throws(()=>readDmsFourWorkerConfig({...rail,DMS_FOUR_WORKER_BUILD_REVISION:mode==='dms_intake'?'intake-'+changed:sourceCommit,
+                DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify({...pins,workerImage:nativeImage,intakeArtifactSha256:changed})},mode));
               const isRoot = mode === 'dms_intake' && intakeScope === 'hr_root';
               assert.equal(identity.intakeScopeSha256, isRoot ? pins.intakeScopeSha256 : undefined);
               assert.equal(identity.intakeSourceKey, isRoot ? 'source_A' : undefined);

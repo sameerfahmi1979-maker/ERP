@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import { ConnectionError } from './connection.mjs';
+import { readDmsPilotConfig } from './dms-pilot.mjs';
 import { createDmsFourWorkerClient, readDmsFourWorkerConfig, runDmsFourQueueStep, runDmsFourWorkerTick, verifyDmsFourIntakeArtifact } from './dms-four-worker.mjs';
 
 const env = {
@@ -353,6 +358,111 @@ function livePlanFixture(mode, scope = 'pilot') {
     DMS_FOUR_WORKER_ERP_ORIGIN: 'https://erp.algt.net',
   };
 }
+
+const railwayServiceId = '12345678-abcd-4234-9234-123456789abc';
+const railwayHost = 'registry-us-west1.railway-registry.com';
+
+function directGitFixture(mode, scope = 'pilot', digest = 'c'.repeat(64), image) {
+  const launch = livePlanFixture(mode, scope);
+  const workerImage = image ?? railwayHost + '/' + railwayServiceId + '@sha256:' + 'b'.repeat(64);
+  const manifest = JSON.parse(launch.DMS_FOUR_WORKER_RELEASE_MANIFEST);
+  return {
+    ...launch,
+    DMS_FOUR_RELEASE_TRANSPORT: 'railway_git',
+    RAILWAY_GIT_COMMIT_SHA: manifest.sourceCommit,
+    RAILWAY_SERVICE_ID: railwayServiceId,
+    DMS_FOUR_WORKER_SERVICE_ID: railwayServiceId,
+    DMS_FOUR_WORKER_IMAGE: workerImage,
+    DMS_FOUR_WORKER_BUILD_REVISION: mode === 'dms_intake' ? 'intake-' + digest : manifest.sourceCommit,
+    DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify({ ...manifest, workerImage, intakeArtifactSha256: digest }),
+    ...(mode === 'dms_intake' && scope === 'hr_root' ? { DMS_FOUR_INTAKE_SOURCE_KEY: 'source_A' } : {}),
+  };
+}
+
+test('direct Git requires an explicit transport, matching Git SHA and exact Railway service repository', () => {
+  const mode = 'dms_review';
+  const launch = directGitFixture(mode);
+  const reject = runtime => assert.throws(() => readDmsFourWorkerConfig(runtime, mode), /release_unverified/);
+  for (const transport of [undefined, '', 'image', 'RAILWAY_GIT', 'railway_git ']) {
+    reject({ ...launch, DMS_FOUR_RELEASE_TRANSPORT: transport });
+  }
+  for (const transport of ['', 'image', 'railway_git']) {
+    reject({ ...livePlanFixture(mode), DMS_FOUR_RELEASE_TRANSPORT: transport });
+    reject({ ...env, DMS_FOUR_RELEASE_TRANSPORT: transport });
+  }
+  for (const sha of [undefined, '', 'f'.repeat(40)]) reject({ ...launch, RAILWAY_GIT_COMMIT_SHA: sha });
+  reject({ ...launch, DMS_FOUR_WORKER_BUILD_REVISION: 'd'.repeat(40) });
+  reject({ ...launch, DMS_FOUR_WORKER_IMAGE: launch.DMS_FOUR_WORKER_IMAGE.replace(/b$/, 'c') });
+  const pin = '@sha256:' + 'b'.repeat(64);
+  const repo = railwayHost + '/' + railwayServiceId;
+  for (const image of [repo + pin, 'https://' + repo + pin, railwayHost + ':443/' + railwayServiceId + pin]) {
+    reject({ ...directGitFixture(mode, 'pilot', undefined, image),
+      DMS_FOUR_RELEASE_TRANSPORT: undefined, RAILWAY_GIT_COMMIT_SHA: undefined });
+  }
+  for (const image of [
+    'ghcr.io/' + railwayServiceId + pin, 'railway-registry.com/' + railwayServiceId + pin,
+    railwayHost + '.example.invalid/' + railwayServiceId + pin, railwayHost + ':443/' + railwayServiceId + pin,
+    '-bad.railway-registry.com/' + railwayServiceId + pin, railwayHost + '/other/' + railwayServiceId + pin,
+    railwayHost + '/12345678-abcd-4234-9234-123456789abd' + pin,
+    repo + '/other' + pin, repo + ':latest' + pin, repo + ':latest', repo + '@sha256:' + '0'.repeat(64),
+  ]) reject(directGitFixture(mode, 'pilot', undefined, image));
+  for (const id of ['intake-fixture', '00000000-0000-0000-0000-000000000000']) {
+    reject({ ...directGitFixture(mode, 'pilot', undefined, railwayHost + '/' + id + pin),
+      RAILWAY_SERVICE_ID: id, DMS_FOUR_WORKER_SERVICE_ID: id });
+  }
+});
+
+// Model the container's fixed module URL and redirect only its installation
+// directory into a temporary fixture. Startup and file hashing run unchanged.
+function installedWorkerConfig(directory) {
+  const source = readFileSync(new URL('./dms-four-worker.mjs', import.meta.url), 'utf8')
+    .replace(/^import .*;$/gm, '').replace(/^export /gm, '')
+    .replaceAll('import.meta.url', 'moduleUrl').replaceAll("'/opt/sharepoint-agent'", 'directory');
+  return runInNewContext(source + '\nreadDmsFourWorkerConfig', {
+    directory, moduleUrl: 'file:///opt/sharepoint-agent/dms-four-worker.mjs',
+    URL, ConnectionError, readDmsPilotConfig, createHash, join,
+    closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync,
+  });
+}
+
+test('all four direct Git workers enforce the same installed 24-file hash and retain Intake-only scope', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dms-railway-git-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const names = readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8')
+    .split(/\r?\n/).filter(line => line.startsWith('COPY '))
+    .flatMap(line => line.split(/\s+/).slice(1, -1).filter(name => !name.startsWith('--'))).sort();
+  assert.equal(names.length, 24);
+  const sha = input => createHash('sha256').update(input).digest('hex');
+  const digest = files => sha(files.map(name => sha(readFileSync(join(directory, name))) + '  ' + name + '\n').join(''));
+  for (const name of names) writeFileSync(join(directory, name), name);
+  const expected = digest(names);
+  const installed = installedWorkerConfig(directory);
+  for (const mode of ['dms_intake', 'dms_ai_fill', 'dms_review', 'dms_lifecycle']) {
+    for (const scope of ['pilot', 'hr_root']) {
+      const launch = directGitFixture(mode, scope, expected);
+      assert.throws(() => readDmsFourWorkerConfig(launch, mode), /artifact_unverified/);
+      const { identity } = installed(launch, mode);
+      assert.equal(identity.serviceId, railwayServiceId);
+      assert.equal(identity.buildRevision, mode === 'dms_intake' ? 'intake-' + expected : launch.RAILWAY_GIT_COMMIT_SHA);
+      const rootIntake = mode === 'dms_intake' && scope === 'hr_root';
+      assert.equal(identity.intakeSourceKey, rootIntake ? 'source_A' : undefined);
+      assert.equal(identity.intakeScopeSha256, rootIntake ? 'd'.repeat(64) : undefined);
+      if (rootIntake) {
+        assert.throws(() => installed({ ...launch, DMS_FOUR_INTAKE_SOURCE_KEY: undefined }, mode), /source_unverified/);
+        assert.throws(() => installed({ ...launch, DMS_FOUR_INTAKE_SCOPE: 'pilot' }, mode), /release_unverified/);
+      }
+      writeFileSync(join(directory, 'ledger.mjs'), 'changed');
+      assert.throws(() => installed(launch, mode), /artifact_unverified/);
+      writeFileSync(join(directory, 'ledger.mjs'), 'ledger.mjs');
+    }
+  }
+  // Even a matching hash cannot authorize a different file set.
+  rmSync(join(directory, 'ledger.mjs'));
+  const incomplete = names.filter(name => name !== 'ledger.mjs');
+  writeFileSync(join(directory, 'other.mjs'), 'ledger.mjs');
+  const substituted = digest([...incomplete, 'other.mjs'].sort());
+  assert.throws(() => installed(directGitFixture('dms_review', 'pilot', substituted), 'dms_review'), /artifact_unverified/);
+});
 
 test('live worker startup requires all release pins even on a direct Railway Git deployment', () => {
   for (const mode of ['dms_ai_fill', 'dms_review', 'dms_lifecycle']) {

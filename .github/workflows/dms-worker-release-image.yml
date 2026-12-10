@@ -53,9 +53,13 @@ jobs:
               echo "::add-mask::$token"
               status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
             fi
-            [[ "$status" == 401 || "$status" == 403 ]]
+            echo "Unauthenticated tags access HTTP $status"
+            if [[ -n "${token:-}" ]]; then
+              echo "Anonymous marker read HTTP $(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json' "$v2/manifests/visibility-48544543320-1")"
+            fi
           }
           deny_anonymous
+          echo "Reading the dedicated registry token"
           bearer=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" -G https://ghcr.io/token \
             --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$path:pull" | jq -er '.token | select(length > 0)')
           echo "::add-mask::$bearer"

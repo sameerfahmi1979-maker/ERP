@@ -299,6 +299,9 @@ test('Railway binds only Intake to its reviewed artifact and scopes the preserve
       assert.equal(runtime.DMS_FOUR_WORKER_RELEASE_MANIFEST, release.DMS_FOUR_INTAKE_RELEASE_MANIFEST);
       assert.equal(runtime.DMS_FOUR_INTAKE_RELEASE_MANIFEST, undefined);
       assert.equal(runtime.DMS_FOUR_INTAKE_ARTIFACT_SHA256, undefined);
+      assert.equal(runtime.DMS_HR_INVENTORY_ENABLED, intake ? preserved : undefined);
+      assert.equal(runtime.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS, intake ? preserved : undefined);
+      assert.equal(runtime.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256, intake ? preserved : undefined);
       assert.equal(runtime.GRAPH_CLIENT_SECRET, intake ? preserved : undefined);
       assert.equal(runtime.GRAPH_SOURCE_FOLDER_ID, intake ? preserved : undefined);
       assert.equal(runtime.GRAPH_PILOT_FOLDER_ID, intake && scope === 'pilot' ? preserved : undefined);
@@ -425,13 +428,14 @@ function installedWorkerConfig(directory) {
   });
 }
 
-test('all four direct Git workers enforce the same installed 24-file hash and retain Intake-only scope', t => {
+test('all four direct Git workers enforce the same installed 25-file hash and retain Intake-only scope', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dms-railway-git-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const names = readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8')
     .split(/\r?\n/).filter(line => line.startsWith('COPY '))
     .flatMap(line => line.split(/\s+/).slice(1, -1).filter(name => !name.startsWith('--'))).sort();
-  assert.equal(names.length, 24);
+  assert.equal(names.length, 25);
+  assert.ok(names.includes('root-inventory.mjs'));
   const sha = input => createHash('sha256').update(input).digest('hex');
   const digest = files => sha(files.map(name => sha(readFileSync(join(directory, name))) + '  ' + name + '\n').join(''));
   for (const name of names) writeFileSync(join(directory, name), name);
@@ -451,9 +455,11 @@ test('all four direct Git workers enforce the same installed 24-file hash and re
         assert.throws(() => installed({ ...launch, DMS_FOUR_INTAKE_SOURCE_KEY: undefined }, mode), /source_unverified/);
         assert.throws(() => installed({ ...launch, DMS_FOUR_INTAKE_SCOPE: 'pilot' }, mode), /release_unverified/);
       }
-      writeFileSync(join(directory, 'ledger.mjs'), 'changed');
-      assert.throws(() => installed(launch, mode), /artifact_unverified/);
-      writeFileSync(join(directory, 'ledger.mjs'), 'ledger.mjs');
+      for (const name of ['ledger.mjs', 'root-inventory.mjs']) {
+        writeFileSync(join(directory, name), 'changed');
+        assert.throws(() => installed(launch, mode), /artifact_unverified/);
+        writeFileSync(join(directory, name), name);
+      }
     }
   }
   // Even a matching hash cannot authorize a different file set.

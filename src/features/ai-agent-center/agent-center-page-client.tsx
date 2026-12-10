@@ -50,6 +50,24 @@ const dateTime = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Dubai", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 
+function CompanyInventory({ inventory }: { inventory: AgentCenterSnapshot["rootInventory"] }) {
+  return <section className="ac-view-toolbar" aria-label="Company HR source inventory">
+    <strong>HR source inventory</strong>
+    <div className="ac-monitor-scope">
+      {!inventory ? <span>Inventory unavailable</span> : <>
+        {inventory.counts && inventory.observedAt ? <>
+          <span>{inventory.counts.folders.toLocaleString("en-US")} folders</span>
+          <span>{inventory.counts.files.toLocaleString("en-US")} files in total</span>
+          <span>{inventory.counts.reservedFiles.toLocaleString("en-US")} reserved files included</span>
+          <span>Last complete scan <time dateTime={inventory.observedAt}>{dateTime.format(new Date(inventory.observedAt))} GST</time></span>
+        </> : <span>Awaiting first complete inventory</span>}
+        {!inventory.enabled ? <span>Inventory paused</span> : inventory.delayed
+          ? <span>Inventory check delayed</span> : inventory.refreshing && <span>Full inventory in progress</span>}
+      </>}
+    </div>
+  </section>;
+}
+
 function monitorLane(stage: Monitor["events"][number]["stage"]) {
   return monitorWorkers.find(worker => worker.stage === stage)?.key ?? null;
 }
@@ -243,9 +261,9 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const feed = classifyFeed(confirmedAt ?? null, now, activityQuery.isError);
   const branches = choices.find(choice => choice.id === companyId)?.branches ?? [];
   const companyRuntime = monitor?.scopeRuntimes?.find(scope => scope.branchId === null);
-  const canSelectCompanyOnly = companyOnly || !!companyRuntime;
+  const canSelectCompanyOnly = companyOnly || !!companyRuntime || snapshot?.canViewCompanyScope === true;
   const canChooseBranch = canInspectControls && branches.length > 0;
-  const showScopeNavigation = aggregate && (canChooseBranch || !!companyRuntime);
+  const showScopeNavigation = aggregate && (canChooseBranch || canSelectCompanyOnly);
   const selectedCase = caseData?.selectedCase?.id === caseId ? caseData.selectedCase : null;
   const projectedCase = caseData?.monitor?.selectedCase;
   const monitorCase = projectedCase && (projectedCase.caseId === caseId || projectedCase.legacyCaseId === caseId)
@@ -408,6 +426,8 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
         {!monitor && <span className="ac-status">Worker telemetry unavailable.</span>}
       </div>}
     </div>
+    {companyOnly && snapshot?.scope.companyOnly && view === "monitor" && moduleAgents.length > 0 &&
+      <CompanyInventory inventory={snapshot.rootInventory} />}
     {snapshot && moduleAgents.length > 0 ? <>
       {view === "monitor" ? <div className="ac-totals ac-monitor-totals" aria-label="All monitored results in this scope">
         <strong>All time</strong>
@@ -435,7 +455,7 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
             runtimeLabel={(mapRuntime?.runtime ? mapRuntime.lane.label : states[lane.key]?.label) ?? "Status unavailable"}
             canInspect={canInspectScopeControls && view === "map"} projectedState={aggregate ? undefined : mapRuntime?.runtime}
             scopeNavigation={showScopeNavigation && <WorkerScopeNavigation boundBranches={mapRuntime?.boundBranches ?? []}
-              canChooseBranch={canChooseBranch} hasCompanyScope={!!companyRuntime}
+              canChooseBranch={canChooseBranch} hasCompanyScope={canSelectCompanyOnly}
               onSelect={selectScope} onChooseBranch={() => branchPicker.current?.focus()} />}
             projectionConfirmedAt={monitor?.confirmedAt}
             onControlChanged={refreshActivity} />
@@ -450,7 +470,7 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
             projectionConfirmedAt={monitor?.confirmedAt}
             onControlChanged={refreshActivity}
             scopeNavigation={showScopeNavigation && <WorkerScopeNavigation boundBranches={boundBranches}
-              canChooseBranch={canChooseBranch} hasCompanyScope={!!companyRuntime}
+              canChooseBranch={canChooseBranch} hasCompanyScope={canSelectCompanyOnly}
               onSelect={selectScope} onChooseBranch={() => branchPicker.current?.focus()} />}>
             {runtime && <dl className="ac-runtime-metrics">
               {!aggregate && <>

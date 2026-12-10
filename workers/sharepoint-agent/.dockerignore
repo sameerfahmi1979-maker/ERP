@@ -10,6 +10,7 @@
 !dms-review-worker.mjs
 !dms-four-worker.mjs
 !dms-four-intake.mjs
+!root-inventory.mjs
 !employee-lifecycle*.mjs
 *.test.mjs
 !Dockerfile

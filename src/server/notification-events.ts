@@ -176,7 +176,36 @@ async function configuredDmsNoticeRecipients(
  return await documentAllowed(db,ctx,documentId,null,false)?[profileId]:[];
 }
 
+const exceptionObserverSnapshot = z.strictObject({
+ document_id: z.null(),
+ upload_session_id: positive,
+ pipeline_case_id: positive,
+ pipeline_result_id: positive,
+ observer_profile_id: positive,
+ observer_revision: positive,
+});
+
+async function exceptionObserverRecipients(
+ event: NotificationEvent, db: DB, considered: Set<number> | undefined, options: RoutingOptions,
+): Promise<number[]> {
+ if (event.source_table !== 'dms_review_queue') return [];
+ const parsed = exceptionObserverSnapshot.safeParse(event.source_snapshot);
+ if (!parsed.success) return [];
+ const { observer_profile_id: profileId, upload_session_id: intakeId } = parsed.data;
+ if (options.candidateIds && !options.candidateIds.includes(profileId)) return [];
+ considered?.add(profileId);
+ const native = await boundedQuery(db.rpc('f10_br1_exception_observer_recipient', {
+  p_event: event.id, p_profile: profileId,
+ }));
+ if (native.error || typeof native.data !== 'boolean') throw Error('Scoped DMS exception observer unavailable');
+ if (!native.data) return [];
+ if (options.discoverOnly) return [profileId];
+ const ctx = await recipientContext(profileId);
+ return ctx && await notificationUploadReviewAllowed(ctx, intakeId) ? [profileId] : [];
+}
+
 export async function resolveNotificationRecipients(event:NotificationEvent,db:DB,considered?:Set<number>,options:RoutingOptions={}):Promise<number[]>{
+ if (event.event_type === 'dms_pipeline_exception_observer') return exceptionObserverRecipients(event,db,considered,options);
  if(event.event_type==='dms_numbered_filing_committed'||event.event_type==='dms_br1_renewal_committed'){
   return configuredDmsNoticeRecipients(event,db,considered,options);
  }

@@ -13,6 +13,14 @@ it('completes through one authenticated atomic operation, not independent writes
  expect(await completeDmsRenewalRequest(8,input)).toMatchObject({success:true,data:receipt});
  expect(s.rpc).toHaveBeenCalledExactlyOnceWith('f07_complete_document_renewal',{p_request:8,p_replacement:22,p_version:null,p_expiry:'2028-02-29',p_notes:input.notes});expect(s.from).not.toHaveBeenCalled();
 });
+it('forwards the reviewed replacement version and expiry to the atomic renewal command',async()=>{
+ expect(await completeDmsRenewalRequest(8,{...input,replacement_version_id:91})).toMatchObject({success:true,data:receipt});
+ expect(s.rpc).toHaveBeenCalledExactlyOnceWith('f07_complete_document_renewal',{p_request:8,p_replacement:22,p_version:91,p_expiry:'2028-02-29',p_notes:input.notes});
+});
+it.each([0,-1,1.5,Number.MAX_SAFE_INTEGER+1])('rejects an invalid replacement version %s before dispatch',async version=>{
+ expect(await completeDmsRenewalRequest(8,{...input,replacement_version_id:version})).toMatchObject({success:false});
+ expect(s.rpc).not.toHaveBeenCalled();
+});
 it('retains a confirmed receipt when cache refresh fails',async()=>{s.cache.mockImplementation(()=>{throw Error('Synthetic postcommit cache failure');});expect(await completeDmsRenewalRequest(8,input)).toMatchObject({success:true});expect(s.rpc).toHaveBeenCalledTimes(1);});
 it('returns a confirmed idempotent replay without rebuilding reminders',async()=>{s.rpc.mockResolvedValue({data:{...receipt,replayed:true},error:null});expect(await completeDmsRenewalRequest(8,input)).toMatchObject({success:true,data:{replayed:true}});expect(s.from).not.toHaveBeenCalled();});
 it('denies a caller without a renewal capability before dispatch',async()=>{s.ctx.permissionCodes=[];expect(await completeDmsRenewalRequest(8,input)).toMatchObject({success:false});expect(s.rpc).not.toHaveBeenCalled();});

@@ -14,7 +14,7 @@ import { ERPCombobox } from "@/components/erp/combobox";
 import type { ERPComboboxOption } from "@/components/erp/combobox";
 import { DmsLoadError } from "@/features/dms/dms-load-error";
 import { useReadCacheOwner } from "@/components/layout/read-cache-boundary";
-import { RENEWAL_REPLACEMENT_SEARCH_LIMIT } from "@/lib/dms/renewal-completion";
+import { RENEWAL_REPLACEMENT_SEARCH_LIMIT, type RenewalReplacementPage } from "@/lib/dms/renewal-completion";
 import {
   completeDmsRenewalRequest,
   searchDmsDocumentsForRenewalReplacement,
@@ -49,7 +49,11 @@ export function DmsCompleteRenewalDialog({
   const admitted = owner?.identity != null && owner.isLive();
   const ownerKey = [owner?.identity?.authUserId, owner?.identity?.scopeVersion, owner?.generation];
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [replacementDocumentId, setReplacementDocumentId] = useState<number | null>(null);
+  const [selection, setSelection] = useState<{
+    row: RenewalReplacementPage["rows"][number];
+    renewalId: number;
+    generation: number;
+  } | null>(null);
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [cursors, setCursors] = useState<(number | null)[]>([null]);
@@ -81,10 +85,17 @@ export function DmsCompleteRenewalDialog({
   const loading = updatingSearch || loadingCandidates || candidatesFetching;
   const candidates = !admitted || loading || candidatesError ? [] : page?.rows ?? [];
   const nextBefore = admitted && !loading && !candidatesError ? page?.nextBefore : null;
-  const replacement = candidates.find((candidate) => candidate.id === replacementDocumentId);
+  const reviewed = selection?.renewalId === renewalId && selection.generation === owner?.generation
+    ? selection.row
+    : undefined;
+  const current = candidates.find((candidate) => candidate.id === reviewed?.id);
+  const selectionChanged = current !== undefined && (
+    current.current_version_id !== reviewed?.current_version_id || current.expiry_date !== reviewed?.expiry_date
+  );
+  const replacement = current && !selectionChanged ? reviewed : undefined;
 
   const reset = () => {
-    setReplacementDocumentId(null);
+    setSelection(null);
     setSearch("");
     setQuery("");
     setCursors([null]);
@@ -108,6 +119,7 @@ export function DmsCompleteRenewalDialog({
       const result = await completeDmsRenewalRequest(renewalId, {
         new_expiry_date: replacement.expiry_date ?? undefined,
         replacement_document_id: replacement.id,
+        ...(replacement.current_version_id !== undefined && { replacement_version_id: replacement.current_version_id }),
         notes: notes || undefined,
       });
 
@@ -173,7 +185,7 @@ export function DmsCompleteRenewalDialog({
               const value = event.target.value;
               if (value.trim() !== search.trim()) {
                 setCursors([null]);
-                setReplacementDocumentId(null);
+                setSelection(null);
               }
               setSearch(value);
             }}
@@ -190,8 +202,11 @@ export function DmsCompleteRenewalDialog({
             <>
               <ERPCombobox
                 ariaLabel="Replacement Document"
-                value={replacementDocumentId}
-                onValueChange={(value) => setReplacementDocumentId(value == null ? null : Number(value))}
+                value={replacement?.id ?? null}
+                onValueChange={(value) => {
+                  const row = candidates.find((candidate) => candidate.id === Number(value));
+                  setSelection(row && owner?.isLive() ? { row, renewalId, generation: owner.generation } : null);
+                }}
                 options={options}
                 placeholder="Select the uploaded replacement"
                 searchPlaceholder="Filter this page"
@@ -200,6 +215,11 @@ export function DmsCompleteRenewalDialog({
                 required
                 emptyText="No matching documents found."
               />
+              {selectionChanged && (
+                <p role="status" className="mt-1.5 text-sm text-muted-foreground">
+                  The replacement version or expiry changed. Review and select it again.
+                </p>
+              )}
             </>
           )}
           {admitted && (cursors.length > 1 || nextBefore) && (
@@ -207,7 +227,7 @@ export function DmsCompleteRenewalDialog({
               <Button type="button" size="sm" variant="outline" disabled={cursors.length === 1 || loading}
                 onClick={() => {
                   setCursors((current) => current.slice(0, -1));
-                  setReplacementDocumentId(null);
+                  setSelection(null);
                 }}>
                 Previous results
               </Button>
@@ -215,7 +235,7 @@ export function DmsCompleteRenewalDialog({
                 onClick={() => {
                   if (nextBefore == null) return;
                   setCursors([...cursors, nextBefore]);
-                  setReplacementDocumentId(null);
+                  setSelection(null);
                 }}>
                 Next results
               </Button>

@@ -1,5 +1,8 @@
 import { redirect } from "next/navigation";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { canManageBr1ExceptionNotices } from "@/lib/dms/review-queue/br1-exception-notices";
+import { readScopeVersion } from "@/lib/reads/scope-version";
+import { Br1ExceptionNotices } from "@/features/dms/review-queue/br1-exception-notices";
 import { getDmsReviewQueueItems, getDmsReviewQueueCounts,getDmsReviewQueueItem } from "@/server/actions/dms/review-queue";
 import { isDmsAiReviewEnabled } from "@/lib/dms/review-queue/review-queue-upsert";
 import { ERPPageHeader } from "@/components/erp/page-header";
@@ -22,6 +25,9 @@ export default async function DmsReviewQueuePage({searchParams}:{searchParams?:P
     redirect("/access-denied");
   }
 
+  const noticeSettings = authContext.profile && canManageBr1ExceptionNotices(authContext)
+    ? <Br1ExceptionNotices owner={{authUserId: authContext.profile.auth_user_id, scopeVersion: readScopeVersion(authContext)}}/>
+    : null;
   const reviewEnabled = await isDmsAiReviewEnabled();
   const opening=await searchParams??{};
 
@@ -33,6 +39,7 @@ export default async function DmsReviewQueuePage({searchParams}:{searchParams?:P
           description="AI-powered document review queue."
           breadcrumbs={[{ label: "DMS", href: "/dms" }, { label: "Review Queue" }]}
         />
+        {noticeSettings}
         <div className="rounded-md border border-amber-200 bg-amber-50 p-6 text-sm text-amber-800">
           <p className="font-semibold">DMS Review Queue is not enabled.</p>
           <p className="mt-1">Contact your administrator if document review should be available to your team.</p>
@@ -67,6 +74,7 @@ export default async function DmsReviewQueuePage({searchParams}:{searchParams?:P
         breadcrumbs={[{ label: "DMS", href: "/dms" }, { label: "Review Queue" }]}
       />
 
+      {noticeSettings}
       <DmsReviewQueuePageClient
         initialItems={itemsResult.data?.items ?? []}
         initialTotal={itemsResult.data?.total ?? 0}

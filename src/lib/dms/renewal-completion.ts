@@ -15,6 +15,7 @@ const renewalReplacementCandidateSchema = z.object({
   title: z.string(),
   expiry_date: z.iso.date().nullable(),
   status: z.enum(["active", "approved"]),
+  current_version_id: dmsLifecycleId.optional(),
 }).strict();
 export const renewalReplacementPageSchema = z.object({
   rows: z.array(renewalReplacementCandidateSchema).max(RENEWAL_REPLACEMENT_PAGE_SIZE),

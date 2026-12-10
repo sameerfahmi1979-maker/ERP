@@ -192,3 +192,109 @@ describe("scheduled filing authorization", () => {
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 });
+
+describe("authenticated inventory observation", () => {
+  const lease = "00000000-0000-4000-8000-000000000012";
+  const sourceKey = "fixture-source";
+  const digest = "a".repeat(64);
+  const pins = { intakeSourceKey: sourceKey, intakeScopeSha256: digest };
+  const claim = { action: "inventory_observe", observation: { operation: "claim", lease } };
+  const registered = { ...intake, sourceKey };
+  const cursor = "https://graph.microsoft.com/v1.0/drives/fixture/items/root/delta?$deltatoken=next";
+  const revision = "9007199254740993";
+  const common = {
+    p_company: scope.companyId, p_branch: scope.branchId, p_worker: scope.serviceId,
+    p_build: command.buildRevision, p_source: sourceKey, p_actor: intake.actorId, p_lease: lease,
+    p_cursor: null, p_terminal: null, p_items: null, p_error: null, p_retry_seconds: null,
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({ intake: registered, review }));
+  });
+
+  it("claims with native session, bound actor and registered pilot source only", async () => {
+    const data = {
+      state: "claimed", revision, generation: "1", cursor: null, tenant: lease, client: userId,
+      drive: "fixture", root: "root", index: "index", catalog: "catalog", pilot: "pilot",
+      site: "fixture.sharepoint.com," + lease + "," + userId,
+    };
+    mocks.workerRpc.mockResolvedValue({ data });
+    const response = await post(claim);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ success: true, data });
+    expect(mocks.userRpc).toHaveBeenCalledExactlyOnceWith("f03_current_session_valid");
+    expect(mocks.workerRpc).toHaveBeenCalledExactlyOnceWith("dms_hr_inventory_run", {
+      ...common, p_action: "claim", p_revision: null,
+    });
+    expect(mocks.serviceFiling).not.toHaveBeenCalled();
+  });
+
+  it("refuses missing, downgraded or substituted root pins before looking up the actor", async () => {
+    vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({
+      intake: { ...registered, intakeScopeSha256: digest }, review,
+    }));
+    for (const mismatch of [
+      {}, { intakeSourceKey: sourceKey }, { intakeScopeSha256: digest },
+      { ...pins, intakeSourceKey: "other" }, { ...pins, intakeScopeSha256: "c".repeat(64) },
+      { ...pins, branchId: 35 }, { ...pins, companyId: 56 }, { ...pins, serviceId: "different" },
+    ]) expect((await post({ ...claim, ...mismatch })).status).toBe(401);
+    expect(mocks.getUser).not.toHaveBeenCalled();
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+    mocks.workerRpc.mockResolvedValue({ data: { state: "paused" } });
+    expect(await (await post({ ...claim, ...pins })).json()).toEqual({ success: true, data: { state: "paused" } });
+    expect(mocks.workerRpc).toHaveBeenCalledExactlyOnceWith("dms_hr_inventory_run", {
+      ...common, p_action: "claim", p_revision: null,
+    });
+  });
+
+  it("cannot borrow a source, another stage, a revoked session or a sibling assignment", async () => {
+    expect((await post({ ...claim, agent: "review" })).status).toBe(400);
+    expect((await post({ ...claim, ...pins })).status).toBe(401);
+    expect((await post(claim, "")).status).toBe(401);
+    mocks.userRpc.mockResolvedValueOnce({ data: false });
+    expect((await post(claim)).status).toBe(403);
+    mocks.adminRpc.mockResolvedValueOnce({ data: { ...graph,
+      assignments: [{ role_id: 1, owner_company_id: scope.companyId, branch_id: scope.branchId + 1 }] } });
+    expect((await post(claim)).status).toBe(403);
+    vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({ intake, review }));
+    expect((await post(claim)).status).toBe(403);
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+
+  it("forwards the lease, exact revision and page once without claiming or finishing pipeline jobs", async () => {
+    const items = [{ id: digest, parent: null, kind: "folder", version: null, name: digest, bytes: 0 }];
+    const data = { state: "committed", revision: "9007199254740994", terminal: true };
+    mocks.workerRpc.mockResolvedValue({ data });
+    const response = await post({ ...claim, observation: { operation: "page", lease, revision, cursor, terminal: true, items } });
+    expect(await response.json()).toEqual({ success: true, data });
+    expect(mocks.workerRpc).toHaveBeenCalledExactlyOnceWith("dms_hr_inventory_run", {
+      ...common, p_action: "page", p_revision: revision, p_cursor: cursor, p_terminal: true, p_items: items,
+    });
+  });
+
+  it.each(["retry", "resync"])("forwards bounded %s recovery only for the supplied lease", async operation => {
+    const error = operation === "resync" ? "graph_http_410" : "graph_http_429";
+    mocks.workerRpc.mockResolvedValue({ data: { state: "deferred" } });
+    const response = await post({ ...claim, observation: { operation, lease, revision, error, retrySeconds: 45 } });
+    expect(await response.json()).toEqual({ success: true, data: { state: "deferred" } });
+    expect(mocks.workerRpc).toHaveBeenCalledExactlyOnceWith("dms_hr_inventory_run", {
+      ...common, p_action: operation, p_revision: revision, p_error: error, p_retry_seconds: 45,
+    });
+  });
+
+  it("rejects unexpected RPC data and reports stale or denied work without replay", async () => {
+    mocks.workerRpc.mockResolvedValueOnce({ data: { state: "idle", nextAt: null, unexpected: "private" } })
+      .mockResolvedValueOnce({ error: { code: "42501", message: "private" } })
+      .mockResolvedValueOnce({ data: { state: "stale" } });
+    const invalid = await post(claim);
+    expect(invalid.status).toBe(503);
+    expect(await invalid.text()).not.toContain("private");
+    const denied = await post(claim);
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).not.toContain("private");
+    const retry = { operation: "retry", lease, revision, error: "source_check_unavailable", retrySeconds: 60 };
+    expect(await (await post({ ...claim, observation: retry })).json()).toEqual({ success: true, data: { state: "stale" } });
+    expect(mocks.workerRpc).toHaveBeenCalledTimes(3);
+  });
+});

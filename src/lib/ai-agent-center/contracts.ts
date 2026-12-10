@@ -57,7 +57,7 @@ export const agentCenterCaseSchema = z.strictObject({
   documentId: id.nullable(),
   dmsNumber: z.string().max(100).nullable(),
   stage: z.enum(["intake", "extraction", "validation", "linking"]),
-  status: z.enum(["queued", "running", "review", "filed", "duplicate", "failed", "exception"]),
+  status: z.enum(["queued", "running", "review", "filed", "discarded", "duplicate", "failed", "exception"]),
   discoveredAt: timestamp.nullable(),
   uploadedAt: timestamp.nullable(),
   startedAt: timestamp.nullable(),
@@ -97,4 +97,30 @@ export const agentCenterSnapshotSchema = z.strictObject({
   monitor: agentCenterMonitorSchema.optional(),
 });
 
-export type AgentCenterSnapshot = z.infer<typeof agentCenterSnapshotSchema>;
+// Validate the dashboard separately. The legacy workflow read cannot supply company inventory.
+const generation = z.string().regex(/^[0-9]+$/);
+const count = z.int().nonnegative();
+export const rootInventorySchema = z.strictObject({
+  enabled: z.boolean(),
+  revision: generation,
+  generation,
+  publishedGeneration: generation.nullable(),
+  observedAt: timestamp.nullable(),
+  attemptAt: timestamp.nullable(),
+  nextAt: timestamp,
+  error: z.string().regex(/^[a-z][a-z0-9_]{0,59}$/).nullable(),
+  counts: z.strictObject({
+    folders: count, files: count, otherItems: count, reservedFiles: count, pilotFiles: count, bytes: count,
+  }).nullable(),
+}).refine(value => (value.counts === null) === (value.observedAt === null)
+  && (value.counts === null) === (value.publishedGeneration === null)
+  && (!value.counts || value.counts.reservedFiles <= value.counts.files))
+  .transform(({ enabled, observedAt, generation, publishedGeneration, error, counts }) => ({
+    enabled, observedAt, delayed: error !== null, refreshing: publishedGeneration !== null && generation !== publishedGeneration,
+    counts: counts && { folders: counts.folders, files: counts.files, reservedFiles: counts.reservedFiles },
+  }));
+
+export type AgentCenterSnapshot = z.infer<typeof agentCenterSnapshotSchema> & {
+  canViewCompanyScope?: boolean;
+  rootInventory?: z.output<typeof rootInventorySchema> | null;
+};

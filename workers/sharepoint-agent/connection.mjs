@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const microsoftGraphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
@@ -10,6 +12,51 @@ const imageSignatures = new Map([
 ]);
 
 export class ConnectionError extends Error {}
+
+function registeredControlMatcher(env, config) {
+  const raw = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS;
+  const checksum = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256;
+  if (raw === undefined && checksum === undefined) {
+    if (env.DMS_HR_INVENTORY_ENABLED === '1') throw new ConnectionError('source_exclusion_registry_required');
+    return null;
+  }
+  const invalid = () => new ConnectionError('source_exclusion_registry_invalid');
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > 131072 || typeof checksum !== 'string' ||
+      !/^[a-f0-9]{64}$/i.test(checksum) || createHash('sha256').update(raw, 'utf8').digest('hex') !== checksum.toLowerCase()) throw invalid();
+  let registry;
+  try {
+    registry = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    throw invalid();
+  }
+  const scope = registry?.scope;
+  if (registry?.completeInventory !== true || registry.unconfirmedTestNameCount !== 0 ||
+      typeof scope?.tenantId !== 'string' || scope.tenantId.toLowerCase() !== config.tenantId.toLowerCase() ||
+      typeof scope.siteId !== 'string' || scope.siteId.toLowerCase() !== config.siteId ||
+      scope.driveId !== config.driveId || scope.sourceId !== config.sourceId ||
+      !Array.isArray(registry.reservedSubtrees) || !Array.isArray(registry.testItems)) throw invalid();
+  const reserved = new Map([['_agentindex', config.indexId], ['_document_catalog', config.catalogId]].filter(([, id]) => id));
+  for (const subtree of registry.reservedSubtrees) {
+    if (!subtree || !reserved.has(subtree.role) || reserved.get(subtree.role) !== subtree.itemId) throw invalid();
+    reserved.delete(subtree.role);
+  }
+  if (reserved.size) throw invalid();
+  // The gateway accepts at most 1,000 changes, including the final 100-item listing.
+  if (registry.testItems.length > 900) throw invalid();
+  const registered = new Set();
+  for (const item of registry.testItems) {
+    if (typeof item?.itemId !== 'string' || !itemId.test(item.itemId) || [config.sourceId, config.indexId, config.catalogId].includes(item.itemId) ||
+        typeof item.version !== 'string' || !/^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u.test(item.version) ||
+        !/^[1-9][0-9]{0,18}$/.test(String(item.caseId ?? ''))) throw invalid();
+    const key = JSON.stringify([item.itemId, item.version]);
+    if (registered.has(key)) throw invalid();
+    registered.add(key);
+  }
+  return {
+    matches: (id, version) => registered.has(JSON.stringify([id, version])),
+    versions: Object.freeze(registry.testItems.map(({ itemId: id, version }) => Object.freeze({ id, version }))),
+  };
+}
 
 export function readLoopbackOrigin(value) {
   let url;
@@ -76,6 +123,11 @@ export function readConnectionConfig(env, { intakeOnly = false } = {}) {
       throw new ConnectionError('dms_intake_scope_invalid');
     }
     checkIntakeScope(config, false);
+    const registry = registeredControlMatcher(env, config);
+    if (registry) {
+      config.isRegisteredControlVersion = registry.matches;
+      config.registeredControlVersions = registry.versions;
+    }
   }
   if (config.sourceId === config.indexId) throw new ConnectionError('distinct_folders_required');
   if (!env.GRAPH_CLIENT_SECRET?.trim()) throw new ConnectionError('missing_GRAPH_CLIENT_SECRET');
@@ -201,9 +253,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     if (!hrRoot) await verifyFolder('index', config.indexId, config.sourceId);
   }
 
-  async function readItem(id, signal, strictPermission = false) {
+  async function readItem(id, signal, strictPermission = false, controlMetadata = false) {
     try {
-      const item = await get('delta_item', `${driveURL}/items/${id}?$select=id,name,folder,file,remoteItem,parentReference,eTag,cTag,size`, signal);
+      const selection = 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (controlMetadata ? ',root,deleted' : '');
+      const item = await get('delta_item', `${driveURL}/items/${id}?$select=${selection}`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
       return item;
     } catch (error) {
@@ -286,14 +339,14 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return { cursor: page.cursor, more: page.more, changes };
   }
 
-  async function resolveAncestry(item, parents, signal, rejectRemote = false, strictPermission = false) {
+  async function resolveAncestry(item, parents, signal, rejectRemote = false, strictPermission = false, distinguishOutside = false) {
     if (reserved.has(item.id)) return null;
     const visited = new Set([item.id]);
     const ancestors = [];
     let current = item;
     while (current?.parentReference?.driveId === config.driveId && current.parentReference.id) {
       const parent = current.parentReference.id;
-      if (reserved.has(parent)) return null;
+      if (reserved.has(parent)) return distinguishOutside ? false : null;
       // Unknown drive siblings must not wedge the DMS cursor. Keep cycle checks strict.
       if (strictPermission && ancestors.length >= 32 && !visited.has(parent)) return null;
       if (typeof parent !== 'string' || !itemId.test(parent) || visited.has(parent) || ancestors.length >= 32) {
@@ -302,11 +355,13 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       ancestors.push(parent);
       if (parent === config.sourceId) return ancestors;
       visited.add(parent);
-      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal, strictPermission));
+      if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal, strictPermission, distinguishOutside));
       current = parents.get(parent);
       if (!current?.folder || (rejectRemote && current.remoteItem)) return null;
     }
-    return null;
+    // A readable drive root proves an outside location. A missing parent does not.
+    return distinguishOutside && current?.root && current.folder && current.parentReference?.driveId === config.driveId
+      ? false : null;
   }
 
   async function readChildren(folderId, signal, pageBudget) {
@@ -365,6 +420,40 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       if (!(error instanceof ConnectionError) || error.message !== 'reconciliation_file_metadata_invalid') throw error;
       return { id: item.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' };
     }
+  }
+
+  // A deliberately filtered directory listing carries no negative evidence about
+  // a registered item. Confirm its current version and ancestry using metadata.
+  async function readRegisteredControls(shutdown) {
+    const deadline = AbortSignal.timeout(60_000);
+    const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
+    const checks = [];
+    const checked = new Set();
+    for (const { id, version } of config.registeredControlVersions ?? []) {
+      if (checked.has(id)) continue;
+      checked.add(id);
+      let current;
+      let disposition = 'unknown';
+      try {
+        const item = await readItem(id, signal, true, true);
+        if (item?.deleted) disposition = 'removed';
+        else if (item?.file && !item.folder && !item.remoteItem) {
+          const ancestors = await resolveAncestry(item, new Map(), signal, true, true, true);
+          if (ancestors === false) disposition = 'outside';
+          else if (ancestors?.at(-1) === config.sourceId) current = reconciliationChange(item, ancestors);
+        }
+      } catch (error) {
+        if (!(error instanceof ConnectionError) || error.message !== 'delta_item_http_403') throw error;
+      }
+      if (current?.kind === 'file') {
+        // A revision of a registered control is a normal discovery. Never
+        // emit a whole-item tombstone for an earlier version of a live file.
+        checks.push(current.version === version ? current : { ...current, registeredVersion: version });
+      }
+      else checks.push({ kind: 'unavailable', id,
+        reason: 'control_' + disposition + '_' + createHash('sha256').update(version, 'utf8').digest('hex') });
+    }
+    return checks;
   }
 
   async function readReconciliationMetadata(rootId, id, version, shutdown) {
@@ -528,6 +617,9 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   // The employee lifecycle checks the signed authorization and the original hash.
   async function readReconciliationFile(record, folderId, shutdown) {
     const { id, version, etag, mime, size } = record ?? {};
+    if (config.isRegisteredControlVersion?.(id, version)) {
+      throw new ConnectionError('reconciliation_file_binding_invalid');
+    }
     if (typeof id !== 'string' || !itemId.test(id) || id === config.sourceId || reserved.has(id) ||
         typeof folderId !== 'string' || !itemId.test(folderId) || reserved.has(folderId) || id === folderId ||
         (hrRoot && (folderId !== config.sourceId || !Array.isArray(record.ancestors) ||
@@ -569,6 +661,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     verifySource,
     readChangePage,
     inventoryWindowUnchanged,
+    isRegisteredControlVersion: config.isRegisteredControlVersion,
+    readRegisteredControls,
     readReconciliationFolder,
     readReconciliationPage,
     readReconciliationMetadata,

@@ -27,6 +27,67 @@ function matchesUploadSignature(bytes, mime) {
   }
 }
 
+// These optional legacy inputs narrow four-worker Intake. The release scope
+// and the native lease remain separate mandatory checks. Do not fall back to
+// an unrestricted transfer when a configured mode cannot be verified.
+export function readDmsIntakePilotPolicy(env, graph, companyId, branchId) {
+  const raw = env.DMS_FOUR_INTAKE_MAX_BYTES;
+  const transport = env.DMS_FOUR_INTAKE_TRANSPORT;
+  const checkpoint = env.DMS_FOUR_INTAKE_CHECKPOINT_DIR;
+  const pins = [env.DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256, env.DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256,
+    env.DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256];
+  const configured = pins.some(value => value !== undefined);
+  if (!configured && raw === undefined && transport === undefined && checkpoint === undefined) return null;
+
+  const limit = Number(raw);
+  const invalid = () => new ConnectionError('dms_intake_pilot_configuration_invalid');
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(limit) ||
+      limit < maxBytes || limit > 6 * 1024 * 1024 || checkpoint !== undefined) throw invalid();
+  const expanded = limit > maxBytes;
+  if (expanded ? transport !== 'scoped-signed' : transport !== undefined || configured) throw invalid();
+
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const ids = [graph?.tenantId, graph?.siteId, graph?.driveId, graph?.sourceId];
+  const validId = id => Number.isSafeInteger(id) && id > 0;
+  if (expanded && (!pins.every(pin => typeof pin === 'string' && fingerprint.test(pin) && !/^0+$/.test(pin)) ||
+      !validId(companyId) || !(branchId === null || validId(branchId)) ||
+      !ids.every(id => typeof id === 'string' && id.trim().length > 0))) throw invalid();
+  if (expanded && (graph.scopedDelta === true ||
+      (env.DMS_FOUR_WORKER_SCOPED_DELTA !== undefined && env.DMS_FOUR_WORKER_SCOPED_DELTA !== 'false') ||
+      typeof graph.isRegisteredControlVersion !== 'function' ||
+      graph.registeredControlVersions?.length !== 1)) {
+    throw new ConnectionError('dms_intake_pilot_bound_exclusions_required');
+  }
+  const scope = expanded && [1, companyId, branchId, ...ids.map(hash)];
+  function reason(file, operationId, originalHash) {
+    if (!Number.isSafeInteger(file?.size) || file.size <= 0 || file.size > limit) return 'source_size_exceeded';
+    if (!['application/pdf', 'image/jpeg', 'image/png'].includes(file.mime)) return 'source_file_unsupported';
+    if (expanded && graph.isRegisteredControlVersion(file.id, file.version)) return 'source_registered_control';
+    if (file.size <= maxBytes) return null;
+    if (hash(JSON.stringify([...scope, file.id, file.version, file.etag, file.mime, file.size])) !== pins[0]) {
+      return 'source_outside_scoped_intake_pilot';
+    }
+    if (operationId !== undefined && (typeof operationId !== 'string' || !uuid.test(operationId) ||
+        hash(operationId) !== pins[1])) return 'operation_outside_scoped_intake_pilot';
+    if (originalHash !== undefined && originalHash !== pins[2]) return 'original_outside_scoped_intake_pilot';
+    return null;
+  }
+  // Call before the first download and on recovery. Only a verified, current
+  // ERP response may supply proof. A local expected hash is never that proof.
+  function proofReason(file, operationId, proof, reconcile = false) {
+    const hold = reason(file, operationId);
+    if (hold || file.size <= maxBytes) return hold;
+    if (typeof operationId !== 'string' || proof?.storageOnlyOperation !== operationId ||
+        proof.storageOnlyOriginalHash !== pins[2]) return 'native_storage_only_proof_required';
+    if (proof.status === 'unconfirmed') return null;
+    if (reconcile === true && proof.status === 'uploaded' && proof.originalHash === pins[2] &&
+        proof.byteCount === file.size && proof.mime === file.mime && validId(proof.intakeId)) return null;
+    return 'native_intake_outcome_unconfirmed';
+  }
+  return Object.freeze({ maxBytes: limit, observeControls: expanded,
+    requiresProof: file => expanded && file.size > maxBytes, reason, proofReason });
+}
+
 export function readDmsPilotConfig(env) {
   if (!env.AGENT_DMS_PILOT) return null;
   const isBatch = env.AGENT_DMS_PILOT === 'small_batch';
@@ -213,6 +274,17 @@ export function createDmsPilotClient(config, {
           !target.searchParams.get('token')) {
         throw new ConnectionError('pilot_invalid_storage_destination');
       }
+      if (fourWorkerIntake === true) {
+        // The admission service signs one sanitized, bounded filename per session.
+        const leaf = target.pathname.slice(`/storage/v1/object/upload/sign/dms-temp/sessions/${admission.code}/`.length);
+        const grant = target.searchParams.get('token');
+        if (!sessionCode.test(admission.code) || !/^[A-Za-z0-9._-]{1,200}$/.test(leaf) ||
+            leaf === '.' || leaf === '..' || target.searchParams.size !== 1 || !grant?.trim() ||
+            (allowCanonicalLiveOrigins && !bearerFormat.test(grant))) {
+          throw new ConnectionError('pilot_invalid_storage_destination');
+        }
+      }
+
       if (!Buffer.isBuffer(bytes) || bytes.length > uploadMaxBytes || !matchesUploadSignature(bytes, mime)) {
         throw new ConnectionError('pilot_invalid_upload_content');
       }

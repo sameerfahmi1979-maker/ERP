@@ -35,7 +35,7 @@ export const applicationFiles = Object.freeze([
   'employee-lifecycle-policy.mjs', 'employee-lifecycle-profiles.mjs', 'employee-lifecycle-readback.mjs',
   'employee-lifecycle-renewal.mjs', 'employee-lifecycle-start.mjs', 'employee-lifecycle-store.mjs',
   'employee-lifecycle-subject.mjs', 'employee-lifecycle.mjs', 'ledger.mjs',
-  'package-lock.json', 'package.json', 'worker.mjs',
+  'package-lock.json', 'package.json', 'root-inventory.mjs', 'worker.mjs',
 ]);
 
 function check(value, reason) {

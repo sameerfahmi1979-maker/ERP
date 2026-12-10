@@ -5,6 +5,7 @@ import {
   AGENT_CENTER_PERMISSIONS,
   agentCenterQuerySchema,
   agentCenterSnapshotSchema,
+  rootInventorySchema,
   type AgentCenterSnapshot,
 } from "@/lib/ai-agent-center/contracts";
 import { agentCenterMonitorSchema } from "@/lib/ai-agent-center/monitor";
@@ -90,7 +91,27 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
     ...telemetry.data,
     canControl: (branchId !== null || companyControlsEnabled) && telemetry.data.canControl,
   };
-  if (!query.companyOnly) return { success: true, data: { ...snapshot.data, monitor: monitorData } };
+  if (!query.companyOnly) {
+    // A company inventory may exist without a company-level worker or pipeline case.
+    return { success: true, data: {
+      ...snapshot.data, monitor: monitorData, canViewCompanyScope: canViewScope(companyId, null),
+    } };
+  }
+
+  let rootInventory: AgentCenterSnapshot["rootInventory"] = null;
+  if (!query.caseId) {
+    try {
+      const dashboard = await supabase.rpc("dms_hr_inventory_dashboard", { p_company: companyId })
+        .retry(false).abortSignal(AbortSignal.timeout(2500));
+      if (dashboard.error?.code === "42501") return { success: false, error: "Permission denied" };
+      if (!dashboard.error) {
+        const inventory = rootInventorySchema.safeParse(dashboard.data);
+        if (inventory.success) rootInventory = inventory.data;
+      }
+    } catch {
+      // Keep the authorized monitor available when the independent inventory read fails.
+    }
+  }
 
   // The legacy map RPC has no exact company-only selector. Keep its aggregate
   // cases and source heartbeat out of an explicitly company-only response.
@@ -109,6 +130,7 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
       confirmedAt: monitorData.confirmedAt,
       hasMore: false,
       monitor: monitorData,
+      rootInventory,
     },
   };
 }

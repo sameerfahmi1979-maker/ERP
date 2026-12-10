@@ -152,6 +152,59 @@ it("holds an issuer disagreement even if the type and source hash agree", async 
   ])).toMatchObject({ state: "held", reason: "issuer_conflict" });
 });
 
+const printedEstablishment = {
+  ...name, code: "employer", value: "Example Establishment", raw: "EXAMPLE ESTABLISHMENT", label: "Establishment Name",
+};
+const labourCardWitness = {
+  ...witness,
+  profileId: "work-permit", typeCode: "LABOUR_CARD", credentialDecision: credentialDecision(3),
+  fields: [
+    { ...name, code: "holder_name", label: "Person Name" },
+    printedEstablishment,
+    { ...name, code: "work_permit_reference", value: "CARD-001", raw: "CARD-001", label: "Card Number" },
+  ],
+};
+
+it("projects the original Labour Card establishment to the registered employer field in both review paths", async () => {
+  await writeWitnesses(labourCardWitness);
+  for (const savedType of [undefined, "LABOUR_CARD"]) {
+    const review = await verifyApprovedProfile(source, "LABOUR_CARD", savedType, [
+      { code: "employer_name", value: "example establishment" },
+    ]);
+    expect(review.state).toBe("verified");
+    if (review.state !== "verified") throw Error("Missing verified Labour Card evidence");
+    expect(mergeApprovedProfileFields(review, undefined).employer_name).toEqual(review.fields.employer);
+  }
+});
+
+it("holds a reported Labour Card employer that conflicts with the original establishment", async () => {
+  await writeWitnesses(labourCardWitness);
+  expect(await verifyApprovedProfile(source, "LABOUR_CARD", "LABOUR_CARD", [
+    { code: "employer_name", value: "Conflicting Establishment" },
+  ])).toEqual({ state: "held", reason: "issuer_conflict" });
+});
+
+it("keeps Labour Card establishment evidence out of temporary permits and unrelated printed roles", async () => {
+  await writeWitnesses(labourCardWitness);
+  for (const review of [
+    await verifyApprovedProfile(source, "TEMPORARY_WORK_PERMIT"),
+    await verifyApprovedProfile(source, "LABOUR_CARD", "TEMPORARY_WORK_PERMIT"),
+  ]) {
+    expect(review).toEqual({ state: "held", reason: "type_conflict" });
+    expect(mergeApprovedProfileFields(review, undefined).employer_name).toBeUndefined();
+  }
+
+  await writeWitnesses({
+    ...labourCardWitness,
+    fields: labourCardWitness.fields.map(field => (
+      field.code === "employer" ? { ...field, label: "Sponsor Name" } : field
+    )),
+  });
+  const sponsor = await verifyApprovedProfile(source, "LABOUR_CARD");
+  expect(sponsor.state).toBe("verified");
+  expect(mergeApprovedProfileFields(sponsor, undefined).employer_name).toBeUndefined();
+});
+
 it("matches a UAE country name to separately corroborated Emirates ID issuer evidence", async () => {
   const emiratesId = {
     ...witness,

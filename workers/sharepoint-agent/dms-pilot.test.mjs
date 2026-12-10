@@ -1,7 +1,89 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { createDmsPilotClient, readDmsPilotConfig, runDmsBatch, runDmsPilot } from './dms-pilot.mjs';
+import { createDmsPilotClient, readDmsIntakePilotPolicy, readDmsPilotConfig, runDmsBatch, runDmsPilot } from './dms-pilot.mjs';
+
+function retainedFixture() {
+  const hash = input => createHash('sha256').update(input).digest('hex');
+  const graph = {
+    tenantId: 'tenant', siteId: 'site', driveId: 'drive', sourceId: 'folder',
+    registeredControlVersions: [{ id: 'control', version: 'c:v1' }],
+    isRegisteredControlVersion: (id, version) => id === 'control' && version === 'c:v1',
+  };
+  const file = { id: 'item', version: 'c:v1', etag: 'etag', mime: 'application/pdf', size: 3 * 1024 * 1024 + 1 };
+  const operation = ['1'.repeat(8), '2222', '4444', '8555', '6'.repeat(12)].join('-');
+  const original = hash('synthetic original');
+  const env = {
+    DMS_FOUR_INTAKE_MAX_BYTES: String(6 * 1024 * 1024),
+    DMS_FOUR_INTAKE_TRANSPORT: 'scoped-signed',
+    DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256: hash(JSON.stringify([1, 7, 4, hash('tenant'), hash('site'),
+      hash('drive'), hash('folder'), file.id, file.version, file.etag, file.mime, file.size])),
+    DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256: hash(operation),
+    DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256: original,
+  };
+  const proof = { status: 'unconfirmed', storageOnlyOriginalHash: original, storageOnlyOperation: operation };
+  return { env, graph, file, operation, original, proof, policy: readDmsIntakePilotPolicy(env, graph, 7, 4) };
+}
+
+test('retained Intake policy is opt-in and refuses unsupported transport or incomplete pins', () => {
+  const { env, graph, file } = retainedFixture();
+  assert.equal(readDmsIntakePilotPolicy({}, graph, 7, 4), null);
+  const base = readDmsIntakePilotPolicy({ DMS_FOUR_INTAKE_MAX_BYTES: String(file.size - 1) }, graph, 7, 4);
+  assert.equal(base.reason(file), 'source_size_exceeded');
+  assert.equal(base.requiresProof(file), false);
+  assert.equal(base.reason({ ...file, size: file.size - 1 }), null);
+  for (const changed of [
+    { DMS_FOUR_INTAKE_TRANSPORT: 'tus' }, { DMS_FOUR_INTAKE_TRANSPORT: undefined },
+    { DMS_FOUR_INTAKE_CHECKPOINT_DIR: '' }, { DMS_FOUR_INTAKE_MAX_BYTES: '06291456' },
+    { DMS_FOUR_INTAKE_MAX_BYTES: String(6 * 1024 * 1024 + 1) }, { DMS_FOUR_INTAKE_MAX_BYTES: '3145727' },
+    { DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256: undefined }, { DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256: '0'.repeat(64) },
+    { DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256: 'bad' },
+  ]) assert.throws(() => readDmsIntakePilotPolicy({ ...env, ...changed }, graph, 7, 4), /pilot_configuration_invalid/);
+  for (const raw of ['true', '1', '']) {
+    assert.throws(() => readDmsIntakePilotPolicy({ ...env, DMS_FOUR_WORKER_SCOPED_DELTA: raw }, graph, 7, 4), /bound_exclusions_required/);
+  }
+  assert.ok(readDmsIntakePilotPolicy({ ...env, DMS_FOUR_WORKER_SCOPED_DELTA: 'false' }, graph, 7, 4));
+  for (const changed of [{ scopedDelta: true }, { isRegisteredControlVersion: undefined }, { registeredControlVersions: [] }]) {
+    assert.throws(() => readDmsIntakePilotPolicy(env, { ...graph, ...changed }, 7, 4), /bound_exclusions_required/);
+  }
+});
+
+test('retained Intake binds source, version, operation and original without widening formats', () => {
+  const { policy, env, graph, file, operation, original } = retainedFixture();
+  assert.equal(policy.reason(file, operation, original), null);
+  for (const changed of [{ id: 'other' }, { version: 'c:v2' }, { etag: 'changed' }, { size: file.size + 1 },
+    { mime: 'image/jpeg' }]) {
+    assert.equal(policy.reason({ ...file, ...changed }), 'source_outside_scoped_intake_pilot');
+  }
+  for (const changed of ['siteId', 'driveId', 'sourceId', 'tenantId']) {
+    const other = readDmsIntakePilotPolicy(env, { ...graph, [changed]: 'other' }, 7, 4);
+    assert.equal(other.reason(file), 'source_outside_scoped_intake_pilot');
+  }
+  for (const [company, branch] of [[8, 4], [7, 5], [7, null]]) {
+    assert.equal(readDmsIntakePilotPolicy(env, graph, company, branch).reason(file), 'source_outside_scoped_intake_pilot');
+  }
+  assert.equal(policy.reason({ ...file, mime: 'image/tiff', size: 50 }), 'source_file_unsupported');
+  assert.equal(policy.reason({ ...file, id: 'control', size: 50 }), 'source_registered_control');
+  assert.equal(policy.reason(file, operation.replace('1', '2')), 'operation_outside_scoped_intake_pilot');
+  assert.equal(policy.reason(file, operation, 'a'.repeat(64)), 'original_outside_scoped_intake_pilot');
+});
+
+test('expanded pilot needs an independent native grant and refuses unproven or mismatched receipts', () => {
+  const { policy, file, operation, proof, original } = retainedFixture();
+  assert.equal(policy.requiresProof(file), true);
+  assert.equal(policy.requiresProof({ ...file, size: file.size - 1 }), false);
+  assert.equal(policy.proofReason(file, operation, proof), null);
+  const uploaded = { ...proof, status: 'uploaded', intakeId: 1, originalHash: original, byteCount: file.size, mime: file.mime };
+  for (const bad of [undefined, null, { status: 'unconfirmed' }, { ...proof, storageOnlyOperation: 'other' },
+    { ...proof, storageOnlyOriginalHash: 'b'.repeat(64) }, uploaded, { ...proof, status: 'unknown' }]) {
+    assert.ok(policy.proofReason(file, operation, bad));
+  }
+  assert.ok(policy.proofReason(file, undefined, proof));
+  assert.equal(policy.proofReason(file, operation, uploaded, true), null);
+  for (const changed of [{ byteCount: 1 }, { originalHash: 'a'.repeat(64) }, { mime: 'image/png' }, { intakeId: 0 }]) {
+    assert.ok(policy.proofReason(file, operation, { ...uploaded, ...changed }, true));
+  }
+});
 
 const bytes = Buffer.from('%PDF-1.7\nfixture\n%%EOF');
 const config = {
@@ -148,6 +230,40 @@ test('sends explicit JPEG and PNG bytes with their declared MIME and rejects mis
   await assert.rejects(client.upload({ ...pngSlot, uploadUrl: 'https://example.invalid' + pngSlot.uploadUrl }, png, 'image/png'),
     /pilot_invalid_storage_destination/);
   assert.equal(calls.length, 2);
+});
+
+test('four-worker Intake accepts exactly one bounded signed object and one token', async () => {
+  let count = 0;
+  let erpOrigin;
+  let storageOrigin;
+  const fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      erpOrigin = new URL(url).origin;
+      return Response.json({ success: true, data: {} });
+    }
+    storageOrigin = new URL(url).origin;
+    count++;
+    return new Response(null, { status: 200 });
+  };
+  const client = createDmsPilotClient({ ...config, oneFileSession: 'mock.payload.signature' },
+    { fourWorkerIntake: true, fetch });
+  await client.profile();
+  const prefix = `/storage/v1/object/upload/sign/dms-temp/sessions/${code}/`;
+  const upload = suffix => client.upload({ code, uploadUrl: prefix + suffix }, bytes);
+  await upload('scan-1_2.pdf?token=mock.payload.signature');
+  await upload('a'.repeat(200) + '?token=mock');
+  for (const suffix of [
+    '?token=mock', '/other.pdf?token=mock', 'nested/scan.pdf?token=mock', 'sub%2Fscan.pdf?token=mock',
+    'sub%5Cscan.pdf?token=mock', 'scan%00.pdf?token=mock', 'a'.repeat(201) + '?token=mock',
+    'scan.pdf?token=mock&token=other', 'scan.pdf?token=mock&upsert=1', 'scan.pdf?token=%20',
+  ]) await assert.rejects(upload(suffix), /pilot_invalid_storage_destination/);
+  const bound = createDmsPilotClient(config, {
+    erpOrigin, storageOrigin, allowCanonicalLiveOrigins: true, fourWorkerIntake: true, fetch,
+  });
+  await assert.rejects(bound.upload({ code, uploadUrl: prefix + 'scan.pdf?token=mock' }, bytes),
+    /pilot_invalid_storage_destination/);
+  await bound.upload({ code, uploadUrl: prefix + 'scan.pdf?token=mock.payload.signature' }, bytes);
+  assert.equal(count, 3);
 });
 
 test('only the four-worker intake transport can PUT more than 3 MiB, up to exactly 50 MiB', async () => {

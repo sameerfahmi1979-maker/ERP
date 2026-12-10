@@ -215,6 +215,33 @@ it("shows partial authorized telemetry in All branches and switches to the exact
   expect(changeAgentControl).not.toHaveBeenCalled();
 });
 
+it("opens the company inventory with no company worker and clears it on return to All branches", async () => {
+  const { initial } = monitoredSnapshot();
+  const aggregate: AgentCenterSnapshot = {
+    ...initial, scope: { ...initial.scope, branchId: null, branch: "All branches" }, canViewCompanyScope: true,
+  };
+  const company: AgentCenterSnapshot = {
+    ...aggregate, scope: { ...aggregate.scope, companyOnly: true, branch: "Company only" },
+    rootInventory: {
+      enabled: true, delayed: false, refreshing: true, observedAt: "2026-12-09T13:05:00Z",
+      counts: { files: 1234, folders: 98, reservedFiles: 7 },
+    },
+  };
+  vi.mocked(readJson).mockResolvedValueOnce({ data: company }).mockResolvedValue({ data: aggregate });
+  renderPage(aggregate);
+  expect(screen.queryByRole("region", { name: "Company HR source inventory" })).toBeNull();
+  fireEvent.change(screen.getByRole("combobox", { name: "Branch" }), { target: { value: "company" } });
+  const region = within(await screen.findByRole("region", { name: "Company HR source inventory" }));
+  expect(region.getByText("1,234 files in total")).toBeTruthy();
+  expect(region.getByText("98 folders")).toBeTruthy();
+  expect(region.getByText("7 reserved files included")).toBeTruthy();
+  expect(region.getByText(/17:05 GST/)).toBeTruthy();
+  expect(region.getByText("Full inventory in progress")).toBeTruthy();
+  expect(inspectAgentControl).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByRole("combobox", { name: "Branch" }), { target: { value: "" } });
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Company HR source inventory" })).toBeNull());
+});
+
 it("keeps exact Company only controls and activity isolated from All branches", async () => {
   const { initial } = monitoredSnapshot();
   const companyScope = { ...initial.scope, branchId: null, branch: "Company only", companyOnly: true as const };

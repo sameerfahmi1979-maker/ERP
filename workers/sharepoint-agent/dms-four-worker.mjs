@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ConnectionError } from './connection.mjs';
 import { createDmsPilotClient, readDmsPilotConfig } from './dms-pilot.mjs';
@@ -20,6 +23,67 @@ const canonicalErpOrigin = 'https://erp.algt.net';
 
 function positiveInteger(value) {
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+// Reproduce a sorted sha256sum manifest of the Docker COPY inputs. Dependencies
+// are pinned by the lockfile and remain outside the application file manifest.
+export function verifyDmsFourIntakeArtifact(directory, expectedDigest) {
+  try {
+    if (!lstatSync(directory).isDirectory()) throw new Error();
+    const names = [];
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' && entry.isDirectory()) continue;
+      if (!entry.isFile() || !/^(?:[A-Za-z0-9._-]+\.mjs|package(?:-lock)?\.json)$/.test(entry.name)) throw new Error();
+      names.push(entry.name);
+    }
+    for (const required of ['worker.mjs', 'dms-four-worker.mjs', 'dms-four-intake.mjs', 'package.json', 'package-lock.json']) {
+      if (!names.includes(required)) throw new Error();
+    }
+    const manifest = createHash('sha256');
+    for (const name of names.sort()) {
+      const file = openSync(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!fstatSync(file).isFile()) throw new Error();
+        const hash = createHash('sha256').update(readFileSync(file)).digest('hex');
+        manifest.update(`${hash}  ${name}\n`);
+      } finally {
+        closeSync(file);
+      }
+    }
+    if (manifest.digest('hex') !== expectedDigest) throw new Error();
+  } catch {
+    throw new ConnectionError('dms_four_worker_artifact_unverified');
+  }
+}
+
+function verifyLiveRelease(env, mode) {
+  const raw = env.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  let pins;
+  try {
+    pins = JSON.parse(raw);
+  } catch {
+    throw new ConnectionError('dms_four_worker_release_unverified');
+  }
+  const { sourceCommit, workerImage, intakeArtifactSha256, intakeScope } = pins ?? {};
+  const intake = mode === 'dms_intake';
+  // Exact serialization also rejects extra keys and duplicate JSON members.
+  if (raw !== JSON.stringify({ sourceCommit, workerImage, intakeArtifactSha256, intakeScope }) ||
+      typeof sourceCommit !== 'string' || !/^(?!0{40}$)[a-f0-9]{40}$/.test(sourceCommit) ||
+      typeof workerImage !== 'string' || !/^[a-z0-9][a-z0-9./:_-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/.test(workerImage) ||
+      typeof intakeArtifactSha256 !== 'string' || !/^(?!0{64}$)[a-f0-9]{64}$/.test(intakeArtifactSha256) ||
+      !['pilot', 'hr_root'].includes(intakeScope) || !env.RAILWAY_SERVICE_ID || env.AGENT_MODE !== mode ||
+      env.DMS_FOUR_RELEASE_SOURCE_COMMIT !== sourceCommit || env.DMS_FOUR_WORKER_IMAGE !== workerImage ||
+      (env.RAILWAY_GIT_COMMIT_SHA !== undefined && env.RAILWAY_GIT_COMMIT_SHA !== sourceCommit) ||
+      env.DMS_FOUR_WORKER_BUILD_REVISION !== (intake ? `intake-${intakeArtifactSha256}` : sourceCommit) ||
+      (intake && env.DMS_FOUR_INTAKE_SCOPE !== intakeScope)) {
+    throw new ConnectionError('dms_four_worker_release_unverified');
+  }
+  if (intake) {
+    if (import.meta.url !== 'file:///opt/sharepoint-agent/dms-four-worker.mjs') {
+      throw new ConnectionError('dms_four_worker_artifact_unverified');
+    }
+    verifyDmsFourIntakeArtifact('/opt/sharepoint-agent', intakeArtifactSha256);
+  }
 }
 
 export function readDmsFourWorkerConfig(env, mode) {
@@ -49,6 +113,8 @@ export function readDmsFourWorkerConfig(env, mode) {
       origin.pathname !== '/' || origin.search || origin.hash) {
     throw new ConnectionError('dms_four_worker_erp_origin_invalid');
   }
+
+  if (allowCanonicalLiveOrigins) verifyLiveRelease(env, mode);
 
   return {
     token,

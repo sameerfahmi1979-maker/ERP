@@ -39,7 +39,8 @@ async function runAgentCenterHeartbeat() {
 async function run() {
   if (mode === 'agent_center_heartbeat') return runAgentCenterHeartbeat();
   const legacyReview = mode === 'dms_review_legacy' ||
-    (mode === 'dms_review' && !Object.keys(process.env).some(key => key.startsWith('DMS_FOUR_WORKER_')));
+    (mode === 'dms_review' && !Object.keys(process.env).some(key =>
+      key.startsWith('DMS_FOUR_') || key.startsWith('RAILWAY_')));
   if (legacyReview) {
     const { runDmsReviewWorker } = await import('./dms-review-worker.mjs');
     return runDmsReviewWorker({ env: process.env, signal: shutdown.signal, report });

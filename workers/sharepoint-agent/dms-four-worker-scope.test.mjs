@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import { createDmsFourWorkerClient, readDmsFourWorkerConfig, runDmsFourQueueStep, runDmsFourWorkerTick } from './dms-four-worker.mjs';
+import { createDmsFourWorkerClient, readDmsFourWorkerConfig, runDmsFourQueueStep, runDmsFourWorkerTick, verifyDmsFourIntakeArtifact } from './dms-four-worker.mjs';
 
 const env = {
   DMS_FOUR_WORKER_TOKEN: 'intake_test_token_0123456789abcdef',
@@ -284,6 +287,9 @@ test('Railway binds only Intake to its reviewed artifact and scopes the preserve
       assert.equal(runtime.DMS_FOUR_WORKER_TOKEN, preserved);
       assert.equal(runtime.DMS_FOUR_WORKER_PASSWORD, preserved);
       assert.equal(runtime.DMS_FOUR_INTAKE_SCOPE, intake ? scope : undefined);
+      assert.equal(runtime.DMS_FOUR_RELEASE_SOURCE_COMMIT, release.DMS_FOUR_WORKER_BUILD_REVISION);
+      assert.equal(runtime.DMS_FOUR_WORKER_IMAGE, release.DMS_FOUR_WORKER_IMAGE);
+      assert.equal(runtime.DMS_FOUR_WORKER_RELEASE_MANIFEST, release.DMS_FOUR_INTAKE_RELEASE_MANIFEST);
       assert.equal(runtime.DMS_FOUR_INTAKE_RELEASE_MANIFEST, undefined);
       assert.equal(runtime.DMS_FOUR_INTAKE_ARTIFACT_SHA256, undefined);
       assert.equal(runtime.GRAPH_CLIENT_SECRET, intake ? preserved : undefined);
@@ -330,5 +336,109 @@ test('Railway refuses a manifest from another commit, image, artifact or Intake 
     assert.throws(() => renderWorkerPlan({
       ...release, DMS_FOUR_INTAKE_RELEASE_MANIFEST: JSON.stringify(manifest),
     }), /manifest does not match/);
+  }
+});
+
+function livePlanFixture(mode, scope = 'pilot') {
+  const release = releaseFixture(scope);
+  const plan = renderWorkerPlan(release);
+  const { env: pins } = plan.find(worker => worker.env.AGENT_MODE === mode);
+  return {
+    ...pins, ...env,
+    RAILWAY_SERVICE_ID: env.DMS_FOUR_WORKER_SERVICE_ID,
+    DMS_FOUR_WORKER_BUILD_REVISION: pins.DMS_FOUR_WORKER_BUILD_REVISION,
+    DMS_FOUR_WORKER_LIVE_ORIGINS: '1',
+    DMS_FOUR_WORKER_ERP_ORIGIN: 'https://erp.algt.net',
+  };
+}
+
+test('live worker startup requires all release pins even on a direct Railway Git deployment', () => {
+  for (const mode of ['dms_ai_fill', 'dms_review', 'dms_lifecycle']) {
+    const launch = livePlanFixture(mode);
+    const sha = launch.DMS_FOUR_RELEASE_SOURCE_COMMIT;
+    assert.equal(readDmsFourWorkerConfig(launch, mode).identity.buildRevision, sha);
+    const git = { ...launch, RAILWAY_GIT_COMMIT_SHA: sha };
+    assert.equal(readDmsFourWorkerConfig(git, mode).identity.buildRevision, sha);
+    for (const override of [
+      { RAILWAY_SERVICE_ID: undefined },
+      { RAILWAY_GIT_COMMIT_SHA: 'f'.repeat(40) },
+      { AGENT_MODE: 'dms_intake' },
+      { DMS_FOUR_WORKER_BUILD_REVISION: undefined },
+      { DMS_FOUR_WORKER_BUILD_REVISION: 'intake-' + 'c'.repeat(64) },
+      { DMS_FOUR_RELEASE_SOURCE_COMMIT: undefined },
+      { DMS_FOUR_RELEASE_SOURCE_COMMIT: 'd'.repeat(40) },
+      { DMS_FOUR_WORKER_IMAGE: undefined },
+      { DMS_FOUR_WORKER_IMAGE: 'registry.example.invalid/worker@sha256:' + 'e'.repeat(64) },
+      { DMS_FOUR_WORKER_RELEASE_MANIFEST: undefined },
+    ]) {
+      assert.throws(() => readDmsFourWorkerConfig({ ...git, ...override }, mode), /dms_four_worker_release_unverified/);
+    }
+  }
+});
+
+test('live worker startup rejects malformed, duplicate or unrelated manifest fields', () => {
+  const launch = livePlanFixture('dms_review');
+  const raw = launch.DMS_FOUR_WORKER_RELEASE_MANIFEST;
+  const pins = JSON.parse(raw);
+  for (const manifest of [
+    '{', 'null', '[]', '{}',
+    JSON.stringify({ ...pins, unrelated: 'value' }),
+    '{"sourceCommit":"' + pins.sourceCommit + '",' + raw.slice(1),
+    JSON.stringify({ ...pins, intakeArtifactSha256: '0'.repeat(64) }),
+    JSON.stringify({ ...pins, intakeScope: 'automatic' }),
+  ]) {
+    assert.throws(() => readDmsFourWorkerConfig({
+      ...launch, DMS_FOUR_WORKER_RELEASE_MANIFEST: manifest,
+    }, 'dms_review'), /dms_four_worker_release_unverified/);
+  }
+});
+
+test('live Intake refuses a substituted scope, source commit or unverified installation', () => {
+  for (const scope of ['pilot', 'hr_root']) {
+    const launch = livePlanFixture('dms_intake', scope);
+    for (const override of [
+      { DMS_FOUR_INTAKE_SCOPE: scope === 'pilot' ? 'hr_root' : 'pilot' },
+      { DMS_FOUR_INTAKE_SCOPE: undefined },
+      { DMS_FOUR_WORKER_BUILD_REVISION: launch.DMS_FOUR_RELEASE_SOURCE_COMMIT },
+      { DMS_FOUR_WORKER_BUILD_REVISION: 'intake-' + 'e'.repeat(64) },
+      { DMS_FOUR_WORKER_RELEASE_MANIFEST: undefined },
+    ]) {
+      assert.throws(() => readDmsFourWorkerConfig({ ...launch, ...override }, 'dms_intake'),
+        /dms_four_worker_release_unverified/);
+    }
+    // A checkout with a syntactically valid manifest cannot stand in for the installed image.
+    assert.throws(() => readDmsFourWorkerConfig(launch, 'dms_intake'), /dms_four_worker_artifact_unverified/);
+  }
+});
+
+test('Intake checks a sorted sha256sum manifest of the installed regular files', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dms-intake-artifact-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const files = [
+    ['dms-four-intake.mjs', 'intake\n'],
+    ['dms-four-worker.mjs', 'four\n'],
+    ['package-lock.json', '{"lockfileVersion":3}\n'],
+    ['package.json', '{}\n'],
+    ['worker.mjs', 'worker\r\n'],
+  ];
+  const sha = input => createHash('sha256').update(input).digest('hex');
+  const expected = sha(files.map(([name, bytes]) => sha(bytes) + '  ' + name + '\n').join(''));
+  mkdirSync(join(directory, 'node_modules'));
+  writeFileSync(join(directory, 'node_modules', 'ignored.mjs'), 'dependency');
+  for (const [name, bytes] of [...files].reverse()) writeFileSync(join(directory, name), bytes);
+  const verify = () => verifyDmsFourIntakeArtifact(directory, expected);
+  assert.doesNotThrow(verify);
+  writeFileSync(join(directory, 'worker.mjs'), 'worker\n');
+  assert.throws(verify, /dms_four_worker_artifact_unverified/);
+  writeFileSync(join(directory, 'worker.mjs'), 'worker\r\n');
+  writeFileSync(join(directory, 'extra.mjs'), 'added');
+  assert.throws(verify, /dms_four_worker_artifact_unverified/);
+  rmSync(join(directory, 'extra.mjs'));
+  rmSync(join(directory, 'dms-four-intake.mjs'));
+  assert.throws(verify, /dms_four_worker_artifact_unverified/);
+  if (process.platform !== 'win32') {
+    writeFileSync(join(directory, 'node_modules', 'linked.mjs'), 'intake\n');
+    symlinkSync(join(directory, 'node_modules', 'linked.mjs'), join(directory, 'dms-four-intake.mjs'));
+    assert.throws(verify, /dms_four_worker_artifact_unverified/);
   }
 });

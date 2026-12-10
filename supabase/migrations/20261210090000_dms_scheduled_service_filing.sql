@@ -58,7 +58,10 @@ REVOKE ALL ON SEQUENCE erp_private.dms_four_service_policies_revision_seq
 -- body with only these two bindings separated. Never mutate the legacy routine.
 -- Pin the full source fingerprint in the external preflight as well.
 CREATE TABLE erp_private.dms_four_service_excluded_references (
-  intake_id bigint PRIMARY KEY CHECK(intake_id>0)
+  intake_id bigint PRIMARY KEY CHECK(intake_id>0),
+  company_id bigint NOT NULL CHECK(company_id>0),
+  original_hash text NOT NULL CHECK(original_hash ~ '^[a-f0-9]{64}$'),
+  original_size bigint NOT NULL CHECK(original_size>0)
 );
 ALTER TABLE erp_private.dms_four_service_excluded_references ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON erp_private.dms_four_service_excluded_references FROM PUBLIC,anon,authenticated,service_role;
@@ -79,7 +82,14 @@ BEGIN
   IF prior_ref IS NULL OR regexp_count(src,'held_test[.]id=[0-9]+')<>1 THEN
     RAISE EXCEPTION 'Reconcile the native held reference before service installation';
   END IF;
-  INSERT INTO erp_private.dms_four_service_excluded_references(intake_id) VALUES(prior_ref);
+  -- Snapshot the reviewed negative control. A later hard deletion or change
+  -- of the upload must never release copies. An empty schema can be rehearsed,
+  -- but no service policy may be issued without this independently bound row.
+  INSERT INTO erp_private.dms_four_service_excluded_references(intake_id,company_id,original_hash,original_size)
+    SELECT id,owning_company_id,lower(sha256_hash),file_size_bytes
+    FROM public.dms_upload_sessions
+    WHERE id=prior_ref AND owning_company_id>0 AND file_size_bytes>0 AND lower(sha256_hash) ~ '^[a-f0-9]{64}$'
+    FOR SHARE;
   FOREACH part IN ARRAY ARRAY[
     '"rulesVersion" text,"promptVersion" text,',
     'profile.configuration->>''promptVersion''=p."promptVersion"',
@@ -142,6 +152,9 @@ BEGIN
     -- Service grants are subordinate to this locked policy. Never lock the
     -- individual enrollment after the policy in the revocation transaction.
     RETURN revision_id;
+  END IF;
+  IF NOT EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references) THEN
+    RAISE EXCEPTION 'Service exclusion evidence missing' USING ERRCODE='PT409';
   END IF;
   IF jsonb_typeof(p_policy) IS DISTINCT FROM 'object' OR octet_length(p_policy::text)>8192
      OR p_policy->>'action' IS DISTINCT FROM 'compare_and_file'
@@ -396,7 +409,9 @@ BEGIN
       AND EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references)
       AND NOT EXISTS(SELECT FROM erp_private.dms_four_service_excluded_references denied
         LEFT JOIN public.dms_upload_sessions quarantined ON quarantined.id=denied.intake_id
-        WHERE denied.intake_id=c.intake_id OR (quarantined.owning_company_id=c.company_id
+        WHERE denied.intake_id=c.intake_id
+          OR (denied.company_id,denied.original_hash,denied.original_size)=(c.company_id,c.original_hash,i.file_size_bytes)
+          OR (quarantined.owning_company_id=c.company_id
           AND lower(quarantined.sha256_hash)=c.original_hash AND quarantined.file_size_bytes=i.file_size_bytes))
       AND NOT EXISTS(SELECT FROM public.dms_upload_sessions other
         WHERE other.owning_company_id=i.owning_company_id AND other.id<>i.id
@@ -496,17 +511,23 @@ BEGIN
       AND a.control_version=p_control_version AND a.lease_token=p_run_token AND a.status='running'
       AND a.lease_until>clock_timestamp() AND a.trigger_kind='scheduled' FOR SHARE;
   IF NOT FOUND THEN RETURN jsonb_build_object('status','denied'); END IF;
-  PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch||':'||p_worker,0));
+  -- Handovers share the branch lock and the complete outstanding receipt
+  -- queue. Only the original service identity can retrieve a prior receipt.
+  PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch,0));
   -- Resolve a previous reservation before any new write. Never replace the operation id.
   -- Read identifiers without an action lock. Native confirmation orders locks
   -- enrollment -> action. Recheck the selected operation after both locks.
   FOR observed IN SELECT a.* FROM erp_private.dms_four_filing_actions a
     JOIN erp_private.dms_four_service_bindings binding ON binding.enrollment_id=a.enrollment_id
-    WHERE a.company_id=p_company AND a.branch_id=p_branch AND a.worker_id=p_worker
+    WHERE a.company_id=p_company AND a.branch_id=p_branch
       AND (a.run_id=p_run OR a.state='leased' OR
         (a.state='completed' AND NOT EXISTS(SELECT FROM erp_private.dms_four_service_seen s WHERE s.operation_id=a.operation_id)))
     ORDER BY (a.state='completed') DESC,(a.run_id=p_run) DESC,a.created_at,a.operation_id
   LOOP
+    IF observed.worker_id IS DISTINCT FROM p_worker OR observed.actor_auth_user_id IS DISTINCT FROM auth.uid()
+        OR observed.actor_id IS DISTINCT FROM public.current_user_profile_id() THEN
+      RETURN jsonb_build_object('status','reconciliation_required');
+    END IF;
     SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
       JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
       WHERE en.id=observed.enrollment_id AND en.actor_auth_user_id=auth.uid()

@@ -136,6 +136,8 @@ BEGIN
     AND erp_private.dms_four_distinct_eid_scope(a.company_id,a.branch_id,t.id) IS TRUE
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
     AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
+    AND ev.candidate->>'mode'='reviewed_provider_results'
+    AND ev.candidate#>>'{providerExecution,evidenceSha256}' ~ '^[0-9a-f]{64}$'
     AND ds.state='approved' AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
     AND (p_policy->>'authorization'='evaluated_original' OR (
       ds.reviewed_at IS NOT NULL AND ds.reviewer<>ds.actor AND ds.reviewer<>u.id
@@ -158,6 +160,61 @@ BEGIN
   RETURNING revision INTO revision_id;
   RETURN revision_id;
 END $$;
+-- Only the existing scoped Review identity can acknowledge its own native
+-- result. The acknowledgement is durable across a lost HTTP response and
+-- independent of a later policy revocation. It never authorizes a write.
+CREATE TABLE erp_private.dms_four_service_seen (
+  operation_id uuid PRIMARY KEY REFERENCES erp_private.dms_four_filing_actions(operation_id),
+  enrollment_id bigint NOT NULL REFERENCES erp_private.dms_four_service_bindings(enrollment_id),
+  worker_actor bigint NOT NULL,
+  seen_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE erp_private.dms_four_service_seen ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON erp_private.dms_four_service_seen FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE FUNCTION erp_private.dms_four_service_hr_grant(p_company bigint,p_branch bigint)
+RETURNS boolean LANGUAGE plpgsql SET search_path='' AS $$
+BEGIN
+  PERFORM 1 FROM public.user_roles ur
+  JOIN public.roles r ON r.id=ur.role_id AND r.is_active
+  JOIN public.role_permissions rp ON rp.role_id=r.id
+  JOIN public.permissions pm ON pm.id=rp.permission_id AND pm.is_active
+  WHERE ur.user_profile_id=public.current_user_profile_id() AND ur.is_active
+    AND ur.owner_company_id=p_company AND ur.branch_id=p_branch
+    AND pm.permission_code='dms.documents.view.hr'
+  FOR SHARE OF ur,r,rp,pm;
+  RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION erp_private.dms_four_service_hr_grant(bigint,bigint)
+  FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE FUNCTION public.dms_four_ack_service_filing(p_operation uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET lock_timeout='5s' AS $$
+DECLARE
+  done erp_private.dms_four_filing_actions;
+BEGIN
+  IF p_operation IS NULL OR auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
+    OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
+    OR public.current_user_has_permission_any_scope('numbering.rules.generate') IS DISTINCT FROM false
+    THEN RETURN false; END IF;
+  SELECT a.* INTO done FROM erp_private.dms_four_filing_actions a
+    JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=a.enrollment_id AND b.case_id=a.case_id
+    JOIN erp_private.dms_four_service_policies p ON p.revision=b.policy_revision
+      AND (p.company_id,p.branch_id,p.worker_id,p.worker_actor,p.worker_uid)=
+          (a.company_id,a.branch_id,a.worker_id,a.actor_id,a.actor_auth_user_id)
+    WHERE a.operation_id=p_operation AND a.state='completed' AND a.receipt IS NOT NULL
+      AND a.actor_auth_user_id=auth.uid() AND a.actor_id=public.current_user_profile_id();
+  IF NOT FOUND OR erp_private.dms_four_service_hr_grant(done.company_id,done.branch_id) IS NOT TRUE
+    OR public.dms_four_read_filing_receipt(p_operation) IS DISTINCT FROM
+       (done.receipt || jsonb_build_object('replayed',true)) THEN RETURN false; END IF;
+  INSERT INTO erp_private.dms_four_service_seen(operation_id,enrollment_id,worker_actor)
+    VALUES(done.operation_id,done.enrollment_id,done.actor_id)
+    ON CONFLICT (operation_id) DO NOTHING;
+  RETURN EXISTS(SELECT 1 FROM erp_private.dms_four_service_seen s WHERE s.operation_id=done.operation_id
+    AND s.enrollment_id=done.enrollment_id AND s.worker_actor=done.actor_id);
+END $$;
+REVOKE ALL ON FUNCTION public.dms_four_ack_service_filing(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.dms_four_ack_service_filing(uuid) TO authenticated;
 -- Validate the unchanged source, officer controls and exact independent review
 -- across the entire operation. Hash the retained evidence, never return its text.
 CREATE FUNCTION erp_private.dms_four_service_case_digest(
@@ -181,6 +238,11 @@ BEGIN
     JOIN erp_private.dms_pipeline_jobs life ON life.case_id=c.id AND life.company_id=c.company_id
       AND life.branch_id=c.branch_id AND life.stage_key='lifecycle' AND life.revision_id=c.result_id
       AND life.operation_id IS NOT NULL
+    JOIN public.dms_upload_sessions i ON i.id=c.intake_id AND i.ai_result_id=c.result_id
+      AND (i.owning_company_id,i.owning_branch_id)=(c.company_id,c.branch_id)
+      AND i.deleted_at IS NULL AND i.document_id IS NULL AND i.status='uploaded' AND i.intake_status='review_pending'
+      AND i.is_duplicate IS NOT TRUE AND i.duplicate_document_id IS NULL
+      AND lower(i.sha256_hash)=c.original_hash AND i.file_size_bytes>0
     JOIN public.dms_ai_extraction_results r ON r.id=c.result_id AND r.upload_session_id=c.intake_id
       AND r.suggested_document_type_id=p.type_id
       AND r.raw_response_json#>>'{dmsFourFill,profileRevision}'=c.profile_revision
@@ -191,6 +253,12 @@ BEGIN
       AND v.actor_id=p.worker_actor AND v.exact_source_sha256=c.original_hash
       AND v.receipt->>'revision'=p.policy->>'reviewVersion'
       AND v.receipt->>'scopedEvidenceProfileRevision'=c.profile_revision
+      AND v.receipt->>'sourceHash'=c.original_hash
+      AND v.receipt->>'eidRoleCitationRevision'='eid-role-citations/1'
+      AND v.receipt#>>'{physicalEvidence,revision}'='eid-physical-original/1'
+      AND v.receipt#>>'{physicalEvidence,fields,emirates_id_number,side}'='front'
+      AND jsonb_typeof(v.receipt->'verifiedFields')='array'
+      AND (v.receipt->'verifiedFields') ? 'emirates_id_number'
       AND v.state IN ('verified','filed')
       AND NOT (coalesce(v.receipt->'verifiedFields','[]'::jsonb) ? 'employer')
       AND NOT (coalesce(v.receipt#>'{physicalEvidence,fields}','{}'::jsonb) ? 'employer')
@@ -221,12 +289,16 @@ BEGIN
       AND ds.sha256=p.policy->>'datasetSha256'
       AND ds.sha256=encode(sha256(convert_to(ds.definition::text,'UTF8')),'hex')
     WHERE p.revision=p_revision AND p.revoked_at IS NULL AND p.starts_at<=clock_timestamp() AND p.expires_at>clock_timestamp()
+      AND NOT EXISTS(SELECT FROM public.dms_upload_sessions other
+        WHERE other.owning_company_id=i.owning_company_id AND other.id<>i.id
+          AND lower(other.sha256_hash)=c.original_hash AND other.file_size_bytes=i.file_size_bytes
+          AND other.deleted_at IS NULL AND other.status NOT IN ('cancelled','expired'))
       AND erp_private.dms_four_standing_owner_grant(p.owner_id)
       AND erp_private.dms_intake49_filing_notice_current(p.notice_actor)
       AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c.source_item->'ancestors')='array'
         THEN c.source_item->'ancestors' ELSE '[]'::jsonb END) x
         WHERE encode(sha256(convert_to(x,'UTF8')),'hex')=p.policy->>'sourceRootSha256')
-    FOR SHARE OF p,c,r,v,ev,ds,ctrl,life,fp,rp;
+    FOR SHARE OF p,c,i,r,v,ev,ds,ctrl,life,fp,rp;
   RETURN d;
 END $$;
 
@@ -250,7 +322,8 @@ BEGIN
     OR auth.uid() IS DISTINCT FROM p.worker_uid OR public.current_user_profile_id() IS DISTINCT FROM p.worker_actor
     OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated' OR public.f03_current_session_valid() IS NOT TRUE
     OR public.current_user_is_global_admin() IS DISTINCT FROM false
-    OR public.current_user_has_permission('numbering.rules.generate') IS DISTINCT FROM false
+    OR public.current_user_has_permission_any_scope('numbering.rules.generate') IS DISTINCT FROM false
+    OR erp_private.dms_four_service_hr_grant(p.company_id,p.branch_id) IS NOT TRUE
     OR (p_enrollment.company_id,p_enrollment.branch_id,p_enrollment.worker_id,p_enrollment.actor_id,
         p_enrollment.actor_auth_user_id,p_enrollment.type_id,p_enrollment.release_digest,p_enrollment.subject_link_mode,
         p_enrollment.max_filings,p_enrollment.filing_notice_officer_id)
@@ -295,6 +368,7 @@ DECLARE
   p erp_private.dms_four_service_policies;
   e erp_private.dms_four_filing_enrollments;
   candidate record;
+  observed erp_private.dms_four_filing_actions;
   active_op erp_private.dms_four_filing_actions;
   lifecycle_job bigint;
   permitted_until timestamptz;
@@ -304,7 +378,8 @@ DECLARE
 BEGIN
   IF auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
-    OR public.current_user_has_permission('numbering.rules.generate') IS DISTINCT FROM false
+    OR public.current_user_has_permission_any_scope('numbering.rules.generate') IS DISTINCT FROM false
+    OR erp_private.dms_four_service_hr_grant(p_company,p_branch) IS NOT TRUE
     OR erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token) IS NULL
   THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM 1 FROM erp_private.dms_pipeline_agent_runs a
@@ -314,19 +389,32 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('status','denied'); END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch||':'||p_worker,0));
   -- Resolve a previous reservation before any new write. Never replace the operation id.
-  FOR active_op IN SELECT a.* FROM erp_private.dms_four_filing_actions a
+  -- Read identifiers without an action lock. Native confirmation orders locks
+  -- enrollment -> action. Recheck the selected operation after both locks.
+  FOR observed IN SELECT a.* FROM erp_private.dms_four_filing_actions a
     JOIN erp_private.dms_four_service_bindings binding ON binding.enrollment_id=a.enrollment_id
     WHERE a.company_id=p_company AND a.branch_id=p_branch AND a.worker_id=p_worker
-      AND (a.run_id=p_run OR a.state='leased') ORDER BY (a.run_id=p_run) DESC,a.created_at FOR UPDATE OF a
+      AND (a.run_id=p_run OR a.state='leased' OR
+        (a.state='completed' AND NOT EXISTS(SELECT FROM erp_private.dms_four_service_seen s WHERE s.operation_id=a.operation_id)))
+    ORDER BY (a.state='completed') DESC,(a.run_id=p_run) DESC,a.created_at,a.operation_id
   LOOP
     SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
       JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
-      WHERE en.id=active_op.enrollment_id AND en.actor_auth_user_id=auth.uid()
+      WHERE en.id=observed.enrollment_id AND en.actor_auth_user_id=auth.uid()
+        AND en.worker_id=p_worker AND en.company_id=p_company AND en.branch_id=p_branch
         AND en.actor_id=public.current_user_profile_id() FOR UPDATE OF en;
     IF NOT FOUND THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
-    IF active_op.state='completed' AND active_op.run_id=p_run THEN
+    SELECT * INTO active_op FROM erp_private.dms_four_filing_actions a
+      WHERE a.operation_id=observed.operation_id AND a.enrollment_id=e.id
+        AND a.company_id=p_company AND a.branch_id=p_branch AND a.worker_id=p_worker
+        AND a.actor_auth_user_id=auth.uid() AND a.actor_id=public.current_user_profile_id()
+        AND a.intake_id=e.intake_id AND a.result_id=e.result_id AND a.original_hash=e.original_hash
+        AND a.run_id=observed.run_id AND a.state=observed.state AND a.fence=observed.fence
+      FOR UPDATE OF a;
+    IF NOT FOUND THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
+    IF active_op.state='completed' THEN
       -- Receipt read-back only. The native write guards reject a completed action.
-      RETURN jsonb_build_object('operationId',active_op.operation_id,'fence',active_op.fence,'intakeId',e.intake_id,
+      RETURN jsonb_build_object('receiptOnly',true,'operationId',active_op.operation_id,'fence',active_op.fence,'intakeId',e.intake_id,
         'resultId',e.result_id,'sourceHash',e.original_hash,'typeId',e.type_id,'profileRevision',e.profile_revision,
         'release',jsonb_build_object('subjectLinkMode','deferred'));
     END IF;
@@ -370,8 +458,23 @@ BEGIN
               JOIN erp_private.dms_four_service_policies mp ON mp.revision=mine.policy_revision
               WHERE mine.enrollment_id=other.id AND (mine.policy_revision=p.revision
                  OR mp.revoked_at IS NOT NULL OR mp.expires_at<=clock_timestamp())))
-      ORDER BY cardinality(ready.reason_codes),c.id FOR SHARE OF c,v SKIP LOCKED
+      ORDER BY cardinality(ready.reason_codes),c.id,v.id
     LOOP
+      -- dms_pipeline_guard takes the job before the case. Skip an active
+      -- transition instead of pinning its case while waiting for the job.
+      PERFORM 1 FROM erp_private.dms_pipeline_jobs j WHERE j.case_id=candidate.id
+        AND j.company_id=p_company AND j.branch_id=p_branch AND j.stage_key='lifecycle'
+        AND j.revision_id=candidate.result_id FOR UPDATE SKIP LOCKED;
+      IF NOT FOUND THEN CONTINUE; END IF;
+      PERFORM 1 FROM erp_private.dms_pipeline_cases c
+        JOIN erp_private.dms_intake_agent_reviews v ON v.id=candidate.review_id AND v.intake_id=c.intake_id
+          AND v.company_id=c.company_id AND v.branch_id=c.branch_id AND v.result_id=c.result_id AND v.state='verified'
+        WHERE c.id=candidate.id AND c.company_id=p_company AND c.branch_id=p_branch
+          AND (c.intake_id,c.result_id,c.original_hash,c.profile_revision,c.source_key,c.source_version)=
+              (candidate.intake_id,candidate.result_id,candidate.original_hash,candidate.profile_revision,
+               candidate.source_key,candidate.source_version)
+        FOR SHARE OF c,v SKIP LOCKED;
+      IF NOT FOUND THEN CONTINUE; END IF;
       digest:=erp_private.dms_four_service_case_digest(p.revision,candidate.id,candidate.review_id);
       IF digest IS NULL THEN CONTINUE; END IF;
       IF p.policy->>'authorization'='evaluated_original' AND NOT EXISTS (
@@ -439,7 +542,10 @@ BEGIN
         RAISE SQLSTATE 'PX401' USING MESSAGE='Enrollment authorization unavailable';
       END IF;
       response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,digest);
-      IF response IS NOT NULL THEN RETURN response; END IF;
+      IF response IS NULL THEN
+        RAISE SQLSTATE 'PX401' USING MESSAGE='Native service claim declined';
+      END IF;
+      RETURN response;
       EXCEPTION WHEN SQLSTATE 'PX401' THEN CONTINUE;
       END;
     END LOOP;
@@ -461,7 +567,7 @@ DECLARE
 BEGIN
   IF auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
-    OR public.current_user_has_permission('numbering.rules.generate') IS DISTINCT FROM false THEN RETURN NULL; END IF;
+    OR public.current_user_has_permission_any_scope('numbering.rules.generate') IS DISTINCT FROM false THEN RETURN NULL; END IF;
   snap:=erp_private.dms_four_lifecycle_claim_snapshot(p_company,p_branch,p_worker,p_control_version,p_job,p_fence,p_operation);
   IF snap IS NULL OR snap->>'typeCode' IS DISTINCT FROM 'EMIRATES_ID'
     OR snap->'hasOfficerDraft' IS DISTINCT FROM 'false'::jsonb OR snap->>'matchKind' IS NOT NULL
@@ -470,9 +576,15 @@ BEGIN
     OR snap#>>'{preparation,sourceHash}' IS DISTINCT FROM snap->>'originalHash'
     OR snap#>>'{preparation,typeCode}' IS DISTINCT FROM 'EMIRATES_ID'
   THEN RETURN NULL; END IF;
-  SELECT c.id AS case_id,c.intake_id,c.result_id,c.original_hash,c.source_key,c.source_version,p.type_id,
+  -- Denials are not a signal to fall back to the legacy path. Only a
+  -- fully fenced, unambiguous case outside the registered adapter is.
+  IF p_company>0 AND p_branch>0 AND (snap->>'typeId')::bigint>0
+    AND erp_private.dms_four_distinct_eid_scope(p_company,p_branch,(snap->>'typeId')::bigint) IS FALSE THEN
+    RETURN jsonb_build_object('comparison','not_applicable','intakeId',snap->'intakeId',
+      'resultId',snap->'resultId','originalHash',snap->'originalHash');
+  END IF;
+  FOR item IN SELECT c.id AS case_id,c.intake_id,c.result_id,c.original_hash,c.source_key,c.source_version,p.type_id,
       p.revision,p.policy,v.id AS review_id
-    INTO item
     FROM erp_private.dms_pipeline_jobs j
     JOIN erp_private.dms_pipeline_cases c ON c.id=j.case_id AND j.company_id=c.company_id AND j.branch_id=c.branch_id
       AND j.stage_key='lifecycle' AND j.revision_id=c.result_id AND c.intake_id=(snap->>'intakeId')::bigint
@@ -485,21 +597,46 @@ BEGIN
     WHERE j.id=p_job AND j.operation_id=p_operation AND j.fence=p_fence AND j.lease_owner=p_worker
       AND j.control_version=p_control_version AND j.lease_until>clock_timestamp() AND c.company_id=p_company AND c.branch_id=p_branch
       AND erp_private.dms_four_service_case_digest(p.revision,c.id,v.id) IS NOT NULL
-    ORDER BY p.revision LIMIT 1 FOR SHARE OF j,c,p,v;
-  IF NOT FOUND THEN RETURN NULL; END IF;
+      AND j.status='processing'
+      AND EXISTS(SELECT FROM erp_private.dms_four_filing_readiness_rows(p_company,p_branch,'deferred') ready
+        WHERE ready.case_id=c.id AND ready.reason_codes=ARRAY['lifecycle_clearance_unverified']::text[])
+    ORDER BY p.revision FOR SHARE OF j,c,p,v
+  LOOP
   IF item.policy->>'authorization'='qualified_cohort' THEN
     IF NOT EXISTS(SELECT FROM erp_private.dms_four_cohort_originals_v1(item.policy,item.case_id-1,NULL,p_job) approved
       WHERE (approved.case_id,approved.intake_id,approved.result_id,approved.review_id,approved.lifecycle_operation,
         approved.source_sha256,approved.source_key_sha256,approved.source_version_sha256)
       =(item.case_id,item.intake_id,item.result_id,item.review_id,p_operation,item.original_hash,
         encode(sha256(convert_to(item.source_key,'UTF8')),'hex'),encode(sha256(convert_to(item.source_version,'UTF8')),'hex')))
-    THEN RETURN NULL; END IF;
+    THEN CONTINUE; END IF;
   ELSE
     PERFORM 1 FROM erp_private.dms_four_service_bindings b
       JOIN erp_private.dms_four_filing_enrollments e ON e.id=b.enrollment_id
       JOIN erp_private.ai_mod05_evaluations ev ON ev.id=e.evaluation_id
       JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id
-      WHERE erp_private.dms_four_quality_authorization_current(e,'ai_quality.dataset',to_jsonb(ds)) IS TRUE
+      JOIN public.dms_document_types typ ON typ.id=e.type_id AND typ.is_active AND typ.deleted_at IS NULL
+        AND typ.requires_approval IS FALSE AND typ.ai_active_preparation_profile->>'status'='active'
+      JOIN erp_private.ai_mod04_profile_revisions pr ON pr.document_type_id=typ.id
+        AND pr.revision::text=typ.ai_active_preparation_profile->>'revision'
+        AND pr.profile_hash=typ.ai_active_preparation_profile->>'hash'
+        AND pr.configuration->>'status'='active'
+        AND pr.profile_hash=encode(sha256(convert_to(pr.configuration::text,'UTF8')),'hex')
+        AND pr.schema_hash=erp_private.ai_mod04_type_schema_hash(typ.id)
+        AND pr.schema_hash=item.policy->>'schemaHash'
+        AND e.profile_revision=erp_private.dms_four_fill_profile_revision(typ.id)
+      JOIN erp_private.ai_mod05_evaluations baseline ON baseline.id=CASE
+        WHEN pr.configuration->>'evaluationReference' ~ '^AI-EV-[0-9]{1,16}$'
+        THEN substring(pr.configuration->>'evaluationReference' FROM 7)::bigint END
+        AND baseline.result->'eligible'='true'::jsonb
+        AND baseline.candidate->>'documentTypeId'=typ.id::text
+        AND baseline.candidate->>'mode'='reviewed_provider_results'
+        AND baseline.candidate->>'promptVersion'=pr.configuration->>'promptVersion'
+        AND baseline.candidate->>'profileRulesHash'=item.policy->>'rulesHash'
+        AND baseline.candidate->>'schemaHash'=pr.schema_hash
+      JOIN erp_private.ai_mod05_datasets bd ON bd.id=baseline.dataset_id
+      WHERE erp_private.dms_four_quality_authorization_current(e,'ai_quality.dataset',to_jsonb(bd)) IS TRUE
+        AND erp_private.dms_four_quality_authorization_current(e,'ai_quality.evaluation',to_jsonb(baseline)) IS TRUE
+        AND erp_private.dms_four_quality_authorization_current(e,'ai_quality.dataset',to_jsonb(ds)) IS TRUE
         AND erp_private.dms_four_quality_authorization_current(e,'ai_quality.evaluation',to_jsonb(ev)) IS TRUE
         AND b.case_id=item.case_id AND b.review_id=item.review_id AND b.policy_revision=item.revision
         AND b.evidence_digest=e.release_digest AND e.enabled AND e.valid_from<=clock_timestamp() AND e.expires_at>clock_timestamp()
@@ -507,14 +644,16 @@ BEGIN
         AND ev.candidate#>>'{providerExecution,fill,resultId}'=item.result_id::text
         AND ev.candidate#>>'{providerExecution,review,receiptId}'=item.review_id::text
         AND e.release_digest=erp_private.dms_four_service_case_digest(item.revision,item.case_id,item.review_id)
-      FOR SHARE OF e,ev,ds;
-    IF NOT FOUND THEN RETURN NULL; END IF;
+      FOR SHARE OF e,ev,ds,typ,pr,baseline,bd;
+    IF NOT FOUND THEN CONTINUE; END IF;
   END IF;
   verdict:=erp_private.dms_four_eid_company_comparison(p_company,item.type_id,item.intake_id,item.result_id,
     item.original_hash,(snap->>'fileSize')::bigint);
   IF verdict IS NULL THEN RETURN NULL; END IF;
   RETURN jsonb_build_object('comparison',CASE WHEN verdict='clear' THEN 'clear' ELSE 'held' END,
     'intakeId',item.intake_id,'resultId',item.result_id,'originalHash',item.original_hash,'policyRevision',item.revision);
+  END LOOP;
+  RETURN NULL;
 END $$;
 
 REVOKE ALL ON FUNCTION erp_private.dms_four_enrollment_before_service(erp_private.dms_four_filing_enrollments),

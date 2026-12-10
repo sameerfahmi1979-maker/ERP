@@ -27,6 +27,20 @@ CREATE SCHEMA erp_private;
 
 -- Upstream column types and primary keys only. Other constraints, defaults,
 -- policies and triggers are deliberately outside this fixture.
+CREATE TABLE public.roles (id bigint PRIMARY KEY, is_active boolean);
+CREATE TABLE public.user_roles (user_profile_id bigint, role_id bigint, owner_company_id bigint, branch_id bigint, is_active boolean);
+CREATE TABLE public.permissions (id bigint PRIMARY KEY, permission_code text, is_active boolean);
+CREATE TABLE public.role_permissions (role_id bigint, permission_id bigint);
+CREATE TABLE public.dms_upload_sessions (id bigint PRIMARY KEY, ai_result_id bigint, owning_company_id bigint,
+  owning_branch_id bigint, sha256_hash text, file_size_bytes bigint, status text, intake_status text,
+  is_duplicate boolean, duplicate_document_id bigint, deleted_at timestamptz, document_id bigint);
+CREATE TABLE erp_private.ai_mod04_profile_revisions (document_type_id bigint,revision bigint,configuration jsonb,
+  profile_hash text,schema_hash text);
+CREATE FUNCTION erp_private.ai_mod04_type_schema_hash(bigint) RETURNS text LANGUAGE sql AS $$ SELECT repeat('e',64); $$;
+CREATE FUNCTION erp_private.dms_four_fill_profile_revision(bigint) RETURNS text LANGUAGE sql AS $$ SELECT repeat('a',64); $$;
+CREATE FUNCTION public.current_user_has_permission_any_scope(text) RETURNS boolean LANGUAGE sql AS $$
+  SELECT coalesce(current_setting('test.numbering',true),'no')='yes';
+$$;
 CREATE TABLE public.dms_ai_extraction_results (
   id bigint,
   job_id bigint,
@@ -300,6 +314,7 @@ CREATE TABLE erp_private.dms_pipeline_jobs (
   company_id bigint,
   branch_id bigint,
   stage_key text,
+  CHECK ((status='processing')=(lease_until IS NOT NULL)),
   revision_id bigint,
   operation_id uuid,
   status text,
@@ -406,21 +421,23 @@ $$;
 CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(p_company bigint, p_branch bigint)
 RETURNS TABLE(case_id bigint, reason_codes text[])
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  SELECT j.case_id,CASE WHEN j.status IN ('blocked','retry') THEN ARRAY['lifecycle_clearance_unverified']::text[]
+  SELECT j.case_id,CASE WHEN NOT coalesce(j.status='completed' AND j.outcome='clear' AND
+    j.receipt='{"reason":"lifecycle_no_company_credential_match_unlinked","documentId":null}'::jsonb,false) THEN ARRAY['lifecycle_clearance_unverified']::text[]
     ELSE ARRAY[]::text[] END FROM erp_private.dms_pipeline_jobs j WHERE j.stage_key='lifecycle';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_readiness_rows(
   p_company bigint, p_branch bigint, p_subject_link_mode text
 ) RETURNS TABLE(case_id bigint, reason_codes text[])
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  SELECT j.case_id,CASE WHEN j.status IN ('blocked','retry') THEN ARRAY['lifecycle_clearance_unverified']::text[]
+  SELECT j.case_id,CASE WHEN NOT coalesce(j.status='completed' AND j.outcome='clear' AND
+    j.receipt='{"reason":"lifecycle_no_company_credential_match_unlinked","documentId":null}'::jsonb,false) THEN ARRAY['lifecycle_clearance_unverified']::text[]
     ELSE ARRAY[]::text[] END FROM erp_private.dms_pipeline_jobs j WHERE j.stage_key='lifecycle';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_claim_before_issuer(
   p_company bigint, p_branch bigint, p_worker text, p_control_version bigint, p_run uuid,
   p_run_token uuid, p_release_digest text
 ) RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  SELECT '{"called":true}'::jsonb;
+  SELECT '{"called":true}'::jsonb WHERE coalesce(current_setting('test.decline',true),'no')<>'yes';
 $$;
 
 -- The original is already a SHA-256 digest. Recompute the two locator digests
@@ -459,8 +476,13 @@ GRANT EXECUTE ON FUNCTION auth.uid(), auth.jwt(), public.current_user_profile_id
   public.f03_current_session_valid(), public.current_user_is_global_admin(),
   public.current_user_has_permission(text) TO authenticated, service_role;
 
+CREATE FUNCTION public.dms_four_read_filing_receipt(uuid) RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT a.receipt||'{"replayed":true}'::jsonb FROM erp_private.dms_four_filing_actions a
+    WHERE a.operation_id=$1 AND a.state='completed' AND a.actor_auth_user_id=auth.uid()
+      AND coalesce(current_setting('test.visibility',true),'yes')<>'no';
+$$;
 CREATE FUNCTION erp_private.dms_four_distinct_eid_scope(bigint,bigint,bigint)
-RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7); $$;
+RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7) AND coalesce(current_setting('test.adapter',true),'yes')<>'no'; $$;
 CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
   erp_private.dms_four_filing_enrollments,text,jsonb)
 RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;

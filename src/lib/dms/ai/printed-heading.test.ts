@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+import { buildClassificationCandidates } from "./classification-candidate-builder";
+import { uniquePrintedCandidate } from "./printed-heading";
+
+const types = Array.from({ length: 8 }, (_, index) => ({
+  id: index + 1, type_code: "REPORT_" + index,
+  name_en: index === 7 ? "Crane Load Test Certificate" : "Type " + index,
+  name_ar: index === 7 ? "شهادة اختبار الرافعة" : null,
+}));
+const aliases = () => [] as string[];
+
+describe("catalog-wide document headings", () => {
+  it("includes a printed type outside the six best filename matches without selecting it for filing", async () => {
+    const result = await buildClassificationCandidates(
+      {} as Parameters<typeof buildClassificationCandidates>[0],
+      "Document type: Crane Load Test Certificate\nSerial: XX",
+      "REPORT_0_REPORT_1_REPORT_2_REPORT_3_REPORT_4_REPORT_5.pdf",
+      { types: [...types.slice(0, 7).map(row => ({...row, type_code: 'REPORT_' + row.id})),
+        { ...types[7], type_code: "TEST_CERT" }], definitionsByType: new Map() },
+    );
+    expect(result.packets[0].documentTypeId).toBe(8);
+    expect(result.packets.filter(row => row.documentTypeId === 8)).toHaveLength(1);
+  });
+  it("recognizes an Arabic heading and equivalent bilingual labels", () => {
+    expect(uniquePrintedCandidate(types, "نوع الوثيقة：شَهادة اختبـار الرافعة\nDocument Title: Crane Load Test Certificate", aliases)?.id).toBe(8);
+  });
+  it("does not infer from a reference, conflicting titles, mixed pages or collisions", () => {
+    for (const text of ["See Crane Load Test Certificate", "Document type: Type 0\nDocument type: Type 1",
+      "Document type: Type 0\nDocument title: Unregistered", "Type 0\fType 1", ""]) {
+      expect(uniquePrintedCandidate(types, text, aliases)).toBeUndefined();
+    }
+    expect(uniquePrintedCandidate(types, "Document type: Type 1", () => ["Type 1"])).toBeUndefined();
+    expect(uniquePrintedCandidate(types, "Document type: Type 1", aliases)?.id).toBe(2);
+  });
+});

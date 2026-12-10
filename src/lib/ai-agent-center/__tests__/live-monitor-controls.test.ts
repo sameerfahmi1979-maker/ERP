@@ -136,3 +136,36 @@ it("allows schedule-only authority to save a validated window without exposing o
     reason: "Night-shift schedule", timeZone: "Asia/Dubai", windowStart: "22:00", windowEnd: "06:00", dailyTime: "02:00",
   }));
 });
+
+it("applies Always On to the schedule draft without starting the worker or changing its mode", async () => {
+  const inactive = { ...state, enabled: false, canOperate: false, mode: "observe" as const, nextRunAt: null };
+  inspect.mockResolvedValue({ ...inactive, dailyTime: "02:00", windowStart: "22:00", windowEnd: "06:00" });
+  change.mockImplementation(async input => ({
+    ok: true, state: { ...inactive, intervalMinutes: 0.75, revision: 5 },
+    receipt: {
+      requestId: (input as { requestId: string }).requestId, acceptedRevision: 5, acceptedRunId: null, replayed: false,
+    },
+  }));
+  render(element());
+
+  fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
+  const interval = screen.getByLabelText(/^Interval in minutes/) as HTMLInputElement;
+  fireEvent.change(interval, { target: { value: "0.75" } });
+  fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Remove the overnight window" } });
+  fireEvent.click(screen.getByRole("button", { name: "Always On" }));
+
+  expect(change).not.toHaveBeenCalled();
+  expect(interval.value).toBe("0.75");
+  for (const field of ["Daily run time", "Working window start", "Working window end"]) {
+    expect((screen.getByLabelText(field) as HTMLInputElement).value).toBe("");
+  }
+  expect(screen.queryByRole("switch")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+  expect(await screen.findByText("Control change recorded")).toBeTruthy();
+  expect(change).toHaveBeenCalledExactlyOnceWith({
+    agent: props.agent, companyId: props.companyId, branchId: props.branchId, action: "configure",
+    expectedRevision: state.revision, requestId: expect.any(String), reason: "Remove the overnight window",
+    mode: "observe", intervalMinutes: 0.75, timeZone: state.timeZone,
+    dailyTime: null, windowStart: null, windowEnd: null, maxConcurrency: state.maxConcurrency, batchLimit: state.batchLimit,
+  });
+});

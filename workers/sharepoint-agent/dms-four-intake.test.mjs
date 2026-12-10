@@ -520,6 +520,34 @@ test('replays the exact native operation after interruption before admission or 
   assert.deepEqual(changed.calls, ['verify']);
 });
 
+test('a temporary Graph verification failure after PUT preserves the original operation for recovery', async () => {
+  const first = fixture({ client: { complete: async () => { throw new Error('ack interrupted'); } } });
+  await assert.rejects(first.adapter.intake(first.intakeArgs), /ack interrupted/);
+  assert.equal(first.calls.filter(call => call[0] === 'upload').length, 1);
+  const effectReceipt = first.calls.find(call => call[0] === 'begin')[1];
+  const recovery = {
+    reconcile: true, effectReceipt, recoverIntake: async () => ({ status: 'unconfirmed' }),
+    beginEffect: async () => assert.fail('the original operation is already reserved'),
+  };
+
+  for (const reason of ['reconciliation_file_unverified', 'reconciliation_file_changed']) {
+    const interrupted = fixture({ graph: { readReconciliationFile: async () => { throw new ConnectionError(reason); } } });
+    const pending = await interrupted.adapter.intake({ ...interrupted.intakeArgs, ...recovery });
+    assert.deepEqual(pending, { outcome: 'reconcile', receipt: { reason } });
+    assert.deepEqual(interrupted.calls, ['verify']);
+  }
+
+  const resumed = fixture({ client: { admit: async request => {
+    assert.equal(request.operationId, operationId);
+    assert.equal(request.metadata.sha256_hash, effectReceipt.originalHash);
+    return { id: 42, code, uploadUrl: null, duplicate: false };
+  } } });
+  const result = await resumed.adapter.intake({ ...resumed.intakeArgs, ...recovery });
+  assert.deepEqual(result, { outcome: 'uploaded', intakeId: 42, receipt: effectReceipt });
+  assert.equal(resumed.calls.filter(call => call[0] === 'upload').length, 0);
+  assert.deepEqual(resumed.calls.filter(call => call[0] === 'complete'), [['complete', operationId, 42]]);
+});
+
 test('custom local ERP login is single-flight and refuses nonlocal upload or legacy fallback', async () => {
   const requests = [];
   const client = createDmsPilotClient({ ...config, continuous: true, email: 'fixture@example.test', password: 'fixture' }, {

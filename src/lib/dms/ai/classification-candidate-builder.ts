@@ -18,6 +18,7 @@ import {
   type ScoredDocumentType,
 } from "./classification-score";
 import { detectIntakeSourceLayout, TYPE_CLASSIFICATION_FINGERPRINTS } from "./classification-resolver";
+import { uniquePrintedCandidate } from "./printed-heading";
 import type { DmsAiDocumentTypeCandidate, DmsClassificationCandidatePacket } from "./types";
 
 export type ClassificationCandidateBuildResult = {
@@ -26,7 +27,7 @@ export type ClassificationCandidateBuildResult = {
   scoredTypes: ScoredDocumentType[];
 };
 
-function aliasesForTypeCode(typeCode: string): string[] {
+export function aliasesForTypeCode(typeCode: string): string[] {
   const normalized = typeCode.trim().toUpperCase().replace(/[\s-]+/g, "_");
   const map: Record<string, string[]> = {
     EMIRATES_ID: ["EID", "UAE ID", "Emirates Identity"],
@@ -213,7 +214,7 @@ export async function buildClassificationCandidates(
   const layout = detectIntakeSourceLayout(ocrText);
   const sourceType = layout.state === "verified"
     ? scored.find(type => type.type_code === layout.code)
-    : undefined;
+    : layout.state === "conflict" ? undefined : uniquePrintedCandidate(scored, ocrText, aliasesForTypeCode);
   const ranked = sourceType ? [sourceType, ...selected.filter(type => type.id !== sourceType.id)] : selected;
   const packets = ranked.map((s) => toPacket(s, definitionsByType.get(s.id) ?? []));
 

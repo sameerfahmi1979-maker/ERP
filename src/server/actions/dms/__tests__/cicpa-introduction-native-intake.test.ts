@@ -125,9 +125,9 @@ function modelOutput(suggestedTypeCode: string, expiry: string): DmsAiOutput {
   };
 }
 
-function setupIntakeFixture() {
+function setupIntakeFixture(lines = fixtureLines) {
   const pdf = new jsPDF();
-  pdf.text(fixtureLines, 12, 20);
+  pdf.text(lines, 12, 20);
   const bytes = Buffer.from(pdf.output("arraybuffer"));
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const session = {
@@ -412,4 +412,43 @@ describe("CICPA Introduction Statement native intake", () => {
     } });
     expect(mocks.reviewQueue).not.toHaveBeenCalled();
   });
+});
+
+describe("source-backed catalog proposals in worker intake", () => {
+  it("holds a wrong high-confidence type before metadata dispatch and records a reusable heading", async () => {
+    vi.clearAllMocks();
+    const { fillAuthority, result } = setupIntakeFixture([
+      "Document Type: Crane Load Test Certificate",
+      "Inspector: Synthetic Inspection Service",
+      "Asset Reference: Fixture-Unit-42",
+      "Test Load: 25 tonnes",
+      "Operator: Synthetic Operator",
+      "This test certificate records a controlled lifting equipment inspection.",
+    ]);
+    fillAuthority.publish.mockResolvedValue(true);
+    mocks.analyze.mockResolvedValue(modelOutput("CICPA_PASS", passportExpiry));
+    const outcome = await withDmsFourFillAuthority(fillAuthority, () =>
+      startAiIntakeFromUploadSession({ uploadSessionId: 17 }));
+    expect(outcome.data?.status).toBe("review_pending");
+    expect(mocks.analyze).toHaveBeenCalledTimes(1);
+    expect(result()).toMatchObject({
+      suggested_document_type_id: null,
+      suggested_links_json: [],
+      issue_date_suggestion: null,
+      expiry_date_suggestion: null,
+      raw_response_json: {
+        classification: { needs_human_review: true },
+        dmsFourFill: { profileRevision: null },
+        catalogProposal: {
+          status: "catalog_review_required",
+          source: { sha256: fillAuthority.sourceSha256, intakeId: 17 },
+          configurationPreview: { name: "Crane Load Test Certificate" },
+          family: "proposed_new_family",
+        },
+      },
+    });
+    expect(result()?.extracted_fields_json).toEqual({});
+    const payload = result()?.raw_response_json as Record<string, unknown>;
+    expect(JSON.stringify(payload.catalogProposal)).not.toContain("Fixture-Unit-42");
+  }, 30_000);
 });

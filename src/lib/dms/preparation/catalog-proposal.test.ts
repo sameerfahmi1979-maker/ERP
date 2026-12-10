@@ -41,6 +41,70 @@ describe("unfamiliar document proposals", () => {
     const ambiguous = buildCatalogProposal({ ...base, catalog, aliases: () => ["إذن دخول المنشأة"] });
     expect(ambiguous).toMatchObject({ family: "compare_registered_families", catalog: { exactCount: 260, matchCount: 260 }, configurationPreview: { category: null } });
     expect(ambiguous && "catalog" in ambiguous && ambiguous.catalog?.matches).toHaveLength(12);
+    expect(ambiguous).toMatchObject({ reason: "ambiguous_catalog_match", status: "catalog_review_required" });
+    expect(ambiguous).not.toHaveProperty("familyKey");
+    expect(ambiguous).not.toHaveProperty("layoutKey");
+  });
+
+  it("holds a cross-type name and alias collision in either catalog order", () => {
+    const catalog = [
+      { id: 32, type_code: "ACCESS", name_en: "Visitor admission", category_code: "OPERATIONS" },
+      { id: 11, type_code: "SITE_PASS", name_en: "Site pass", category_code: "HR" },
+    ];
+    const input = {
+      ...base, resolvedTypeId: 11, checkPrintedType: true, sourceText: "Document type: SITE‑PASS\nReference: SAMPLE",
+      aliases: (code: string) => code === "ACCESS" ? ["Site Pass", "Site_Pass"] : ["Site-Pass"],
+    };
+    const draft = buildCatalogProposal({ ...input, catalog });
+    expect(draft).toEqual(buildCatalogProposal({ ...input, catalog: [...catalog].reverse() }));
+    expect(draft).toMatchObject({
+      status: "catalog_review_required", reason: "ambiguous_catalog_match", conflictingSuggestion: true,
+      family: "compare_registered_families", configurationPreview: { category: null },
+      catalog: { exactCount: 2, matchCount: 2, matches: [{ typeId: 11 }, { typeId: 32 }] },
+    });
+    expect(draft).not.toHaveProperty("familyKey");
+    expect(draft).not.toHaveProperty("layoutKey");
+  });
+
+  it("counts Arabic spelling variants on one type once and keeps the printed heading and fingerprints", () => {
+    const catalog = [{ id: 12, type_code: "ENTRY", name_en: "Site permit", category_code: "OPS" }];
+    const withoutAlias = buildCatalogProposal({ ...base, catalog });
+    const withAlias = buildCatalogProposal({ ...base, catalog, aliases: () => ["إِذْن دُخُول الـمنشأة", "إذن دخول المنشأة"] });
+    expect(withAlias).toMatchObject({
+      family: "registered_family_candidate", configurationPreview: { name: "إذن دخول المنشأة", category: "OPS" },
+      catalog: { matchCount: 1, exactCount: 1 },
+    });
+    expect(buildCatalogProposal({ ...base, catalog, aliases: () => ["إِذْن دُخُول الـمنشأة"] })).toEqual(withAlias);
+    expect(withoutAlias && "familyKey" in withoutAlias && withoutAlias.familyKey)
+      .toEqual(withAlias && "familyKey" in withAlias && withAlias.familyKey);
+    expect(withoutAlias && "layoutKey" in withoutAlias && withoutAlias.layoutKey)
+      .toEqual(withAlias && "layoutKey" in withAlias && withAlias.layoutKey);
+  });
+
+  it("preserves meaningful punctuation when distinguishing a name from a similar alias", () => {
+    const catalog = [
+      { id: 1, type_code: "PLUS", name_en: "A+B Permit" },
+      { id: 2, type_code: "SLASH", name_en: "Other" },
+    ];
+    const draft = buildCatalogProposal({
+      ...base, sourceText: "Document type: A+B Permit\nRef: SAMPLE", catalog,
+      aliases: code => code === "SLASH" ? ["A/B Permit"] : [],
+    });
+    expect(draft).toMatchObject({
+      family: "registered_family_candidate", catalog: { exactCount: 1, matches: [
+        { typeId: 1, match: "name_or_alias" }, { typeId: 2, match: "name_overlap" },
+      ] },
+    });
+  });
+
+  it("withholds replay keys when a conflicting field would collide with an absent label", () => {
+    const sourceText = "Document type: Site permit\nRef: SAMPLE";
+    const clean = buildCatalogProposal({ ...base, sourceText });
+    expect(clean).toHaveProperty("layoutKey");
+    const draft = buildCatalogProposal({ ...base, sourceText: sourceText + "\nZone: North\nZONE: South" });
+    expect(draft).toMatchObject({ reason: "conflicting_printed_fields", citation: { conflictingLabelCount: 1 } });
+    expect(draft).not.toHaveProperty("familyKey");
+    expect(draft).not.toHaveProperty("layoutKey");
   });
 
   it("groups two different retained originals by heading and printed labels without using names or identifiers", () => {
@@ -52,6 +116,37 @@ describe("unfamiliar document proposals", () => {
     expect(b && "layoutKey" in b && b.layoutKey).toEqual(a && "layoutKey" in a && a.layoutKey);
     expect(c && "familyKey" in c && c.familyKey).toEqual(a && "familyKey" in a && a.familyKey);
     expect(c && "layoutKey" in c && c.layoutKey).not.toEqual(a && "layoutKey" in a && a.layoutKey);
+  });
+
+
+
+  it("cannot hide a conflicting printed type in a line rejected by the bounded preview", () => {
+    const input = { ...base, checkPrintedType: true, resolvedTypeId: 7 };
+    for (const line of [
+      "Document type: " + " ".repeat(510) + "Permit",
+      "نوع الوثيقة：" + "ا".repeat(510),
+      "Document title:\t ",
+    ]) {
+      const result = buildCatalogProposal({ ...input, sourceText: "Ordinary line\n" + line });
+      expect(result).toMatchObject({ reason: "unusable_printed_heading", conflictingSuggestion: true });
+      expect(result).not.toHaveProperty("familyKey");
+    }
+    expect(buildCatalogProposal({ ...input, sourceText: "Description: " + "a".repeat(510) })).toBeNull();
+  });
+
+  it("accepts bilingual headings only when every label resolves uniquely to the same registered type", () => {
+    const sourceText = "Document type: Load Test\nنوع المستند: اختبار الحمل\nLoad: 8 t";
+    const type = { id: 7, type_code: "LOAD_TEST", name_en: "Load Test", name_ar: "اختبار الحمل" };
+    const input = { ...base, sourceText, resolvedTypeId: 7, checkPrintedType: true, catalog: [type] };
+    expect(buildCatalogProposal(input)).toBeNull();
+    for (const unsafe of [
+      { ...input, resolvedTypeId: 8 },
+      { ...input, sourceText: sourceText + "\nDocument title: Unknown type" },
+      { ...input, sourceText: sourceText + "\nDocument type: Permit" },
+      { ...input, catalog: [type, { ...type, id: 8, type_code: "SECOND", name_en: "Other" }] },
+    ]) {
+      expect(buildCatalogProposal(unsafe)).toMatchObject({ conflictingSuggestion: true });
+    }
   });
 
   it("holds conflicting headings or fields and never treats an AI-only transcription as a source citation", () => {

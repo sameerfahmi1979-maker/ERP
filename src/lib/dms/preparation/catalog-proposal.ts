@@ -1,3 +1,4 @@
+import { catalogLabelKey, printedTypeLabel as typeLabel } from "../ai/printed-heading";
 import { createHash } from "node:crypto";
 import type { DocumentTypeScoreInput } from "../ai/classification-score";
 import type { DmsAiOutput } from "../ai/types";
@@ -23,7 +24,7 @@ type ProposalInput = {
 const sourceLimit = 100_000;
 const maxPreviewFields = 20;
 const maxPreviewMatches = 12;
-const typeLabel = /^(?:document (?:type|title)|type of document|نوع (?:الوثيقة|المستند)|عنوان (?:الوثيقة|المستند))$/iu;
+
 
 function normalized(text: string) {
   return text.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
@@ -33,15 +34,17 @@ function words(text: string) {
   return normalized(text).match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
 }
 
-function catalogMatch(heading: string, labels: readonly string[]) {
-  const headingWords = words(heading);
+function catalogMatch(headingKey: string, labels: readonly string[]) {
+  const headingWords = words(headingKey);
   if (!headingWords.length) return null;
   const headingTokens = new Set(headingWords);
   let overlap = false;
   for (const label of labels) {
-    const labelWords = words(label);
+    const labelKey = catalogLabelKey(label);
+    // Token overlap alone erases distinctions such as A+B and A/B.
+    if (labelKey === headingKey) return "name_or_alias" as const;
+    const labelWords = words(labelKey);
     if (!labelWords.length) continue;
-    if (labelWords.join(" ") === headingWords.join(" ")) return "name_or_alias" as const;
     const labelTokens = new Set(labelWords);
     const common = [...labelTokens].filter(term => headingTokens.has(term)).length;
     if (common >= 2 && common * 2 >= Math.max(headingTokens.size, labelTokens.size)) overlap = true;
@@ -104,6 +107,14 @@ export function buildCatalogProposal(input: ProposalInput) {
   };
   const envelope = { version: 1 as const, source, status: "catalog_review_required" as const };
   if (input.conflictingLayouts || input.bundle === "possibly_multiple") return { ...envelope, reason: "conflicting_or_mixed_pages" as const, conflictingSuggestion: input.resolvedTypeId !== null };
+  // Validate explicit labels before sourceLines discards overlong rows.
+  // Neither preview truncation nor a missing value can clear a conflicting type.
+  if (readerText.slice(0, sourceLimit).split(/\r\n|[\r\n\f]/u).some(raw => {
+    const line = raw.trim();
+    const label = /^([^:：\t]{1,100})[:：\t]/u.exec(line);
+    return label && typeLabel.test(label[1].trim()) &&
+      (line.length > 500 || !line.slice(label[0].length).trim());
+  })) return { ...envelope, reason: "unusable_printed_heading" as const, conflictingSuggestion: input.resolvedTypeId !== null };
   const lines = sourceLines(readerText);
   if (!lines.length) return checkExisting ? null : { ...envelope, reason: "independent_source_text_required" as const };
 
@@ -111,6 +122,19 @@ export function buildCatalogProposal(input: ProposalInput) {
   const explicitType = [...observed.keys()].some(label => typeLabel.test(label));
   if (checkExisting && !explicitType) return null;
   const heading = printedHeading(lines, observed, input.extraction.suggestedTitle);
+  // A bilingual original may label the same type twice. Suppress a false
+  // conflict only when every explicit title has one and the same catalog ID.
+  if (checkExisting && !heading && explicitType) {
+    const labels = [...observed].filter(([key]) => typeLabel.test(key));
+    if (labels.length >= 2 && labels.length <= 4 && labels.every(([, entry]) => {
+      if (!entry || !usableHeading(entry.value)) return false;
+      const key = catalogLabelKey(entry.value);
+      const exact = input.catalog.filter(type => catalogMatch(key, [
+        type.name_en, type.name_ar ?? "", type.type_code, ...input.aliases(type.type_code),
+      ]) === "name_or_alias");
+      return exact.length === 1 && exact[0].id === input.resolvedTypeId;
+    })) return null;
+  }
   const candidates = new Set(input.extraction.additionalFields.map(entry => normalized(entry.label) + "\u0000" + entry.value.normalize("NFC").trim()));
   const fields = [...observed].flatMap(([label, entry]) => {
     if (!entry || typeLabel.test(label)) return [];
@@ -120,20 +144,18 @@ export function buildCatalogProposal(input: ProposalInput) {
   const citation = { heading, fields: preview, observedFieldCount: fields.length, conflictingLabelCount: [...observed.values()].filter(entry => entry === null).length };
   if (!heading) return { ...envelope, reason: "printed_document_heading_required" as const, citation, conflictingSuggestion: explicitType && input.resolvedTypeId !== null };
 
+  const headingKey = catalogLabelKey(heading.text);
   const matches = input.catalog.flatMap(type => {
-    const match = catalogMatch(heading.text, [type.name_en, type.name_ar ?? "", type.type_code, ...input.aliases(type.type_code)]);
+    const match = catalogMatch(headingKey, [type.name_en, type.name_ar ?? "", type.type_code, ...input.aliases(type.type_code)]);
     return match ? [{ typeId: type.id, code: type.type_code, category: type.category_code ?? null, match }] : [];
   }).sort((a, b) => Number(b.match === "name_or_alias") - Number(a.match === "name_or_alias") || a.typeId - b.typeId);
   const exact = matches.filter(match => match.match === "name_or_alias");
-  const conflictingSuggestion = explicitType && input.resolvedTypeId !== null &&
-    (exact.length !== 1 || exact[0].typeId !== input.resolvedTypeId);
+  const conflictingSuggestion = input.resolvedTypeId !== null &&
+    (exact.length > 1 || (explicitType && exact[0]?.typeId !== input.resolvedTypeId));
   if (checkExisting && !conflictingSuggestion) return null;
   const family = exact.length === 1 ? "registered_family_candidate" : matches.length ? "compare_registered_families" : "proposed_new_family";
-  // Only printed headings feed the stable family reference. Each retained original is assessed separately.
-  const familyKey = createHash("sha256").update("dms-catalog-heading-v1\n" + normalized(heading.text)).digest("hex");
-  const layoutKey = createHash("sha256").update(JSON.stringify(["dms-catalog-layout-v1", familyKey, fields.map(field => normalized(field.label)).sort()])).digest("hex");
-  return {
-    ...envelope, reason: "review_family_and_layout" as const, family, familyKey, layoutKey, citation, conflictingSuggestion,
+  const proposal = {
+    ...envelope, family, citation, conflictingSuggestion,
     bundle: input.bundle,
     catalog: { scanned: input.catalog.length, matchCount: matches.length, exactCount: exact.length, matches: matches.slice(0, maxPreviewMatches) },
     configurationPreview: {
@@ -141,4 +163,12 @@ export function buildCatalogProposal(input: ProposalInput) {
       fieldLabels: preview.map(field => field.label), requiredFields: null, controlledTags: null, duplicateRule: null, renewalRule: null,
     },
   };
+  // A shared alias cannot select one registered family. Dropping a conflicting
+  // printed label would also give it the same layout as a document missing that label.
+  if (exact.length > 1) return { ...proposal, reason: "ambiguous_catalog_match" as const };
+  if (citation.conflictingLabelCount > 0) return { ...proposal, reason: "conflicting_printed_fields" as const };
+  // Only printed headings feed the stable family reference. Each retained original is assessed separately.
+  const familyKey = createHash("sha256").update("dms-catalog-heading-v1\n" + normalized(heading.text)).digest("hex");
+  const layoutKey = createHash("sha256").update(JSON.stringify(["dms-catalog-layout-v1", familyKey, fields.map(field => normalized(field.label)).sort()])).digest("hex");
+  return { ...proposal, reason: "review_family_and_layout" as const, familyKey, layoutKey };
 }

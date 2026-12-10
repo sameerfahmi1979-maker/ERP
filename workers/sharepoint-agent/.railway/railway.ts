@@ -53,6 +53,10 @@ export default defineRailway(({ projectName }) => {
       },
       env: {
         AGENT_MODE: mode,
+        // Serialize only the validated pins. The original release input stays outside the services.
+        DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify(expected),
+        DMS_FOUR_RELEASE_SOURCE_COMMIT: buildRevision,
+        DMS_FOUR_WORKER_IMAGE: workerImage,
         DMS_FOUR_WORKER_BUILD_REVISION: mode === 'dms_intake' ? `intake-${intakeArtifactSha256}` : buildRevision,
         DMS_FOUR_WORKER_LIVE_ORIGINS: preserve(),
         DMS_FOUR_WORKER_ERP_ORIGIN: preserve(),

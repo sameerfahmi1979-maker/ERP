@@ -58,29 +58,29 @@ CREATE FUNCTION public.dms_four_manage_service_policy(
   p_operation uuid,p_revoke bigint,p_policy jsonb
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path='' SET lock_timeout='5s' AS $$
 DECLARE
-  actor bigint := public.current_user_profile_id();
+  operator_id bigint := public.current_user_profile_id();
   existing erp_private.dms_four_service_policies;
   profile_uid uuid;
   revision_id bigint;
   fld text;
 BEGIN
-  IF p_operation IS NULL OR actor IS NULL OR auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
+  IF p_operation IS NULL OR operator_id IS NULL OR auth.uid() IS NULL OR auth.jwt()->>'role' IS DISTINCT FROM 'authenticated'
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS NOT TRUE
-    OR erp_private.dms_four_standing_owner_grant(actor) IS NOT TRUE THEN
+    OR erp_private.dms_four_standing_owner_grant(operator_id) IS NOT TRUE THEN
     RAISE EXCEPTION 'DMS service policy role required' USING ERRCODE='42501';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-policy:'||p_operation::text,0));
   SELECT * INTO existing FROM erp_private.dms_four_service_policies
     WHERE operation=p_operation OR revocation=p_operation FOR UPDATE;
   IF FOUND THEN
-    IF (existing.operation=p_operation AND p_revoke IS NULL AND existing.owner_id=actor AND existing.policy=p_policy)
-      OR (existing.revocation=p_operation AND p_revoke=existing.revision AND p_policy IS NULL AND existing.revoked_by=actor)
+    IF (existing.operation=p_operation AND p_revoke IS NULL AND existing.owner_id=operator_id AND existing.policy=p_policy)
+      OR (existing.revocation=p_operation AND p_revoke=existing.revision AND p_policy IS NULL AND existing.revoked_by=operator_id)
     THEN RETURN existing.revision; END IF;
     RAISE EXCEPTION 'Service policy operation conflict' USING ERRCODE='PT409';
   END IF;
   IF p_revoke IS NOT NULL THEN
     IF p_policy IS NOT NULL THEN RAISE EXCEPTION 'Revocation cannot replace a policy' USING ERRCODE='22023'; END IF;
-    UPDATE erp_private.dms_four_service_policies SET revoked_at=clock_timestamp(),revoked_by=actor,revocation=p_operation
+    UPDATE erp_private.dms_four_service_policies SET revoked_at=clock_timestamp(),revoked_by=operator_id,revocation=p_operation
       WHERE revision=p_revoke AND revoked_at IS NULL RETURNING revision INTO revision_id;
     IF NOT FOUND THEN RAISE EXCEPTION 'Policy not current' USING ERRCODE='PT409'; END IF;
     UPDATE erp_private.dms_four_filing_enrollments e SET enabled=false
@@ -135,7 +135,7 @@ BEGIN
   JOIN erp_private.ai_mod05_datasets ds ON ds.id=ev.dataset_id AND ds.id=(p_policy->>'datasetId')::bigint
   WHERE a.company_id=(p_policy->>'companyId')::bigint AND a.branch_id=(p_policy->>'branchId')::bigint
     AND a.worker_id=p_policy->>'workerService' AND a.stage_key='review'
-    AND u.id<>actor AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
+    AND u.id<>operator_id AND ds.revision=(p_policy->>'datasetRevision')::int AND ds.sha256=p_policy->>'datasetSha256'
     AND ds.state='approved' AND ev.state='approved' AND ev.result->'eligible'='true'::jsonb
     AND ev.candidate->>'documentTypeId'=t.id::text AND ev.candidate->>'schemaHash'=p_policy->>'schemaHash'
     AND ev.candidate->>'profileRulesHash'=p_policy->>'rulesHash' AND ev.candidate->>'rulesVersion'=p_policy->>'rulesVersion'
@@ -147,7 +147,7 @@ BEGIN
     worker_id,worker_actor,worker_uid,owner_id,notice_actor,expires_at)
   VALUES(p_operation,p_policy,(p_policy->>'companyId')::bigint,(p_policy->>'branchId')::bigint,
     (p_policy->>'typeId')::bigint,p_policy->>'workerService',(p_policy->>'workerId')::bigint,profile_uid,
-    actor,(p_policy->>'noticeOfficerId')::bigint,(p_policy->>'expiresAt')::timestamptz)
+    operator_id,(p_policy->>'noticeOfficerId')::bigint,(p_policy->>'expiresAt')::timestamptz)
   RETURNING revision INTO revision_id;
   RETURN revision_id;
 END $$;

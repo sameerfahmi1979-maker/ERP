@@ -1,0 +1,15 @@
+name: Native service policy regression
+on:
+  push:
+    branches: [ci/dms-service-policy-contract-20261210]
+permissions:
+  contents: read
+jobs:
+  postgres:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci/dms-four-native.sh

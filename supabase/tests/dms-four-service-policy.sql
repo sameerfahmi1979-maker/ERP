@@ -278,9 +278,13 @@ BEGIN
   IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT FALSE
     THEN RAISE EXCEPTION 'invisible acknowledgement'; END IF;
   PERFORM set_config('test.visibility','yes',true);
-  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE OR
-     public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE OR
-     (SELECT count(*) FROM erp_private.dms_four_service_seen)<>1 OR pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied'
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE
+    THEN RAISE EXCEPTION 'receipt not acknowledged'; END IF;
+  IF public.dms_four_ack_service_filing('00000000-0000-4000-8000-000000000095') IS NOT TRUE
+    THEN RAISE EXCEPTION 'ack replay'; END IF;
+  IF (SELECT count(*) FROM erp_private.dms_four_service_seen)<>1
+    THEN RAISE EXCEPTION 'ack count'; END IF;
+  IF pg_temp.try_claim()->>'status' IS DISTINCT FROM 'denied'
     THEN RAISE EXCEPTION 'recovery after revocation'; END IF;
 END $$;
 ROLLBACK;

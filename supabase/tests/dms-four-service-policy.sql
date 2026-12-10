@@ -133,7 +133,8 @@ BEGIN
   PERFORM set_config('test.actor','901',true);
   PERFORM set_config('test.uid','00000000-0000-4000-8000-000000000901',true);
   IF erp_private.dms_four_filing_enrollment_current(em) THEN RAISE EXCEPTION 'revoked authority'; END IF;
-  IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR NOT EXISTS(
+  IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'cohort response missing'; END IF;
+  IF NOT EXISTS(
     SELECT FROM erp_private.dms_four_service_bindings b WHERE case_id=1002 AND b.policy_revision=cid)
   THEN RAISE EXCEPTION 'qualified cohort missing'; END IF;
   PERFORM set_config('test.actor','902',true);

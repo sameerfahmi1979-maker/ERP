@@ -281,6 +281,9 @@ DECLARE
   e erp_private.dms_four_filing_enrollments;
   candidate record;
   active_op erp_private.dms_four_filing_actions;
+  lifecycle_job bigint;
+  permitted_until timestamptz;
+  unresolved boolean:=false;
   digest text;
   response jsonb;
 BEGIN
@@ -296,24 +299,35 @@ BEGIN
   IF NOT FOUND THEN RETURN NULL; END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('dms-service-claim:'||p_company||':'||p_branch||':'||p_worker,0));
   -- Resolve a previous reservation before any new write. Never replace the operation id.
-  SELECT * INTO active_op FROM erp_private.dms_four_filing_actions a
+  FOR active_op IN SELECT a.* FROM erp_private.dms_four_filing_actions a
+    JOIN erp_private.dms_four_service_bindings binding ON binding.enrollment_id=a.enrollment_id
     WHERE a.company_id=p_company AND a.branch_id=p_branch AND a.worker_id=p_worker
-      AND (a.run_id=p_run OR a.state='leased') ORDER BY (a.run_id=p_run) DESC,a.created_at LIMIT 1 FOR UPDATE;
-  IF FOUND THEN
+      AND (a.run_id=p_run OR a.state='leased') ORDER BY (a.run_id=p_run) DESC,a.created_at FOR UPDATE OF a
+  LOOP
     SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
       JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
       WHERE en.id=active_op.enrollment_id AND en.actor_auth_user_id=auth.uid()
         AND en.actor_id=public.current_user_profile_id() FOR UPDATE OF en;
-    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF NOT FOUND THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
     IF active_op.state='completed' AND active_op.run_id=p_run THEN
       -- Receipt read-back only. The native write guards reject a completed action.
       RETURN jsonb_build_object('operationId',active_op.operation_id,'fence',active_op.fence,'intakeId',e.intake_id,
         'resultId',e.result_id,'sourceHash',e.original_hash,'typeId',e.type_id,'profileRevision',e.profile_revision,
         'release',jsonb_build_object('subjectLinkMode','deferred'));
     END IF;
-    IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN RETURN NULL; END IF;
-    RETURN erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,e.release_digest);
-  END IF;
+    IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN
+      -- A lost authorization is never a new operation. A reservation whose
+      -- outcome is unknown must be reconciled before any subsequent number.
+      IF active_op.run_id=p_run OR EXISTS(SELECT FROM erp_private.ai_approval_plans ap
+          WHERE ap.operation_id=active_op.operation_id AND ap.result IS NULL) THEN
+        RETURN jsonb_build_object('status','reconciliation_required');
+      END IF;
+      unresolved:=true;
+      CONTINUE;
+    END IF;
+    response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,e.release_digest);
+    RETURN coalesce(response,jsonb_build_object('status','reconciliation_required'));
+  END LOOP;
   FOR p IN SELECT * FROM erp_private.dms_four_service_policies s
     WHERE s.company_id=p_company AND s.branch_id=p_branch AND s.worker_id=p_worker
       AND s.worker_actor=public.current_user_profile_id() AND s.worker_uid=auth.uid()
@@ -331,8 +345,10 @@ BEGIN
         AND NOT EXISTS (SELECT FROM erp_private.dms_four_filing_actions a WHERE a.intake_id=c.intake_id)
         AND NOT EXISTS (SELECT FROM erp_private.dms_four_filing_enrollments other
           WHERE other.intake_id=c.intake_id AND other.enabled AND other.expires_at>clock_timestamp()
-            AND NOT EXISTS (SELECT FROM erp_private.dms_four_service_bindings mine WHERE mine.enrollment_id=other.id
-              AND mine.policy_revision=p.revision))
+            AND NOT EXISTS (SELECT FROM erp_private.dms_four_service_bindings mine
+              JOIN erp_private.dms_four_service_policies mp ON mp.revision=mine.policy_revision
+              WHERE mine.enrollment_id=other.id AND (mine.policy_revision=p.revision
+                 OR mp.revoked_at IS NOT NULL OR mp.expires_at<=clock_timestamp())))
       ORDER BY cardinality(ready.reason_codes),c.id FOR SHARE OF c,v SKIP LOCKED
     LOOP
       digest:=erp_private.dms_four_service_case_digest(p.revision,candidate.id,candidate.review_id);
@@ -342,6 +358,9 @@ BEGIN
           AND ev.candidate#>>'{providerExecution,fill,resultId}'=candidate.result_id::text
           AND ev.candidate#>>'{providerExecution,review,receiptId}'=candidate.review_id::text
       ) THEN CONTINUE; END IF;
+      -- Validation that needs an enrollment runs inside a subtransaction.
+      -- A denied candidate must not leave behind a live enrollment or binding.
+      BEGIN
       SELECT en.* INTO e FROM erp_private.dms_four_filing_enrollments en
         JOIN erp_private.dms_four_service_bindings b ON b.enrollment_id=en.id
         WHERE b.case_id=candidate.id AND b.policy_revision=p.revision AND b.review_id=candidate.review_id
@@ -369,17 +388,34 @@ BEGIN
         -- A blocked lifecycle job cannot already belong to a cleared cohort.
         -- Only rearm the old missing-subject hold. The lifecycle worker still
         -- needs its own leased, source-bound comparison before any claim.
-        IF erp_private.dms_four_filing_enrollment_controls(e) IS TRUE THEN
-          PERFORM erp_private.dms_four_filing_rearm_lifecycle(e,p_run,
-            erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token));
+        permitted_until:=erp_private.dms_four_filing_review_run(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token);
+        SELECT j.id INTO lifecycle_job FROM erp_private.dms_pipeline_jobs j
+        WHERE j.case_id=candidate.id AND j.stage_key='lifecycle' AND j.revision_id=candidate.result_id
+          AND j.company_id=p.company_id AND j.branch_id=p.branch_id AND j.status='blocked' AND j.outcome='held'
+          AND EXISTS (SELECT FROM erp_private.dms_four_cohort_originals_v1(p.policy,candidate.id-1,NULL,j.id) allowed
+            WHERE (allowed.case_id,allowed.intake_id,allowed.result_id,allowed.review_id,allowed.lifecycle_operation,
+              allowed.source_sha256,allowed.source_key_sha256,allowed.source_version_sha256)=
+              (candidate.id,candidate.intake_id,candidate.result_id,candidate.review_id,j.operation_id,candidate.original_hash,
+                encode(sha256(convert_to(candidate.source_key,'UTF8')),'hex'),
+                encode(sha256(convert_to(candidate.source_version,'UTF8')),'hex')))
+        FOR UPDATE OF j SKIP LOCKED;
+        IF lifecycle_job IS NULL OR permitted_until IS NULL OR permitted_until<=clock_timestamp()
+          OR erp_private.dms_four_filing_enrollment_controls(e) IS NOT TRUE THEN
+          RAISE SQLSTATE 'PX401' USING MESSAGE='Lifecycle authorization unavailable';
         END IF;
+        PERFORM erp_private.dms_four_filing_rearm_lifecycle(e,p_run,permitted_until);
         CONTINUE;
       END IF;
-      IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN CONTINUE; END IF;
+      IF erp_private.dms_four_filing_enrollment_current(e) IS NOT TRUE THEN
+        RAISE SQLSTATE 'PX401' USING MESSAGE='Enrollment authorization unavailable';
+      END IF;
       response:=erp_private.dms_four_filing_claim_before_issuer(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token,digest);
       IF response IS NOT NULL THEN RETURN response; END IF;
+      EXCEPTION WHEN SQLSTATE 'PX401' THEN CONTINUE;
+      END;
     END LOOP;
   END LOOP;
+  IF unresolved THEN RETURN jsonb_build_object('status','reconciliation_required'); END IF;
   RETURN NULL;
 END $$;
 

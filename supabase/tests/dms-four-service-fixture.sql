@@ -391,7 +391,7 @@ $$;
 CREATE FUNCTION erp_private.dms_four_filing_enrollment_controls(
   p_enrollment erp_private.dms_four_filing_enrollments
 ) RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
-  SELECT true;
+  SELECT coalesce(current_setting('test.controls',true),'yes')<>'no';
 $$;
 CREATE FUNCTION erp_private.dms_four_filing_enrollment_before_issuer(
   p_enrollment erp_private.dms_four_filing_enrollments
@@ -462,4 +462,5 @@ RETURNS boolean LANGUAGE sql AS $$ SELECT ($1,$2,$3)=(5,6,7); $$;
 CREATE FUNCTION erp_private.dms_four_quality_authorization_current(
   erp_private.dms_four_filing_enrollments,text,jsonb)
 RETURNS boolean LANGUAGE sql AS $$ SELECT $3->>'state'='approved'; $$;
+CREATE TABLE erp_private.ai_approval_plans(operation_id uuid PRIMARY KEY,result jsonb);
 COMMIT;

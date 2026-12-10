@@ -109,6 +109,17 @@ BEGIN
     '00000000-0000-4000-8000-000000000800') IS NOT NULL THEN RAISE EXCEPTION 'wrong scope'; END IF;
   IF public.dms_four_claim_service_filing(5,6,'review-unit',7,'00000000-0000-4000-8000-000000000700',
     '00000000-0000-4000-8000-000000000800') IS NOT NULL THEN RAISE EXCEPTION 'stale version'; END IF;
+  PERFORM set_config('test.controls','no',true);
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'claim without native controls'; END IF;
+  IF EXISTS(SELECT FROM erp_private.dms_four_service_bindings) OR EXISTS(SELECT FROM erp_private.dms_four_filing_enrollments)
+    THEN RAISE EXCEPTION 'denied claim left an enrollment'; END IF;
+  PERFORM set_config('test.controls','yes',true);
+  UPDATE public.erp_ai_provider_configs SET requires_human_review=true WHERE id=8;
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'manual provider'; END IF;
+  UPDATE public.erp_ai_provider_configs SET requires_human_review=false WHERE id=8;
+  UPDATE erp_private.ai_mod05_evaluations SET result=result||'{"regressions":["changed"]}';
+  IF pg_temp.try_claim() IS NOT NULL THEN RAISE EXCEPTION 'regression ignored'; END IF;
+  UPDATE erp_private.ai_mod05_evaluations SET result=result||'{"regressions":[]}';
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb THEN RAISE EXCEPTION 'no native claim for evaluated original'; END IF;
   IF pg_temp.try_claim() IS DISTINCT FROM '{"called":true}'::jsonb OR
     (SELECT count(*) FROM erp_private.dms_four_service_bindings)<>1 THEN RAISE EXCEPTION 'enrollment replay'; END IF;

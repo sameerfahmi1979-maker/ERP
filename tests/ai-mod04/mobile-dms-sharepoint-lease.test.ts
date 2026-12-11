@@ -223,7 +223,7 @@ describe("worker-held SharePoint admission lease", () => {
       const replay = requests.filter(body => body.op === "admitSharePoint").at(-1);
       expect(replay?.request).toEqual(original?.request);
       expect(replay?.sharePointLease).toBe(second.lease_token);
-      expect(query(`select count(*) || ':' || count(*) filter (where s.intake_status='uploading' and s.ai_result_id is null
+      expect(query(`select count(*) || ':' || count(*) filter (where s.status='uploading' and s.intake_status='uploaded' and s.ai_result_id is null
         and s.document_id is null and not (a.request ? 'sharePointLease')) from erp_private.f07_single_upload_admissions a
         join public.dms_upload_sessions s on s.id=a.upload_session_id;`)).toBe("1:1");
       expect(requests.every(body => ["login", "profile", "scopes", "admitSharePoint"].includes(body.op))).toBe(true);

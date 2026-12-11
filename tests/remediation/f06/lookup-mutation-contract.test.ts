@@ -26,7 +26,7 @@ describe('strict writable payloads',()=>{
 });
 describe('global lookup catalogue capabilities',()=>{
  const base={profile:{id:1,must_change_password:false},isAccountActive:true,roleAssignments:[],roleCodes:[],permissionCodes:[],globalPermissionCodes:[]} as unknown as AuthContext;
- it('recognizes a genuine global admin without manufactured permission links',()=>expect(lookupCapabilities({...base,roleAssignments:[{roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]})).toEqual({read:true,manage:true,lock:true}));
+ it('recognizes a genuine global admin without manufactured permission links',()=>expect(lookupCapabilities({...base,roleAssignments:[{roleId:21,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]})).toEqual({read:true,manage:true,lock:true}));
  it.each(['view','manage','lock'])('admits global %s to catalogue but preserves operation differences',cap=>{const r=lookupCapabilities({...base,globalPermissionCodes:[`master_data.lookups.${cap}`]});expect(r.read).toBe(true);expect(r.manage).toBe(cap==='manage');expect(r.lock).toBe(cap==='lock');});
  it('does not treat company-only capability or required-password profile as global authority',()=>{expect(lookupCapabilities({...base,permissionCodes:['master_data.lookups.manage']})).toEqual({read:false,manage:false,lock:false});expect(lookupCapabilities({...base,globalPermissionCodes:['master_data.lookups.manage'],profile:{...base.profile!,must_change_password:true}}).read).toBe(false);});
 });

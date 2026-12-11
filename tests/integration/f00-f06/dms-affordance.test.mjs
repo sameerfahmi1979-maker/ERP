@@ -18,7 +18,14 @@ function compile(text, globals = {}) {
   vm.runInNewContext(output, {module: compiledModule, exports: compiledModule.exports, ...globals});
   return compiledModule.exports;
 }
-const {hasPermission} = compile(read('src/lib/rbac/scope.ts'));
+const administratorPolicy = compile(read('src/lib/rbac/administrator-policy.ts'));
+const scopeDependencies = {
+  require(name) {
+    assert.equal(name, './administrator-policy', 'Unreviewed scope dependency: ' + name);
+    return administratorPolicy;
+  },
+};
+const {hasPermission} = compile(read('src/lib/rbac/scope.ts'), scopeDependencies);
 // The outer component now only binds the read-cache identity. The capability
 // defaults and callbacks belong to the mounted session component.
 const tableFunction = table.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'DmsDocumentsTableSession');
@@ -91,8 +98,8 @@ function callbacks(capabilities) {
   const calls = [], pending = [];
   const globals = {...capabilities, openTab: value => calls.push(['open', value.route]),
     startTransition: task => pending.push(task()),
-    archiveDmsDocument: async id => {calls.push(['archive', id]); return {success: true};},
-    unarchiveDmsDocument: async id => {calls.push(['unarchive', id]); return {success: true};},
+    archiveDmsDocument: async (id, reviewedAt) => {calls.push(['archive', id, reviewedAt]); return {success: true};},
+    unarchiveDmsDocument: async (id, reviewedAt) => {calls.push(['unarchive', id, reviewedAt]); return {success: true};},
     toast: {success: () => {}, error: () => {}}, uiReadDocuments: {refetch: async () => {calls.push(['refetch']);}}};
   const functions = ['openDocument', 'openNewDocument', 'handleArchive'].map(name => {
     const fn = tableFunction.body.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
@@ -107,10 +114,13 @@ test('denied callbacks do not navigate to create or dispatch archive/unarchive',
 });
 test('allowed callbacks preserve the existing create, archive and unarchive operations', async () => {
   const subject = callbacks({canCreate: true, canEdit: true, canArchive: true});
-  subject.openNewDocument(); subject.handleArchive({id: 7, is_archived: false}); subject.handleArchive({id: 8, is_archived: true});
+  const first = '2026-12-10T10:01:00.123456Z', second = '2026-12-10T10:01:00.123457Z';
+  subject.openNewDocument();
+  subject.handleArchive({id: 7, is_archived: false, updated_at: first});
+  subject.handleArchive({id: 8, is_archived: true, updated_at: second});
   await Promise.all(subject.pending);
   assert.equal(subject.calls.filter(call => call[0] === 'refetch').length, 2);
-  assert.deepEqual(subject.calls.filter(call => call[0] !== 'refetch'), [['open', '/dms/documents/record/new'], ['archive', 7], ['unarchive', 8]]);
+  assert.deepEqual(subject.calls.filter(call => call[0] !== 'refetch'), [['open', '/dms/documents/record/new'], ['archive', 7, first], ['unarchive', 8, second]]);
 });
 for (const canEdit of [false, true]) test(`all document navigation uses ${canEdit ? 'edit' : 'view'} mode`, () => {
   const subject = callbacks({canCreate: false, canEdit, canArchive: false});
@@ -120,12 +130,16 @@ for (const canEdit of [false, true]) test(`all document navigation uses ${canEdi
   assert.equal(calls.length, 6); // Standard grid, AI and semantic result paths.
   for (const call of calls) assert.equal(call.arguments.length, 1, 'no caller overrides display authority');
 });
-test('display permission codes match unchanged server mutation admission', () => {
+test('display permission codes and archive account checks match server mutation admission', () => {
   for (const [action, code] of [['createDmsDocument', codes[0]], ['updateDmsDocument', codes[1]], ['archiveDmsDocument', codes[2]], ['unarchiveDmsDocument', codes[2]]]) {
     const fn = server.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === action);
     assert.ok(fn);
     const conditions = find(fn, ts.isIfStatement).map(node => node.expression.getText(server).replace(/\s+/g, ' '));
-    assert.ok(conditions.includes(`!hasPermission(ctx, "${code}") && !hasPermission(ctx, "dms.admin")`), action);
+    const permissionDenied = `!hasPermission(ctx, "${code}") && !hasPermission(ctx, "dms.admin")`;
+    const denied = code === codes[2]
+      ? `!ctx.profile || !ctx.isAccountActive || ctx.profile.must_change_password || (${permissionDenied})`
+      : permissionDenied;
+    assert.ok(conditions.includes(denied), action);
   }
   const hardDelete = tableElement.attributes.properties.find(node => ts.isJsxAttribute(node) && node.name.text === 'canHardDelete');
   assert.equal(hardDelete, undefined, 'F07 does not expose permanent disposal as a global-admin record affordance');

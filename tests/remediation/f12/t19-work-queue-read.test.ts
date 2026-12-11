@@ -18,7 +18,7 @@ function principal(role: string, company: number | null = null, permissions: str
     isAccountActive: true,
     roleCodes: [role],
     permissionCodes: permissions,
-    roleAssignments: [{ roleCode: role, ownerCompanyId: company, branchId: null }],
+    roleAssignments: [{ roleId: 1, permissionCodes: permissions, roleCode: role, ownerCompanyId: company, branchId: null }],
   };
 }
 
@@ -35,6 +35,7 @@ describe("operator and administrator Work Queue discovery", () => {
   });
 
   it.each([
+    { ...principal("system_admin"), roleAssignments: [{roleCode:"system_admin",ownerCompanyId:null,branchId:null}] },
     principal("group_admin"),
     principal("company_admin", 17),
     { ...principal("system_admin"), profile: { must_change_password: true } },

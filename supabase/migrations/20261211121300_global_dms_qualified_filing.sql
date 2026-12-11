@@ -9,6 +9,7 @@ SET LOCAL statement_timeout = '45s';
 DO $dependencies$
 BEGIN
   IF to_regprocedure('erp_private.ai_mod05_recurring_evaluation_current(bigint,bigint,bigint)') IS NULL
+     OR to_regprocedure('erp_private.global_approval_policy(text,bigint,bigint,text,jsonb)') IS NULL
      OR to_regprocedure('erp_private.dms_four_service_case_digest(bigint,bigint,bigint)') IS NULL
      OR to_regclass('erp_private.dms_four_eid_comparison_windows') IS NULL THEN
     RAISE EXCEPTION 'Reconcile native DMS service, retained reservation and recurring Quality migrations first';
@@ -33,6 +34,65 @@ RETURNS text LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $ad
       OR p_policy->>'reviewVersion'='dms-intake-review/3'
           AND p_policy->>'authorization'='qualified_cohort')
 $adapter$;
+
+-- The issuer does not supply this snapshot. Pin the winning publication on
+-- the immutable native service revision. Never adopt a new rule on retry, and
+-- never backfill a legacy release with authority it did not have at issuance.
+ALTER TABLE erp_private.dms_four_service_policies ADD COLUMN global_filing_policy jsonb;
+
+CREATE FUNCTION erp_private.dms_four_global_filing_policy(p erp_private.dms_four_service_policies)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $resolve$
+DECLARE
+  code text;
+  chosen jsonb;
+  pinned jsonb;
+BEGIN
+  IF (p.policy->>'reviewVersion'='dms-intake-review/3' AND p.policy->>'authorization'='qualified_cohort'
+      AND p.policy->'companyId'=to_jsonb(p.company_id) AND p.policy->'branchId'=to_jsonb(p.branch_id)
+      AND p.policy->'typeId'=to_jsonb(p.type_id)
+      AND p.policy->>'profileRevision' ~ '^[a-f0-9]{64}$') IS NOT TRUE THEN RETURN NULL; END IF;
+  SELECT t.type_code INTO code
+  FROM public.dms_document_types t
+  JOIN public.owner_companies c ON c.id=p.company_id AND c.status='active'
+  JOIN public.branches b ON b.id=p.branch_id AND b.owner_company_id=c.id
+    AND b.status='active' AND b.operating_status='active'
+  WHERE t.id=p.type_id AND t.is_active AND t.deleted_at IS NULL AND t.requires_approval IS FALSE
+    AND erp_private.dms_four_service_adapter(p.policy,t.type_code) IS NOT NULL
+    AND erp_private.dms_four_fill_profile_revision(t.id)=p.policy->>'profileRevision'
+  FOR SHARE OF t,c,b;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- The shared resolver serializes with publication and enforces parent
+  -- policies, applicability, conflicts and dates. No guessed confidence or
+  -- risk score. Missing material facts and stricter routes remain on hold.
+  chosen:=erp_private.global_approval_policy('dms.document.file',p.company_id,p.branch_id,code,
+    jsonb_build_object('documentFamily',code,'revision',p.policy->>'profileRevision','exception',false));
+  IF (chosen->>'status'='published' AND chosen->>'module'='dms'
+      AND chosen->>'action'='dms.document.file' AND chosen->>'subtype'=code
+      AND chosen->'companyId'=to_jsonb(p.company_id) AND chosen->'branchId'=to_jsonb(p.branch_id)
+      AND chosen->'inheritGlobal'='false'::jsonb AND chosen#>>'{conditions,revision}'=p.policy->>'profileRevision'
+      AND chosen->'steps'='[]'::jsonb AND (chosen->>'mode'='automatic'
+        OR (chosen->>'mode'='exception_only' AND jsonb_array_length(chosen->'fallback')>0))) IS NOT TRUE
+    THEN RETURN NULL; END IF;
+  SELECT jsonb_build_object('definition',g.definition,'authorId',g.author_id,'publisherId',g.publisher_id)
+    INTO pinned
+  FROM erp_private.global_approval_policies g
+  JOIN public.user_profiles u ON u.id=g.publisher_id AND u.status='active' AND u.must_change_password IS FALSE
+  JOIN auth.users au ON au.id=u.auth_user_id AND au.deleted_at IS NULL
+    AND (au.banned_until IS NULL OR au.banned_until<=clock_timestamp())
+  JOIN public.user_roles a ON a.user_profile_id=u.id AND a.is_active
+    AND a.owner_company_id IS NULL AND a.branch_id IS NULL
+  JOIN public.roles r ON r.id=a.role_id AND r.role_code='system_admin' AND r.is_active AND r.is_system_role
+  WHERE g.policy_id=(chosen->>'policyId')::uuid AND g.version=(chosen->>'version')::integer
+    AND g.definition=chosen AND g.status='published'
+    AND g.company_id=p.company_id AND g.branch_id=p.branch_id
+    AND g.author_id<>g.publisher_id AND g.publisher_id<>p.worker_actor AND g.author_id<>p.worker_actor
+    AND NOT EXISTS (SELECT FROM erp_private.t02_role_validity v
+      WHERE v.assignment_id=a.id AND v.valid_until<=clock_timestamp())
+  FOR SHARE OF g,u,au,a,r;
+  RETURN pinned;
+EXCEPTION WHEN SQLSTATE 'PT409' OR data_exception THEN RETURN NULL;
+END;
+$resolve$;
 
 -- Check the two independent evaluations both at issuance and again wherever
 -- the native service rebuilds its evidence digest (claim, lifecycle, confirm,
@@ -59,6 +119,9 @@ BEGIN
   IF NOT FOUND OR p.revoked_at IS NOT NULL OR p.starts_at>clock_timestamp()
      OR p.expires_at<=clock_timestamp() THEN RETURN false; END IF;
   IF p.policy->>'authorization'='evaluated_original' THEN RETURN true; END IF;
+  IF p.policy->>'reviewVersion'='dms-intake-review/3' AND
+       (p.global_filing_policy IS NULL OR p.global_filing_policy IS DISTINCT FROM erp_private.dms_four_global_filing_policy(p))
+    THEN RETURN false; END IF;
   RETURN erp_private.ai_mod05_recurring_evaluation_current(baseline,p.company_id,p.branch_id) IS TRUE
     AND erp_private.ai_mod05_recurring_evaluation_current(
       (p.policy->>'evaluationId')::bigint,p.company_id,p.branch_id) IS TRUE;
@@ -68,6 +131,13 @@ $current$;
 CREATE FUNCTION erp_private.dms_four_check_service_qualification()
 RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = '' AS $issue$
 BEGIN
+  IF TG_OP='UPDATE' THEN
+    IF NEW.global_filing_policy IS DISTINCT FROM OLD.global_filing_policy THEN
+      RAISE EXCEPTION 'A new filing publication requires a new service revision' USING ERRCODE='PT409';
+    END IF;
+    RETURN NEW;
+  END IF;
+  NEW.global_filing_policy:=erp_private.dms_four_global_filing_policy(NEW);
   IF erp_private.dms_four_qualification_current(NEW) IS NOT TRUE THEN
     RAISE EXCEPTION 'Filing family, active profile or recurring Quality evidence unavailable' USING ERRCODE='42501';
   END IF;
@@ -76,7 +146,7 @@ END;
 $issue$;
 
 CREATE TRIGGER dms_four_check_service_qualification
-BEFORE INSERT ON erp_private.dms_four_service_policies
+BEFORE INSERT OR UPDATE OF global_filing_policy ON erp_private.dms_four_service_policies
 FOR EACH ROW EXECUTE FUNCTION erp_private.dms_four_check_service_qualification();
 
 -- A /3 review carries an immutable object identity. Bind it to the retained
@@ -111,6 +181,7 @@ END;
 $source$;
 
 REVOKE ALL ON FUNCTION erp_private.dms_four_service_adapter(jsonb,text),
+  erp_private.dms_four_global_filing_policy(erp_private.dms_four_service_policies),
   erp_private.dms_four_qualification_current(erp_private.dms_four_service_policies),
   erp_private.dms_four_check_service_qualification(),
   erp_private.dms_four_review_source_supported(erp_private.dms_intake_agent_reviews)

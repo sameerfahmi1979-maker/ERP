@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
+import { syntheticAuthContext } from "../../performance/fixtures/auth-context";
 import { EmployeeEmploymentChangeRequest } from "@/features/hr/employees/employment-change-controls";
 
 const mocks = vi.hoisted(() => ({ propose: vi.fn() }));
@@ -28,13 +29,22 @@ vi.mock("@/components/erp/organizations/branch-select", () => ({
   ),
 }));
 const permission = "hr.employment.lifecycle.manage";
-const auth = {
-  isAccountActive: true, profile: { id: 1, auth_user_id: "synthetic", must_change_password: false },
-  roleCodes: ["hr"], globalPermissionCodes: [], permissionCodes: [permission],
-  roleAssignments: [{ roleCode: "hr", ownerCompanyId: 10, branchId: 21, permissionCodes: [permission] }],
-} as unknown as AuthContext;
+const assignment = { roleId: 7, roleCode: "hr", ownerCompanyId: 10, branchId: 21, permissionCodes: [permission] };
+const auth: AuthContext = {
+  ...syntheticAuthContext([permission]),
+  roleCodes: ["hr"], globalPermissionCodes: [], roleAssignments: [assignment],
+};
 
 afterEach(() => { cleanup(); mocks.propose.mockReset(); });
+
+it.each([{ roleId: 0 }, { branchId: 22 }, { ownerCompanyId: 11 }, { permissionCodes: [] }])(
+  "withholds the form for an invalid or out-of-scope assignment %j", patch => {
+    const unauthorized = { ...auth, roleAssignments: [{ ...assignment, ...patch }] };
+    render(<EmployeeEmploymentChangeRequest employee={5} revision={8} company={10} branch={21} authContext={unauthorized} />);
+    expect(screen.queryByText("Prepare an employment change")).toBeNull();
+    expect(mocks.propose).not.toHaveBeenCalled();
+  },
+);
 
 it("preserves service dates for a branch move and retries the exact original request", async () => {
   mocks.propose.mockResolvedValueOnce({ error: "Outcome unconfirmed", uncertain: true })

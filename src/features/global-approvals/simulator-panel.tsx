@@ -101,7 +101,7 @@ export function SimulatorPanel({ snapshot, policies }: {
     <p>{snapshot.typeCount} active document types across {snapshot.scopeCount} scopes. <strong>{gaps} of {required.length} required combinations need attention.</strong>{" "}
       {unmapped} required types have no mapping anywhere. Each company includes a separate scope for records without a branch.</p>
     <p className="text-muted-foreground">Configured routes still require document access and independent reviewers. Pending and stale counts cover visible requests for active types in these scopes. Optional mappings confer no automatic filing authority.</p>
-    <ERPDataTable tableId="global-approval-dms-coverage" columns={coverageColumns} data={snapshot.rows}
+    <ERPDataTable presentation="worklist" tableId="global-approval-dms-coverage" columns={coverageColumns} data={snapshot.rows}
       enableRowSelection={false} enablePreferences={false} resultsLabel="DMS coverage"
       searchPlaceholder="Find a scope, type or workflow" emptyMessage="No matching combinations." />
     <div className="space-y-1">
@@ -158,7 +158,7 @@ export function SimulatorPanel({ snapshot, policies }: {
     {example && result && !result.error && <>
       <p role="status">{example.assumeReviewers ? "Hypothetical reviewers assumed." : "No reviewer eligibility assumed."}{" "}
         {example.exception ? "Exception route." : "Normal route."} Effective at {new Date(example.at).toISOString()}. Live assignments and execution remain subject to native checks.</p>
-      <ERPDataTable tableId="global-approval-route-comparison" columns={dms ? comparisonColumns : otherColumns}
+      <ERPDataTable presentation="worklist" tableId="global-approval-route-comparison" columns={dms ? comparisonColumns : otherColumns}
         data={result.rows} resultsLabel="Route comparison" enableRowSelection={false} enablePreferences={false}
         searchPlaceholder="Find a route or change" emptyMessage="No matching routes."
         toolbarSlot={<ExportExample example={example} />} />

@@ -7,7 +7,7 @@ vi.mock('@/lib/supabase/admin',()=>({createAdminClient:()=>{throw Error('Privile
 vi.mock('next/cache',()=>({revalidatePath:vi.fn()}));
 import {getBrandingProfile} from '@/server/actions/reports/templates';
 beforeEach(()=>{
- vi.resetAllMocks();m.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.manage'],globalPermissionCodes:[],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.manage']}]} as unknown as AuthContext;
+ vi.resetAllMocks();m.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.manage'],globalPermissionCodes:[],roleAssignments:[{roleId:101,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.manage']}]} as unknown as AuthContext;
  m.profile.mockResolvedValue({data:{id:7,profile_name:'Synthetic',owner_company_id:1,logo_url:null,small_logo_url:null,stamp_url:null,signature_url:null},error:null});m.assets.mockResolvedValue({data:[{asset_type:'report_logo'}],error:null});
  m.from.mockImplementation((table:string)=>{expect(['erp_report_branding_profiles_safe','erp_branding_assets']).toContain(table);const q={select:vi.fn(()=>q),eq:vi.fn(()=>q),is:vi.fn(()=>q),maybeSingle:m.profile,then:(resolve:(r:unknown)=>void)=>m.assets().then(resolve)};return q;});
 });

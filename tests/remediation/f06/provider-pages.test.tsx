@@ -11,7 +11,7 @@ vi.mock('@/features/settings/email/email-settings-page-client',()=>({EmailSettin
 import AiPage from '@/app/(protected)/admin/settings/ai/page';
 import EmailPage from '@/app/(protected)/admin/settings/email/page';
 import {LoadError} from '@/components/erp/load-error';
-function permissions(codes:string[],scoped=false){mock.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},permissionCodes:codes,globalPermissionCodes:scoped?[]:codes,roleCodes:[],roleAssignments:scoped?[{roleCode:'synthetic_scoped',ownerCompanyId:1,branchId:null,permissionCodes:codes}]:[]} as unknown as AuthContext;}
+function permissions(codes:string[],scoped=false){mock.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},permissionCodes:codes,globalPermissionCodes:scoped?[]:codes,roleCodes:[],roleAssignments:scoped?[{roleId:13,roleCode:'synthetic_scoped',ownerCompanyId:1,branchId:null,permissionCodes:codes}]:[]} as unknown as AuthContext;}
 beforeEach(()=>{vi.clearAllMocks();permissions([]);for(const read of [...mock.ai,...mock.email])read.mockResolvedValue({success:true,data:[]});});
 for(const [kind,page,reads,flagPermission,logPermission] of [
  ['ai',AiPage,mock.ai,'view','usage.view'],['email',EmailPage,mock.email,'feature_flags.manage','logs.view'],
@@ -34,7 +34,7 @@ for(const [kind,page,reads,flagPermission,logPermission] of [
   }reads.forEach(read=>expect(read).not.toHaveBeenCalled());
  });
  it(`${kind}: global administrator works without fabricated explicit permission rows`,async()=>{
-  permissions([]);mock.ctx.roleAssignments=[{roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}];
+  permissions([]);mock.ctx.roleAssignments=[{roleId:21,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}];
   const element=await page({});const props=element.props.children.props;expect((kind==='ai'?props.permissions:props).canManage).toBe(true);
   expect(reads[0]).toHaveBeenCalledOnce();expect(reads[1]).toHaveBeenCalledOnce();expect(reads[2]).not.toHaveBeenCalled();
  });

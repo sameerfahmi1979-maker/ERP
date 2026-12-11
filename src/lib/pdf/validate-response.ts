@@ -43,7 +43,9 @@ export async function readValidatedPdfResponse(response: Response): Promise<Buff
   try {
     // Internal entry avoids pdf-parse's package-entry debug fixture side effect.
     // No page text is extracted or logged by this integrity check.
-    const parsed = await parse(buffer, { max: MAX_RENDERED_PDF_PAGES + 1, pagerender: async () => "" });
+    // Legacy PDF.js expects typed-array slice semantics. Node Buffer.slice
+    // aliases the source and can corrupt cross-reference parsing on small PDFs.
+    const parsed = await parse(new Uint8Array(buffer), { max: MAX_RENDERED_PDF_PAGES + 1, pagerender: async () => "" });
     if (!Number.isSafeInteger(parsed.numpages) || parsed.numpages < 1 || parsed.numpages > MAX_RENDERED_PDF_PAGES) {
       throw new Error("Invalid page count");
     }

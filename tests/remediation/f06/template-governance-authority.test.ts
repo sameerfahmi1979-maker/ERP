@@ -25,7 +25,7 @@ const operations=[
 beforeEach(()=>{
  vi.clearAllMocks();m.company=2;m.active=true;m.status='draft';m.sensitive=false;
  const codes=['reports.view','reports.manage','reports.template.approve','reports.publish'];
- m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:codes,globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:[...codes]}]} as unknown as AuthContext;
+ m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:codes,globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleId:11,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:[...codes]}]} as unknown as AuthContext;
  m.admin.mockReturnValue({from:query});
 });
 it.each(operations)('%s refuses a foreign-company template before privileged reads/writes',async(_name,status,run)=>{
@@ -45,6 +45,6 @@ it('an authorized active approved template remains issuable',async()=>{
 });
 it.each(['approve','publish'])('%s cannot borrow sensitive-field approval from a different company',async operation=>{
  m.company=1;m.sensitive=true;m.status=operation==='approve'?'in_review':'approved';
- m.ctx!.permissionCodes.push('reports.sensitive_fields.approve');m.ctx!.roleAssignments!.push({roleCode:'other-company',ownerCompanyId:2,branchId:null,permissionCodes:['reports.sensitive_fields.approve']});
+ m.ctx!.permissionCodes.push('reports.sensitive_fields.approve');m.ctx!.roleAssignments!.push({roleId:14,roleCode:'other-company',ownerCompanyId:2,branchId:null,permissionCodes:['reports.sensitive_fields.approve']});
  const r=operation==='approve'?await approveTemplate({templateId:2},contract):await publishTemplate(2,contract);expect(r.success).toBe(false);expect(m.mutation).not.toHaveBeenCalled();
 });

@@ -15,7 +15,7 @@ import {resolveReportBranding} from '@/lib/report-center/branding-resolver';
 
 const actor = () => ({profile: {id: 11, must_change_password: false}, isAccountActive: true,
   roleCodes: ['synthetic'], permissionCodes: ['reports.view', 'reports.sign'], globalPermissionCodes: ['reports.view', 'reports.sign'],
-  roleAssignments: [{roleCode: 'synthetic', ownerCompanyId: null, branchId: null, permissionCodes: ['reports.view', 'reports.sign']}],
+  roleAssignments: [{roleId: 101, roleCode: 'synthetic', ownerCompanyId: null, branchId: null, permissionCodes: ['reports.view', 'reports.sign']}],
 }) as unknown as AuthContext;
 const resolve = () => resolveReportBranding({templateId: 21, ownerCompanyIds: [1], registryEntry: {branding_strategy: 'auto_by_owner_company'} as ReportRegistryEntry}, actor());
 function database() {

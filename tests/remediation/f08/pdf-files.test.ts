@@ -20,7 +20,7 @@ vi.mock("jspdf", async original => {
 });
 import { exportToPDF } from "@/lib/export/pdf";
 
-const parse = require("pdf-parse/lib/pdf-parse.js") as (bytes: Buffer) => Promise<{ numpages: number; text: string }>;
+const parse = require("pdf-parse/lib/pdf-parse.js") as (bytes: Uint8Array) => Promise<{ numpages: number; text: string }>;
 const evidence = process.env.F08_EVIDENCE_DIR;
 function retain(name: string, bytes: Buffer) {
   if (!evidence) return;
@@ -47,7 +47,7 @@ describe("F08 actual non-browser PDF files", () => {
     const output = await generateServerAttachmentByType("pdf", options(arabic, count));
     const bytes = Buffer.from(output.base64Content, "base64");
     expect(bytes.subarray(0, 5).toString()).toBe("%PDF-");
-    const parsed = await parse(bytes);
+    const parsed = await parse(new Uint8Array(bytes));
     if (count > 100) expect(parsed.numpages).toBeGreaterThan(1);
     else expect(parsed.numpages).toBe(1);
     for (let page = 1; page <= parsed.numpages; page++) expect(parsed.text).toContain(`Page ${page} of ${parsed.numpages}`);
@@ -62,7 +62,7 @@ describe("F08 actual non-browser PDF files", () => {
     const result = await exportToPDF(options(true, 240));
     expect(result.success).toBe(true);
     const bytes = Buffer.from(captured.document!.output("arraybuffer"));
-    const parsed = await parse(bytes);
+    const parsed = await parse(new Uint8Array(bytes));
     expect(parsed.numpages).toBeGreaterThan(1);
     for (let page = 1; page <= parsed.numpages; page++) expect(parsed.text).toContain(`Page ${page} of ${parsed.numpages}`);
     retain("client-bilingual-240.pdf", bytes);

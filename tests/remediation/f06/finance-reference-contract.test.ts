@@ -6,7 +6,7 @@ import {referenceDraftCodec,referenceFields,referenceFormState,referenceFormPayl
 import {admitFinanceReferenceAction} from '@/features/master-data/finance-basics/reference-action-admission';
 import {createWorkspaceDraftStore} from '@/lib/workspace/workspace-draft-store';
 const entities=['banks','payment_terms','tax_types'] as const;
-const ctx=(roles:{roleCode:string;ownerCompanyId:number|null;branchId:number|null}[]=[],permissions:string[]=[],active=true)=>({profile:{id:1,must_change_password:false},isAccountActive:active,roleAssignments:roles.map(r=>({...r,permissionCodes:[]})),roleCodes:roles.map(r=>r.roleCode),permissionCodes:permissions,globalPermissionCodes:permissions}) as unknown as AuthContext;
+const ctx=(roles:{roleCode:string;ownerCompanyId:number|null;branchId:number|null}[]=[],permissions:string[]=[],active=true)=>({profile:{id:1,must_change_password:false},isAccountActive:active,roleAssignments:roles.map((r,index)=>({...r,roleId:index+1,permissionCodes:[]})),roleCodes:roles.map(r=>r.roleCode),permissionCodes:permissions,globalPermissionCodes:permissions}) as unknown as AuthContext;
 const global=(roleCode:string)=>({roleCode,ownerCompanyId:null,branchId:null});
 const create=(e:FinanceReferenceEntity)=>e==='banks'?{bank_code:'TEST',bank_name_en:'Test bank'}:e==='payment_terms'?{term_code:'TEST',term_name_en:'Test term'}:{tax_code:'TEST',tax_name_en:'Test tax',tax_treatment_code:'NONE'};
 describe('finance-only exact global authority',()=>{

@@ -16,7 +16,7 @@ vi.mock('@/lib/report-designer/field-registry',()=>({REPORT_FIELD_REGISTRY:[{fie
 import {renderVisualTemplateForLetterPreview} from '@/server/actions/reports/templates';
 beforeEach(()=>{
  vi.clearAllMocks();m.active=true;m.brandingCompany=1;m.permissions=['reports.view'];
- m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:['reports.view'],globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext;
+ m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:['reports.view'],globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleId:11,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext;
  m.adminClient={from:()=>{const q={select:()=>q,eq:()=>q,is:()=>q,single:async()=>({error:null,data:{id:2,template_name:'F06 synthetic template',template_code:'F06_TEMPLATE',template_type:'letter',governance_status:'approved',is_active:m.active,branding_profile_id:7,branding_profile:{id:7,owner_company_id:m.brandingCompany,is_active:true}}})};return q;}};
  m.authClient={from:(table:string)=>{const q={select:()=>q,eq:()=>q,is:()=>q,maybeSingle:async()=>({error:null,data:table==='erp_report_templates'?{id:2,template_name:'F06 synthetic template',template_type:'letter',is_active:m.active,branding_profile_id:7}:{id:7,owner_company_id:m.brandingCompany,is_active:true}})};return q;}};
  m.employee.mockImplementation(async()=>({subject:{id:11,owner_company_id:1,branch_id:1,reporting_manager_id:null},allows:(code:string)=>m.permissions.includes(code),scopedContext:{...m.ctx,permissionCodes:m.permissions}}));

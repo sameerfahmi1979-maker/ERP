@@ -27,7 +27,7 @@ import { resolveReportTemplateForContextAction } from '@/server/actions/reports/
 beforeEach(() => {
   vi.clearAllMocks(); m.tables = []; m.registryError = null; m.missing = false; m.transportError = false;
   m.ctx = { isAccountActive: true, profile: { id: 11 }, roleCodes: ['synthetic'], permissionCodes: ['reports.view'],
-    globalPermissionCodes: [], roleAssignments: [{ roleCode: 'synthetic', ownerCompanyId: 1, branchId: null, permissionCodes: ['reports.view'] }],
+    globalPermissionCodes: [], roleAssignments: [{ roleId: 101, roleCode: 'synthetic', ownerCompanyId: 1, branchId: null, permissionCodes: ['reports.view'] }],
   } as unknown as AuthContext;
   m.resolve.mockResolvedValue({ resolvedTemplate: { id: 21 }, resolvedBrandingProfile: { id: 7 }, requiresManualTemplateSelection: true, isFallback: false });
 });

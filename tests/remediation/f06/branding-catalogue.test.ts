@@ -8,7 +8,7 @@ vi.mock('next/cache',()=>({revalidatePath:vi.fn()}));
 import {getBrandingEditorChoices,listBrandingProfiles} from '@/server/actions/reports/templates';
 beforeEach(()=>{
  vi.resetAllMocks();m.calls=[];m.failAfter=false;
- m.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.manage'],globalPermissionCodes:[],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.manage']}]} as unknown as AuthContext;
+ m.ctx={isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.manage'],globalPermissionCodes:[],roleAssignments:[{roleId:101,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.manage']}]} as unknown as AuthContext;
  m.rows={erp_branding_company_choices:Array.from({length:501},(_,i)=>({id:i+1,company_code:`C${i+1}`,legal_name_en:`Synthetic company ${i+1}`,can_sign:false})),
   erp_report_branding_profiles_safe:Array.from({length:201},(_,i)=>({id:i+1,profile_name:`Synthetic ${i+1}`,owner_company_id:1,logo_url:null,small_logo_url:null})),
   erp_branding_assets:Array.from({length:201},(_,i)=>({id:i+1,branding_profile_id:i+1,asset_type:'report_logo'}))};

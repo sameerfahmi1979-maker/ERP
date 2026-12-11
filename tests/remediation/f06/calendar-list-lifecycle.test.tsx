@@ -14,7 +14,7 @@ vi.mock('next/navigation',()=>({useRouter:()=>({refresh:mock.refresh}),usePathna
 vi.mock('sonner',()=>({toast:{success:mock.success}}));
 vi.mock('@/components/erp/table/erp-data-table',()=>({ERPDataTable:({data,columns}:{data:WorkCalendarRow[];columns:{cell:(context:{row:{original:WorkCalendarRow}})=>ReactNode}[]})=><div>{data.map(row=><div key={row.id}>{row.calendar_name}{columns.at(-1)?.cell({row:{original:row}})}</div>)}</div>}));
 import {WorkCalendarsListClient} from '@/features/common-master-data/work-calendars/work-calendars-list-client';
-const ctx={profile:{id:1},isAccountActive:true,permissionCodes:['common_md.manage'],globalPermissionCodes:[],roleCodes:[],roleAssignments:[{roleCode:'company_manager',ownerCompanyId:1,branchId:null,permissionCodes:['common_md.manage']}]} as unknown as AuthContext;
+const ctx={profile:{id:1},isAccountActive:true,permissionCodes:['common_md.manage'],globalPermissionCodes:[],roleCodes:[],roleAssignments:[{roleId:1,roleCode:'company_manager',ownerCompanyId:1,branchId:null,permissionCodes:['common_md.manage']}]} as unknown as AuthContext;
 const row={id:8,calendar_code:'FCAL',calendar_name:'Synthetic calendar',owner_company_id:1,workspace_revision:3} as WorkCalendarRow;
 beforeEach(()=>{vi.resetAllMocks();mock.invalidate.mockResolvedValue(undefined);mock.archive.mockResolvedValue({success:true,data:{id:8,revision:'4',replayed:false,archived:true,changed:true,calendar_id:null},archived:true,changed:true});});afterEach(cleanup);
 const mount=()=>render(<WorkCalendarsListClient calendars={[row]} authContext={ctx}/>);

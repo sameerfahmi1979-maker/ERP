@@ -106,8 +106,29 @@ const textConditions = {
 } as const;
 const numberConditions = {
   minAmountMinor: "Minimum amount in minor units", maxAmountMinor: "Maximum amount in minor units",
-  minEvidenceQuality: "Minimum evidence quality (0–100)",
+  minEvidenceQuality: "Minimum evidence quality (0â€“100)",
 } as const;
+
+function executionNote(p: Policy): string {
+  switch (p.action) {
+    case "hr.wps.release":
+    case "hr.settlement.release":
+      return "Treasury uses this route in enabled scopes. A separate handoff records the payment outcome.";
+    case "reports.email.send":
+      return "Report delivery checks this route for a verified attachment and exact recipient in one company.";
+    case "admin.access.grant":
+      return "The scoped grant workflow checks this policy. Global access retains its own independent review.";
+    case "supply.purchase.commit":
+      return "Matching purchase lines will be held. The quantity workflow cannot verify priced commitments.";
+    case "dms.document.file":
+      if (p.mode === "automatic" || p.mode === "exception_only") {
+        return "Use the document type code as Subtype and the AI Fill profile hash as Required revision. A matching worker mandate, independent Quality decision and duplicate clearance are still required.";
+      }
+      return "Officer filing stays in the DMS approval workflow. This rule cannot enable unattended filing.";
+    default:
+      return "The existing module controls this action. You can simulate the proposed route here. Publishing does not switch the module to the new route.";
+  }
+}
 
 function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy) => void; options: Props }) {
   const fixedTarget = p.version > 1;
@@ -186,7 +207,7 @@ function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy
         const steps = mode === "single" ? [newStep()] : mode === "multiple" ? [newStep(), newStep()] : [];
         patch({ mode, steps, ...(mode === "exception_only" && !p.fallback?.length ? { fallback: [newStep()] } : {}) });
       }} />
-    <p className="text-xs text-muted-foreground">Only registered actions can be published. Automatic and exception-only routes require DMS filing with a specific company, branch and document subtype.</p>
+    <p className="text-xs text-muted-foreground">{executionNote(p)}</p>
     {(p.mode === "single" || p.mode === "multiple") &&
       <Stages title="Approval stage" steps={p.steps} roles={roles} single={p.mode === "single"}
         onChange={steps => patch({ steps })} />}
@@ -218,14 +239,15 @@ function Review({ p, options }: { p: Policy; options: Props }) {
   const conditionLabels: Record<string, string> = { ...textConditions, ...numberConditions, risk: "Risk" };
   const facts = [
     ["Owner", options.policyOwners[identity(p)] ?? "Unavailable"],
-    ["Scope", [company(p, options), branch(p, options), p.inheritGlobal ? "Inherited by companies" : null].filter(Boolean).join(" · ")],
-    ["Target", [p.module ?? "All modules", p.action ?? "Default", p.subtype].filter(Boolean).join(" · ")],
+    ["Scope", [company(p, options), branch(p, options), p.inheritGlobal ? "Inherited by companies" : null].filter(Boolean).join(" Â· ")],
+    ["Target", [p.module ?? "All modules", p.action ?? "Default", p.subtype].filter(Boolean).join(" Â· ")],
     ["Effective from", formatDate(p.effectiveFrom)],
     ["Effective until", p.effectiveUntil ? formatDate(p.effectiveUntil) : "No expiry"],
     ["Mode", modes[p.mode]],
-    ["Approval stages", p.steps.map(stageName).join(" → ") || "No human stages"],
-    ["Exception stages", p.fallback?.map(stageName).join(" → ") || "Hold for review"],
-    ["Conditions", Object.entries(p.conditions).map(([key, value]) => conditionLabels[key] + " = " + value).join(" · ") || "No additional conditions"],
+    ["Effect on workflow", executionNote(p)],
+    ["Approval stages", p.steps.map(stageName).join(" â†’ ") || "No human stages"],
+    ["Exception stages", p.fallback?.map(stageName).join(" â†’ ") || "Hold for review"],
+    ["Conditions", Object.entries(p.conditions).map(([key, value]) => conditionLabels[key] + " = " + value).join(" Â· ") || "No additional conditions"],
   ];
   return <dl className="grid gap-2 break-words sm:grid-cols-[10rem_minmax(0,1fr)]">
     {facts.map(([field, value]) => <div className="contents" key={field}>
@@ -292,10 +314,10 @@ function PolicyDialog({ selection, options, close, onSuccess }: {
       setError("The outcome is unknown. Refresh and check this version before attempting another change.");
       return;
     }
-    onSuccess(completed[intent] + " · " + identity(value));
+    onSuccess(completed[intent] + " Â· " + identity(value));
   };
   return <ERPChildDialogForm open title={saving ? (selection.source?.status === "draft" ? "Edit draft" : "New policy draft") : submitLabels[intent]}
-    subtitle={initial.policyId + " · Version " + initial.version + " · " + initial.status}
+    subtitle={initial.policyId + " Â· Version " + initial.version + " Â· " + initial.status}
     mode={viewing ? "view" : "edit"} size={saving ? "lg" : "md"}
     isDirty={!uncertain && (!!reason || (saving && initial !== value))}
     onOpenChange={open => { if (!open) close(); }}
@@ -384,7 +406,7 @@ export default function PolicyEditor(options: Props) {
     : !canManage || latest.has(selection.initial.policyId));
   return <section aria-label="Policy versions" className="min-w-0 space-y-2">
     {receipt && <p role="status" className="break-all text-sm">{receipt}</p>}
-    <ERPDataTable tableId="global-approval-policies" resultsLabel="Policy versions" columns={columns}
+    <ERPDataTable presentation="worklist" tableId="global-approval-policies" resultsLabel="Policy versions" columns={columns}
       data={policies} enableRowSelection={false} columnPreferenceId={null}
       searchPlaceholder="Search policies and versions" emptyMessage="No matching policy versions."
       toolbarSlot={<>

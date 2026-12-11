@@ -8,7 +8,7 @@ vi.mock('next/cache',()=>({revalidatePath:vi.fn()}));
 vi.mock('@/features/hr/settings/hr-settings-lookup-page',()=>({HrSettingsLookupPage:()=>null}));
 vi.mock('@/features/hr/settings/hr-leave-types-settings-page-client',()=>({HrLeaveTypesSettingsPageClient:()=>null}));
 vi.mock('@/features/hr/settings/hr-mohre-establishments-page',()=>({HrMohreEstablishmentsPage:()=>null}));
-const base={profile:{id:1},isAccountActive:true,roleCodes:[],permissionCodes:['hr.settings.manage'],globalPermissionCodes:[],roleAssignments:[{roleCode:'scoped_hr',ownerCompanyId:1,branchId:null,permissionCodes:['hr.settings.manage']}]} as unknown as AuthContext;
+const base={profile:{id:1},isAccountActive:true,roleCodes:[],permissionCodes:['hr.settings.manage'],globalPermissionCodes:[],roleAssignments:[{roleId:12,roleCode:'scoped_hr',ownerCompanyId:1,branchId:null,permissionCodes:['hr.settings.manage']}]} as unknown as AuthContext;
 beforeEach(()=>{vi.clearAllMocks();mock.ctx=base;const query:Record<string,unknown>={};for(const name of ['select','retry','is','order','range','eq','ilike'])query[name]=()=>query;query.then=(resolve:(v:unknown)=>unknown)=>Promise.resolve({data:[],count:0,error:null}).then(resolve);mock.client.mockResolvedValue({from:()=>query});});
 const pages=[
  ['grades',()=>import('@/app/(protected)/admin/hr/settings/grades/page')],

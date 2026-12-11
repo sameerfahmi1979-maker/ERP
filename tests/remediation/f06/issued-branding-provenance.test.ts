@@ -30,7 +30,7 @@ beforeEach(async()=>{
   const png=await sharp({create:{width:2,height:2,channels:4,background:'blue'}}).png().toBuffer();
   m.info.mockResolvedValue({error:null,data:{id:'synthetic-raster',version:'v1',lastModified:'2026-10-18T00:00:00.000Z',size:png.length}});
   m.download.mockResolvedValue({error:null,data:new Blob([png])});
-  m.principal.mockResolvedValue({isAccountActive:true,profile:{id:11,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.view'],globalPermissionCodes:[],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext);
+  m.principal.mockResolvedValue({isAccountActive:true,profile:{id:11,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.view'],globalPermissionCodes:[],roleAssignments:[{roleId:101,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext);
 });
 it('captures exact template/profile and rendered-asset versions, without signed capabilities',async()=>{
   const result=await resolve();expect(result?.companyNameEn).toBe('F06 synthetic issuer');

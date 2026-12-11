@@ -38,7 +38,7 @@ function uploadForm(){
 beforeEach(()=>{
  vi.resetAllMocks();
  const codes=['reports.manage','reports.sign','branding.assets.upload','branding.app.manage'];
- m.auth.mockResolvedValue({profile:{id:71},isAccountActive:true,globalPermissionCodes:codes,permissionCodes:codes,roleCodes:[],roleAssignments:[{ownerCompanyId:1,branchId:null,roleCode:'synthetic_company_writer',permissionCodes:codes}]});
+ m.auth.mockResolvedValue({profile:{id:71},isAccountActive:true,globalPermissionCodes:codes,permissionCodes:codes,roleCodes:[],roleAssignments:[{roleId:11,ownerCompanyId:1,branchId:null,roleCode:'synthetic_company_writer',permissionCodes:codes}]});
  m.claims.mockResolvedValue({data:{claims:{session_id:session}},error:null});
  m.authority.mockResolvedValue({template:{body_html_en:'<p>Synthetic template</p>',show_stamp:false,show_signatory:false},companyId:1});
  const q={select:vi.fn(()=>q),eq:vi.fn(()=>q),maybeSingle:vi.fn(async()=>({data:{id:7,owner_company_id:1,is_active:true},error:null}))};m.from.mockReturnValue(q);
@@ -56,7 +56,7 @@ const actions=['save','active','lock','retire'] as const;
 function authorizedFinanceDispatch(action:string,invoke:()=>Promise<WorkspaceSaveResult>){
  if(action==='retire')m.auth.mockResolvedValueOnce({profile:{id:71,must_change_password:false},isAccountActive:true,
   globalPermissionCodes:[],permissionCodes:[],roleCodes:['system_admin'],
-  roleAssignments:[{ownerCompanyId:null,branchId:null,roleCode:'system_admin',permissionCodes:[]}]});
+  roleAssignments:[{roleId:21,ownerCompanyId:null,branchId:null,roleCode:'system_admin',permissionCodes:[]}]});
  return invoke();
 }
 for(const action of actions){
@@ -152,8 +152,8 @@ describe.each([
  {label:'profit centre',invoke:()=>saveFinanceCenterRecord('profit_centers','retire',7,{is_active:false},contract)},
 ])('$label exact retirement authority',({invoke})=>{
  it.each(['scoped system','global group plus scoped system','inactive global system','password-required global system'])('%s cannot dispatch despite the broad legacy role mock',async policy=>{
-  const system={ownerCompanyId:policy.includes('scoped')?1:null,branchId:null,roleCode:'system_admin',permissionCodes:[]};
-  const roleAssignments=policy.startsWith('global group')?[{ownerCompanyId:null,branchId:null,roleCode:'group_admin',permissionCodes:[]},system]:[system];
+  const system={roleId:21,ownerCompanyId:policy.includes('scoped')?1:null,branchId:null,roleCode:'system_admin',permissionCodes:[]};
+  const roleAssignments=policy.startsWith('global group')?[{roleId:22,ownerCompanyId:null,branchId:null,roleCode:'group_admin',permissionCodes:[]},system]:[system];
   m.auth.mockResolvedValue({profile:{id:71,must_change_password:policy.startsWith('password-required')},isAccountActive:!policy.startsWith('inactive'),
    globalPermissionCodes:[],permissionCodes:[],roleCodes:roleAssignments.map(a=>a.roleCode),roleAssignments});
   const result=await invoke();expect(result.success).toBe(false);expect(result.uncertain).not.toBe(true);

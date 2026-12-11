@@ -19,7 +19,14 @@ function compile(source, globals = {}) {
   vm.runInNewContext(result.outputText, {module: compiledModule, exports: compiledModule.exports, ...globals});
   return compiledModule.exports;
 }
-const scope = compile(scopeText); // Actual pure helper; type-only AuthContext import is erased.
+const administratorPolicy = compile(read('src/lib/rbac/administrator-policy.ts'));
+const scopeDependencies = {
+  require(name) {
+    assert.equal(name, './administrator-policy', 'Unreviewed scope dependency: ' + name);
+    return administratorPolicy;
+  },
+};
+const scope = compile(scopeText, scopeDependencies);
 const tableFunction = table.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'EmployeesTable');
 assert.ok(tableFunction?.body, 'actual EmployeesTable function must exist');
 const names = ['canCreate', 'canUpdate', 'canArchive'];

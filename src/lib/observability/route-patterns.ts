@@ -43,6 +43,7 @@ export const APPLICATION_ROUTE_PATTERNS = [
   "/admin/dms/notification-settings",
   "/admin/dms/retention-policies",
   "/admin/dms/tags",
+  "/admin/global-approvals",
   "/admin/hr",
   "/admin/hr/actions",
   "/admin/hr/actions/approvals",

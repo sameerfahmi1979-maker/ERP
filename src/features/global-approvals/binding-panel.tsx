@@ -199,7 +199,7 @@ export function ApprovalBindingPanel({ directory }: { directory: BindingDirector
       </li>)}</ul>
     </details>}
     <p className="text-sm text-muted-foreground">Company-level assignments apply only to requests without a branch. Each decision also checks action permissions and conflicts.</p>
-    <ERPDataTable tableId="global-approval-bindings" columnPreferenceId={null} data={directory.items} columns={columns}
+    <ERPDataTable presentation="worklist" tableId="global-approval-bindings" columnPreferenceId={null} data={directory.items} columns={columns}
       resultsLabel="Approval assignments" enableRowSelection={false} searchPlaceholder="Search reviewers and assignments"
       emptyMessage="No matching assignments."
       toolbarSlot={<>

@@ -8,7 +8,7 @@ vi.mock('@/lib/executive-ledger/html-renderer',()=>({renderExecutiveLedgerHtml:(
 vi.mock('@/lib/supabase/admin',()=>({createAdminClient:()=>({from:()=>{const q={select:()=>q,eq:()=>q,is:()=>q,single:async()=>({data:{id:2,template_name:'Synthetic template',template_type:'letter',is_active:true,governance_status:m.status,branding_profile_id:7,branding_profile:{id:7,owner_company_id:m.company,is_active:true},body_layout_json:{source:'saved'}},error:null})};return q;}})}));
 import {previewReportDesignerTemplate} from '@/server/actions/reports/report-designer-preview';
 beforeEach(()=>{
- vi.clearAllMocks();m.company=1;m.status='published';m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:['reports.view'],globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext;
+ vi.clearAllMocks();m.company=1;m.status='published';m.ctx={isAccountActive:true,profile:{id:1},permissionCodes:['reports.view'],globalPermissionCodes:[],roleCodes:['synthetic'],roleAssignments:[{roleId:11,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view']}]} as unknown as AuthContext;
  m.branding.mockResolvedValue({success:true,data:{}});m.map.mockReturnValue({document:{},warnings:[]});
 });
 it('a viewer cannot submit arbitrary unsaved layouts',async()=>{

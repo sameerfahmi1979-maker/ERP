@@ -53,6 +53,7 @@ it("restricts draft editing and separates proposal from publication", () => {
 it("publishes the exact reviewed draft, requires a reason and refreshes after confirmation", async () => {
   render(editor());
   fireEvent.click(button("Publish"));
+  expect(screen.getByText(/Officer filing stays in the DMS approval workflow/)).toBeTruthy();
   fireEvent.click(button("Publish policy"));
   expect(save).not.toHaveBeenCalled();
   reason();

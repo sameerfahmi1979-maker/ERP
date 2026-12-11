@@ -22,21 +22,18 @@ export function DataQualityScanCard({ canScan, onScanComplete }: Props) {
     setResult(null);
     setError(null);
 
-    const { data, error: err } = await runDataQualityScan({
-      scope: 'existing_scope',
-      dryRun,
-    });
-
-    setLoading(false);
-
-    if (err) {
-      setError(err);
-      return;
-    }
-
-    setResult(data);
-    if (!dryRun) {
-      onScanComplete?.();
+    try {
+      const response = await runDataQualityScan({ scope: 'existing_scope', dryRun });
+      if (response.error || !response.data) {
+        setError('The scan could not be confirmed. Check scan availability and your access.');
+        return;
+      }
+      setResult(response.data);
+      if (!dryRun) onScanComplete?.();
+    } catch {
+      setError('The scan result is unavailable. Refresh the findings before trying again.');
+    } finally {
+      setLoading(false);
     }
   }
 

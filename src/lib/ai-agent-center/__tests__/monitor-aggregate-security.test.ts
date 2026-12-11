@@ -96,6 +96,25 @@ describe("Agent Center aggregate monitor authorization", () => {
     });
   });
 
+  it("denies an unassigned aggregate company before the legacy monitor fallback", async () => {
+    readResult(workflowSnapshot(2));
+    rpc.mockResolvedValue({ data: null, error: { code: "PGRST202" } });
+    await expect(readAgentCenterSnapshot({})).resolves.toEqual({ success: false, error: "Permission denied" });
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits Global System scope for another company without requiring a profile company", async () => {
+    vi.mocked(getAuthContext).mockResolvedValue({
+      ...context, roleCodes: ["system_admin"], permissionCodes: [],
+      roleAssignments: [{ roleId: 2, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+    });
+    readResult(workflowSnapshot(2));
+    readResult(telemetry());
+    await expect(readAgentCenterSnapshot({})).resolves.toMatchObject({
+      success: true, data: { scope: { companyId: 2 }, canViewCompanyScope: true },
+    });
+  });
+
   it("denies an inactive account before making an RPC", async () => {
     vi.mocked(getAuthContext).mockResolvedValue({ ...context, accountStatus: "inactive", isAccountActive: false });
 

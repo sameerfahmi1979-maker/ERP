@@ -15,7 +15,7 @@ const mocks=vi.hoisted(()=>({create:vi.fn(),refresh:vi.fn()}));
 vi.mock('next/navigation',()=>({useRouter:()=>({refresh:mocks.refresh,push:vi.fn()}),usePathname:()=>'/dms/test'}));
 vi.mock('@/server/actions/dms/categories',()=>({createDmsCategory:mocks.create,updateDmsCategory:mocks.create,activateDmsCategory:vi.fn(),deactivateDmsCategory:vi.fn(),deleteDmsCategory:vi.fn()}));
 function Wrap({children}:{children:ReactNode}){return <FluentProvider theme={webLightTheme}><WorkspaceUiMemoryProvider>{children}</WorkspaceUiMemoryProvider></FluentProvider>;}
-const auth={permissionCodes:['dms.admin'],roleCodes:[]} as AuthContext;
+const auth={profile:{id:1},isAccountActive:true,permissionCodes:['dms.documents.manage_types'],globalPermissionCodes:['dms.documents.manage_types'],roleCodes:[]} as AuthContext;
 const rows=[{id:1,category_code:'SYN_A',name_en:'Synthetic Alpha',sort_order:0,is_active:true,is_system:false},{id:2,category_code:'SYN_B',name_en:'Synthetic Beta',sort_order:1,is_active:false,is_system:false}] as DmsCategoryRow[];
 beforeEach(()=>{vi.clearAllMocks();localStorage.clear();sessionStorage.clear();});afterEach(cleanup);
 const fields:DmsListField[]=[{id:'title',label:'Title',path:'title'},{id:'count',label:'Count',path:'count',type:'number'},{id:'active',label:'Active',path:'active',type:'select'},{id:'date',label:'Date',path:'nested.date',type:'date'}];

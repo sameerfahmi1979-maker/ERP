@@ -3,7 +3,7 @@
 import { readAllPages } from "@/server/reads/all-pages";
 
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
@@ -157,7 +157,8 @@ export async function getDmsDocumentTypeUsage(id: number): Promise<ActionResult<
       .eq("document_type_id", id)
       .is("deleted_at", null);
     if (error) return { success: false, error: error.message };
-    return { success: true, data: { document_count: count ?? 0 } };
+    if (count === null) return { success: false, error: "Document count is unavailable." };
+    return { success: true, data: { document_count: count } };
   } catch (err) {
     return { success: false, error: String(err) };
   }
@@ -172,7 +173,7 @@ export async function createDmsDocumentType(
       return { success: false, error: parsed.error.issues.map((i) => i.message).join("; ") };
     }
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) {
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -208,7 +209,7 @@ export async function updateDmsDocumentType(
 ): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) {
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -251,7 +252,7 @@ export async function updateDmsDocumentType(
 export async function activateDmsDocumentType(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_document_types").select("type_code").eq("id", id).single();
     const { error } = await supabase.from("dms_document_types").update({ is_active: true, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -267,7 +268,7 @@ export async function activateDmsDocumentType(id: number): Promise<ActionResult>
 export async function deactivateDmsDocumentType(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_document_types").select("type_code").eq("id", id).single();
     const { error } = await supabase.from("dms_document_types").update({ is_active: false, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -283,7 +284,7 @@ export async function deactivateDmsDocumentType(id: number): Promise<ActionResul
 export async function duplicateDmsDocumentType(id: number): Promise<ActionResult<{ id: number; type_code: string }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: source } = await supabase.from("dms_document_types").select("*").eq("id", id).single();
     if (!source) return { success: false, error: "Document type not found" };
@@ -323,12 +324,14 @@ export async function duplicateDmsDocumentType(id: number): Promise<ActionResult
 export async function deleteDmsDocumentType(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
     const supabase = await createClient();
-    const { data: existing } = await supabase.from("dms_document_types").select("type_code, is_system").eq("id", id).single();
+    const { data: existing, error: recordError } = await supabase.from("dms_document_types").select("type_code, is_system").eq("id", id).single();
+    if (recordError || !existing) return { success: false, error: "Could not verify the catalog record. Please retry." };
     if (existing?.is_system) return { success: false, error: "System document types cannot be deleted" };
-    const { count: docCount } = await supabase.from("dms_documents").select("id", { count: "exact", head: true }).eq("document_type_id", id).is("deleted_at", null);
-    if ((docCount ?? 0) > 0) return { success: false, error: "Document type has existing documents — deactivate instead" };
+    const { count, error: countError } = await supabase.from("dms_documents").select("id", { count: "exact", head: true }).eq("document_type_id", id).is("deleted_at", null);
+    if (countError || count === null) return { success: false, error: "Could not verify catalog usage. Please retry." };
+    if (count > 0) return { success: false, error: "Document type has existing documents — deactivate instead" };
     const { error } = await supabase.from("dms_document_types").update({ deleted_at: new Date().toISOString(), updated_by: ctx.profile?.id ?? null }).eq("id", id);
     if (error) return { success: false, error: error.message };
     await logAudit({ module_code: "DMS", entity_name: "dms_document_types", entity_id: id, entity_reference: existing?.type_code ?? String(id), action: "DMS_DOCUMENT_TYPE_DELETED" });

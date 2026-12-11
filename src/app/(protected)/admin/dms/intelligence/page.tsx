@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { canViewDmsAiObservability } from "@/lib/ai/observability/access";
 import { getDmsIntelligenceAdminStats } from "@/server/actions/dms/intelligence-admin";
 import { ERPPageHeader } from "@/components/erp/page-header";
@@ -11,8 +11,8 @@ export const metadata = {
 
 export default async function DmsIntelligencePage() {
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "dms.admin") && !ctx.roleCodes.includes("system_admin")) {
-    redirect("/admin/dms");
+  if (!hasGlobalPermission(ctx, "dms.admin")) {
+    redirect("/access-denied");
   }
 
   const statsResult = await getDmsIntelligenceAdminStats();

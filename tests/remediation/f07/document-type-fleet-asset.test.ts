@@ -6,7 +6,7 @@ const state = vi.hoisted(() => ({ client: vi.fn(), canManage: true }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: state.client }));
 vi.mock("@/lib/rbac/check", () => ({
   getAuthContext: async () => ({ profile: { id: 7 } }),
-  hasPermission: (_: unknown, permission: string) => permission === "dms.documents.manage_types" && state.canManage,
+  hasGlobalPermission: (_: unknown, permission: string) => permission === "dms.documents.manage_types" && state.canManage,
 }));
 vi.mock("@/server/actions/audit", () => ({ logAudit: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));

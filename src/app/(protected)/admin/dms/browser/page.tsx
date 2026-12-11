@@ -8,8 +8,7 @@ export default async function DmsBrowserPage() {
   const ctx = await getAuthContext();
   if (
     !hasPermission(ctx, "dms.documents.view") &&
-    !hasPermission(ctx, "dms.admin") &&
-    !ctx.roleCodes.includes("system_admin")
+    !hasPermission(ctx, "dms.admin")
   ) {
     redirect("/access-denied");
   }

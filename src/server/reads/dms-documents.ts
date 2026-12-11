@@ -2,7 +2,8 @@ import "server-only";
 import {dmsBusinessDate} from "@/lib/dms/expiry-calendar";
 import {prepareDocumentQuery} from "@/server/ai/search/document-query";
 import {getReadAuthContext} from "./read-context";
-import {getAuthContext,hasPermission,type AuthContext} from "@/lib/rbac/check";
+import {hasPermission,type AuthContext} from "@/lib/rbac/check";
+import {getAllowedConfidentialityLevels} from "@/lib/dms/confidentiality";
 import {createClient} from "@/lib/supabase/server";
 import {logger} from "@/lib/logger";
 import {readAllPages} from "./all-pages";
@@ -10,30 +11,6 @@ import {dmsReadSchema} from "./dms-document-schema";
 import {readDmsPageTags} from "./dms-page-tags";
 import type {ActionResult,DmsDocumentRow,DmsDocumentFilters} from "@/server/actions/dms/documents";
 export type DmsReadPage={rows:DmsDocumentRow[];totalCount:number;page:number;pageSize:number;updatedAt:number};
-const SENSITIVE_LEVELS = ["hr", "finance", "legal", "executive"] as const;
-type ConfidentialityLevel = "internal" | "company" | "hr" | "finance" | "legal" | "executive";
-
-/**
- * Returns the set of confidentiality levels the current user may access.
- * Admins/system_admin get all levels.
- * Otherwise, `internal` and `company` are always included (base view permission already checked).
- * Per-sensitive level: included only when the user holds the matching per-level permission.
- */
-function getAllowedConfidentialityLevels(
-  ctx: Awaited<ReturnType<typeof getAuthContext>>
-): ConfidentialityLevel[] {
-  const isAdmin =
-    hasPermission(ctx, "dms.admin") || ctx.roleCodes.includes("system_admin");
-  if (isAdmin) return ["internal", "company", "hr", "finance", "legal", "executive"];
-
-  const allowed: ConfidentialityLevel[] = ["internal", "company"];
-  for (const level of SENSITIVE_LEVELS) {
-    if (hasPermission(ctx, `dms.documents.view.${level}`)) {
-      allowed.push(level);
-    }
-  }
-  return allowed;
-}
 
 export async function readDmsDocumentPage(input:unknown, context?:AuthContext, signal?:AbortSignal):Promise<ActionResult<DmsReadPage>> {
   try {
@@ -50,7 +27,7 @@ export async function readDmsDocumentPage(input:unknown, context?:AuthContext, s
     const asOf = Date.now();
     const supabase = await createClient();
     signal?.throwIfAborted();
-    const isAdmin = hasPermission(ctx, "dms.admin") || ctx.roleCodes.includes("system_admin");
+    const isAdmin = hasPermission(ctx, "dms.admin");
     const profileId = ctx.profile?.id ?? null;
 
     // DMS.3C — build allowed confidentiality levels for this user

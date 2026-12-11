@@ -17,5 +17,5 @@ function TemplatesView(props:Props&{identity:string}){
  return <div className="space-y-4"><div className="flex justify-between gap-3"><h1 className="text-xl font-semibold">Notification Templates</h1><Button variant="outline" onClick={read.refresh}>Refresh templates</Button></div>
  <p className="text-sm text-muted-foreground">Search and filters cover all permitted template metadata. Wording is loaded only when you edit a selected template.</p>
  {read.failed&&<p role="alert">Templates could not be verified. Refresh to retry.</p>}
- <NotificationTemplatesTable templates={read.rows} identity={props.identity} onRefresh={read.refresh} serverRead={read.serverRead} disabled={read.busy||read.failed} canManage={canManage} canAct={read.canAct}/></div>;
+ <NotificationTemplatesTable templates={read.rows} identity={props.identity} onRefresh={read.refresh} serverRead={read.serverRead} loading={read.busy} disabled={read.busy||read.failed} canManage={canManage} canAct={read.canAct}/></div>;
 }

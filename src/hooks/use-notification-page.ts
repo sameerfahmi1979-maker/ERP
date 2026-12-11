@@ -26,17 +26,20 @@ export function useNotificationPage(props: NotificationPageProps, identity: stri
   const liveOwner = useRef<typeof owner | null>(null);
   useLayoutEffect(() => {liveOwner.current = owner; return () => {if (liveOwner.current === owner) liveOwner.current = null;};}, [owner]);
   const allowed = canUseApplication(props.authContext) && (audience === "my" || hasGlobalPermission(props.authContext, "notifications.admin") || hasGlobalPermission(props.authContext, "notifications.manage"));
-  const parsed = notificationCriteriaSchema.safeParse({...Object.fromEntries(filters.map(f => [f.id, f.value])), audience, page: pagination.pageIndex + 1, pageSize: pagination.pageSize, sorting, search: debounced, ...(status ? {status} : {})});
+  const input = {...Object.fromEntries(filters.map(f => [f.id, f.value])), audience, page: pagination.pageIndex + 1, pageSize: pagination.pageSize, sorting, ...(status ? {status} : {})};
+  const parsed = notificationCriteriaSchema.safeParse({...input, search: debounced});
+  const invalid = !notificationCriteriaSchema.safeParse({...input, search}).success;
+  const admitted = allowed && !denied && !invalid && parsed.success && search === debounced;
   const params = parsed.success ? canonicalReadParams(parsed.data) : "null", initial = canonicalReadParams(notificationCriteriaSchema.parse({audience}));
   if (params !== initial && !retiredSeed) setRetiredSeed(true);
   const seed = notificationPageSchema.safeParse(props.initialPage);
-  const q = useQuery({queryKey: [...prefix, "page", params], enabled: allowed && !denied && parsed.success,
-    initialData: () => !retiredSeed && params === initial && props.initialIdentity === identity && seed.success && seed.data.page === 1 && seed.data.pageSize === 25 ? seed.data : undefined,
+  const q = useQuery({queryKey: [...prefix, "page", params], enabled: admitted,
+    initialData: () => admitted && !retiredSeed && params === initial && props.initialIdentity === identity && seed.success && seed.data.page === 1 && seed.data.pageSize === 25 ? seed.data : undefined,
     initialDataUpdatedAt: props.initialUpdatedAt, staleTime: 30000, gcTime: 0, retry: retryAuthorizedRead,
     refetchOnWindowFocus:true,refetchOnReconnect:true,
     refetchInterval:query=>query.state.error instanceof ReadError&&[401,403].includes(query.state.error.status)?false:60000,
     queryFn: async ({signal}) => {
-      if (liveOwner.current !== owner || !parsed.success) throw new DOMException("Read cancelled", "AbortError");
+      if (liveOwner.current !== owner || !admitted || !parsed.success) throw new DOMException("Read cancelled", "AbortError");
       const result = await readJson<{success: true; data: unknown}>("notifications", JSON.parse(params), signal);
       signal.throwIfAborted(); if (liveOwner.current !== owner) throw new DOMException("Read cancelled", "AbortError");
       const page = notificationPageSchema.parse(result.data);
@@ -46,7 +49,8 @@ export function useNotificationPage(props: NotificationPageProps, identity: stri
   const accessDenied = !allowed || denied || q.error instanceof ReadError && [401, 403].includes(q.error.status);
   if (accessDenied && !denied) setDenied(true);
   useEffect(() => {if (accessDenied) {const queryKey = ["notifications", audience, identity]; void qc.cancelQueries({queryKey}); qc.removeQueries({queryKey});}}, [accessDenied, audience, identity, qc]);
-  const busy = !accessDenied && (search !== debounced || q.isFetching || q.isPending), failed = q.isError || !parsed.success;
+  const busy = !accessDenied && !invalid && (search !== debounced || q.isFetching || q.isPending);
+  const failed = invalid || (!busy && q.isError);
   const page = busy || failed || accessDenied ? undefined : q.data;
   useEffect(() => {if (page) {const maximum = Math.max(0, Math.ceil(page.totalCount / pagination.pageSize) - 1); if (pagination.pageIndex > maximum) setPagination(p => ({...p, pageIndex: maximum}));}}, [page, pagination.pageIndex, pagination.pageSize, setPagination]);
   const reset = () => {setRetiredSeed(true); setPagination(p => ({...p, pageIndex: 0}));};
@@ -57,8 +61,13 @@ export function useNotificationPage(props: NotificationPageProps, identity: stri
     filters: [{id: "status", label: "Status", type: "select", options: NOTIFICATION_STATUSES.map(value => ({value, label: value}))},
       {id: "severity", label: "Severity", type: "select", options: NOTIFICATION_SEVERITIES.map(value => ({value, label: value}))}, {id: "sourceModule", label: "Module", type: "text"}],
   };
-  return {rows: page?.rows ?? [], totalCount: page?.totalCount ?? null, busy, failed, denied: accessDenied, serverRead, status,
+  return {rows: page?.rows ?? [], totalCount: page?.totalCount ?? null, busy, failed, invalid, denied: accessDenied, serverRead, status,
+    clearCriteria: () => {
+      if (liveOwner.current !== owner || accessDenied) return;
+      setRetiredSeed(true); setSearch(""); setDebounced(""); setFilters([]); setStatus("");
+      setPagination({pageIndex: 0, pageSize: 25}); setSorting([{id: "createdAt", desc: true}]);
+    },
     setStatus: (value: string) => {if (liveOwner.current === owner) {reset(); setFilters(p => p.filter(filter => filter.id !== "status")); setStatus(value);}},
-    refresh: () => {if (liveOwner.current === owner && allowed && !denied && parsed.success) {setRetiredSeed(true); void qc.invalidateQueries({queryKey: prefix});}},
+    refresh: () => {if (liveOwner.current === owner && admitted) {setRetiredSeed(true); void qc.invalidateQueries({queryKey: prefix});}},
     isCurrent: () => liveOwner.current === owner && allowed && !accessDenied && !busy && !failed};
 }

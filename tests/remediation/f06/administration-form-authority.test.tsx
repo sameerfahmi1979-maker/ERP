@@ -141,3 +141,20 @@ for (const kind of ['branch', 'organization'] as const) {
     await expect(page({ params: Promise.resolve({ id: kind === 'branch' ? '101' : '81' }), searchParams: Promise.resolve({}) })).rejects.toThrow(`The ${kind} could not be loaded. Try again.`);
   });
 }
+it("Global System Administrator needs no duplicate grants to load and edit companies and branches", async () => {
+  m.ctx = {
+    ...context(null, null, false), roleCodes: ["system_admin"], permissionCodes: [], globalPermissionCodes: [],
+    roleAssignments: [{ roleId: 3, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+  };
+  const companies = render(await OrganizationsPage());
+  expect(screen.getByRole("button", { name: "Add Organization" })).toBeTruthy();
+  companies.unmount();
+  const branches = render(await BranchesPage());
+  expect(screen.getByRole("button", { name: "Add Branch" })).toBeTruthy();
+  branches.unmount();
+  const company = await OrganizationRecordPage({ params: Promise.resolve({ id: "81" }), searchParams: Promise.resolve({ mode: "edit" }) });
+  const branch = await BranchRecordPage({ params: Promise.resolve({ id: "101" }), searchParams: Promise.resolve({ mode: "edit" }) });
+  expect(company.props.mode).toBe("edit");
+  expect(branch.props.mode).toBe("edit");
+  expect(branch.props.companies).toEqual([companyChoices[0]]);
+});

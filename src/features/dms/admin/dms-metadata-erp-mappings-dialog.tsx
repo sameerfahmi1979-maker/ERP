@@ -35,6 +35,7 @@ import {
 import { listErpMappingFields } from "@/lib/dms/erp-mapping/erp-mapping-targets";
 import { queryKeys } from "@/lib/query/query-keys";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 import {
   createDmsErpMapping,
   deleteDmsErpMapping,
@@ -83,13 +84,7 @@ const EMPTY_FORM: MappingFormState = {
 };
 
 function isAdmin(ctx: AuthContext): boolean {
-  return (
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin") ||
-    false
-  );
+  return hasGlobalPermission(ctx, "dms.admin") || hasGlobalPermission(ctx, "dms.documents.manage_types");
 }
 
 export function DmsMetadataErpMappingsDialog({
@@ -290,7 +285,7 @@ return <><Badge
                         {m.is_active ? "Active" : "Inactive"}
                       </Badge></>;}},{id:"requires_target_permission",header:"Permission",accessorFn:m=>loadedListValue(m,"requires_target_permission"),meta:{filter:{type:"text"}},enableHiding:true,size:180,cell:({row:{original:m}})=>{
 return <>{m.requires_target_permission}</>;}},{id:"actions",header:"Actions",enableSorting:false,meta:{exportable:false},enableHiding:true,size:180,cell:({row:{original:m}})=>{
-return <><div className="flex items-center gap-1 justify-end">
+return manage && <><div className="flex items-center gap-1 justify-end">
                           <Button
                             size="icon"
                             variant="ghost"

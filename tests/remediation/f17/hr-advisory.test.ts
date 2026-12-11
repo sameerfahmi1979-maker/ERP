@@ -26,3 +26,10 @@ it("does not call a provider when complete facts are unavailable",async()=>{m.fa
 it("holds output when facts change during generation",async()=>{m.facts.mockResolvedValueOnce(facts).mockResolvedValueOnce({...facts,fingerprint:"version-two"});expect((await generateEmployeeDocumentFillSuggestions(8)).success).toBe(false);});
 it("holds output after account or permission changes",async()=>{m.access.mockResolvedValueOnce({scopedContext:ctx}).mockResolvedValueOnce({scopedContext:ctx}).mockResolvedValue({scopedContext:{...ctx,profile:{id:2}}});expect((await generateEmployeeDocumentFillSuggestions(8)).success).toBe(false);});
 it("disabled features never send data",async()=>{m.enabled.mockResolvedValue(false);expect((await generateEmployeeDocumentFillSuggestions(8)).success).toBe(false);expect(m.facts).not.toHaveBeenCalled();expect(m.provider).not.toHaveBeenCalled();});
+
+it("does not invent primary status for identity records", async () => {
+  m.facts.mockResolvedValue({...facts, identityDocs: [{id: 2, document_type: "Passport", issue_date: null, expiry_date: null}]});
+  expect((await generateEmployeeDocumentFillSuggestions(8)).success).toBe(true);
+  expect(m.provider.mock.calls[0][1]).toContain("Passport: [number masked]");
+  expect(m.provider.mock.calls[0][1]).not.toContain("Primary:");
+});

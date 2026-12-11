@@ -7,7 +7,7 @@
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { revalidatePath } from "next/cache";
 import { logger } from "@/lib/logger";
@@ -29,62 +29,65 @@ export type ActionResult<T = unknown> = {
   error?: string;
 };
 
+// Child entity IDs belong to their own tables. Resolve each relationship
+// under the caller's RLS in one read, without guessing an employee or party ID.
+const employeeChildTables = new Map([
+  ["employee_identity_document", "employee_identity_documents"],
+  ["employee_medical_insurance", "employee_medical_insurances"],
+  ["employee_access_card", "employee_access_cards"],
+  ["employee_training_certificate", "employee_training_certificates"],
+  ["employee_medical_record", "employee_medical_records"],
+]);
+const employeeAliases = new Set(["employee", "employee_compliance", "employee_contract", "employee_leave_request"]);
+const partyChildTables = new Map([
+  ["party_license", "party_licenses"],
+  ["party_tax_registration", "party_tax_registrations"],
+]);
+
+function ownerField(row: unknown, keys: string[]): string | null {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  for (const key of keys) {
+    const value = (row as Record<string, unknown>)[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
 async function resolveOwnerNameFromEntity(
   supabase: SupabaseClient,
   entityType: string,
   entityId: number
 ): Promise<string | null> {
-  switch (entityType) {
-    case "employee":
-    case "employee_compliance":
-    case "employee_identity_document":
-    case "employee_medical_insurance":
-    case "employee_dependent":
-    case "employee_access_card":
-    case "employee_training_certificate":
-    case "employee_medical_record":
-    case "employee_contract": {
-      const { data } = await supabase
-        .from("employees")
-        .select("full_name_en, known_name")
-        .eq("id", entityId)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (!data) return null;
-      return (data.full_name_en as string) || (data.known_name as string) || null;
-    }
-    case "party":
-    case "party_license":
-    case "party_tax_registration": {
-      const { data } = await supabase
-        .from("parties")
-        .select("display_name, legal_name_en, trade_name_en, short_name")
-        .eq("id", entityId)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (!data) return null;
-      return (
-        (data.display_name as string) ||
-        (data.legal_name_en as string) ||
-        (data.trade_name_en as string) ||
-        (data.short_name as string) ||
-        null
-      );
-    }
-    case "vehicle":
-    case "fleet_asset": {
-      const { data } = await supabase
-        .from("vehicles")
-        .select("plate_number")
-        .eq("id", entityId)
-        .is("deleted_at", null)
-        .maybeSingle();
-      if (data?.plate_number) return `Plate_${data.plate_number as string}`;
-      return null;
-    }
-    default:
-      return null;
+  if (entityType === "employee_dependent") {
+    const { data } = await supabase.from("employee_dependents")
+      .select("dependent_name_en").eq("id", entityId).is("deleted_at", null).maybeSingle();
+    return ownerField(data, ["dependent_name_en"]);
   }
+  const child = employeeChildTables.get(entityType);
+  if (child || employeeAliases.has(entityType)) {
+    const { data } = child
+      ? await supabase.from(child).select("employee:employees!employee_id(full_name_en, known_name)")
+          .eq("id", entityId).is("deleted_at", null).is("employee.deleted_at", null).maybeSingle()
+      : await supabase.from("employees").select("full_name_en, known_name")
+          .eq("id", entityId).is("deleted_at", null).maybeSingle();
+    return ownerField(child ? (data as { employee?: unknown } | null)?.employee : data, ["full_name_en", "known_name"]);
+  }
+  const partyChild = partyChildTables.get(entityType);
+  if (partyChild || entityType === "party") {
+    const fields = "display_name, legal_name_en, trade_name_en, short_name";
+    const { data } = partyChild
+      ? await supabase.from(partyChild).select(`party:parties!party_id(${fields})`)
+          .eq("id", entityId).eq("is_active", true).eq("party.is_active", true).maybeSingle()
+      : await supabase.from("parties").select(fields).eq("id", entityId).eq("is_active", true).maybeSingle();
+    return ownerField(partyChild ? (data as { party?: unknown } | null)?.party : data,
+      ["display_name", "legal_name_en", "trade_name_en", "short_name"]);
+  }
+  if (entityType === "fleet_asset") {
+    const { data } = await supabase.rpc("t05_search_fleet_assets", { p_asset: entityId, p_limit: 1 }).maybeSingle();
+    const plate = ownerField(data, ["plate"]);
+    return plate ? `Plate_${plate}` : ownerField(data, ["asset_no"]);
+  }
+  return null;
 }
 
 async function resolveOwnerForDocument(
@@ -105,15 +108,18 @@ async function resolveOwnerForDocument(
     if (fromBatch) return fromBatch;
   }
 
-  const employeeLink = input.links?.find((l) => l.entityType === "employee");
+  const employeeLink = input.links?.find(link => link.entityType === "employee")
+    ?? input.links?.find(link => employeeAliases.has(link.entityType) || employeeChildTables.has(link.entityType)
+      || link.entityType === "employee_dependent");
   if (employeeLink) {
-    const name = await resolveOwnerNameFromEntity(supabase, "employee", employeeLink.entityId);
+    const name = await resolveOwnerNameFromEntity(supabase, employeeLink.entityType, employeeLink.entityId);
     if (name) return name;
   }
 
-  const partyLink = input.links?.find((l) => l.entityType === "party");
+  const partyLink = input.links?.find(link => link.entityType === "party")
+    ?? input.links?.find(link => partyChildTables.has(link.entityType));
   if (partyLink) {
-    const name = await resolveOwnerNameFromEntity(supabase, "party", partyLink.entityId);
+    const name = await resolveOwnerNameFromEntity(supabase, partyLink.entityType, partyLink.entityId);
     if (name) return name;
   }
 
@@ -122,9 +128,7 @@ async function resolveOwnerForDocument(
     if (name) return name;
   }
 
-  const vehicleLink = input.links?.find((l) =>
-    ["vehicle", "fleet_asset"].includes(l.entityType)
-  );
+  const vehicleLink = input.links?.find(link => link.entityType === "fleet_asset");
   if (vehicleLink) {
     const name = await resolveOwnerNameFromEntity(
       supabase,
@@ -289,13 +293,13 @@ export async function bulkRenameDocumentsToStandardFileNames(
       return { success: false, error: parsed.error.issues[0]?.message ?? "Invalid input" };
     }
 
-    const admin = createAdminClient();
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!hasPermission(ctx, "dms.admin")) {
+    if (!hasGlobalPermission(ctx, "dms.admin")) {
       return { success: false, error: "Permission denied: requires dms.admin" };
     }
 
+    const admin = createAdminClient();
     const { limit, dryRun } = parsed.data;
 
     const { data: files, error } = await admin
@@ -354,7 +358,8 @@ export async function bulkRenameDocumentsToStandardFileNames(
         admin
           .from("dms_document_links")
           .select("entity_type, entity_id")
-          .eq("document_id", documentId),
+          .eq("document_id", documentId)
+          .is("deleted_at", null),
         // Fetch the most recent AI extraction result — gives owner/docno from document content
         admin
           .from("dms_ai_extraction_results")
@@ -635,7 +640,8 @@ export async function resolveStandardFileNameForExistingDocument(input: {
     supabase
       .from("dms_document_links")
       .select("entity_type, entity_id")
-      .eq("document_id", input.documentId),
+      .eq("document_id", input.documentId)
+      .is("deleted_at", null),
   ]);
 
   const metadataFieldMap: Record<string, unknown> = {};

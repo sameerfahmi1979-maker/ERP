@@ -161,7 +161,7 @@ describe("current user's consolidated approvals", () => {
   });
 
   it("keeps one case per owning decision and gives overdue work precedence", async () => {
-    const context = actor("hr.payroll.run.approve");
+    const context = actor("hr.payroll.run.approve", "hr.payroll.view");
     mocks.auth.mockResolvedValue(context);
     mocks.scopes.mockResolvedValue({ status: "ok", data: [scope, scope] });
     mocks.queue.mockResolvedValue({ status: "ok", data: { rows: [payroll], total: 1 } });
@@ -177,7 +177,7 @@ describe("current user's consolidated approvals", () => {
 
 describe("native worklist authorization", () => {
   it("never unions two companies or sibling branches, and refuses mismatched workflow links", async () => {
-    const context = actor("hr.payroll.run.approve");
+    const context = actor("hr.payroll.run.approve", "hr.payroll.view");
     context.roleAssignments!.push({ ...context.roleAssignments![0], ownerCompanyId: 13, branchId: 27 });
     expect(eligibleKinds(context, scope)).toEqual(["payroll"]);
     expect(eligibleKinds(context, { ...scope, branch: 27 })).toEqual([]);
@@ -189,7 +189,7 @@ describe("native worklist authorization", () => {
   });
 
   it("requires a fresh action on the exact payroll version and never promotes oversight to a decision", async () => {
-    const context = actor("hr.payroll.run.approve");
+    const context = actor("hr.payroll.run.approve", "hr.payroll.view");
     mocks.payroll.mockResolvedValueOnce({ can_approve: true, review: { id: reviewId, state: "submitted", actions: ["withdraw"] } })
       .mockResolvedValueOnce({ can_approve: true, review: { id: reviewId, state: "approved", actions: ["approve"] } });
     expect(await readWorkflowItem(context, scope, payroll)).toBeNull();

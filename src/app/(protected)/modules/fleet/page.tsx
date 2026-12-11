@@ -61,7 +61,7 @@ export default async function FleetPage({ searchParams }: { searchParams: Promis
   const actor = await getAuthContext();
   const params = await searchParams;
   const canOperate = actor.permissionCodes.includes("fleet.assets.view");
-  const admission = operationsOverviewAdmission(actor, canOperate, params.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, params.scope, "/modules/fleet");
   if (admission === "overview") return <OperationsAdminOverview route={"/modules/fleet"} requestedScope={params.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const query = typeof params.q === "string" ? params.q.trim().slice(0, 200) : "";

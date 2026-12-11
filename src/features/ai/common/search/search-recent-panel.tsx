@@ -4,21 +4,29 @@ import { Button } from "@/components/ui/button";
 import type { ErpRecentSearch } from "@/lib/ai/common/search/types";
 import { clearRecentSearchesAction } from "@/server/actions/ai/common/search";
 import { Clock, Trash2 } from "lucide-react";
-import { useTransition } from "react";
+import { useState, useTransition } from "react";
 
 interface SearchRecentPanelProps {
+  canClear: boolean;
   recent: ErpRecentSearch[];
   onSelect: (text: string) => void;
   onClear: () => void;
 }
 
-export function SearchRecentPanel({ recent, onSelect, onClear }: SearchRecentPanelProps) {
+export function SearchRecentPanel({ recent, canClear, onSelect, onClear }: SearchRecentPanelProps) {
   const [isPending, startTransition] = useTransition();
+  const [failed, setFailed] = useState(false);
 
   function handleClear() {
     startTransition(async () => {
-      await clearRecentSearchesAction();
-      onClear();
+      setFailed(false);
+      try {
+        const result = await clearRecentSearchesAction();
+        if (result.success) onClear();
+        else setFailed(true);
+      } catch {
+        setFailed(true);
+      }
     });
   }
 
@@ -31,7 +39,7 @@ export function SearchRecentPanel({ recent, onSelect, onClear }: SearchRecentPan
           <Clock className="h-3.5 w-3.5" />
           Recent searches
         </div>
-        <Button
+        {canClear && <Button
           variant="ghost"
           size="sm"
           className="h-6 text-xs text-muted-foreground hover:text-red-600 gap-1 dark:hover:text-red-300"
@@ -40,8 +48,9 @@ export function SearchRecentPanel({ recent, onSelect, onClear }: SearchRecentPan
         >
           <Trash2 className="h-3 w-3" />
           Clear all
-        </Button>
+        </Button>}
       </div>
+      {failed && <p className="px-4 py-2 text-sm" role="alert">Recent searches could not be cleared. Please retry.</p>}
       <ul className="divide-y divide-slate-100">
         {recent.slice(0, 10).map((item) => (
           <li key={item.id}>

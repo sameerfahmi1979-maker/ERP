@@ -3,7 +3,7 @@
 import { readAllPages } from "@/server/reads/all-pages";
 
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
@@ -92,7 +92,7 @@ export async function createDmsRetentionPolicy(
       return { success: false, error: parsed.error.issues.map((i) => i.message).join("; ") };
     }
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) {
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -127,7 +127,7 @@ export async function updateDmsRetentionPolicy(
 ): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_retention_policies").select("policy_code").eq("id", id).single();
     const { error } = await supabase
@@ -146,7 +146,7 @@ export async function updateDmsRetentionPolicy(
 export async function activateDmsRetentionPolicy(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_retention_policies").select("policy_code").eq("id", id).single();
     const { error } = await supabase.from("dms_retention_policies").update({ is_active: true, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -162,7 +162,7 @@ export async function activateDmsRetentionPolicy(id: number): Promise<ActionResu
 export async function deactivateDmsRetentionPolicy(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_retention_policies").select("policy_code").eq("id", id).single();
     const { error } = await supabase.from("dms_retention_policies").update({ is_active: false, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -178,11 +178,13 @@ export async function deactivateDmsRetentionPolicy(id: number): Promise<ActionRe
 export async function deleteDmsRetentionPolicy(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
     const supabase = await createClient();
-    const { data: existing } = await supabase.from("dms_retention_policies").select("policy_code").eq("id", id).single();
-    const { count } = await supabase.from("dms_documents").select("id", { count: "exact", head: true }).eq("reminder_policy_id", id).is("deleted_at", null);
-    if ((count ?? 0) > 0) return { success: false, error: "Retention policy is assigned to documents — deactivate instead" };
+    const { data: existing, error: recordError } = await supabase.from("dms_retention_policies").select("policy_code").eq("id", id).single();
+    if (recordError || !existing) return { success: false, error: "Could not verify the catalog record. Please retry." };
+    const { count, error: countError } = await supabase.from("dms_documents").select("id", { count: "exact", head: true }).eq("reminder_policy_id", id).is("deleted_at", null);
+    if (countError || count === null) return { success: false, error: "Could not verify catalog usage. Please retry." };
+    if (count > 0) return { success: false, error: "Retention policy is assigned to documents — deactivate instead" };
     const { error } = await supabase.from("dms_retention_policies").update({ deleted_at: new Date().toISOString(), updated_by: ctx.profile?.id ?? null }).eq("id", id);
     if (error) return { success: false, error: error.message };
     await logAudit({ module_code: "DMS", entity_name: "dms_retention_policies", entity_id: id, entity_reference: existing?.policy_code ?? String(id), action: "DMS_RETENTION_POLICY_DELETED" });

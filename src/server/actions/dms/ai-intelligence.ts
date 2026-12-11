@@ -13,7 +13,7 @@
 
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { revalidatePath } from "next/cache";
 import { evaluateDmsDocumentCompleteness } from "./ai-completeness";
@@ -24,13 +24,6 @@ type ActionResult<T = unknown> = {
   data?: T;
   error?: string;
 };
-
-function isAdminUser(ctx: Awaited<ReturnType<typeof getAuthContext>>): boolean {
-  return (
-    hasPermission(ctx, "dms.admin") ||
-    ctx.roleCodes.includes("system_admin")
-  );
-}
 
 // ── Combined single-document evaluation ──────────────────────────────────────
 
@@ -109,7 +102,7 @@ export async function bulkEvaluateDmsDocuments(
 
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!isAdminUser(ctx)) {
+    if (!hasGlobalPermission(ctx, "dms.admin")) {
       return { success: false, error: "Permission denied — requires dms.admin" };
     }
 

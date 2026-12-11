@@ -29,6 +29,8 @@ import { useClock } from "@/hooks/use-clock";
 
 interface DmsUploadSessionTableProps {
   sessions: DmsUploadSessionRow[];
+  canUpload?: boolean;
+  canAttach?: boolean;
   onAttach: (session: DmsUploadSessionRow) => void;
   onCreateDocument: (session: DmsUploadSessionRow) => void;
   onCancel: (session: DmsUploadSessionRow) => void;
@@ -103,6 +105,8 @@ const DMS_LIST_FIELDS: DmsListField[] = [
 
 export function DmsUploadSessionTable({
   sessions,
+  canUpload = true,
+  canAttach = true,
   onAttach,
   onCreateDocument,
   onCancel,
@@ -135,7 +139,7 @@ export function DmsUploadSessionTable({
       <div className="flex flex-col items-center gap-2 py-8 text-muted-foreground">
         <Copy className="h-8 w-8 opacity-30" />
         <p className="text-sm">No active upload sessions</p>
-        <p className="text-xs opacity-70">Upload a file above to get started</p>
+        {canUpload && <p className="text-xs opacity-70">Upload a file above to get started</p>}
       </div>
     );
   }
@@ -262,7 +266,7 @@ export function DmsUploadSessionTable({
                           </Button>
                         )
                       )}
-                      <Button aria-label={
+                      {canAttach && <Button aria-label={
                           isAiReviewed
                             ? "Attach to existing document"
                             : "Run \"Upload & AI Fill\" first to attach this file as a document version"
@@ -280,8 +284,8 @@ export function DmsUploadSessionTable({
                       >
                         <Paperclip className="h-3 w-3" />
                         Attach
-                      </Button>
-                      <Button aria-label="Create new document from this upload"
+                      </Button>}
+                      {canUpload && <Button aria-label="Create new document from this upload"
                         size="sm"
                         variant="ghost"
                         className="h-7 text-xs gap-1"
@@ -291,7 +295,7 @@ export function DmsUploadSessionTable({
                       >
                         <PlusCircle className="h-3 w-3" />
                         New Doc
-                      </Button>
+                      </Button>}
                       <Button aria-label="Discard upload from Inbox"
                         size="icon"
                         variant="ghost"

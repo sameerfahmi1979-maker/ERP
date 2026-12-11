@@ -18,7 +18,8 @@ export default async function ProtectedLayout({
   const ctx = await getRenderAuthContext();
 
   if (!ctx.profile) {
-    redirect("/login");
+    // Auth can still recognize a revoked ERP session. Keep login reachable on this return.
+    redirect("/login?error=erp_session");
   }
 
   if (!ctx.isAccountActive) {

@@ -18,7 +18,7 @@ vi.mock("@/features/report-center/report-delivery-log-page", () => ({ReportDeliv
   const read = useQuery({queryKey: ["report-delivery-logs", runId], queryFn: () => state.delivery(runId), retry: false, gcTime: 0});
   return <div data-testid="delivery-child">{read.data ?? "Loading isolated deliveries"}</div>;
 }}));
-const context = {profile: {id: 6, auth_user_id: "synthetic-history-owner", must_change_password: false}, accountStatus: "active", isAccountActive: true, permissionCodes: ["reports.view"], roleCodes: [], roleAssignments: []} as unknown as AuthContext;
+const context = {profile: {id: 6, auth_user_id: "synthetic-history-owner", must_change_password: false}, accountStatus: "active", isAccountActive: true, permissionCodes: ["reports.view", "reports.history.view"], globalPermissionCodes: ["reports.history.view"], roleCodes: [], roleAssignments: []} as unknown as AuthContext;
 const row = (id = 3): ReportHistoryRow => ({id, report_code: `PERF-REPORT-${id}`, run_reference: `PERF-RUN-${id}`, run_status: "success", output_format: "pdf", row_count: 10, duration_ms: 15, run_by: 6, started_at: "2026-10-05T00:00:00+00:00", sensitive_data_included: false, was_multi_company: false, report: {report_name_en: `Synthetic report ${id}`, module_code: "hr"}, runner: {display_name: "Synthetic runner"}});
 const page = (rows = [row()]) => ({mode: "list" as const, page: 1, pageSize: 25, totalCount: rows.length, rows});
 const detail = (id = 3) => ({success: true, data: {mode: "detail", record: {...row(id), completed_at: "2026-10-05T00:00:01+00:00", template_selected_manually: false, error_message: `Synthetic detail ${id}`, redaction_summary_json: {wasRedacted: true, totalFieldsRedacted: 1, redactedFields: [{field: "synthetic", action: "masked"}]}}}});
@@ -30,6 +30,15 @@ function mount(input: Partial<ReportHistoryProps> = {}) {
   const view = render(tree(props)); return {...view, client, props, replace: (next: Partial<ReportHistoryProps>) => view.rerender(tree({...props, ...next}))};
 }
 afterEach(() => {cleanup(); clients.splice(0).forEach(c => c.clear()); state.read.mockReset(); state.delivery.mockReset(); state.clients = [];});
+it.each([["reports.view"], ["reports.history.view"]])("respects scoped %s without attempting global delivery reads", async code => {
+  const authContext = {...context, permissionCodes: [code], globalPermissionCodes: []};
+  state.read.mockResolvedValue(detail());
+  mount({authContext, initialReadIdentity: reportHistoryIdentity(authContext)});
+  fireEvent.click(screen.getByRole("button", {name: "View run PERF-RUN-3 details"}));
+  await screen.findByText("Synthetic detail 3");
+  expect(screen.queryByText("Email Deliveries")).toBeNull();
+  expect(state.delivery).not.toHaveBeenCalled();
+});
 it("the actual table reuses matching SSR rows and exposes all seven reviewed sort controls", async () => {
   mount(); await screen.findByText("Synthetic report 3"); expect(state.read).not.toHaveBeenCalled(); expect(screen.getByText("1 runs")).toBeTruthy();
   expect(screen.getByText(/hold Shift to sort by multiple columns/)).toBeTruthy(); expect(screen.queryByText(/awaiting compatible/)).toBeNull();

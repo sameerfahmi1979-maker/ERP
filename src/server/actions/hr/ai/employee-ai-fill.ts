@@ -71,7 +71,7 @@ export async function generateEmployeeDocumentFillSuggestions(
     const identityContext = (identityDocs ?? [])
       .map(
         (d) =>
-          `${d.document_type}: [number masked] | Issued: ${d.issue_date ?? "?"} | Expires: ${d.expiry_date ?? "?"} | Primary: ${d.is_primary}`
+          `${d.document_type}: [number masked] | Issued: ${d.issue_date ?? "?"} | Expires: ${d.expiry_date ?? "?"}`
       )
       .join("\n");
 

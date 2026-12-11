@@ -1,14 +1,15 @@
 import {beforeEach,expect,it,vi} from 'vitest';
+import {syntheticAuthContext} from '../../performance/fixtures/auth-context';
 const m=vi.hoisted(()=>({auth:vi.fn(),rpc:vi.fn(),from:vi.fn(),cache:vi.fn(),save:vi.fn(),access:vi.fn()}));
-vi.mock('@/lib/rbac/check',()=>({getAuthContext:m.auth,hasPermission:(ctx:{permissionCodes:string[]},code:string)=>ctx.permissionCodes.includes(code)}));
+vi.mock('@/lib/rbac/check',async importOriginal=>({...await importOriginal<typeof import('@/lib/rbac/check')>(),getAuthContext:m.auth,hasPermission:(ctx:{permissionCodes:string[]},code:string)=>ctx.permissionCodes.includes(code)}));
 vi.mock('@/lib/supabase/server',()=>({createClient:async()=>({rpc:m.rpc,from:m.from})}));
 vi.mock('@/server/workspace-save',()=>({saveWorkspaceRecord:m.save}));
-vi.mock('@/lib/rbac/employee-access',()=>({canBrowseEmployees:()=>true,getEmployeeAccess:m.access}));
+vi.mock('@/lib/rbac/employee-access',async importOriginal=>({...await importOriginal<typeof import('@/lib/rbac/employee-access')>(),canBrowseEmployees:()=>true,getEmployeeAccess:m.access}));
 vi.mock('next/cache',()=>({revalidatePath:m.cache}));
 import {archiveEmployee,changeEmployeeStatus,createEmployee,updateEmployee,getEmployee,getEmployeeEmploymentHistory,reconcileEmployeeOperation} from '@/server/actions/hr/employees';
 const contract={operationId:'bcb7dd30-8cff-44b4-aeba-e1e76e07d7d1',revision:'1'};
 const valid={full_name_en:'Synthetic',gender:'male' as const,date_of_birth:'1990-01-01',mobile_number:'000',owner_company_id:3,employee_category_id:4,joining_date:'2026-10-18',emergency_contact_name:'Synthetic',emergency_contact_mobile:'000',employee_status:'active' as const};
-beforeEach(()=>{vi.resetAllMocks();m.auth.mockResolvedValue({profile:{id:1},permissionCodes:['hr.employees.create','hr.employees.update','hr.employees.archive'],roleCodes:[]});m.rpc.mockResolvedValue({error:null,data:{id:7,revision:'2',replayed:false}});m.access.mockResolvedValue({allows:()=>false});m.save.mockResolvedValue({success:true,data:{id:7,revision:'2',replayed:false}});});
+beforeEach(()=>{vi.resetAllMocks();m.auth.mockResolvedValue({profile:{id:1},permissionCodes:['hr.employees.create','hr.employees.update','hr.employees.archive'],roleCodes:[]});m.rpc.mockResolvedValue({error:null,data:{id:7,revision:'2',replayed:false}});m.access.mockResolvedValue({allows:(code:string)=>code==="hr.employees.update"});m.save.mockResolvedValue({success:true,data:{id:7,revision:'2',replayed:false}});});
 it('archive invokes one atomic routine and no direct table write',async()=>{expect(await archiveEmployee(7,'Synthetic',contract,'2026-10-18')).toMatchObject({success:true,data:{id:7,revision:'2'}});expect(m.rpc).toHaveBeenCalledWith('f11_archive_employee',{p_operation:contract.operationId,p_id:7,p_revision:'1',p_reason:'Synthetic',p_effective:'2026-10-18'});expect(m.from).not.toHaveBeenCalled();});
 it('missing revision or reason is rejected before dispatch',async()=>{expect((await archiveEmployee(7,'',contract,'2026-10-18')).success).toBe(false);expect((await archiveEmployee(7,'Synthetic',{...contract,revision:null},'2026-10-18')).success).toBe(false);expect(m.rpc).not.toHaveBeenCalled();});
 it('denied archive performs no database operation',async()=>{m.auth.mockResolvedValue({permissionCodes:[],roleCodes:[]});expect((await archiveEmployee(7,'Synthetic',contract,'2026-10-18')).success).toBe(false);expect(m.rpc).not.toHaveBeenCalled();});
@@ -22,8 +23,18 @@ it('canonical manual create requires category and preserves numbering ownership'
 it('employee save does not let normal profile update write medical data',async()=>{await updateEmployee(7,{known_name:'Synthetic',blood_group:'A+'},contract);expect(m.save.mock.calls[0][2]).not.toHaveProperty('blood_group');});
 it('confirmed update survives refresh failure',async()=>{m.cache.mockImplementation(()=>{throw Error('PRIVATE');});expect((await updateEmployee(7,{known_name:'Synthetic'},contract)).success).toBe(true);});
 function query(reply:unknown){const chain={select:vi.fn(),eq:vi.fn(),is:vi.fn(),order:vi.fn(),limit:vi.fn(),lt:vi.fn(),single:vi.fn(),maybeSingle:vi.fn(),then:vi.fn()};for(const name of ['select','eq','is','order','limit','lt']as const)chain[name].mockReturnValue(chain);chain.single.mockResolvedValue(reply);chain.maybeSingle.mockResolvedValue(reply);chain.then.mockImplementation((resolve:(r:unknown)=>unknown)=>Promise.resolve(reply).then(resolve));return chain;}
-it.each(['error','throw','malformed']as const)('medical %s does not block permitted profile or claim a known empty medical value',async kind=>{m.from.mockReturnValue(query({data:{id:7,known_name:'Synthetic'},error:null}));if(kind==='throw')m.rpc.mockRejectedValue(Error('PRIVATE'));else m.rpc.mockResolvedValue(kind==='error'?{error:{message:'PRIVATE'}}:{data:{unexpected:'PRIVATE'},error:null});expect(await getEmployee(7)).toEqual({success:true,data:{id:7,known_name:'Synthetic',blood_group:null,medical_field_unavailable:true}});});
-it('a verified null medical value remains distinct from unavailable',async()=>{m.from.mockReturnValue(query({data:{id:7},error:null}));m.rpc.mockResolvedValue({data:null,error:null});expect(await getEmployee(7)).toEqual({success:true,data:{id:7,blood_group:null}});});
+function medicalProfile() {
+  const permissions = ['hr.employees.view', 'hr.medical.view'];
+  m.auth.mockResolvedValue({
+    ...syntheticAuthContext(permissions),
+    roleAssignments: [{ roleId: 1, roleCode: 'synthetic-medical', ownerCompanyId: 3, branchId: 31, permissionCodes: permissions }],
+  });
+  const row = { id: 7, owner_company_id: 3, branch_id: 31, reporting_manager_id: null, known_name: 'Synthetic' };
+  m.from.mockReturnValue(query({ data: row, error: null }));
+  return row;
+}
+it.each(['error','throw','malformed']as const)('medical %s does not block permitted profile or claim a known empty medical value',async kind=>{const row=medicalProfile();if(kind==='throw')m.rpc.mockRejectedValue(Error('PRIVATE'));else m.rpc.mockResolvedValue(kind==='error'?{error:{message:'PRIVATE'}}:{data:{unexpected:'PRIVATE'},error:null});expect(await getEmployee(7)).toEqual({success:true,data:{...row,blood_group:null,medical_field_unavailable:true}});});
+it('a verified null medical value remains distinct from unavailable',async()=>{const row=medicalProfile();m.rpc.mockResolvedValue({data:null,error:null});expect(await getEmployee(7)).toEqual({success:true,data:{...row,blood_group:null}});});
 const historyRow=(id:number)=>({id,employee_id:7,old_values:{notice_period_days:1},new_values:{notice_period_days:0},effective_date:'2026-10-19',reason:'Synthetic',created_at:'2026-10-19T01:00:00+00:00',created_by:1,revision:2});
 function history(reply:unknown){const employee=query({data:{id:7},error:null}),events=query(reply);m.from.mockImplementation(table=>table==='employees'?employee:events);return events;}
 it('history pages use 51-row sentinel and preserve zero values',async()=>{const events=history({data:Array.from({length:51},(_,i)=>historyRow(100-i)),error:null});const result=await getEmployeeEmploymentHistory(7,101);expect(result).toMatchObject({success:true,data:{nextCursor:51}});expect(result.data?.rows).toHaveLength(50);expect(result.data?.rows[0].new_values.notice_period_days).toBe(0);expect(events.limit).toHaveBeenCalledWith(51);expect(events.lt).toHaveBeenCalledWith('id',101);});
@@ -48,4 +59,19 @@ it('a profile edit can echo the unchanged terminal status',async()=>{
  m.from.mockReturnValue(query({data:{employee_status:'terminated'},error:null}));
  expect((await updateEmployee(7,{known_name:'Synthetic',employee_status:'terminated'},contract)).success).toBe(true);
  expect(m.save).toHaveBeenCalledOnce();
+});
+
+it('rejects update without exact subject permission before dispatch', async () => {
+  m.access.mockResolvedValue({allows: () => false});
+  expect(await updateEmployee(7, {known_name:'Synthetic'}, contract)).toMatchObject({success:false});
+  expect(m.save).not.toHaveBeenCalled();
+});
+it.each([false,true])('requires medical creation access in the destination assignment (granted %s)', async granted => {
+  const create = 'hr.employees.create', medical = 'hr.medical.manage';
+  m.auth.mockResolvedValue({...syntheticAuthContext([create,medical]), roleAssignments:[
+    {roleId:1,roleCode:'reader',ownerCompanyId:3,branchId:31,permissionCodes:granted?[create,medical]:[create]},
+    {roleId:2,roleCode:'medical',ownerCompanyId:3,branchId:32,permissionCodes:[create,medical]},
+  ]});
+  await createEmployee({...valid,branch_id:31,blood_group:'A+'},{...contract,revision:null});
+  expect(m.save.mock.calls[0][2].blood_group).toBe(granted?'A+':undefined);
 });

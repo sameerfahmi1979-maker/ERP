@@ -20,7 +20,13 @@ it('does not trust a cookie name during an auth outage', async () => {
   const response = await updateSession(new NextRequest('https://erp.invalid/login', { headers: { cookie: 'sb-fake-auth-token=fake' } }));
   expect(response.headers.get('location')).toBeNull();
 });
-it.each(['/dms', '/notifications', '/reports', '/workspace', '/admin/users'])('protects %s and retains the intended path', async path => {
+it('leaves login reachable when Supabase still recognizes a user whose ERP session failed', async () => {
+  state.user = { id: 'synthetic' };
+  const response = await updateSession(new NextRequest('https://erp.invalid/login?error=erp_session'));
+  expect(response.headers.get('location')).toBeNull();
+  expect(response.headers.get('cache-control')).toContain('no-store');
+});
+it.each(['/dms', '/notifications', '/reports', '/workspace', '/admin/users', '/assistant', '/search', '/ai-agent-center'])('protects %s and retains the intended path', async path => {
   const response = await updateSession(new NextRequest('https://erp.invalid' + path));
   const url = new URL(response.headers.get('location')!);
   expect(url.pathname).toBe('/login'); expect(url.searchParams.get('redirectTo')).toBe(path);

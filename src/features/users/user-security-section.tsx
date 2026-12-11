@@ -17,7 +17,6 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { AuthContext } from "@/lib/rbac/check";
 import { passwordPolicySchema } from "@/lib/validation/auth";
 import {
   adminClearForcePasswordChange,
@@ -30,20 +29,18 @@ import {
   getUserSecurityStatus,
   type UserSecurityStatus,
 } from "@/server/actions/users/account-security";
-import type { UserWithRoles } from "@/types/domain";
 import { format } from "date-fns";
 import {
   AlertTriangle,
   CheckCircle2,
   KeyRound,
   Mail,
-  RefreshCw,
   Send,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 const EMPTY = "—";
@@ -54,8 +51,8 @@ function fmt(ts: string | null | undefined): string {
 }
 
 type Props = {
-  user: UserWithRoles;
-  authContext?: AuthContext;
+  userProfileId: number;
+  permitted: boolean;
   readOnly?: boolean;
 };
 
@@ -75,20 +72,17 @@ type ForceChangeDialogState = {
   submitting: boolean;
 };
 
-export function SecuritySection({ user, authContext, readOnly = false }: Props) {
-  const canManageSecurity = authContext
-    ? authContext.roleCodes.includes("system_admin") ||
-      authContext.roleCodes.includes("group_admin") ||
-      authContext.permissionCodes.includes("users.security.manage")
-    : false;
-  return <SecuritySectionContent key={`${user.id}:${canManageSecurity}:${readOnly}`} user={user} canManageSecurity={canManageSecurity} readOnly={readOnly} />;
+export function SecuritySection({ userProfileId, permitted, readOnly = false }: Props) {
+  if (!permitted) return <p className="text-sm text-muted-foreground">You do not have access to this account’s security details.</p>;
+  return <SecuritySectionContent key={`${userProfileId}:${readOnly}`} userProfileId={userProfileId} readOnly={readOnly} />;
 }
 
-function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: UserWithRoles; canManageSecurity: boolean; readOnly: boolean }) {
+function SecuritySectionContent({ userProfileId, readOnly }: { userProfileId: number; readOnly: boolean }) {
   const router = useRouter();
 
   const [securityStatus, setSecurityStatus] = useState<UserSecurityStatus | null>(null);
-  const [loadingStatus, setLoadingStatus] = useState(canManageSecurity);
+  const [loadingStatus, setLoadingStatus] = useState(true);
+  const [readRevision, setReadRevision] = useState(0);
 
   const [confirmDialog, setConfirmDialog] = useState<{
     open: boolean;
@@ -113,26 +107,20 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
     submitting: false,
   });
 
-  const loadStatus = useCallback(async () => {
-    if (!canManageSecurity) return;
+  const loadStatus = () => {
+    setSecurityStatus(null);
     setLoadingStatus(true);
-    try {
-      const result = await getUserSecurityStatus(user.id);
-      if (result.success && result.data) setSecurityStatus(result.data);
-    } finally {
-      setLoadingStatus(false);
-    }
-  }, [user.id, canManageSecurity]);
+    setReadRevision(revision => revision + 1);
+  };
 
   useEffect(() => {
-    if (!canManageSecurity) return;
     let cancelled = false;
-    void getUserSecurityStatus(user.id).then((result) => {
-      if (!cancelled && result.success && result.data) setSecurityStatus(result.data);
-    }).catch(() => { if (!cancelled) toast.error("Could not load security status."); })
+    void getUserSecurityStatus(userProfileId).then((result) => {
+      if (!cancelled && result.success && result.data?.user_profile_id === userProfileId) setSecurityStatus(result.data);
+    }).catch(() => { if (!cancelled) setSecurityStatus(null); })
       .finally(() => { if (!cancelled) setLoadingStatus(false); });
     return () => { cancelled = true; };
-  }, [user.id, canManageSecurity]);
+  }, [userProfileId, readRevision]);
 
   const runAction = async (label: string, fn: () => Promise<{ success: boolean; error?: string }>) => {
     if (readOnly) return;
@@ -140,7 +128,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
     if (result.success) {
       toast.success(/email|link/i.test(label) ? "Email accepted by the provider. Inbox delivery is not yet confirmed." : `${label} successful`);
       router.refresh();
-      await loadStatus();
+      loadStatus();
     } else {
       toast.error(result.error ?? `${label} failed`);
     }
@@ -161,7 +149,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
       }
     }
     setTempPwd((p) => ({ ...p, submitting: true, passwordError: null }));
-    const r = await adminSetTemporaryPassword(user.id, pwd || undefined);
+    const r = await adminSetTemporaryPassword(userProfileId, pwd || undefined);
     if (r.success) {
       const generated = r.data?.generatedPassword;
       if (generated) {
@@ -170,7 +158,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
         toast.success("Temporary password set. User must change password on next login.");
         setTempPwd({ open: false, password: "", passwordError: null, generating: false, generatedResult: null, submitting: false });
         router.refresh();
-        await loadStatus();
+        loadStatus();
       }
     } else {
       toast.error(r.error ?? "Failed to set temporary password");
@@ -191,7 +179,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
   const handleForceChangeSubmit = async () => {
     setForceChange((p) => ({ ...p, submitting: true }));
     const r = await adminForcePasswordChange(
-      user.id,
+      userProfileId,
       forceChange.reason.trim() || null,
       forceChange.sendNotice,
     );
@@ -200,27 +188,20 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
       toast.success("Force password change set.");
       setForceChange({ open: false, reason: "", sendNotice: false, submitting: false });
       router.refresh();
-      await loadStatus();
+      loadStatus();
     } else {
       toast.error(r.error ?? "Failed to set force password change");
     }
   };
 
-  const status = securityStatus ?? {
-    must_change_password: (user as Record<string, unknown>).must_change_password as boolean ?? false,
-    must_change_password_reason: (user as Record<string, unknown>).must_change_password_reason as string | null ?? null,
-    password_changed_at: (user as Record<string, unknown>).password_changed_at as string | null ?? null,
-    password_reset_sent_at: (user as Record<string, unknown>).password_reset_sent_at as string | null ?? null,
-    password_set_by_admin_at: (user as Record<string, unknown>).password_set_by_admin_at as string | null ?? null,
-    email_confirmed_by_admin_at: (user as Record<string, unknown>).email_confirmed_by_admin_at as string | null ?? null,
-    last_password_security_action_at: (user as Record<string, unknown>).last_password_security_action_at as string | null ?? null,
-    last_password_security_action: (user as Record<string, unknown>).last_password_security_action as string | null ?? null,
-    auth_email: user.auth_metadata?.email ?? user.email ?? null,
-    email_confirmed_at: user.auth_metadata?.email_confirmed_at ?? null,
-    last_sign_in_at: user.auth_metadata?.last_sign_in_at ?? null,
-    auth_created_at: user.auth_metadata?.auth_created_at ?? null,
-    user_profile_id: user.id,
-  };
+  if (loadingStatus) return <p role="status" className="text-sm text-muted-foreground">Loading security details…</p>;
+  if (!securityStatus) return (
+    <div className="flex items-center gap-3 text-sm" role="status">
+      Security details could not be verified.
+      <Button type="button" variant="outline" size="sm" onClick={loadStatus}>Retry</Button>
+    </div>
+  );
+  const status = securityStatus;
 
   return (
     <div className="space-y-6">
@@ -248,10 +229,6 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
           <Label className="text-muted-foreground text-xs">Auth Account Created</Label>
           <div className="text-sm">{fmt(status.auth_created_at)}</div>
         </div>
-        <div className="col-span-12 space-y-1">
-          <Label className="text-muted-foreground text-xs">Auth User ID</Label>
-          <div className="text-xs font-mono text-muted-foreground truncate">{user.auth_user_id}</div>
-        </div>
       </div>
 
       {/* Password Lifecycle */}
@@ -261,7 +238,6 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
             <KeyRound className="h-4 w-4 text-muted-foreground" />
             Password Status
           </h4>
-          {loadingStatus && <RefreshCw className="h-3 w-3 animate-spin text-muted-foreground" />}
         </div>
         <div className="grid grid-cols-12 gap-4 text-sm">
           <div className="col-span-6 space-y-1">
@@ -322,7 +298,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
       </div>
 
       {/* Admin Actions */}
-      {canManageSecurity && !readOnly && (
+      {!readOnly && (
         <div className="rounded-md border p-4 space-y-4">
           <h4 className="text-sm font-medium flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-muted-foreground" />
@@ -342,7 +318,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
                 onClick={() => openConfirm(
                   "Send Reset Link",
                   `Send a one-time password reset link to ${status.auth_email}? Its expiry is controlled by the authentication provider.`,
-                  async () => { await runAction("Send reset link", () => adminSendPasswordResetEmail(user.id)); }
+                  async () => { await runAction("Send reset link", () => adminSendPasswordResetEmail(userProfileId)); }
                 )}
               >
                 <Mail className="h-3.5 w-3.5 mr-1.5" />
@@ -377,7 +353,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
                   onClick={() => openConfirm(
                     "Clear Force Password Change",
                     "Clear the force-password-change flag for this user? They will no longer be required to change password on next login.",
-                    async () => { await runAction("Clear force change", () => adminClearForcePasswordChange(user.id)); }
+                    async () => { await runAction("Clear force change", () => adminClearForcePasswordChange(userProfileId)); }
                   )}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 mr-1.5" />
@@ -400,7 +376,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
                 onClick={() => openConfirm(
                   "Send Secure Setup Instructions",
                   `Send a one-time setup or recovery link to ${status.auth_email}? No password will be generated or included in the email, and the current password will not be changed.`,
-                  async () => { await runAction("Send welcome email", () => adminSendWelcomeEmail(user.id)); }
+                  async () => { await runAction("Send welcome email", () => adminSendWelcomeEmail(userProfileId)); }
                 )}
               >
                 <Send className="h-3.5 w-3.5 mr-1.5" />
@@ -414,7 +390,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
                 onClick={() => openConfirm(
                   "Send Invite Email",
                   `Generate a new invite link and send to ${status.auth_email}? Any previous invite links will be superseded.`,
-                  async () => { await runAction("Send invite email", () => adminGenerateAndSendInviteEmail(user.id)); }
+                  async () => { await runAction("Send invite email", () => adminGenerateAndSendInviteEmail(userProfileId)); }
                 )}
               >
                 <Mail className="h-3.5 w-3.5 mr-1.5" />
@@ -429,7 +405,7 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
                   onClick={() => openConfirm(
                     "Mark Email Verified",
                     "Mark this user's email as verified? This confirms their account without requiring them to click an email link.",
-                    async () => { await runAction("Mark email verified", () => adminConfirmUserEmail(user.id)); }
+                    async () => { await runAction("Mark email verified", () => adminConfirmUserEmail(userProfileId)); }
                   )}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 mr-1.5" />
@@ -443,15 +419,6 @@ function SecuritySectionContent({ user, canManageSecurity, readOnly }: { user: U
 
       {/* View-only locked message */}
       {readOnly && <p className="text-sm text-muted-foreground">View mode is read-only. Open Edit to perform authorized security actions.</p>}
-      {!canManageSecurity && (
-        <div className="flex items-center gap-2 text-sm text-muted-foreground border rounded-md px-3 py-2.5 bg-muted/20">
-          <KeyRound className="h-4 w-4 shrink-0" />
-          <span>
-            Security actions require the{" "}
-            <code className="font-mono text-xs">users.security.manage</code> permission.
-          </span>
-        </div>
-      )}
 
       {/* Confirm dialog */}
       <AlertDialog open={confirmDialog.open} onOpenChange={(open) => { if (!open) setConfirmDialog((d) => ({ ...d, open: false })); }}>

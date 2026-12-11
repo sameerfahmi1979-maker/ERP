@@ -45,10 +45,10 @@ import { PermissionCommandCenter } from "@/features/permissions/permission-comma
 
 const permission = {
   id: 51, permission_code: "fleet.assets.manage", permission_name: "Maintain Fleet assets",
-  module_code: "fleet", action_code: "manage", is_system_permission: true, is_visible: true,
+  module_code: "fleet", action_code: "manage", is_system_permission: true, is_visible: true, is_active: true,
 } as Permission;
 const role = {
-  id: 6, role_name: "Fleet Manager", role_code: "fleet_manager", active: true, is_system_role: true,
+  id: 6, role_name: "Fleet Manager", role_code: "fleet_manager", is_active: true, is_system_role: true,
 } as Role;
 const draft = {
   permissionId: permission.id, permissionCode: permission.permission_code, permissionName: permission.permission_name,
@@ -70,6 +70,8 @@ function showAssignment(assigned: boolean) {
       roles={[role]}
       rolePermissions={assigned ? [{ role_id: role.id, permission_id: permission.id }] : []}
       canManage
+      isGlobalAdmin
+      heldRoleIds={[]}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Select permission" }));
@@ -92,4 +94,60 @@ it("retains an unsaved grant for review and displays it in blue", () => {
   expect(toggle.classList.contains("data-checked:bg-blue-600")).toBe(true);
   expect(screen.getByText("Pending Grant")).toBeDefined();
   expect(state.write).toHaveBeenCalledWith("permission_changes", JSON.stringify([draft]));
+});
+
+function showRole(code: string, options: { assigned?: boolean; system?: boolean; held?: boolean; admin?: boolean; active?: boolean; manage?: boolean } = {}) {
+  render(<PermissionCommandCenter
+    permissions={[{ ...permission, permission_code: "users.security.manage", is_active: options.active ?? true }]}
+    roles={[{ ...role, role_code: code, is_system_role: options.system ?? true }]}
+    rolePermissions={options.assigned ? [{ role_id: role.id, permission_id: permission.id }] : []}
+    canManage={options.manage ?? true} isGlobalAdmin={options.admin ?? false} heldRoleIds={options.held ? [role.id] : []}
+  />);
+  fireEvent.click(screen.getByRole("button", { name: "Select permission" }));
+  return screen.getByRole("switch");
+}
+
+it.each(["system_admin", "group_admin"])("displays implicit global access for %s without an explicit row", code => {
+  const toggle = showRole(code, { admin: true });
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(toggle.hasAttribute("data-disabled")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Unassigned" }));
+  expect(screen.queryByRole("switch")).toBeNull();
+});
+
+it.each(["company_admin", "branch_admin"])("preserves the database-derived administrator state for %s", code => {
+  const toggle = showRole(code, { assigned: true, admin: true });
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(toggle.hasAttribute("data-disabled")).toBe(true);
+  expect(screen.getByText(/Inherited within the assigned/)).toBeDefined();
+});
+
+it("does not infer a missing derived grant for a scoped administrator", () => {
+  const toggle = showRole("branch_admin");
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  expect(toggle.hasAttribute("data-disabled")).toBe(true);
+});
+
+it("allows a delegated manager to draft a custom grant with visible prerequisites", () => {
+  const toggle = showRole("operator", { system: false });
+  expect(screen.getByText("users.view")).toBeDefined();
+  fireEvent.click(toggle);
+  expect(screen.getByText("Pending Grant")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Unassigned" }));
+  expect(screen.queryByRole("switch")).toBeNull();
+});
+
+it.each([
+  { system: true }, { system: false, held: true }, { system: false, active: false }, { system: false, manage: false },
+])("disables unauthorized changes for %o", options => {
+  const toggle = showRole("operator", options);
+  expect(toggle.hasAttribute("data-disabled")).toBe(true);
+  fireEvent.click(toggle);
+  expect(screen.queryByText("Pending Grant")).toBeNull();
+});
+
+it("allows revocation of an inactive permission from an ordinary role", () => {
+  const toggle = showRole("operator", { system: false, active: false, assigned: true });
+  fireEvent.click(toggle);
+  expect(screen.getByText("Pending Revoke")).toBeDefined();
 });

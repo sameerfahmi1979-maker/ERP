@@ -44,11 +44,12 @@ function NotificationsView(props: NotificationPageProps & {identity: string}) {
     </div>
     <p className="text-xs text-muted-foreground">Search and filters cover all your permitted notifications. Mark all read applies to all your unread notifications, including other pages. Reading or dismissing an alert does not complete its business task.</p>
     {read.busy && <OperationStatus state="pending">Loading notifications…</OperationStatus>}
-    {(read.failed || count.isError) && <OperationStatus state="failed" retry={() => {read.refresh(); void count.refetch();}} retryLabel="Retry notifications">Notifications or unread counts could not be verified.</OperationStatus>}
+    {read.invalid ? <OperationStatus state="failed" retry={read.clearCriteria} retryLabel="Reset filters">Check your filters. Search and module text are limited to 200 characters.</OperationStatus>
+      : (read.failed || count.isError) && <OperationStatus state="failed" retry={() => {read.refresh(); void count.refetch();}} retryLabel="Retry notifications">Notifications or unread counts could not be verified.</OperationStatus>}
     <div className="flex flex-wrap gap-2">{[["", "All"], ["unread", "Unread"], ["read", "Read"], ["dismissed", "Dismissed"], ["archived", "Archived"]].map(([value, label]) =>
       <Button key={value} variant={read.status === value ? "default" : "outline"} aria-pressed={read.status === value} onClick={() => read.setStatus(value)}>{label}</Button>)}</div>
     <p>{read.totalCount === null ? "Count unavailable" : `${read.totalCount} matching notifications`}</p>
     <MyNotificationsTable notifications={read.rows} onRefresh={read.refresh} activeTab={read.status || "all"}
-      disabled={read.busy || read.failed || pending} serverRead={read.serverRead} canAct={read.isCurrent}/>
+      loading={read.busy} disabled={read.busy || read.failed || pending} serverRead={read.serverRead} canAct={read.isCurrent}/>
   </div>;
 }

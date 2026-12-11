@@ -5,6 +5,7 @@ import { workspaceValidationFailure } from "@/lib/workspace/field-errors";
 import {saveNumberedRecruitment} from "@/server/numbered-recruitment-save";
 import {requisitionCreationSchema,candidateConversionInputSchema,requisitionCreationContractSchema,candidateConversionContractSchema,candidateConversionPreparationSchema,recruitmentId,canCreateRecruitmentDestination,type RequisitionCreationInput,type CandidateConversionInput,type RequisitionCreationReceipt,type CandidateConversionReceipt,type CandidateConversionPreparation,type RecruitmentMutationResult} from "@/lib/hr/numbered-recruitment-contract";
 
+import { literalContains } from "@/lib/reads/search";
 import { logger } from "@/lib/logger";
 import { getAuthContext, hasPermission, hasPermissionInScope, hasGlobalPermission } from "@/lib/rbac/check";
 import { createClient } from "@/lib/supabase/server";
@@ -376,12 +377,50 @@ const REQ_JOINS = [
   "employment_type:hr_employment_types(id,name_en)",
 ].join(",");
 
+const requisitionChoice = z.object({
+  id: z.int().positive(),
+  requisition_code: z.string().nullable(),
+  requisition_title: z.string(),
+});
+
+// Candidate forms need a label, never requisition budgets or private notes.
+export async function listCandidateRequisitionChoices(
+  search: string, selectedId: number | null,
+): Promise<ActionResult<{rows: z.infer<typeof requisitionChoice>[]}>> {
+  const criteria = z.object({search: z.string().trim().max(200), selectedId: z.int().positive().nullable()}).safeParse({search, selectedId});
+  if (!criteria.success) return {success: false, error: "Invalid requisition search"};
+  try {
+    const ctx = await getAuthContext();
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
+      return {success: false, error: "Permission denied"};
+    }
+    const db = await createClient();
+    const choices = () => db.from("hr_job_requisitions").select("id,requisition_code,requisition_title").is("deleted_at", null);
+    const query = choices();
+    if (criteria.data.search) {
+      const pattern = literalContains(criteria.data.search);
+      query.or(`requisition_code.ilike.${pattern},requisition_title.ilike.${pattern}`);
+    }
+    const result = await query.order("created_at", {ascending: false}).order("id", {ascending: false}).limit(200);
+    if (result.error) throw Error("Requisition choices unavailable");
+    const rows = z.array(requisitionChoice).max(200).parse(result.data);
+    if (selectedId !== null && !rows.some(row => row.id === selectedId)) {
+      const selected = await choices().eq("id", selectedId).maybeSingle();
+      if (selected.error || (selected.data && selected.data.id !== selectedId)) throw Error("Selected requisition unavailable");
+      if (selected.data) rows.unshift(requisitionChoice.parse(selected.data));
+    }
+    return {success: true, data: {rows}};
+  } catch {
+    return {success: false, error: "Requisition choices could not be loaded. Please retry."};
+  }
+}
+
 export async function listJobRequisitions(
   params?: Partial<z.infer<typeof recruitmentListParamsSchema>>
 ): Promise<ActionResult<{ rows: JobRequisitionRow[]; totalCount: number; page: number; pageSize: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
 
@@ -413,7 +452,7 @@ export async function listJobRequisitions(
 export async function getJobRequisition(id: number): Promise<ActionResult<JobRequisitionRow>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -456,7 +495,7 @@ export async function updateJobRequisition(
 ): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = jobRequisitionUpdateSchema.safeParse(input);
@@ -481,7 +520,7 @@ export async function updateJobRequisition(
 export async function archiveJobRequisition(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -503,7 +542,7 @@ export async function archiveJobRequisition(id: number): Promise<ActionResult<vo
 export async function changeJobRequisitionStatus(id: number, status: string, notes?: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const validStatuses = ["draft", "open", "on_hold", "filled", "cancelled", "closed"];
@@ -540,7 +579,7 @@ export async function listCandidates(
 ): Promise<ActionResult<{ rows: CandidateRow[]; totalCount: number; page: number; pageSize: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = recruitmentListParamsSchema.safeParse(params ?? {});
@@ -570,7 +609,7 @@ export async function listCandidates(
 export async function getCandidate(id: number): Promise<ActionResult<CandidateRow>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -590,7 +629,7 @@ export async function getCandidate(id: number): Promise<ActionResult<CandidateRo
 
 export async function createCandidate(input: z.infer<typeof candidateCreateSchema>,contract: WorkspaceSaveContract): Promise<WorkspaceSaveResult> {
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,"hr.recruitment.manage")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
+  if(!hasPermission(ctx,"hr.recruitment.manage")) return {success:false,error:"Permission denied"};
   const parsed=candidateCreateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
   const result=await saveWorkspaceRecord("hr_candidates",null,parsed.data,contract);
@@ -600,7 +639,7 @@ export async function createCandidate(input: z.infer<typeof candidateCreateSchem
 
 export async function updateCandidate(id: number,input: z.infer<typeof candidateUpdateSchema>,contract: WorkspaceSaveContract): Promise<WorkspaceSaveResult> {
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,"hr.recruitment.manage")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
+  if(!hasPermission(ctx,"hr.recruitment.manage")) return {success:false,error:"Permission denied"};
   const parsed=candidateUpdateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
   const result=await saveWorkspaceRecord("hr_candidates",id,parsed.data,contract);
@@ -611,7 +650,7 @@ export async function updateCandidate(id: number,input: z.infer<typeof candidate
 export async function archiveCandidate(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -636,7 +675,7 @@ export async function changeCandidateStatus(
 ): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = candidateStatusSchema.safeParse(input);
@@ -667,7 +706,7 @@ export async function getCandidatePipelineSummary(
 ): Promise<ActionResult<Record<string, number>>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -706,7 +745,7 @@ export type CandidateDocumentRow = {
 export async function listCandidateDocuments(candidateId: number): Promise<ActionResult<CandidateDocumentRow[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -777,7 +816,7 @@ export async function linkCandidateDmsDocument(
 export async function verifyCandidateDocument(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -793,7 +832,7 @@ export async function verifyCandidateDocument(id: number): Promise<ActionResult<
 export async function archiveCandidateDocument(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -819,7 +858,7 @@ const INT_JOINS = [
 export async function listCandidateInterviews(candidateId: number): Promise<ActionResult<InterviewRow[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -842,7 +881,7 @@ export async function listGlobalInterviews(
 ): Promise<ActionResult<{ rows: InterviewRow[]; totalCount: number; page: number; pageSize: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = recruitmentListParamsSchema.safeParse(params ?? {});
@@ -867,7 +906,7 @@ export async function listGlobalInterviews(
 export async function createInterview(candidateId: number, input: z.infer<typeof interviewCreateSchema>): Promise<ActionResult<{ id: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = interviewCreateSchema.safeParse(input);
@@ -897,7 +936,7 @@ export async function createInterview(candidateId: number, input: z.infer<typeof
 export async function updateInterview(id: number, input: z.infer<typeof interviewUpdateSchema>): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = interviewUpdateSchema.safeParse(input);
@@ -922,7 +961,7 @@ export async function updateInterview(id: number, input: z.infer<typeof intervie
 export async function archiveInterview(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -939,7 +978,7 @@ export async function archiveInterview(id: number): Promise<ActionResult<void>> 
 export async function completeInterview(id: number, input: z.infer<typeof interviewCompleteSchema>): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = interviewCompleteSchema.safeParse(input);
@@ -965,7 +1004,7 @@ export async function completeInterview(id: number, input: z.infer<typeof interv
 export async function cancelInterview(id: number, reason: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -998,7 +1037,7 @@ const OFFER_JOINS = [
 export async function listCandidateOffers(candidateId: number): Promise<ActionResult<OfferRow[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1021,7 +1060,7 @@ export async function listGlobalOffers(
 ): Promise<ActionResult<{ rows: OfferRow[]; totalCount: number; page: number; pageSize: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = recruitmentListParamsSchema.safeParse(params ?? {});
@@ -1045,7 +1084,7 @@ export async function listGlobalOffers(
 export async function createOffer(candidateId: number, input: z.infer<typeof offerCreateSchema>): Promise<ActionResult<{ id: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = offerCreateSchema.safeParse(input);
@@ -1082,7 +1121,7 @@ export async function createOffer(candidateId: number, input: z.infer<typeof off
 export async function updateOffer(id: number, input: z.infer<typeof offerUpdateSchema>): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = offerUpdateSchema.safeParse(input);
@@ -1107,7 +1146,7 @@ export async function updateOffer(id: number, input: z.infer<typeof offerUpdateS
 export async function archiveOffer(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1124,7 +1163,7 @@ export async function archiveOffer(id: number): Promise<ActionResult<void>> {
 export async function changeOfferStatus(id: number, status: string, notes?: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const validStatuses = ["draft", "pending_approval", "approved", "sent", "accepted", "rejected", "withdrawn", "expired", "cancelled"];
@@ -1165,7 +1204,7 @@ const TASK_JOINS = [
 export async function listCandidateOnboardingTasks(candidateId: number): Promise<ActionResult<OnboardingTaskRow[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1186,7 +1225,7 @@ export async function listCandidateOnboardingTasks(candidateId: number): Promise
 export async function listEmployeeOnboardingTasks(employeeId: number): Promise<ActionResult<OnboardingTaskRow[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !hasPermission(ctx, "hr.employees.view") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !hasPermission(ctx, "hr.employees.view")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1209,7 +1248,7 @@ export async function listGlobalOnboardingTasks(
 ): Promise<ActionResult<{ rows: OnboardingTaskRow[]; totalCount: number; page: number; pageSize: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = recruitmentListParamsSchema.safeParse(params ?? {});
@@ -1234,7 +1273,7 @@ export async function listGlobalOnboardingTasks(
 export async function createOnboardingTask(input: z.infer<typeof onboardingTaskCreateSchema>): Promise<ActionResult<{ id: number }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = onboardingTaskCreateSchema.safeParse(input);
@@ -1260,7 +1299,7 @@ export async function createOnboardingTask(input: z.infer<typeof onboardingTaskC
 export async function updateOnboardingTask(id: number, input: z.infer<typeof onboardingTaskUpdateSchema>): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const parsed = onboardingTaskUpdateSchema.safeParse(input);
@@ -1284,7 +1323,7 @@ export async function updateOnboardingTask(id: number, input: z.infer<typeof onb
 export async function completeOnboardingTask(id: number, notes?: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1308,7 +1347,7 @@ export async function completeOnboardingTask(id: number, notes?: string): Promis
 export async function blockOnboardingTask(id: number, reason: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1325,7 +1364,7 @@ export async function blockOnboardingTask(id: number, reason: string): Promise<A
 export async function markOnboardingTaskNotApplicable(id: number, reason: string): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1341,7 +1380,7 @@ export async function markOnboardingTaskNotApplicable(id: number, reason: string
 export async function archiveOnboardingTask(id: number): Promise<ActionResult<void>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1362,7 +1401,7 @@ export async function prepareCandidateEmployeeConversion(candidateId: number): P
   try {
     if(!recruitmentId.safeParse(candidateId).success)return {success:false,error:'Invalid candidate.'};
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1399,7 +1438,7 @@ export async function convertCandidateToEmployee(
 export async function getEmployeeRecruitmentLink(employeeId: number): Promise<ActionResult<RecruitmentLinkRow | null>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !hasPermission(ctx, "hr.employees.view") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !hasPermission(ctx, "hr.employees.view")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -1434,7 +1473,7 @@ export async function getCandidateSummary(candidateId: number): Promise<ActionRe
 }>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.recruitment.view") && !hasPermission(ctx, "hr.recruitment.manage")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();

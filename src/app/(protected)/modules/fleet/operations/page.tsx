@@ -16,15 +16,15 @@ export default async function FleetOperationsPage({searchParams}:{searchParams:P
   const actor=await getAuthContext();
   const search=await searchParams;
   const canOperate = actor.permissionCodes.includes("fleet.operations.view");
-  const admission = operationsOverviewAdmission(actor, canOperate, search.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, search.scope, "/modules/fleet/operations");
   if (admission === "overview") return <OperationsAdminOverview route={"/modules/fleet/operations"} requestedScope={search.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const query=typeof search.q==="string"?search.q.trim().slice(0,160):"";
   const kind=operationKind.safeParse(search.kind);
   const cursor=fleetId.safeParse(Number(search.before));
   const [rows,choices]=await Promise.all([
-    listFleetOperations(query,kind.success?kind.data:undefined,cursor.success?cursor.data:undefined),
-    getOperationsChoices(),
+    listFleetOperations(query,kind.success?kind.data:undefined,cursor.success?cursor.data:undefined).catch(() => null),
+    getOperationsChoices().catch(() => null),
   ]);
   const href=(before?:number)=>`/modules/fleet/operations?${new URLSearchParams({
     q:query,...(kind.success?{kind:kind.data}:{}),...(before?{before:String(before)}:{}),

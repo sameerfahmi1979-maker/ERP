@@ -17,7 +17,7 @@ import {captureQuestionParents,publishVerifiedContent,withVerifiedContent,questi
 
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { revalidatePath } from "next/cache";
 import {
@@ -377,7 +377,7 @@ export async function adminBackfillDmsContentText(
     const supabase = await createClient();
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!canAdmin(ctx)) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
 
     // Find documents that have OCR text but no content row yet
     let docsQuery = supabase

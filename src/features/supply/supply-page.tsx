@@ -114,22 +114,24 @@ const pageNumber = (value: string | string[] | undefined) => typeof value === "s
   ? supplyActionQueuePage.safeParse(Number(value)).data ?? 1 : 1;
 
 export async function SupplyPage({ kind, branch, scope, queueKind: requestedQueue, queueSearch, queuePage, receiptPage }: {
-  kind: "inventory" | "procurement"; branch?: string; scope?: string | string[];
+  kind: "inventory" | "procurement"; branch?: string | string[]; scope?: string | string[];
   queueKind?: string | string[]; queueSearch?: string | string[]; queuePage?: string | string[]; receiptPage?: string | string[];
 }) {
   const root = kind === "inventory" ? "/modules/inventory" : "/modules/procurement";
   const name = kind === "inventory" ? "Inventory" : "Procurement";
   const actor = await getAuthContext();
   const canOperate = ROUTE_ACCESS_REGISTRY[root].requiredAnyPermissions?.some(code => actor.permissionCodes.includes(code)) ?? false;
-  const admission = operationsOverviewAdmission(actor, canOperate, scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, scope, root);
   if (admission === "overview") return <OperationsAdminOverview route={root} requestedScope={scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const branches = await listSupplyBranches(kind);
-  if (branches?.length === 0 && operationsOverviewAdmission(actor, false, scope) === "overview") {
+  if (branches?.length === 0 && operationsOverviewAdmission(actor, false, scope, root) === "overview") {
     return <OperationsAdminOverview route={root} requestedScope={scope} canOperate={false} />;
   }
-  const id = fleetId.safeParse(Number(branch)).data;
-  const selected = id ? branches?.find(row => row.id === id) : branches?.length === 1 ? branches[0] : undefined;
+  const id = typeof branch === "string" && /^[1-9][0-9]*$/.test(branch)
+    ? fleetId.safeParse(Number(branch)).data : undefined;
+  const selected = branch === undefined && branches?.length === 1
+    ? branches[0] : branches?.find(row => row.id === id);
   const data = selected ? await getSupplyWorkspace(selected.id, kind) : null;
   const search = supplyActionQueueSearch.safeParse(queueSearch).data ?? "";
   const page = pageNumber(queuePage);
@@ -158,6 +160,8 @@ export async function SupplyPage({ kind, branch, scope, queueKind: requestedQueu
           aria-current={selected?.id === row.id ? "page" : undefined}
           className="rounded-md border px-3 py-2 text-sm aria-[current=page]:bg-muted">{row.company} · {row.name}</Link>)}
       </nav>}
+    {branch !== undefined && !!branches?.length && !selected &&
+      <p role="alert" className="text-sm">This branch is unavailable. Choose a branch from the list.</p>}
     {selected && !data && <p role="alert" className="text-sm">Branch records could not be loaded.</p>}
     {data && <>
       <section className="space-y-2 rounded-lg border bg-card p-4">

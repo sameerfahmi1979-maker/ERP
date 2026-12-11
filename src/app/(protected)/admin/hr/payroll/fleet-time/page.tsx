@@ -2,6 +2,9 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { OperationsAdminOverview } from "@/features/operations/admin-overview";
+import { operationsOverviewAdmission } from "@/lib/operations/admin-overview";
+import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { FleetPayrollReview } from "@/features/fleet/time-workspace";
 import { fleetSelectClass } from "@/features/fleet/asset-form";
@@ -13,10 +16,15 @@ import { readFleetPayrollCandidates, readFleetPayrollQueue } from "@/server/acti
 
 export default async function FleetPayrollPage({searchParams}: {searchParams: Promise<Record<string, string | string[] | undefined>>}) {
   const ctx = await getAuthContext();
-  const companies = [...new Set((ctx.roleAssignments ?? []).filter(a => a.permissionCodes.includes("hr.payroll.fleet_time.review"))
+  const companies = [...new Set((ctx.roleAssignments ?? []).filter(a => !administratorScope(a.roleCode) && a.permissionCodes.includes("hr.payroll.fleet_time.review"))
     .flatMap(a => a.ownerCompanyId ? [a.ownerCompanyId] : []))];
-  if (!canUseApplication(ctx) || companies.length === 0) notFound();
+  if (!canUseApplication(ctx)) notFound();
   const params = await searchParams;
+  if (!companies.length) {
+    if (operationsOverviewAdmission(ctx, false, params.scope) !== "overview") notFound();
+    return <OperationsAdminOverview route="/modules/fleet/time" requestedScope={params.scope} canOperate={false}
+      description="Fleet overtime review requires a separate payroll assignment. You can view the related operations summary here." />;
+  }
   const employer = params.company === undefined ? companies[0] : Number(params.company);
   if (!companies.includes(employer)) notFound();
   const workDate = params.day === undefined ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(new Date()) : params.day;

@@ -28,6 +28,7 @@ import type { ExportBrandingContext } from "@/lib/export/export-types";
 import {usesOfficialDocumentSurface} from '@/lib/report-center/output-surface';
 
 interface ReportExportToolbarProps {
+  canExport: boolean;
   registryEntry: ReportRegistryEntry;
   data: ReportDataResult;
   onExport: (format: "pdf" | "excel" | "csv" | "print") => void;
@@ -41,6 +42,7 @@ interface ReportExportToolbarProps {
 }
 
 export function ReportExportToolbar({
+  canExport,
   registryEntry,
   onExport,
   canUseData,
@@ -51,7 +53,7 @@ export function ReportExportToolbar({
 }: ReportExportToolbarProps) {
   const [showEmailDialog, setShowEmailDialog] = useState(false);
   const [pending,setPending] = useState<number>();
-  const canEmail = useLegacyEmailAccess() && !!loadEmailReport && registryEntry.sensitive_profile === "normal";
+  const canEmail = useLegacyEmailAccess() && canExport && !!loadEmailReport && registryEntry.sensitive_profile === "normal";
   const currentEmailAccess = useRef(false);
   const preparedRuns = useRef(new WeakMap<object, {runId?: number; rowCount: number; artifactProof?: string}>());
   useLayoutEffect(() => {
@@ -61,7 +63,7 @@ export function ReportExportToolbar({
   const canUseEmail = () => canUseData() && canEmail && currentEmailAccess.current;
   const unavailable = "This report is no longer available. Run it again before exporting.";
 
-  const formats = registryEntry.default_output_formats;
+  const formats = canExport ? registryEntry.default_output_formats : [];
   const hasPdf = formats.includes("pdf");
   const hasExcel = formats.includes("excel");
   const hasCsv = formats.includes("csv");

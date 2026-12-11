@@ -13,10 +13,7 @@ export const revalidate = 0;
 export default async function GlobalLeavePage() {
   const authContext = await getAuthContext();
 
-  if (
-    !hasPermission(authContext, "hr.leave.view") &&
-    !authContext.roleCodes?.includes("system_admin")
-  ) {
+  if (!hasPermission(authContext, "hr.leave.view")) {
     redirect("/admin/hr/time");
   }
 

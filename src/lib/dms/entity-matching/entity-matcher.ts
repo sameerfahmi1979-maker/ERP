@@ -53,7 +53,7 @@ interface OwnerCompanyRow {
 interface BranchRow {
   id:          number;
   branch_code: string | null;
-  branch_name: string | null;
+  branch_name_en: string | null;
 }
 
 interface PartyRow {
@@ -67,7 +67,7 @@ interface PartyRow {
 interface EmployeeRow {
   id:             number;
   employee_code:  string | null;
-  full_name:      string | null;
+  full_name_en:   string | null;
 }
 
 async function loadDocumentContext(documentId: number): Promise<DocumentMatchContext | null> {
@@ -78,77 +78,97 @@ async function loadDocumentContext(documentId: number): Promise<DocumentMatchCon
     .eq("id", documentId)
     .is("deleted_at", null)
     .single();
-  if (error || !data) return null;
+  if (error) throw Error("Document context could not be loaded.");
+  if (!data) return null;
   return data as unknown as DocumentMatchContext;
 }
 
 async function loadLatestAiResultIdForDocument(documentId: number): Promise<number | null> {
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("dms_ai_extraction_results")
     .select("id")
     .eq("document_id", documentId)
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();
+  if (error) throw Error("The latest extraction could not be loaded.");
   if (!data) return null;
   return (data as Record<string, unknown>).id as number;
 }
 
 async function loadAiSuggestedLinks(aiResultId: number): Promise<AiSuggestedLinks> {
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("dms_ai_extraction_results")
     .select("suggested_links_json")
     .eq("id", aiResultId)
     .single();
+  if (error) throw Error("Suggested links could not be loaded.");
   if (!data) return {};
   const links = (data as Record<string, unknown>).suggested_links_json;
   if (!links || typeof links !== "object" || Array.isArray(links)) return {};
-  return links as AiSuggestedLinks;
+  // Extraction output is untrusted. Only numeric keys may reach a privileged lookup.
+  const raw = links as Record<string, unknown>;
+  const suggestedId = (value: unknown) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+  return {
+    owner_company_id: suggestedId(raw.owner_company_id),
+    branch_id: suggestedId(raw.branch_id),
+    party_id: suggestedId(raw.party_id),
+    employee_id: suggestedId(raw.employee_id),
+  };
 }
 
 async function loadOwnerCompanies(): Promise<OwnerCompanyRow[]> {
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("owner_companies")
     .select("id, company_code, legal_name_en, legal_name_ar")
-    .eq("is_active", true)
-    .is("deleted_at", null)
+    .eq("status", "active")
+    .order("id")
     .limit(200);
+  if (error) throw Error("Owner companies could not be loaded.");
   return (data ?? []) as unknown as OwnerCompanyRow[];
 }
 
-async function loadBranches(): Promise<BranchRow[]> {
+async function loadBranches(id: number | null | undefined): Promise<BranchRow[]> {
+  if (!id) return [];
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("branches")
-    .select("id, branch_code, branch_name")
-    .eq("is_active", true)
-    .is("deleted_at", null)
-    .limit(200);
+    .select("id, branch_code, branch_name_en")
+    .eq("id", id)
+    .eq("status", "active")
+    .limit(1);
+  if (error) throw Error("The suggested branch could not be loaded.");
   return (data ?? []) as unknown as BranchRow[];
 }
 
-async function loadParties(limitRows = 500): Promise<PartyRow[]> {
+async function loadParties(id: number | null | undefined): Promise<PartyRow[]> {
+  if (!id) return [];
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("parties")
     .select("id, party_code, legal_name_en, legal_name_ar")
+    .eq("id", id)
     .eq("is_active", true)
-    .is("deleted_at", null)
-    .limit(limitRows);
+    .limit(1);
+  if (error) throw Error("The suggested party could not be loaded.");
   return (data ?? []) as unknown as PartyRow[];
 }
 
-async function loadEmployees(): Promise<EmployeeRow[]> {
+async function loadEmployees(id: number | null | undefined): Promise<EmployeeRow[]> {
+  if (!id) return [];
   const db = createAdminClient();
-  const { data } = await db
+  const { data, error } = await db
     .from("employees")
-    .select("id, employee_code, full_name")
-    .eq("is_active", true)
+    .select("id, employee_code, full_name_en")
+    .eq("id", id)
+    .eq("employee_status", "active")
     .is("deleted_at", null)
-    .limit(500);
+    .limit(1);
+  if (error) throw Error("The suggested employee could not be loaded.");
   return (data ?? []) as unknown as EmployeeRow[];
 }
 
@@ -232,10 +252,10 @@ function matchBranches(
         documentId,
         aiResultId,
         sourceTextSummary: truncateSafeSummary(`AI suggested branch ID ${branch.id}`),
-        matchSignal:       truncateSafeSummary(branch.branch_code ?? branch.branch_name),
+        matchSignal:       truncateSafeSummary(branch.branch_code ?? branch.branch_name_en),
         targetEntityType:  "branch",
         targetEntityId:    branch.id,
-        targetDisplayName: truncateSafeSummary(branch.branch_name),
+        targetDisplayName: truncateSafeSummary(branch.branch_name_en),
         matchScore:        MATCH_SCORE_THRESHOLDS.AI_CANDIDATE,
         matchMethod:       "ai_candidate",
         matchReason:       truncateSafeSummary("AI extraction suggested this branch"),
@@ -297,10 +317,10 @@ function matchEmployees(
         documentId,
         aiResultId,
         sourceTextSummary: truncateSafeSummary(`AI suggested employee ID ${employee.id}`),
-        matchSignal:       truncateSafeSummary(employee.employee_code ?? employee.full_name),
+        matchSignal:       truncateSafeSummary(employee.employee_code ?? employee.full_name_en),
         targetEntityType:  "employee",
         targetEntityId:    employee.id,
-        targetDisplayName: truncateSafeSummary(employee.full_name),
+        targetDisplayName: truncateSafeSummary(employee.full_name_en),
         matchScore:        MATCH_SCORE_THRESHOLDS.AI_CANDIDATE,
         matchMethod:       "ai_candidate",
         matchReason:       truncateSafeSummary("AI extraction suggested this employee"),
@@ -357,9 +377,9 @@ export async function runDmsEntityMatchingForDocumentSystem(
     // Load entity data in parallel
     const [companies, branches, parties, employees] = await Promise.all([
       targetTypes.includes("owner_company") ? loadOwnerCompanies() : Promise.resolve([]),
-      targetTypes.includes("branch")        ? loadBranches()       : Promise.resolve([]),
-      targetTypes.includes("party")         ? loadParties()        : Promise.resolve([]),
-      targetTypes.includes("employee")      ? loadEmployees()      : Promise.resolve([]),
+      targetTypes.includes("branch")        ? loadBranches(aiLinks.branch_id)   : Promise.resolve([]),
+      targetTypes.includes("party")         ? loadParties(aiLinks.party_id)     : Promise.resolve([]),
+      targetTypes.includes("employee")      ? loadEmployees(aiLinks.employee_id) : Promise.resolve([]),
     ]);
 
     // Collect candidates

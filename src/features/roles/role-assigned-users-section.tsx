@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import {
   AlertDialog,
@@ -14,7 +14,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ERPDataTable } from "@/components/erp/table/erp-data-table";
-import type { ColumnDef } from "@tanstack/react-table";
+import { EmbeddedListNavigation } from "@/components/erp/table/embedded-list-navigation";
+import type { ColumnDef, PaginationState } from "@tanstack/react-table";
 import { useWorkspace } from "@/hooks/use-workspace";
 import { getRoleWithUsersAction, type AssignedUserRow } from "@/server/actions/roles";
 import { removeRoleFromUser } from "@/server/actions/users";
@@ -34,45 +35,50 @@ const STATUS_VARIANT: Record<string, "default" | "secondary" | "destructive" | "
 type Props = {
   roleId: number;
   roleName: string;
-  canManageUsers: boolean;
+  authorityKey: string;
 };
 
-export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: Props) {
+export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Props) {
   const router = useRouter();
   const { openTab } = useWorkspace();
   const [deassignTarget, setDeassignTarget] = useState<AssignedUserRow | null>(null);
   const [isDeassigning, setIsDeassigning] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 25 });
+  const { pageIndex, pageSize } = pagination;
 
-  const { data: users = [], isFetching: isLoading, refetch, error } = useQuery({
-    queryKey: ["role-assigned-users", roleId],
+  const { data, isPending: isLoading, refetch, error } = useQuery({
+    queryKey: ["role-assigned-users", authorityKey, roleId, pageIndex, pageSize, showInactive],
     queryFn: async () => {
-      const result = await getRoleWithUsersAction(roleId);
+      const result = await getRoleWithUsersAction(roleId, { page: pageIndex + 1, pageSize, includeInactive: showInactive });
       if (!result.success || !result.data) throw new Error(result.error ?? "Failed to load assigned users");
-      return result.data.assigned_users;
+      return result.data;
     },
     retry: false, gcTime: 0, refetchOnWindowFocus: false,
   });
-  const load = () => refetch();
+  const load = () => refetch({ throwOnError: true });
   useEffect(() => { if (error) toast.error(error.message); }, [error]);
+  const lastPageIndex = data ? Math.max(0, Math.ceil(data.totalCount / pageSize) - 1) : pageIndex;
+  if (pageIndex > lastPageIndex) setPagination({ pageIndex: lastPageIndex, pageSize });
 
   const handleDeassign = async () => {
-    if (!deassignTarget) return;
+    if (!deassignTarget?.can_remove_assignment || isDeassigning) return;
     setIsDeassigning(true);
     try {
       const result = await removeRoleFromUser({ user_role_id: deassignTarget.user_role_id });
       if (result.success) {
+        setDeassignTarget(null);
         toast.success("Role removed from user");
-        router.refresh();
-        await load();
+        if (result.warning) toast.warning(result.warning);
+        try { router.refresh(); await load(); }
+        catch { toast.warning("Role removed. Reload the assigned users to see the change."); }
       } else {
         toast.error(result.error ?? "Failed to remove role");
       }
     } catch {
-      toast.error("An unexpected error occurred");
+      toast.error("Role removal could not be confirmed.");
     } finally {
       setIsDeassigning(false);
-      setDeassignTarget(null);
     }
   };
 
@@ -89,12 +95,10 @@ export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: P
     });
   };
 
-  const displayed = showInactive ? users : users.filter((u) => u.is_active);
-
   const columns: ColumnDef<AssignedUserRow>[] = [
     {id:"user",accessorFn:u=>[u.full_name,u.display_name,u.user_code].filter(Boolean).join(" "),header:"User",enableHiding:false,cell:({row})=>{const u=row.original;return (<>
                     <div className="flex flex-col gap-0.5">
-                      <span className="font-medium text-sm">{u.full_name ?? u.display_name ?? "—"}</span>
+                      <span className="font-medium text-sm">{u.full_name ?? u.display_name ?? "User details unavailable"}</span>
                       {u.user_code && (
                         <span className="text-xs font-mono text-muted-foreground">{u.user_code}</span>
                       )}
@@ -113,6 +117,7 @@ export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: P
                       </Badge>
                     ) : "—"}
                   </>);}},
+    {id: "assignment", header: "Assignment", accessorFn: row => row.is_active ? "Active" : "Inactive"},
     {accessorKey:"scope_label",header:"Scope",cell:({row})=>{const u=row.original;return (<>
                     <Badge variant="outline" className="text-xs">{u.scope_label}</Badge>
                   </>);}},
@@ -128,7 +133,7 @@ export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: P
                   </>);}},
     {id:"actions",header:"Actions",enableSorting:false,enableHiding:false,cell:({row})=>{const u=row.original;return (<>
                     <div className="flex items-center gap-1">
-                      <Button
+                      {u.can_open_user && <Button
                         variant="ghost"
                         size="sm"
                         className="h-7 w-7 p-0"
@@ -137,8 +142,8 @@ export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: P
                         aria-label="Open user record"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
-                      </Button>
-                      {canManageUsers && u.is_active && (
+                      </Button>}
+                      {u.can_remove_assignment && (
                         <Button
                           variant="ghost"
                           size="sm"
@@ -154,58 +159,55 @@ export function RoleAssignedUsersSection({ roleId, roleName, canManageUsers }: P
                   </>);}},
   ];
 
-  if (isLoading) {
-    return (
-      <div className="space-y-3 p-4">
-        {Array.from({ length: 3 }).map((_, i) => (
-          <Skeleton key={i} className="h-10 w-full" />
-        ))}
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Users className="h-4 w-4" />
-          <span>{users.length} assignment{users.length !== 1 ? "s" : ""} total</span>
+          {!error && data && <span>{data.totalCount} {showInactive ? "matching" : "active"} assignments</span>}
         </div>
-        {users.some((u) => !u.is_active) && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-xs"
-            onClick={() => setShowInactive((v) => !v)}
-          >
-            {showInactive ? "Hide inactive" : `Show inactive (${users.filter((u) => !u.is_active).length})`}
-          </Button>
-        )}
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={showInactive} onChange={event => {
+            setShowInactive(event.currentTarget.checked);
+            setPagination(current => ({ ...current, pageIndex: 0 }));
+          }} />
+          Include inactive assignments
+        </label>
       </div>
 
-      {error ? <div role="alert" className="rounded border p-4"><p>Assigned users could not be loaded. No assignments have been changed.</p><Button variant="outline" onClick={()=>void load()}>Try again</Button></div> :
-        <ERPDataTable presentation="embedded" tableId={`role-users:${roleId}`} resultsLabel="Assigned users" data={displayed} columns={columns}
-          enableRowSelection={false} emptyMessage={`No matching assignments for ${roleName}.`} />}
+      {isLoading && <div role="status" className="space-y-2">
+        <p className="text-sm text-muted-foreground">Loading role assignments…</p>
+        <Skeleton className="h-10 w-full" />
+      </div>}
+      {error && <div role="alert" className="rounded border p-4">
+        <p>{error.message}</p><Button variant="outline" onClick={() => void refetch()}>Try again</Button>
+      </div>}
+      {!error && data && pageIndex <= lastPageIndex && <>
+        <ERPDataTable presentation="embedded" tableId={`role-users:${roleId}`} resultsLabel="Assigned users"
+          data={data.assigned_users} columns={columns} serverPaged enableRowSelection={false} enableSorting={false}
+          emptyMessage={`No matching assignments for ${roleName}.`} />
+        <EmbeddedListNavigation label="Assigned users" total={data.totalCount} pagination={pagination} onPaginationChange={setPagination} />
+      </>}
 
 
-      <AlertDialog open={!!deassignTarget} onOpenChange={(o) => !o && setDeassignTarget(null)}>
+      <AlertDialog open={!!deassignTarget} onOpenChange={(open) => !open && !isDeassigning && setDeassignTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role Assignment?</AlertDialogTitle>
             <AlertDialogDescription>
               Remove the <strong>{roleName}</strong> role from{" "}
-              <strong>{deassignTarget?.full_name ?? deassignTarget?.user_code}</strong>?
-              This cannot be undone.
+              <strong>{deassignTarget?.full_name ?? deassignTarget?.display_name ?? deassignTarget?.user_code}</strong>{" "}
+              in <strong>{deassignTarget?.scope_label}</strong>?
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isDeassigning}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={handleDeassign}
+              onClick={(event) => { event.preventDefault(); void handleDeassign(); }}
               disabled={isDeassigning}
             >
-              {isDeassigning ? "Removing..." : "Remove Role"}
+              {isDeassigning ? "Checking..." : "Remove Role"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

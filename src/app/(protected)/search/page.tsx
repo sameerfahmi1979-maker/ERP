@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext } from "@/lib/rbac/check";
+import { canSearch, canUseAiSearch } from "@/lib/ai/common/search/access";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { SearchPageClient } from "@/features/ai/common/search";
 import { getRecentSearches, isAiSearchEnabled } from "@/server/actions/ai/common/search";
@@ -11,13 +12,7 @@ export const metadata = {
 
 export default async function SearchPage() {
   const ctx = await getAuthContext();
-  const canAccess =
-    hasPermission(ctx, "ai.search.use") ||
-    hasPermission(ctx, "ai.search.view") ||
-    hasPermission(ctx, "ai.common.admin") ||
-    ctx.roleCodes.includes("system_admin");
-
-  if (!canAccess) {
+  if (!canSearch(ctx)) {
     redirect("/access-denied");
   }
 
@@ -40,7 +35,9 @@ export default async function SearchPage() {
         ]}
       />
 
+      {!recentResult.success && <p role="status">Recent searches could not be loaded. You can still search.</p>}
       <SearchPageClient
+        canClearRecent={canUseAiSearch(ctx)}
         initialRecent={initialRecent}
         initialRecentOwnerAuthId={ctx.profile?.auth_user_id??undefined}
         aiSearchEnabled={flags.enabled}

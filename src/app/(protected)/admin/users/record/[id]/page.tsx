@@ -1,9 +1,9 @@
 import { LoadError } from "@/components/erp/load-error";
 import { notFound } from "next/navigation";
-import { getAuthContext, hasPermission, canManageUsers } from "@/lib/rbac/check";
-import { getUserById } from "@/server/queries/users";
+import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getUserById, listUserRoleOptions } from "@/server/queries/users";
 import { listUserScopeOptions } from "@/server/queries/user-scope-options";
-import { listRoles } from "@/server/queries/roles";
+import { canManageRecord, directoryActions } from "@/features/users/directory-actions";
 import { UserWorkspaceForm } from "@/features/users/user-workspace-form";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
@@ -26,23 +26,28 @@ export default async function UserRecordPage({ params, searchParams }: Props) {
     );
   }
 
-  const userId = parseInt(id, 10);
-  if (isNaN(userId)) notFound();
+  const userId = Number(id);
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(userId) || userId < 1) notFound();
 
-  const canManage = canManageUsers(authContext);
-  const mode = modeParam === "edit" && canManage ? "edit" : "view";
-  const retryHref = `/admin/users/record/${userId}${mode === "edit" ? "?mode=edit" : ""}`;
+  const editing = modeParam === "edit";
+  const retryHref = `/admin/users/record/${userId}${editing ? "?mode=edit" : ""}`;
   const [user, scopeOptions, roles] = await Promise.all([
-    getUserById(userId).catch(() => undefined),
+    getUserById(userId, authContext).catch(() => undefined),
     listUserScopeOptions().catch(() => null),
-    listRoles().catch(() => null),
+    editing && hasPermission(authContext, "users.roles.assign") ? listUserRoleOptions(authContext).catch(() => null) : [],
   ]);
 
   if (user === undefined) return <LoadError title="User profile and role assignments" retryHref={retryHref} />;
   if (!user) notFound();
-  if (!scopeOptions || !roles) return <LoadError title="User role and scope choices" retryHref={retryHref} />;
+  const actions = directoryActions(authContext, user);
+  const mode = editing && canManageRecord(actions) ? "edit" : "view";
+  const missingChoices = (actions.assign && !roles) || ((actions.assign || actions.update) && !scopeOptions);
+  if (mode === "edit" && missingChoices) {
+    return <LoadError title="User role and scope choices" retryHref={retryHref} />;
+  }
 
-  const { companies, branches } = scopeOptions;
+  const companies = scopeOptions?.companies ?? [];
+  const branches = scopeOptions?.branches ?? [];
 
   return (
     <UserWorkspaceForm
@@ -51,7 +56,7 @@ export default async function UserRecordPage({ params, searchParams }: Props) {
       authContext={authContext}
       companies={companies}
       branches={branches}
-      roles={roles}
+      roles={roles ?? []}
     />
   );
 }

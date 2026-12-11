@@ -6,14 +6,19 @@ import { createClient } from "@/lib/supabase/server";
 import { bindingCommand, bindingDirectory, checkBinding, type BindingCommand } from "@/lib/global-approvals/bindings";
 
 export async function getApprovalBindingDirectory() {
-  const ctx = await getAuthContext();
-  if (!canUseApplication(ctx) || !ctx.roleAssignments?.some(role =>
-    role.roleCode === "system_admin" && role.ownerCompanyId === null && role.branchId === null)) return null;
-  const client = await createClient();
-  const { data, error } = await client.rpc("global_approval_binding_options");
-  if (error) return null;
-  const parsed = bindingDirectory.safeParse(data);
-  return parsed.success ? parsed.data : null;
+  try {
+    const ctx = await getAuthContext();
+    if (!canUseApplication(ctx) || !ctx.roleAssignments?.some(role =>
+      role.roleCode === "system_admin" && role.ownerCompanyId === null && role.branchId === null)) return null;
+    const client = await createClient();
+    const { data, error } = await client.rpc("global_approval_binding_options");
+    if (error) return null;
+    const parsed = bindingDirectory.safeParse(data);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    // A failed directory read must not break other tabs or allow a write.
+    return null;
+  }
 }
 
 export async function manageApprovalBinding(input: BindingCommand) {

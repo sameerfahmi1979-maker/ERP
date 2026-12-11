@@ -92,7 +92,7 @@ describe.each(TIME_RECORD_KINDS)("%s actual request composition", kind => {
     const record = state.calls.findLast(call => call.table === TIME_RECORD_CONFIG[kind].table);
     expect(record?.steps).toContainEqual(["eq", "id", 17]); expect(record?.steps).toContainEqual(["eq", "employee_id", 7]);
     if (kind === "leave") {
-      expect(record?.steps.find(step => step[0] === "select")?.[1]).not.toMatch(/\b(?:reason|notes)\b/);
+      expect(record?.steps.find(step => step[0] === "select")?.[1]).not.toMatch(/\b(?:reason|notes|sick_cert_dms_id)\b/);
       expect(state.calls.at(-1)).toEqual({table: "t01_leave_medical_detail", steps: [["args", {p_employee: 7, p_request: 17}]]});
       expect(result.success && "row" in result.data && result.data.row).toMatchObject({reason: null, notes: null});
     }
@@ -140,7 +140,10 @@ it.each(["other employee", "other branch", "missing valid employee link"])("RLS-
 });
 it("leave manage may read by existing policy, but attendance manage never substitutes for attendance view", async () => {
   state.grants = {"hr.attendance.view": false, "hr.attendance.manage": true, "hr.leave.view": false, "hr.leave.manage": true};
-  expect((await readHrTimeRecords(page("leave"))).success).toBe(true);
+  for (const kind of ["leave", "balances"] as const) {
+    const result = await readHrTimeRecords(page(kind));
+    expect(result.success && "access" in result.data && result.data.access).toEqual({canManage: false});
+  }
   const attendance = await readHrTimeRecords(page("daily")); expect(attendance.success && attendance.data).toEqual({...page("daily"), availability: "restricted"});
 });
 it("module management is insufficient without exact employee-management authority", async () => {

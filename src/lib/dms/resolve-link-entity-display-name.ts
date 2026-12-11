@@ -45,9 +45,7 @@ export async function resolveDmsLinkEntityDisplayName(
         );
       }
 
-      case "party":
-      case "party_license":
-      case "party_tax_registration": {
+      case "party": {
         const { data } = await supabase
           .from("parties")
           .select("display_name, legal_name_en, trade_name_en, party_code")
@@ -59,6 +57,27 @@ export async function resolveDmsLinkEntityDisplayName(
           data?.trade_name_en,
           data?.party_code ? `Party ${data.party_code}` : null
         );
+      }
+
+      case "party_license": {
+        const { data } = await supabase
+          .from("party_licenses")
+          .select("license_number, license_code, party:parties!party_licenses_party_id_fkey(display_name)")
+          .eq("id", entityId)
+          .maybeSingle();
+        const party = Array.isArray(data?.party) ? data.party[0] : data?.party;
+        return pick([pick(data?.license_number, data?.license_code), party?.display_name].filter(Boolean).join(" · "));
+      }
+
+      case "party_tax_registration": {
+        const { data } = await supabase
+          .from("party_tax_registrations")
+          .select("tax_registration_number, party:parties(display_name)")
+          .eq("id", entityId)
+          .maybeSingle();
+        const party = Array.isArray(data?.party) ? data.party[0] : data?.party;
+        const number = pick(data?.tax_registration_number);
+        return pick([number ? `TRN ${number}` : null, party?.display_name].filter(Boolean).join(" · "));
       }
 
       case "branch": {
@@ -159,14 +178,14 @@ export async function resolveDmsLinkEntityDisplayName(
       case "employee_medical_insurance": {
         const { data } = await supabase
           .from("employee_medical_insurances")
-          .select("policy_number, insurance_type, employee:employees(full_name_en, employee_code)")
+          .select("policy_number, insurance_provider, employee:employees(full_name_en)")
           .eq("id", entityId)
           .is("deleted_at", null)
           .maybeSingle();
         const emp = Array.isArray(data?.employee) ? data?.employee[0] : data?.employee;
         return pick(
           data?.policy_number,
-          data?.insurance_type,
+          data?.insurance_provider,
           emp?.full_name_en ? `Insurance · ${emp.full_name_en}` : null
         );
       }
@@ -174,14 +193,15 @@ export async function resolveDmsLinkEntityDisplayName(
       case "employee_access_card": {
         const { data } = await supabase
           .from("employee_access_cards")
-          .select("card_number, card_type, employee:employees(full_name_en, employee_code)")
+          .select("card_number, access_type:hr_access_card_types(name_en), employee:employees(full_name_en)")
           .eq("id", entityId)
           .is("deleted_at", null)
           .maybeSingle();
         const emp = Array.isArray(data?.employee) ? data?.employee[0] : data?.employee;
+        const type = Array.isArray(data?.access_type) ? data.access_type[0] : data?.access_type;
         return pick(
           data?.card_number,
-          data?.card_type,
+          type?.name_en,
           emp?.full_name_en ? `Access card · ${emp.full_name_en}` : null
         );
       }
@@ -189,13 +209,14 @@ export async function resolveDmsLinkEntityDisplayName(
       case "employee_medical_record": {
         const { data } = await supabase
           .from("employee_medical_records")
-          .select("record_type, employee:employees(full_name_en, employee_code)")
+          .select("medical_type:hr_medical_record_types(name_en), employee:employees(full_name_en)")
           .eq("id", entityId)
           .is("deleted_at", null)
           .maybeSingle();
         const emp = Array.isArray(data?.employee) ? data?.employee[0] : data?.employee;
+        const type = Array.isArray(data?.medical_type) ? data.medical_type[0] : data?.medical_type;
         return pick(
-          data?.record_type,
+          type?.name_en,
           emp?.full_name_en ? `Medical record · ${emp.full_name_en}` : null
         );
       }

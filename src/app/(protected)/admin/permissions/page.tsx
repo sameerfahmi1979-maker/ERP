@@ -5,9 +5,8 @@ import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/ca
 import { PermissionCommandCenter } from "@/features/permissions/permission-command-center";
 import { traceRequest } from "@/lib/performance/request";
 import { traceSpan } from "@/lib/performance/trace";
-import { hasPermission } from "@/lib/rbac/check";
-import { getAllRolePermissions, listPermissions } from "@/server/queries/permissions";
-import { listRoles } from "@/server/queries/roles";
+import { hasGlobalPermission, isGlobalAdmin } from "@/lib/rbac/check";
+import { getAllRolePermissions, listPermissionRoles, listPermissions } from "@/server/queries/permissions";
 import { getRenderAuthContext } from "@/server/reads/render-auth-context";
 import { Shield } from "lucide-react";
 
@@ -18,7 +17,7 @@ export default function AdminPermissionsPage() {
 async function renderPermissionsPage() {
   const ctx = await getRenderAuthContext();
 
-  if (!hasPermission(ctx, "permissions.view")) {
+  if (!hasGlobalPermission(ctx, "permissions.view")) {
     return (
       <div className="p-6 space-y-4">
         <ERPPageHeader
@@ -33,7 +32,7 @@ async function renderPermissionsPage() {
         <Card>
           <CardHeader>
             <CardTitle>Access denied</CardTitle>
-            <CardDescription>You need the permissions.view permission.</CardDescription>
+            <CardDescription>You need permissions.view at Global System scope.</CardDescription>
           </CardHeader>
         </Card>
       </div>
@@ -42,15 +41,15 @@ async function renderPermissionsPage() {
 
   const [permissions, roles, rolePermissions] = await Promise.all([
     traceSpan("permissions.list", () => listPermissions(ctx)),
-    traceSpan("permissions.roles", () => listRoles(ctx)).catch(() => null),
+    traceSpan("permissions.roles", () => listPermissionRoles(ctx)),
     traceSpan("permissions.grants", () => getAllRolePermissions(ctx)),
   ]);
 
-  if (!permissions || !roles || !rolePermissions) {
+  if (!permissions?.length || !roles?.length || !rolePermissions) {
     return <LoadError title="Role permissions" retryHref="/admin/permissions" />;
   }
 
-  const canManage = hasPermission(ctx, "roles.manage");
+  const canManage = hasGlobalPermission(ctx, "roles.manage");
 
   const exportData = await traceSpan("permissions.export", async () => permissions.map(perm => ({
     ...perm,
@@ -103,6 +102,8 @@ async function renderPermissionsPage() {
         roles={roles}
         rolePermissions={rolePermissions}
         canManage={canManage}
+        isGlobalAdmin={isGlobalAdmin(ctx)}
+        heldRoleIds={[...new Set(ctx.roleAssignments?.map(assignment => assignment.roleId))]}
       />
     </div>
   );

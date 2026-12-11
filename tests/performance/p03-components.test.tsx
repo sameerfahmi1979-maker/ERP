@@ -36,7 +36,10 @@ it("actual employee component reuses SSR and independently starts lean choices w
 it("employee choice denial remains an error with retry, not an empty successful filter",async()=>{
  fetcher.mockResolvedValue(Response.json({success:false,error:"Permission denied"},{status:403}));
  show(<EmployeesTable initialReadIdentity={identity} initialRows={[]} initialTotal={0} initialUpdatedAt={Date.now()} authContext={auth}/>);
- await waitFor(()=>expect(screen.getByRole("alert")).toBeTruthy());expect(screen.getByRole("button",{name:"Retry loading"})).toBeTruthy();
+ await screen.findByRole("button",{name:"Retry Company choices"});
+ expect(screen.getByRole("button",{name:"Retry Nationality choices"})).toBeTruthy();
+ expect(screen.getAllByRole("alert")).toHaveLength(2);
+ expect(screen.getByRole("region",{name:"Scrollable employees"}).closest("[inert]")).toBeNull();
 });
 it("employee page denial never claims an empty successful result or invites first-record creation",async()=>{
  fetcher.mockResolvedValue(Response.json({success:false,error:"Permission denied"},{status:403}));

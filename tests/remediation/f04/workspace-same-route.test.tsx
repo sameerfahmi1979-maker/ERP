@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '../f05/setup';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { renderToString } from 'react-dom/server';
 import { FluentProvider, webLightTheme } from '@fluentui/react-components';
@@ -20,7 +21,8 @@ import { createTabFromRoute } from '@/lib/workspace/workspace-route-registry';
 let engine:NonNullable<ReturnType<typeof useWorkspaceContext>>;
 const permitted = () => true;
 function Observe({sidebar=false}:{sidebar?:boolean}) {
-  engine=useWorkspaceContext()!;
+  const current = useWorkspaceContext()!;
+  useLayoutEffect(() => { engine = current; }, [current]);
   return <><OpenWorkspaces/>{sidebar&&<AppSidebar isGlobalAdmin collapsed={false} onToggle={()=>{}}/>}<WorkspaceContent><p>Visible workspace body</p></WorkspaceContent></>;
 }
 function app(sidebar=false) {
@@ -31,7 +33,6 @@ afterEach(cleanup);
 it.each([1,30])('restores %i saved workspaces and skips router pushes for the same active route',async(count)=>{
   const tabs = ['/dashboard', ...Array.from({length:count},(_,i)=>'/admin/hr/employees/record/'+(i+1))].map(route=>createTabFromRoute(route)!);
   persistToStorage(tabs,tabs[0].id,'speed-ui-second');
-  const stored = Object.keys(localStorage).map(k=>localStorage.getItem(k)).find(v=>v?.includes('speed-ui-second'))!;
   const markup=renderToString(app());
   expect(markup).toContain('Preparing workspace');
   expect(markup).not.toContain('Visible workspace body');
@@ -61,4 +62,33 @@ it('the mounted sidebar issues a default prefetch on hover with no navigation',a
  expect(nav.prefetch).toHaveBeenCalledWith('/admin/hr/employees');
  expect(nav.push).not.toHaveBeenCalled();
  expect(nav.replace).not.toHaveBeenCalled();
+});
+
+it('filters the mounted sidebar when global grants are revoked and restores it for Global Admin', () => {
+  const codes = ['roles.view', 'permissions.view', 'hr.payroll.view.team', 'dms.renewals.view'];
+  const shell = (globalPermissionCodes: string[], isGlobalAdmin = false) => (
+    <FluentProvider theme={webLightTheme}>
+      <WorkspaceDraftProvider>
+        <WorkspaceProvider principalId="sidebar-actor" canRestoreRoute={permitted}>
+          <AppSidebar collapsed={false} onToggle={() => {}} permissionCodes={codes}
+            globalPermissionCodes={globalPermissionCodes} isGlobalAdmin={isGlobalAdmin} />
+        </WorkspaceProvider>
+      </WorkspaceDraftProvider>
+    </FluentProvider>
+  );
+  const view = render(shell(['roles.view', 'permissions.view']));
+  const item = (label: string) => view.container.querySelector('button[aria-label="' + label + '"]');
+  expect(item('Roles')).toBeTruthy();
+  expect(item('Permissions')).toBeTruthy();
+  expect(item('Salary Profiles')).toBeTruthy();
+  expect(item('WPS Readiness')).toBeNull();
+  expect(item('Renewal Requests')).toBeTruthy();
+  view.rerender(shell([]));
+  expect(item('Roles')).toBeNull();
+  expect(item('Permissions')).toBeNull();
+  expect(item('Salary Profiles')).toBeTruthy();
+  view.rerender(shell([], true));
+  expect(item('Roles')).toBeTruthy();
+  expect(item('Permissions')).toBeTruthy();
+  expect(item('WPS Readiness')).toBeTruthy();
 });

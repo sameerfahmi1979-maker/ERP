@@ -101,40 +101,43 @@ export async function getCurrencies(
     }
 
     const supabase = await createClient();
-    let query = supabase
-      .from("currencies")
-      .select("*")
-      .order("sort_order", { ascending: true })
-      .order("currency_name_en", { ascending: true });
+    const data = await readAllPages<Currency>(async (from, to) => {
+      let query = supabase
+        .from("currencies")
+        .select("*", { count: "exact" })
+        .retry(false)
+        .order("sort_order", { ascending: true })
+        .order("currency_name_en", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to);
 
-    if (filters?.search) {
-      query = query.or(
-        `currency_code.ilike.%${filters.search}%,currency_name_en.ilike.%${filters.search}%,currency_name_ar.ilike.%${filters.search}%`,
-      );
-    }
-    if (filters?.is_base_currency !== undefined) {
-      query = query.eq("is_base_currency", filters.is_base_currency);
-    }
-    if (filters?.is_active !== undefined) {
-      query = query.eq("is_active", filters.is_active);
-    }
-    if (filters?.is_system !== undefined) {
-      query = query.eq("is_system", filters.is_system);
-    }
-    if (filters?.is_locked !== undefined) {
-      query = query.eq("is_locked", filters.is_locked);
-    }
+      if (filters?.search) {
+        const value = literalContains(filters.search);
+        query = query.or(
+          `currency_code.ilike.${value},currency_name_en.ilike.${value},currency_name_ar.ilike.${value}`,
+        );
+      }
+      if (filters?.is_base_currency !== undefined) {
+        query = query.eq("is_base_currency", filters.is_base_currency);
+      }
+      if (filters?.is_active !== undefined) {
+        query = query.eq("is_active", filters.is_active);
+      }
+      if (filters?.is_system !== undefined) {
+        query = query.eq("is_system", filters.is_system);
+      }
+      if (filters?.is_locked !== undefined) {
+        query = query.eq("is_locked", filters.is_locked);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error("getCurrencies error", error);
-      return { success: false, error: error.message };
-    }
+      const { data, error, count } = await query;
+      return { data: data as Currency[] | null, error, count };
+    }, { identity: row => row.id });
 
-    return { success: true, data: data || [] };
+    return { success: true, data };
   } catch (error) {
     console.error("getCurrencies exception", error);
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return { success: false, error: "Finance data could not be loaded. Retry without discarding your draft." };
   }
 }
 
@@ -232,37 +235,40 @@ export async function getPaymentTerms(
     }
 
     const supabase = await createClient();
-    let query = supabase
-      .from("payment_terms")
-      .select("*")
-      .order("sort_order", { ascending: true })
-      .order("term_name_en", { ascending: true });
+    const data = await readAllPages<PaymentTerm>(async (from, to) => {
+      let query = supabase
+        .from("payment_terms")
+        .select("*", { count: "exact" })
+        .retry(false)
+        .order("sort_order", { ascending: true })
+        .order("term_name_en", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to);
 
-    if (filters?.search) {
-      query = query.or(
-        `term_code.ilike.%${filters.search}%,term_name_en.ilike.%${filters.search}%,term_name_ar.ilike.%${filters.search}%`,
-      );
-    }
-    if (filters?.is_active !== undefined) {
-      query = query.eq("is_active", filters.is_active);
-    }
-    if (filters?.is_system !== undefined) {
-      query = query.eq("is_system", filters.is_system);
-    }
-    if (filters?.is_locked !== undefined) {
-      query = query.eq("is_locked", filters.is_locked);
-    }
+      if (filters?.search) {
+        const value = literalContains(filters.search);
+        query = query.or(
+          `term_code.ilike.${value},term_name_en.ilike.${value},term_name_ar.ilike.${value}`,
+        );
+      }
+      if (filters?.is_active !== undefined) {
+        query = query.eq("is_active", filters.is_active);
+      }
+      if (filters?.is_system !== undefined) {
+        query = query.eq("is_system", filters.is_system);
+      }
+      if (filters?.is_locked !== undefined) {
+        query = query.eq("is_locked", filters.is_locked);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error("getPaymentTerms error", error);
-      return { success: false, error: error.message };
-    }
+      const { data, error, count } = await query;
+      return { data: data as PaymentTerm[] | null, error, count };
+    }, { identity: row => row.id });
 
-    return { success: true, data: data || [] };
+    return { success: true, data };
   } catch (error) {
     console.error("getPaymentTerms exception", error);
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return { success: false, error: "Finance data could not be loaded. Retry without discarding your draft." };
   }
 }
 
@@ -361,46 +367,49 @@ export async function getTaxTypes(
     }
 
     const supabase = await createClient();
-    let query = supabase
-      .from("tax_types")
-      .select("*")
-      .order("sort_order", { ascending: true })
-      .order("tax_name_en", { ascending: true });
+    const data = await readAllPages<TaxType>(async (from, to) => {
+      let query = supabase
+        .from("tax_types")
+        .select("*", { count: "exact" })
+        .retry(false)
+        .order("sort_order", { ascending: true })
+        .order("tax_name_en", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to);
 
-    if (filters?.search) {
-      query = query.or(
-        `tax_code.ilike.%${filters.search}%,tax_name_en.ilike.%${filters.search}%,tax_name_ar.ilike.%${filters.search}%`,
-      );
-    }
-    if (filters?.tax_treatment_code) {
-      query = query.eq("tax_treatment_code", filters.tax_treatment_code);
-    }
-    if (filters?.is_vat !== undefined) {
-      query = query.eq("is_vat", filters.is_vat);
-    }
-    if (filters?.is_reverse_charge !== undefined) {
-      query = query.eq("is_reverse_charge", filters.is_reverse_charge);
-    }
-    if (filters?.is_active !== undefined) {
-      query = query.eq("is_active", filters.is_active);
-    }
-    if (filters?.is_system !== undefined) {
-      query = query.eq("is_system", filters.is_system);
-    }
-    if (filters?.is_locked !== undefined) {
-      query = query.eq("is_locked", filters.is_locked);
-    }
+      if (filters?.search) {
+        const value = literalContains(filters.search);
+        query = query.or(
+          `tax_code.ilike.${value},tax_name_en.ilike.${value},tax_name_ar.ilike.${value}`,
+        );
+      }
+      if (filters?.tax_treatment_code) {
+        query = query.eq("tax_treatment_code", filters.tax_treatment_code);
+      }
+      if (filters?.is_vat !== undefined) {
+        query = query.eq("is_vat", filters.is_vat);
+      }
+      if (filters?.is_reverse_charge !== undefined) {
+        query = query.eq("is_reverse_charge", filters.is_reverse_charge);
+      }
+      if (filters?.is_active !== undefined) {
+        query = query.eq("is_active", filters.is_active);
+      }
+      if (filters?.is_system !== undefined) {
+        query = query.eq("is_system", filters.is_system);
+      }
+      if (filters?.is_locked !== undefined) {
+        query = query.eq("is_locked", filters.is_locked);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error("getTaxTypes error", error);
-      return { success: false, error: error.message };
-    }
+      const { data, error, count } = await query;
+      return { data: data as TaxType[] | null, error, count };
+    }, { identity: row => row.id });
 
-    return { success: true, data: data || [] };
+    return { success: true, data };
   } catch (error) {
     console.error("getTaxTypes exception", error);
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return { success: false, error: "Finance data could not be loaded. Retry without discarding your draft." };
   }
 }
 
@@ -499,43 +508,46 @@ export async function getBanks(
     }
 
     const supabase = await createClient();
-    let query = supabase
-      .from("banks")
-      .select("*, country:countries(country_code, name_en, name_ar)")
-      .order("sort_order", { ascending: true })
-      .order("bank_name_en", { ascending: true });
+    const data = await readAllPages<BankWithCountry>(async (from, to) => {
+      let query = supabase
+        .from("banks")
+        .select("*, country:countries(country_code, name_en, name_ar)", { count: "exact" })
+        .retry(false)
+        .order("sort_order", { ascending: true })
+        .order("bank_name_en", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to);
 
-    if (filters?.search) {
-      query = query.or(
-        `bank_code.ilike.%${filters.search}%,bank_name_en.ilike.%${filters.search}%,bank_name_ar.ilike.%${filters.search}%,swift_code.ilike.%${filters.search}%`,
-      );
-    }
-    if (filters?.country_id) {
-      query = query.eq("country_id", filters.country_id);
-    }
-    if (filters?.bank_type_code) {
-      query = query.eq("bank_type_code", filters.bank_type_code);
-    }
-    if (filters?.is_active !== undefined) {
-      query = query.eq("is_active", filters.is_active);
-    }
-    if (filters?.is_system !== undefined) {
-      query = query.eq("is_system", filters.is_system);
-    }
-    if (filters?.is_locked !== undefined) {
-      query = query.eq("is_locked", filters.is_locked);
-    }
+      if (filters?.search) {
+        const value = literalContains(filters.search);
+        query = query.or(
+          `bank_code.ilike.${value},bank_name_en.ilike.${value},bank_name_ar.ilike.${value},swift_code.ilike.${value}`,
+        );
+      }
+      if (filters?.country_id) {
+        query = query.eq("country_id", filters.country_id);
+      }
+      if (filters?.bank_type_code) {
+        query = query.eq("bank_type_code", filters.bank_type_code);
+      }
+      if (filters?.is_active !== undefined) {
+        query = query.eq("is_active", filters.is_active);
+      }
+      if (filters?.is_system !== undefined) {
+        query = query.eq("is_system", filters.is_system);
+      }
+      if (filters?.is_locked !== undefined) {
+        query = query.eq("is_locked", filters.is_locked);
+      }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error("getBanks error", error);
-      return { success: false, error: error.message };
-    }
+      const { data, error, count } = await query;
+      return { data: data as BankWithCountry[] | null, error, count };
+    }, { identity: row => row.id });
 
-    return { success: true, data: data || [] };
+    return { success: true, data };
   } catch (error) {
     console.error("getBanks exception", error);
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return { success: false, error: "Finance data could not be loaded. Retry without discarding your draft." };
   }
 }
 

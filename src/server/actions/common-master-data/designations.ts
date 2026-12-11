@@ -3,6 +3,7 @@
 import { readCataloguePage } from "@/lib/master-data/catalogue-page";
 import { literalContains } from "@/lib/reads/search";
 
+import { readCommonMasterRecord } from "@/server/queries/common-master-record";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext } from "@/lib/rbac/check";
 import { hasGlobalPermission } from "@/lib/rbac/scope";
@@ -96,23 +97,15 @@ export async function listDesignations(filters?: { owner_company_id?: number; de
   }
 }
 
-export async function getDesignationById(id: number): Promise<ActionResult<DesignationRow>> {
-  try {
-    const ctx = await getAuthContext();
-    if (!canView(ctx)) return { success: false, error: "Permission denied" };
-    const supabase = await createClient();
-    const { data, error } = await supabase
+export async function getDesignationById(id: number) {
+  return readCommonMasterRecord<DesignationRow>(id, canView, supabase =>
+    supabase
       .from("designations")
       .select("*, owner_company:owner_companies(id,legal_name_en), department:departments(id,department_name_en)")
       .eq("id", id)
       .is("deleted_at", null)
-      .single();
-    if (error) return { success: false, error: error.message };
-    if (!data) return { success: false, error: "Designation not found" };
-    return { success: true, data: data as DesignationRow };
-  } catch (e) {
-    return { success: false, error: e instanceof Error ? e.message : String(e) };
-  }
+      .maybeSingle<DesignationRow>()
+  );
 }
 
 export async function createDesignation(input: CreateInput, contract?: WorkspaceSaveContract): Promise<WorkspaceSaveResult> {

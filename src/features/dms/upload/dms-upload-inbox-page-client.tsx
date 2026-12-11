@@ -41,6 +41,10 @@ interface Props {
   documentTypes?: DmsDocumentTypeOption[];
   entityContext?: DmsEntityContext | null;
   isAdmin?: boolean;
+  canViewInbox?: boolean;
+  canUpload?: boolean;
+  canStartAi?: boolean;
+  canAttach?: boolean;
   batchEnabled?: boolean;
   /** SPEED.2A — when true, AI analysis starts automatically after upload. */
   autoStartEnabled?: boolean;
@@ -82,7 +86,7 @@ function batchMemberProgress(phase: string): { label: string; terminal?: "comple
   }
 }
 
-export function DmsUploadInboxPageClient({ initialSessions, documents, documentTypes, entityContext, isAdmin = false, batchEnabled = false, autoStartEnabled = false, recoveryReceipt }: Props) {
+export function DmsUploadInboxPageClient({ initialSessions, documents, documentTypes, entityContext, isAdmin = false, canViewInbox = true, canUpload = true, canStartAi = true, canAttach = true, batchEnabled = false, autoStartEnabled = false, recoveryReceipt }: Props) {
   const router = useRouter();
   const qc=useQueryClient();
   const readOwner = useReadCacheOwner();
@@ -109,7 +113,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
   ]);
   const batchFailureRef = useRef<HTMLDivElement>(null);
   const batch = useDmsBatchAdmission({
-    enabled: batchEnabled && uploadMode === "batch",
+    enabled: canUpload && batchEnabled && uploadMode === "batch",
     preparationConcurrency: process.env.NEXT_PUBLIC_DMS_BATCH_SERIAL === 'true' ? 1 : 2,
     context: entityContext,
     recoveryBatchCode: recoveryReceipt?.batch_code,
@@ -337,7 +341,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
 
     if (isDuplicate) {
       setUploadState({ phase: "duplicate", session, duplicateDocument });
-    } else if (autoStartEnabled) {
+    } else if (canStartAi && autoStartEnabled) {
       // SPEED.2A: start AI analysis immediately — no button click needed.
       toast.success("File uploaded — starting AI analysis…");
       void handleAiFill(session);
@@ -351,7 +355,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
       singleOperationActive.current = false;
       retained.settled();
     }
-  }, [autoStartEnabled, handleAiFill, singleAdmission, entityContext, selectedOwningScope]);
+  }, [canStartAi, autoStartEnabled, handleAiFill, singleAdmission, entityContext, selectedOwningScope]);
 
   const handleCancelDuplicate = () => {
     if (uploadState.phase === "duplicate") {
@@ -442,7 +446,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
   return (
     <div className="space-y-6">
       {/* Entity context banner */}
-      {entityContext && (
+      {canUpload && entityContext && (
         <div className="rounded-md border border-blue-200 bg-blue-50 dark:border-blue-900 dark:bg-blue-950/30 px-3 py-2 text-xs text-blue-800 dark:text-blue-300 flex items-start gap-2">
           <Info className="h-3.5 w-3.5 mt-0.5 shrink-0" />
           <span>
@@ -453,7 +457,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
       )}
 
       {/* Header */}
-      <div className="flex items-center justify-between">
+      {canViewInbox && <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Inbox className="h-5 w-5 text-muted-foreground" />
           <h2 className="text-base font-semibold">Upload Inbox</h2>
@@ -470,10 +474,10 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
           <RefreshCw className={`h-3.5 w-3.5 mr-1.5 ${isRefreshing ? "animate-spin" : ""}`} />
           Refresh
         </Button>
-      </div>
+      </div>}
 
       {/* Upload area */}
-      <div>
+      {canUpload && <div>
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-medium">Upload File{uploadMode === "batch" ? "s" : ""}</h3>
           {batchEnabled && (
@@ -595,7 +599,7 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
             </section>}
           </>
         )}
-      </div>
+      </div>}
 
       {/* Duplicate warning */}
       {uploadState.phase === "duplicate" && (
@@ -643,14 +647,14 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
               <Bot className="h-3.5 w-3.5 mr-1.5" />
               Retry AI Fill
             </Button>
-            <Button
+            {canViewInbox && <Button
               variant="ghost"
               size="sm"
               onClick={() => handleCreateDocument(uploadState.session)}
             >
               <FileText className="h-3.5 w-3.5 mr-1.5" />
               Create Manually
-            </Button>
+            </Button>}
           </div>
         </div>
       )}
@@ -659,42 +663,44 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
       {uploadState.phase === "ready" && (
         <div className="rounded-xl border-2 border-green-400 bg-green-50 dark:bg-green-950/20 p-4 space-y-3">
           <p className="text-sm font-semibold text-green-700 dark:text-green-400">
-            File ready — choose what to do
+            {canStartAi || canViewInbox ? "File ready — choose what to do" : "Upload verified"}
           </p>
           <p className="text-xs text-green-600 dark:text-green-500">
-            Let AI fill in the document details automatically, or choose another option.
+            {canStartAi ? "You can run AI Fill to prepare this document for review."
+              : canViewInbox ? "Create a document manually from this upload."
+              : "Your file is saved. A reviewer with Inbox access can continue processing it."}
           </p>
           <div className="flex items-center gap-2 flex-wrap">
-            <Button
+            {canStartAi && <Button
               size="sm"
               onClick={() => handleAiFill(uploadState.session)}
               className="bg-violet-600 hover:bg-violet-700 text-white"
             >
               <Bot className="h-3.5 w-3.5 mr-1.5" />
               Upload &amp; AI Fill
-            </Button>
-            <Button aria-label="Run &quot;Upload & AI Fill&quot; first — attaching as a version now requires AI review"
+            </Button>}
+            {canStartAi && canViewInbox && <Button aria-label="Run &quot;Upload & AI Fill&quot; first — attaching as a version now requires AI review"
               variant="outline"
               size="sm"
               disabled
               title="Run &quot;Upload & AI Fill&quot; first — attaching as a version now requires AI review"
             >
               Attach to existing document
-            </Button>
-            <Button
+            </Button>}
+            {canViewInbox && <Button
               variant="ghost"
               size="sm"
               onClick={() => handleCreateDocument(uploadState.session)}
             >
               <FileText className="h-3.5 w-3.5 mr-1.5" />
               Create Manually
-            </Button>
+            </Button>}
           </div>
         </div>
       )}
 
       {/* Upload sessions table */}
-      <div>
+      {canViewInbox && <div>
         <h3 className="text-sm font-medium mb-3">Upload Sessions</h3>
         <DmsUploadSessionTable
           sessions={sessions}
@@ -702,12 +708,14 @@ export function DmsUploadInboxPageClient({ initialSessions, documents, documentT
           onAttach={handleAttach}
           onCreateDocument={handleCreateDocument}
           onCancel={setDiscardSession}
-          onVerify={handleVerifyStoredUpload}
+          canUpload={canUpload}
+          canAttach={canAttach}
+          onVerify={canUpload ? handleVerifyStoredUpload : undefined}
           verificationBusy={verifyingUpload || uploadState.phase === 'uploading'}
           isSubmitting={discardBusy}
-          onAiFill={handleAiFill}
+          onAiFill={canStartAi ? handleAiFill : undefined}
         />
-      </div>
+      </div>}
 
       {/* Cleanup panel (admin only) */}
       <DmsUploadCleanupPanel isAdmin={isAdmin} />

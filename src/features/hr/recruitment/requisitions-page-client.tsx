@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { hasPermission } from "@/lib/rbac/scope";
 import { queryKeys } from "@/lib/query/query-keys";
 import type {RecruitmentRequisitionDetail} from "@/lib/reads/hr-recruitment-inquiries-schema";
 import {useRecruitmentInquiry, useRecruitmentInquiryIdentity, type RecruitmentInquiryProps} from "@/hooks/use-hr-recruitment-inquiry";
@@ -102,7 +103,7 @@ function RequisitionsSession(props: Props & {identity: string}) {
 function PermittedRequisitionsSession(props: Props & {identity: string; read: ReturnType<typeof useRecruitmentInquiry<"requisitions">>}) {
   const {authContext, read} = props;
   const queryClient = useQueryClient();
-  const canManage = authContext.permissionCodes.includes("hr.recruitment.manage") || authContext.roleCodes.includes("system_admin");
+  const canManage = hasPermission(authContext, "hr.recruitment.manage");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<RecruitmentRequisitionDetail | null>(null);
   const [form, setForm] = useState<ReqForm>(EMPTY_FORM);

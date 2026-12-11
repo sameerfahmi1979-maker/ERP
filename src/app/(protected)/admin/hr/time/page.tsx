@@ -1,5 +1,6 @@
 ﻿import { HrReportsMenu } from "@/components/erp/hr-reports-menu";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { availableHrReports } from "@/server/report-screen-access";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { Calendar, Clock, Plane, Timer } from "lucide-react";
 import Link from "next/link";
@@ -35,8 +36,8 @@ const TIME_SECTIONS = [
 export default async function HrTimeHubPage() {
   const authContext = await getAuthContext();
 
-  const canViewAttendance = hasPermission(authContext, "hr.attendance.view") || authContext.roleCodes?.includes("system_admin");
-  const canViewLeave = hasPermission(authContext, "hr.leave.view") || authContext.roleCodes?.includes("system_admin");
+  const canViewAttendance = hasPermission(authContext, "hr.attendance.view");
+  const canViewLeave = hasPermission(authContext, "hr.leave.view");
 
   if (!canViewAttendance && !canViewLeave) {
     redirect("/access-denied");
@@ -49,20 +50,18 @@ export default async function HrTimeHubPage() {
           <h1 className="text-2xl font-bold">Attendance &amp; Leave</h1>
           <p className="text-muted-foreground mt-1">Manage time records, shift assignments, leave requests, and overtime.</p>
         </div>
-        <HrReportsMenu reports={[
+        <HrReportsMenu reports={availableHrReports(authContext, [
           { reportCode: "HR_ATTENDANCE_SUMMARY", label: "Attendance Summary" },
           { reportCode: "HR_LEAVE_BALANCE", label: "Leave Balance" },
           { reportCode: "HR_LEAVE_REQUESTS", label: "Leave Requests" },
           { reportCode: "HR_OVERTIME_REPORT", label: "Overtime Report" },
           { reportCode: "HR_ABSENT_LATE_SUMMARY", label: "Absent & Late Summary" },
-        ]} />
+        ])} />
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {TIME_SECTIONS.map((section) => {
-          const canAccess =
-            hasPermission(authContext, section.permission) ||
-            authContext.roleCodes?.includes("system_admin");
+          const canAccess = hasPermission(authContext, section.permission);
 
           const Icon = section.icon;
 

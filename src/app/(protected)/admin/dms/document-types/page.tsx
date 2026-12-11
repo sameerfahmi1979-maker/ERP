@@ -28,6 +28,7 @@ async function DocumentTypesContent({ authContext }: { authContext: AuthContext 
     <DmsDocumentTypesTable
       rows={typesResult.data}
       categories={categoriesResult.data ?? []}
+      categoriesFailed={!categoriesResult.success || !categoriesResult.data}
       authContext={authContext}
     />
   );

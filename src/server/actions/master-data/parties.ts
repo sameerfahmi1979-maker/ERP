@@ -24,6 +24,7 @@ import type {
   PaymentMethod,
 } from "@/features/master-data/parties/party-types";
 import { logger } from "@/lib/logger";
+import { canCreateParty, canReadPartyOverview } from "@/lib/master-data/party-permissions";
 import { partyIbanCandidate } from "@/lib/master-data/party-iban";
 import { getAuthContext, hasPermission, hasGlobalPermission } from "@/lib/rbac/check";
 import { createClient } from "@/lib/supabase/server";
@@ -105,7 +106,7 @@ const partyTypeUnavailable = { success: false, kind: "not_found", error: "This p
 
 async function getPartyCatalogueAuthority(typeCode?: string) {
   const ctx = await getAuthContext();
-  if (!hasGlobalPermission(ctx, "master_data.parties.view") && !hasGlobalPermission(ctx, "master_data.party_master.view")) {
+  if (!canReadPartyOverview(ctx)) {
     return partyListForbidden;
   }
 
@@ -202,7 +203,7 @@ export async function getPartyCatalogueExport(input: unknown): Promise<ActionRes
 export async function getParties(): Promise<ActionResult<Party[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasGlobalPermission(ctx, "master_data.parties.view") && !hasGlobalPermission(ctx, "master_data.party_master.view")) {
+    if (!canReadPartyOverview(ctx)) {
       return { success: false, kind: 'forbidden', error: "You do not have permission to view parties" };
     }
 
@@ -216,7 +217,7 @@ export async function getParties(): Promise<ActionResult<Party[]>> {
 export async function getPartyById(id: number): Promise<ActionResult<Party>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasGlobalPermission(ctx, "master_data.parties.view") && !hasGlobalPermission(ctx, "master_data.party_master.view")) {
+    if (!canReadPartyOverview(ctx)) {
       return { success: false, kind: 'forbidden', error: "You do not have permission to view parties" };
     }
 
@@ -484,7 +485,9 @@ export async function createParty(   input: CreatePartySchemaInput, contract: Wo
     const parsed = createPartySchema.strict().safeParse(input);
     if (!parsed.success) return { success: false, error: parsed.error.issues.map(i => i.message).join("; ") };
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "master_data.parties.create")) return { success: false, error: "Permission denied" };
+    if (!canCreateParty(ctx)) {
+      return { success: false, error: "Permission denied" };
+    }
     if ((parsed.data.initial_type_code || parsed.data.primary_party_type_id != null) && !hasGlobalPermission(ctx, "master_data.parties.manage_types")) {
       return { success: false, error: "Assigning an initial party type requires party-type management permission." };
     }
@@ -673,11 +676,6 @@ export async function getPartyAuditLogs(partyId: number): Promise<ActionResult<P
     }
 
     const supabase = await createClient();
-    const entityNames = [
-      "parties", "party_type_assignments", "party_licenses", "party_tax_registrations",
-      "party_finance_profiles", "party_contacts", "party_addresses", "party_bank_details",
-      "party_documents", "party_service_category_assignments", "party_notes",
-    ];
 
     const { data, error } = await supabase
       .from("audit_logs")
@@ -722,7 +720,7 @@ export async function checkDuplicateIban(iban: string, excludeBankDetailId?: num
 export async function getPartiesByTypeCode(typeCode: string): Promise<ActionResult<Party[]>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasGlobalPermission(ctx, "master_data.parties.view") && !hasGlobalPermission(ctx, "master_data.party_master.view")) {
+    if (!canReadPartyOverview(ctx)) {
       return { success: false, kind: 'forbidden', error: "You do not have permission to view parties" };
     }
 

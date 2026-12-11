@@ -13,7 +13,7 @@ export default async function WorkshopJobIndex({ searchParams }: { searchParams:
   const actor = await getAuthContext();
   const params = await searchParams;
   const canOperate = ROUTE_ACCESS_REGISTRY[path].requiredAnyPermissions?.some(code => actor.permissionCodes.includes(code)) ?? false;
-  const admission = operationsOverviewAdmission(actor, canOperate, params.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, params.scope, path);
   if (admission === "overview") return <OperationsAdminOverview route={path} requestedScope={params.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const before = fleetId.safeParse(Number(params.before)).data;

@@ -39,6 +39,7 @@ import {
   type DmsCategoryRow,
 } from "@/server/actions/dms/categories";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 
 type Props = {
   rows: DmsCategoryRow[];
@@ -64,19 +65,6 @@ const emptyForm: FormState = {
   sort_order: 0,
   is_active: true,
 };
-
-function canManage(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
-
-function canDelete(ctx: AuthContext) {
-  return ctx.permissionCodes?.includes("dms.admin") || ctx.roleCodes?.includes("system_admin");
-}
 
 const DMS_LIST_FIELDS: DmsListField[] = [
   {
@@ -159,8 +147,8 @@ const DMS_LIST_FIELDS: DmsListField[] = [
 
 export function DmsCategoriesTable({ rows, authContext }: Props) {
   const router = useRouter();
-  const manage = canManage(authContext);
-  const allowDelete = canDelete(authContext);
+  const manage = hasGlobalPermission(authContext, "dms.documents.manage_types");
+  const allowDelete = hasGlobalPermission(authContext, "dms.admin");
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DmsCategoryRow | null>(null);

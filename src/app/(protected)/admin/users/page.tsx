@@ -1,16 +1,16 @@
 import { scopeOptionsForOperation } from "@/lib/users/scope-options";
 import { isGlobalAdmin } from "@/lib/rbac/scope";
 import { Suspense } from "react";
+import { redirect } from "next/navigation";
 import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { AccessReviews } from "@/features/users/access-reviews";
+import { directoryActions } from "@/features/users/directory-actions";
 import { UsersTable } from "@/features/users/users-table";
 import { AddUserDialog } from "@/features/users/add-user-dialog";
-import { getAuthContext, hasPermission, canManageUsers } from "@/lib/rbac/check";
-import { listUsersPaginated } from "@/server/queries/users";
-import { listRoles } from "@/server/queries/roles";
-import { listOrganizations } from "@/server/queries/organizations";
-import { listBranches } from "@/server/queries/branches";
+import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { listUserRoleOptions, listUsersPaginated } from "@/server/queries/users";
+import { listUserScopeOptions } from "@/server/queries/user-scope-options";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 type SearchParams = Promise<{
@@ -75,7 +75,7 @@ export default async function AdminUsersPage({
   }
   const retryHref = retryParams.size ? `/admin/users?${retryParams}` : "/admin/users";
 
-  const [usersResult, roles, organizations, branches] = await Promise.all([
+  const [usersResult, roles, scopeOptions] = await Promise.all([
     listUsersPaginated({
       page,
       pageSize,
@@ -85,14 +85,23 @@ export default async function AdminUsersPage({
       branchId: branchId || undefined,
       roleId: roleId || undefined,
       mustChangePassword,
-    }).catch(() => null),
-    listRoles().catch(() => null),
-    listOrganizations().catch(() => null),
-    listBranches().catch(() => null),
+      noRoles: noRoleFilter,
+    }, ctx).catch(() => null),
+    listUserRoleOptions(ctx).catch(() => null),
+    listUserScopeOptions().catch(() => null),
   ]);
+  if (usersResult) {
+    const lastPage = Math.max(1, Math.ceil(usersResult.totalCount / pageSize));
+    if (page > lastPage) {
+      retryParams.set("page", String(lastPage));
+      redirect(`/admin/users?${retryParams}`);
+    }
+  }
 
-  const canManage = canManageUsers(ctx);
-  const roleChoicesAvailable = roles !== null && organizations !== null && branches !== null;
+  const organizations = scopeOptions?.companies ?? [];
+  const branches = scopeOptions?.branches ?? [];
+  const filters = scopeOptionsForOperation(ctx, organizations, branches, "users.view");
+  const roleChoicesAvailable = roles !== null && scopeOptions !== null;
 
   return (
     <div className="p-6 space-y-4">
@@ -104,7 +113,7 @@ export default async function AdminUsersPage({
           { label: "Admin" },
           { label: "Users" },
         ]}
-        actions={canManage ? <AddUserDialog /> : null}
+        actions={hasPermission(ctx, "users.create") ? <AddUserDialog /> : null}
       />
       {(hasPermission(ctx, "users.roles.assign") || hasPermission(ctx, "users.update")) &&
         <Suspense fallback={null}><AccessReviews /></Suspense>}
@@ -113,8 +122,8 @@ export default async function AdminUsersPage({
         <Suspense fallback={<div className="p-4 text-sm text-muted-foreground">Loading users…</div>}>
         <UsersTable
           canAssignGlobal={isGlobalAdmin(ctx)}
-          grantOptions={scopeOptionsForOperation(ctx, organizations ?? [], branches ?? [], "users.roles.assign")}
-          canAssignRoles={hasPermission(ctx, "users.roles.assign")}
+          grantOptions={scopeOptionsForOperation(ctx, organizations, branches, "users.roles.assign")}
+          actionsById={Object.fromEntries(usersResult.rows.map(user => [user.id, directoryActions(ctx, user)]))}
           data={usersResult.rows}
           totalCount={usersResult.totalCount}
           page={usersResult.page}
@@ -127,8 +136,8 @@ export default async function AdminUsersPage({
           mcpFilter={sp.mcp ?? ""}
           noRoleFilter={noRoleFilter}
           roles={roles ?? []}
-          companies={organizations ?? []}
-          branches={branches ?? []}
+          companies={filters.companies}
+          branches={filters.branches}
           roleChoicesAvailable={roleChoicesAvailable}
           userProfileId={ctx.profile?.id || "default"}
           exportConfig={{

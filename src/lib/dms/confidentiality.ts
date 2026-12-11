@@ -25,8 +25,7 @@ export type ConfidentialityLevel =
 export function getAllowedConfidentialityLevels(
   ctx: Awaited<ReturnType<typeof getAuthContext>>
 ): ConfidentialityLevel[] {
-  const isAdmin =
-    hasPermission(ctx, "dms.admin") || ctx.roleCodes.includes("system_admin");
+  const isAdmin = hasPermission(ctx, "dms.admin");
   if (isAdmin) return ["internal", "company", "hr", "finance", "legal", "executive"];
 
   const allowed: ConfidentialityLevel[] = ["internal", "company"];

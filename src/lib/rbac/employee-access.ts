@@ -43,9 +43,15 @@ export async function getEmployeeAccess(ctx: AuthContext, employeeId: number) {
     createAdminClient().from("employees").select("id,owner_company_id,branch_id,reporting_manager_id").eq("id",employeeId).is("deleted_at",null).maybeSingle(), getLinkedEmployeeId(ctx),
   ]);
   if (error || !data) throw new Error("Employee unavailable");
-  const subject = data as EmployeeSubject;
-  const allows = (code: string) => hasEmployeePermission(ctx,subject,linked,code);
-  if (!allows("hr.employees.view") && !allows("hr.employee_profile.view")) throw new Error("Employee unavailable or access denied");
+  const access = employeeAccessFromSubject(ctx, data as EmployeeSubject, linked);
+  if (!access) throw new Error("Employee unavailable or access denied");
+  return access;
+}
+
+/** Project capabilities from a subject resolved by an authorized server read. */
+export function employeeAccessFromSubject(ctx: AuthContext, subject: EmployeeSubject, linkedEmployeeId: number | null) {
+  const allows = (code: string) => hasEmployeePermission(ctx, subject, linkedEmployeeId, code);
+  if (!allows("hr.employees.view") && !allows("hr.employee_profile.view")) return null;
   return { subject, allows, scopedContext: {
     ...ctx, permissionCodes: Array.from(new Set(ctx.permissionCodes.map(c => c.replace(/\.(self|team)$/, "")))).filter(allows),
   } };

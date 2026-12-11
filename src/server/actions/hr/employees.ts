@@ -4,12 +4,14 @@ import {saveWorkspaceRecord, type WorkspaceSaveResult} from "@/server/workspace-
 import type {WorkspaceSaveContract} from "@/lib/workspace/save-contract";
 import { workspaceValidationFailure } from "@/lib/workspace/field-errors";
 import { canBrowseEmployees, getEmployeeAccess } from "@/lib/rbac/employee-access";
+import { readEmployeeDossier } from "@/server/reads/employees";
 import { EMPLOYEE_PUBLIC_FIELDS } from "@/lib/hr/employee-public-fields";
 import {employeeCreateSchema,employeeUpdateSchema,employeeCreateShape,employeeDate,isDefiniteEmployeeRejection} from '@/lib/hr/employee-contract';
 import {employmentEventSchema,type EmployeeEmploymentEvent}from '@/lib/hr/employment-event-contract';
 
 import { createClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { hasAssignmentInScope } from "@/lib/rbac/scope";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
@@ -240,48 +242,11 @@ async function listEmployeesImpl(params?: Partial<EmployeeListParams>): Promise<
 // ============================================================================
 
 export async function getEmployee(employeeId: number): Promise<ActionResult<EmployeeListRow>> {
-  try {
-    const ctx = await getAuthContext();
-    if (!canBrowseEmployees(ctx)) {
-      return { success: false, error: "Permission denied" };
-    }
-
-    const supabase = await createClient();
-
-    const JOINS = [
-      "nationality:countries(id,name_en)",
-      "owner_company:owner_companies!employees_owner_company_id_fkey(id,legal_name_en,company_code)",
-      "branch:branches(id,branch_name_en,branch_code)",
-      "department:departments(id,department_name_en)",
-      "designation:designations(id,designation_name_en)",
-      "employee_category:hr_employee_categories(id,name_en)",
-      "employment_type:hr_employment_types(id,name_en)",
-      "primary_work_site:work_sites(id,site_name)",
-      "mohre_establishment:hr_mohre_establishments!employees_mohre_establishment_id_fkey(id,establishment_name,establishment_number)",
-    ].join(",");
-
-    const { data, error } = await supabase
-      .from("employees")
-      .select(`${EMPLOYEE_PUBLIC_FIELDS},${JOINS}`)
-      .eq("id", employeeId)
-      .is("deleted_at", null)
-      .single();
-
-    if (error) {
-      logger.error("getEmployee error", error);
-      return { success: false, error: error.message };
-    }
-
-    try {
-      const medical = await supabase.rpc("f03_employee_blood_group", { employee_id: employeeId });
-      const value = z.enum(['A+','A-','B+','B-','O+','O-','AB+','AB-']).nullable().safeParse(medical.data);
-      if (!medical.error && value.success) return {success:true,data:{...data as unknown as Omit<EmployeeListRow,'blood_group'>,blood_group:value.data}};
-    } catch { /* A separate field outage must not hide an authorized profile. */ }
-    return {success:true,data:{...data as unknown as Omit<EmployeeListRow,'blood_group'>,blood_group:null,medical_field_unavailable:true}};
-  } catch (err) {
-    logger.error("getEmployee exception", err);
-    return { success: false, error: "Failed to get employee" };
-  }
+  const result = await readEmployeeDossier(employeeId);
+  if (result.status === "available") return { success: true, data: result.employee };
+  if (result.status === "access-denied") return { success: false, error: "Permission denied" };
+  if (result.status === "unavailable") return { success: false, error: "Employee unavailable" };
+  return { success: false, error: "Employee record could not be loaded. Please retry." };
 }
 
 // ============================================================================
@@ -331,10 +296,16 @@ export async function getEmployeeOverview(
 
 export async function createEmployee(input: EmployeeCreateInput, contract: WorkspaceSaveContract): Promise<WorkspaceSaveResult> {
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,"hr.employees.create")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
+  if(!hasPermission(ctx,"hr.employees.create")) return {success:false,error:"Permission denied"};
   const parsed=employeeCreateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
   if(parsed.data.employee_status==="terminated")return {success:false,error:"Create a current employee record and use Employment Lifecycle to review a departure."};
+  // This is only a preflight. The native save verifies the actual destination.
+  if (parsed.data.blood_group !== undefined && !hasAssignmentInScope(ctx, parsed.data.owner_company_id, parsed.data.branch_id ?? null, assignment =>
+    assignment.roleCode === "system_admin" || assignment.roleCode === "group_admin" ||
+    ["hr.employees.create", "hr.medical.manage"].every(code => assignment.permissionCodes.includes(code)))) {
+    delete parsed.data.blood_group;
+  }
   const result=await saveWorkspaceRecord("employees",null,parsed.data,contract);
   if(result.success){try{revalidatePath("/admin/hr/employees");}catch{logger.warn('Employee saved; list refresh unavailable');}}
   return result;
@@ -346,7 +317,7 @@ export async function createEmployee(input: EmployeeCreateInput, contract: Works
 
 export async function updateEmployee(employeeId: number,input: EmployeeUpdateInput,contract: WorkspaceSaveContract): Promise<WorkspaceSaveResult> {
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,"hr.employees.update")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
+  if(!hasPermission(ctx,"hr.employees.update")) return {success:false,error:"Permission denied"};
   const parsed=employeeUpdateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
   if(parsed.data.employee_status==="terminated"){
@@ -355,7 +326,8 @@ export async function updateEmployee(employeeId: number,input: EmployeeUpdateInp
     const current=await (await createClient()).from("employees").select("employee_status").eq("id",employeeId).is("deleted_at",null).maybeSingle();
     if(current.error||current.data?.employee_status!=="terminated")return {success:false,error:"Confirm employment history and use Employment Lifecycle to complete a reviewed departure."};
   }
-  const access=await getEmployeeAccess(ctx,employeeId);
+  const access = await getEmployeeAccess(ctx, employeeId).catch(() => null);
+  if (!access?.allows("hr.employees.update")) return {success:false,error:"Employee unavailable or update permission changed."};
   if(!access.allows("hr.medical.manage")) delete parsed.data.blood_group;
   if(parsed.data.photo_framing){try{const {validateSavedPhotoFraming}=await import('@/server/hr-photo-source');await validateSavedPhotoFraming(employeeId,null,parsed.data.photo_dms_document_id,parsed.data.photo_framing);}catch{return {success:false,error:'Photo source could not be verified. Reopen its current framing before saving.'};}}
   const result=await saveWorkspaceRecord("employees",employeeId,parsed.data,contract);
@@ -375,7 +347,7 @@ export async function archiveEmployee(
 ): Promise<WorkspaceSaveResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "hr.employees.archive") && !ctx.roleCodes?.includes("system_admin")) {
+    if (!hasPermission(ctx, "hr.employees.archive")) {
       return { success: false, error: "Permission denied" };
     }
 

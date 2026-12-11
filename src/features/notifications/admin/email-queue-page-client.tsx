@@ -35,7 +35,7 @@ function EmailQueueView(props: EmailQueuePageProps & {identity: string}) {
       <EmailQueueProcessPanel pendingCount={pending.data ?? 0} onRefresh={read.refresh} canQueue={canManage} canAct={() => read.canAct() && pending.isSuccess && !pending.isFetching}/>
       {(!read.canAct() || !pending.isSuccess || pending.isFetching) && <p>Queue processing unavailable until the list and pending count are verified.</p>}
     </fieldset>}
-    <EmailQueueTable identity={props.identity} items={read.rows} onRefresh={read.refresh} canManage={canManage} canProcess={canProcess} canAct={read.canAct} disabled={read.busy || read.failed}
+    <EmailQueueTable identity={props.identity} items={read.rows} onRefresh={read.refresh} canManage={canManage} canProcess={canProcess} canAct={read.canAct} loading={read.busy} disabled={read.busy || read.failed}
       serverRead={read.serverRead}/>
   </div>;
 }

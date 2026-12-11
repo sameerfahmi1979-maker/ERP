@@ -24,13 +24,14 @@ import { formatRoleScopeLabel } from "@/lib/users/role-scope";
 import { cn } from "@/lib/utils";
 import { adminUpdateUserProfile, deleteUser } from "@/server/actions/users";
 import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
-import type { Branch, OwnerCompany, Role, UserWithRoles } from "@/types/domain";
+import type { UserDirectoryRecord, UserRoleOption } from "@/server/queries/users";
 import type { ColumnDef } from "@tanstack/react-table";
 import { format } from "date-fns";
 import { Ban, CheckCircle, Eye, MoreHorizontal, Pencil, ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
+import { canManageRecord, type DirectoryActions } from "./directory-actions";
 import { AssignRoleDialog } from "./assign-role-dialog";
 import { UsersListToolbar } from "./users-list-toolbar";
 
@@ -54,12 +55,12 @@ function StatusBadge({ status }: { status: string | null | undefined }) {
 }
 
 type StatusChangeTarget = {
-  user: UserWithRoles;
+  user: UserDirectoryRecord;
   newStatus: "active" | "inactive" | "suspended";
 };
 
 type UsersTableProps = {
-  data: UserWithRoles[];
+  data: UserDirectoryRecord[];
   totalCount: number;
   page: number;
   pageSize: number;
@@ -70,13 +71,13 @@ type UsersTableProps = {
   roleFilter: string;
   mcpFilter?: string;
   noRoleFilter?: boolean;
-  roles?: Role[];
+  roles?: UserRoleOption[];
   canAssignGlobal?: boolean;
-  canAssignRoles?: boolean;
+  actionsById: Record<number, DirectoryActions>;
   grantOptions?: { companies: UserCompanyOption[]; branches: UserBranchOption[] };
   roleChoicesAvailable?: boolean;
-  companies?: OwnerCompany[];
-  branches?: Branch[];
+  companies?: UserCompanyOption[];
+  branches?: UserBranchOption[];
   userProfileId?: number | string;
   exportConfig?: {
     title: string;
@@ -115,7 +116,7 @@ export function UsersTable({
   noRoleFilter = false,
   roles = [],
   canAssignGlobal = false,
-  canAssignRoles = false,
+  actionsById,
   grantOptions,
   roleChoicesAvailable = true,
   companies = [],
@@ -124,19 +125,14 @@ export function UsersTable({
   exportConfig,
 }: UsersTableProps) {
   const router = useRouter();
-  const [assigningRoleUser, setAssigningRoleUser] = useState<UserWithRoles | null>(null);
-  const [deletingUser, setDeletingUser] = useState<UserWithRoles | null>(null);
+  const [assigningRoleUser, setAssigningRoleUser] = useState<UserDirectoryRecord | null>(null);
+  const [deletingUser, setDeletingUser] = useState<UserDirectoryRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [statusChangeTarget, setStatusChangeTarget] = useState<StatusChangeTarget | null>(null);
   const [isChangingStatus, setIsChangingStatus] = useState(false);
 
-  // Client-side "No Role" filter
-  const displayData = noRoleFilter
-    ? data.filter((u) => !u.roles || u.roles.length === 0)
-    : data;
-
   const handleStatusChangeConfirm = async () => {
-    if (!statusChangeTarget) return;
+    if (!statusChangeTarget || !actionsById[statusChangeTarget.user.id]?.update) return;
     setIsChangingStatus(true);
     const result = await adminUpdateUserProfile({
       id: statusChangeTarget.user.id,
@@ -155,7 +151,7 @@ export function UsersTable({
   };
 
   const handleDeleteConfirm = async () => {
-    if (!deletingUser) return;
+    if (!deletingUser || !actionsById[deletingUser.id]?.remove) return;
     setIsDeleting(true);
     try {
       const result = await deleteUser(deletingUser.id);
@@ -173,7 +169,7 @@ export function UsersTable({
     }
   };
 
-  const columns: ColumnDef<UserWithRoles>[] = [
+  const columns: ColumnDef<UserDirectoryRecord>[] = [
     {
       id: "user",
       header: "User",
@@ -212,7 +208,7 @@ export function UsersTable({
       cell: ({ row }) => {
         const userRoles = row.original.roles ?? [];
         if (userRoles.length === 0) {
-          return <span className="text-xs text-amber-800 dark:text-amber-300 font-medium">No role</span>;
+          return <span className="text-xs text-amber-800 dark:text-amber-300 font-medium">No visible roles</span>;
         }
         return (
           <div className="flex flex-wrap gap-1 max-w-[220px]">
@@ -255,7 +251,7 @@ export function UsersTable({
       cell: ({ row }) => (
         <div className="flex flex-col gap-0.5">
           <StatusBadge status={row.original.status} />
-          {row.original.must_change_password && (
+          {row.original.can_manage_security && row.original.must_change_password === true && (
             <span className="text-[10px] text-amber-800 dark:text-amber-300 font-medium">⚠ Must change pwd</span>
           )}
         </div>
@@ -277,7 +273,7 @@ export function UsersTable({
       size: 60,
       cell: ({ row }) => {
         const user = row.original;
-        const userName = user.display_name ?? user.full_name ?? user.email ?? "this user";
+        const actions = actionsById[user.id];
         return (
           <div className="flex justify-end">
             <DropdownMenu>
@@ -293,17 +289,19 @@ export function UsersTable({
                   <Eye className="mr-2 h-4 w-4" />
                   View
                 </DropdownMenuItem>
-                <DropdownMenuItem
-                  onClick={() => router.push(`/admin/users/record/${user.id}?mode=edit`)}
-                >
-                  <Pencil className="mr-2 h-4 w-4" />
-                  Edit Profile
-                </DropdownMenuItem>
-                <DropdownMenuItem disabled={!canAssignRoles || !roleChoicesAvailable || user.id === userProfileId} onClick={() => setAssigningRoleUser(user)}>
-                  <UserPlus className="mr-2 h-4 w-4" />
-                  Assign Role
-                </DropdownMenuItem>
-                {user.status === "active" && (
+                {actions && canManageRecord(actions) && (
+                  <DropdownMenuItem onClick={() => router.push(`/admin/users/record/${user.id}?mode=edit`)}>
+                    <Pencil className="mr-2 h-4 w-4" />
+                    {actions.update ? "Edit Profile" : actions.security ? "Manage Security" : "Manage Access"}
+                  </DropdownMenuItem>
+                )}
+                {actions?.assign && (
+                  <DropdownMenuItem disabled={!roleChoicesAvailable} onClick={() => setAssigningRoleUser(user)}>
+                    <UserPlus className="mr-2 h-4 w-4" />
+                    Assign Role
+                  </DropdownMenuItem>
+                )}
+                {actions?.update && user.status === "active" && (
                   <>
                     <DropdownMenuItem
                       onClick={() => setStatusChangeTarget({ user, newStatus: "inactive" })}
@@ -319,7 +317,7 @@ export function UsersTable({
                     </DropdownMenuItem>
                   </>
                 )}
-                {user.status !== "active" && (
+                {actions?.update && user.status !== "active" && (
                   <DropdownMenuItem
                     onClick={() => setStatusChangeTarget({ user, newStatus: "active" })}
                   >
@@ -327,14 +325,18 @@ export function UsersTable({
                     Activate
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => setDeletingUser(user)}
-                  className="text-red-600 focus:text-red-600 focus:bg-red-50 dark:focus:bg-red-950/30"
-                >
-                  <Trash2 className="mr-2 h-4 w-4" />
-                  Delete User
-                </DropdownMenuItem>
+                {actions?.remove && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => setDeletingUser(user)}
+                      className="text-red-600 focus:text-red-600 focus:bg-red-50 dark:focus:bg-red-950/30"
+                    >
+                      <Trash2 className="mr-2 h-4 w-4" />
+                      Delete User
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -361,13 +363,12 @@ export function UsersTable({
         branches={branches}
       />
 
-      {noRoleFilter && <p role="status" className="text-sm text-muted-foreground">No role filters the current page only: {displayData.length} of {data.length} users on this page. Use the page controls to check other results.</p>}
       <ERPDataTable presentation="worklist"
         tableId="admin.users"
         serverPaged
         resultsLabel="Users on this page"
         columns={columns}
-        data={displayData}
+        data={data}
         userProfileId={userProfileId}
         searchPlaceholder="Search users..."
         emptyMessage="No users match your filters."
@@ -382,7 +383,7 @@ export function UsersTable({
         pageSizeOptions={[10, 25, 50, 100]}
       />
 
-      {canAssignRoles && roleChoicesAvailable && assigningRoleUser && assigningRoleUser.id !== userProfileId && (
+      {roleChoicesAvailable && assigningRoleUser && actionsById[assigningRoleUser.id]?.assign && (
         <AssignRoleDialog
           user={assigningRoleUser}
           canAssignGlobal={canAssignGlobal}
@@ -398,7 +399,7 @@ export function UsersTable({
 
       {/* Status change confirmation */}
       <AlertDialog
-        open={Boolean(statusChangeTarget)}
+        open={!!statusChangeTarget && !!actionsById[statusChangeTarget.user.id]?.update}
         onOpenChange={(open) => {
           if (!open && !isChangingStatus) setStatusChangeTarget(null);
         }}
@@ -448,7 +449,7 @@ export function UsersTable({
 
       {/* Delete confirmation */}
       <AlertDialog
-        open={Boolean(deletingUser)}
+        open={!!deletingUser && !!actionsById[deletingUser.id]?.remove}
         onOpenChange={(open) => {
           if (!open && !isDeleting) setDeletingUser(null);
         }}

@@ -4,6 +4,7 @@ import { observeAssistantQuery } from "@/lib/ai/common/assistant/publication-rea
 import {z} from "zod";
 import {createClient} from "@/lib/supabase/server";
 import {getAuthContext,hasPermission,type AuthContext} from "@/lib/rbac/check";
+import {canSearch} from "@/lib/ai/common/search/access";
 import {prepareDocumentQuery,assertSearchPrincipal,SearchClarification} from "./document-query";
 import {buildEntityRoute} from "@/lib/ai/common/assistant/route-builder";
 import {verifySearchDelivery} from "./security";
@@ -15,7 +16,7 @@ export async function searchGlobal(raw:unknown,context?:AuthContext,callerSignal
   const parsed=globalSearchSchema.safeParse(raw);if(!parsed.success)return {success:false as const,error:"Invalid global search criteria"};
   const signal=AbortSignal.any([...(callerSignal?[callerSignal]:[]),AbortSignal.timeout(15000)]);
   try{signal.throwIfAborted();const ctx=context??await getAuthContext();assertSearchPrincipal(ctx);
-    if(admission==="global"&&!["ai.search.use","ai.search.view","ai.common.admin"].some(p=>hasPermission(ctx,p))&&!ctx.roleCodes.includes("system_admin"))throw Error("Permission denied");
+    if(admission==="global"&&!canSearch(ctx))throw Error("Permission denied");
     const db=await createClient(),p=parsed.data;
     const documents=p.domains.includes("dms_document")&&(hasPermission(ctx,"dms.documents.view")||hasPermission(ctx,"dms.admin"))?await prepareDocumentQuery(db,p.query,ctx,{signal}):null;
     const domains=documents?p.domains:p.domains.filter(d=>d!=="dms_document");

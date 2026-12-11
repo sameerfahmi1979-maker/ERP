@@ -45,9 +45,24 @@ it("typing masks old rows immediately and debounces the server search", async ()
   expect(screen.queryByText("Synthetic notification 1")).toBeNull(); await screen.findByText("Synthetic notification 9");
   expect(state.read).toHaveBeenCalledTimes(1); expect(state.read.mock.calls[0][1]).toMatchObject({search: "two", page: 1});
 });
+it("does not leave an invalid search loading and allows a clean reset", async () => {
+  mount();
+  const input = screen.getByPlaceholderText("Search notifications…");
+  fireEvent.change(input, {target: {value: "x".repeat(201)}});
+  await screen.findByText(/limited to 200 characters/);
+  expect(screen.queryByText("Loading notifications…")).toBeNull();
+  expect(screen.queryByText("Loading records…")).toBeNull();
+  expect(screen.queryByText("Synthetic notification 1")).toBeNull();
+  expect(state.read).not.toHaveBeenCalled();
+  state.read.mockResolvedValue({success: true, data: page()});
+  fireEvent.click(screen.getByRole("button", {name: "Reset filters"}));
+  await screen.findByText("Synthetic notification 1");
+  expect((input as HTMLInputElement).value).toBe("");
+});
 it("refresh failure hides warm rows, leaves unknown count and allows retry", async () => {
   state.read.mockRejectedValue(new ReadError("Unavailable", 503)); mount(); fireEvent.click(screen.getByRole("button", {name: "Refresh"}));
   await screen.findByRole("alert"); expect(screen.queryByText("Synthetic notification 1")).toBeNull(); expect(screen.getAllByText("Count unavailable").length).toBeGreaterThan(0);
+  expect(screen.queryByText("Loading records…")).toBeNull();
   state.read.mockResolvedValue({success: true, data: page([row(2)])}); fireEvent.click(screen.getByRole("button", {name: "Refresh"})); await screen.findByText("Synthetic notification 2");
 });
 it("account retirement aborts the pending page and late data cannot reappear", async () => {

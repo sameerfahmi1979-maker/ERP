@@ -59,6 +59,7 @@ export function LoginForm({ branding }: { branding: RuntimeAppBranding }) {
       <form noValidate onSubmit={event => void handleSubmit(onSubmit)(event)} aria-busy={loading} className="flex flex-col gap-4">
         {errorCode && <p role="alert" className="algt-auth-notice">
           {errorCode === "auth_unavailable" ? "The sign-in service is temporarily unavailable. Please try again." :
+            errorCode === "erp_session" ? "Your ERP session could not be verified. Sign in again. If this continues, ask your administrator to check your profile." :
             errorCode === "account_mismatch" ? "This link belongs to another account. Sign out, then request and open a new link." :
               "This link is invalid, expired or already used. Request a new password reset, or ask your administrator to resend your invitation."}
         </p>}

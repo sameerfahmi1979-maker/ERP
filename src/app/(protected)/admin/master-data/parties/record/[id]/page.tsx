@@ -1,5 +1,6 @@
 import { redirect, notFound } from "next/navigation";
-import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
+import { getAuthContext } from "@/lib/rbac/check";
+import { canEditPartyOverview, canReadPartyOverview } from "@/lib/master-data/party-permissions";
 import { getPartyById } from "@/server/actions/master-data/parties";
 import { PartyWorkspaceForm } from "@/features/master-data/parties/party-workspace-form";
 import { LoadError } from "@/components/erp/load-error";
@@ -23,7 +24,7 @@ export default async function PartyRecordPage({ params, searchParams }: PartyRec
 
   const authContext = await getAuthContext();
 
-  if (!hasGlobalPermission(authContext, "master_data.parties.view") && !hasGlobalPermission(authContext, "master_data.party_master.view")) {
+  if (!canReadPartyOverview(authContext)) {
     redirect("/access-denied");
   }
 
@@ -34,7 +35,7 @@ export default async function PartyRecordPage({ params, searchParams }: PartyRec
   if (!result.success || !result.data) return <LoadError title="Party" retryHref={`/admin/master-data/parties/record/${id}?mode=${modeParam==='edit'?'edit':'view'}`} />;
 
   // Determine mode: prefer ?mode param, default to "view"
-  const canEdit = hasGlobalPermission(authContext, "master_data.parties.edit");
+  const canEdit = canEditPartyOverview(authContext);
   let mode: "view" | "edit" = "view";
   if (modeParam === "edit" && canEdit) {
     mode = "edit";

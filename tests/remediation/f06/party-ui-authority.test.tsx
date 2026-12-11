@@ -64,3 +64,28 @@ it('ignores late criteria and export results after the worklist changes scope',a
  await handledExport;
  expect(m.table?.data.map(row=>row.id)).toEqual([4]);
 });
+
+it("allows legacy global overview editors without granting typed creation", async () => {
+  m.ctx = context(["master_data.party_master.view", "master_data.party_master.manage"]);
+  render(await RecordPage({ params: Promise.resolve({ id: "1" }), searchParams: Promise.resolve({ mode: "edit" }) }));
+  expect(screen.getByTestId("mode").textContent).toBe("edit");
+  await expect(NewPage({ searchParams: Promise.resolve({ defaultType: "CUSTOMER" }) })).rejects.toThrow("Redirect");
+});
+it("allows legacy global party viewers to open the same Add form advertised by the list", async () => {
+  m.ctx = context(["master_data.party_master.view", "master_data.parties.create", "numbering.rules.generate"]);
+  render(<PartiesTable parties={[]} totalCount={0} authContext={m.ctx} />);
+  expect(screen.getByRole("button", { name: "Add Party" })).toBeTruthy();
+  render(await NewPage({ searchParams: Promise.resolve({}) }));
+  expect(screen.getByTestId("mode").textContent).toBe("add");
+});
+it.each(["master_data.parties.view", "master_data.parties.create"])("does not combine scoped %s with global grants for party creation", async scoped => {
+  const codes = ["master_data.parties.view", "master_data.parties.create", "numbering.rules.generate"];
+  m.ctx = { ...context(codes), globalPermissionCodes: codes.filter(code => code !== scoped) };
+  render(<PartiesTable parties={[]} totalCount={0} authContext={m.ctx} />);
+  expect(screen.queryByRole("button", { name: "Add Party" })).toBeNull();
+  await expect(NewPage({ searchParams: Promise.resolve({}) })).rejects.toThrow("Redirect");
+});
+it("checks initial type assignment on a direct new party URL", async () => {
+  m.ctx = context(["master_data.parties.view", "master_data.parties.create", "numbering.rules.generate"]);
+  await expect(NewPage({ searchParams: Promise.resolve({ defaultType: "CUSTOMER" }) })).rejects.toThrow("Redirect");
+});

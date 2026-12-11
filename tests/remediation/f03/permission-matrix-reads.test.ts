@@ -10,11 +10,12 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 vi.mock("@/lib/rbac/check", () => ({
   getAuthContext: async () => ({}),
-  hasPermission: state.hasPermission,
+  hasGlobalPermission: state.hasPermission,
 }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn() } }));
 
-import { getAllRolePermissions } from "@/server/queries/permissions";
+import { getAllRolePermissions, listPermissionRoles, listPermissions } from "@/server/queries/permissions";
+import type { AuthContext } from "@/lib/rbac/check";
 
 const assignments = Array.from({ length: 1029 }, (_, index) => ({
   id: index + 1,
@@ -75,5 +76,24 @@ it("does not query the permission matrix without view access", async () => {
   state.hasPermission.mockReturnValue(false);
   mockAssignments();
   await expect(getAllRolePermissions()).resolves.toBeNull();
+  expect(state.from).not.toHaveBeenCalled();
+});
+
+it("loads the matrix role catalog with global permissions.view alone", async () => {
+  const ctx = {} as AuthContext;
+  state.hasPermission.mockImplementation((_ctx, code) => code === "permissions.view");
+  const range = vi.fn().mockResolvedValue({ data: [{ id: 5, role_name: "Operator" }], count: 1, error: null });
+  const order = vi.fn().mockReturnThis();
+  state.from.mockReturnValue({ select: () => ({ order, range }) });
+  await expect(listPermissionRoles(ctx)).resolves.toEqual([{ id: 5, role_name: "Operator" }]);
+  expect(state.hasPermission).toHaveBeenCalledWith(ctx, "permissions.view");
+  expect(state.from).toHaveBeenCalledWith("roles");
+  expect(order.mock.calls).toEqual([["role_name"], ["id"]]);
+});
+
+it("denies both catalog reads if global permission viewing is unavailable", async () => {
+  state.hasPermission.mockReturnValue(false);
+  await expect(listPermissionRoles({} as AuthContext)).resolves.toBeNull();
+  await expect(listPermissions()).resolves.toBeNull();
   expect(state.from).not.toHaveBeenCalled();
 });

@@ -215,7 +215,7 @@ it("only fetches a pilot alert page on open or explicit refresh and skips the si
   expect(calls.filter((op) => op === "notifications.webList")).toHaveLength(2);
 });
 
-it("refreshes both authorized inbox partitions on request with no steady idle reads", async () => {
+function setupInbox() {
   vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://example.invalid");
   vi.mocked(continuationState).mockResolvedValue({ epoch: "test" });
   vi.mocked(unlockVault).mockResolvedValue(undefined);
@@ -224,6 +224,37 @@ it("refreshes both authorized inbox partitions on request with no steady idle re
   responses["communications.profile"] = { ...profile, webCache: { version: 1, reason: "available", wrappingKey: "test" } };
   responses["chat.conversations"] = { items: [conversation], nextCursor: null };
   responses["policy.status"] = { accepted: false };
+}
+
+it("lets a denied history link return to the participant inbox without opening the review target", async () => {
+  setupInbox();
+  await act(async () => {
+    render(React.createElement(Messages, { account: "a", session: "s", expectedProfile: "12",
+      initialReview: true, initialThread: "review-only", initialMessage: "private" }));
+  });
+  expect(screen.getByText("History review is unavailable for this account.")).toBeTruthy();
+  expect(calls).not.toContain("chat.conversations");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Return to my conversations" })); });
+  expect(screen.getByText("Pilot thread")).toBeTruthy();
+  expect(calls).not.toContain("chat.conversation");
+});
+
+it("can retry a failed employee lookup without opening a conversation", async () => {
+  setupInbox();
+  responses["chat.linkedIdentity"] = Response.json({error: {message: "Unavailable"}}, {status: 503});
+  responses["chat.directory"] = {items: [], nextCursor: null};
+  await act(async () => {
+    render(React.createElement(Messages, { account: "a", session: "s", expectedProfile: "12", employeeId: "21" }));
+  });
+  responses["chat.linkedIdentity"] = {profileId: "18", name: "Test colleague"};
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry employee lookup" })); });
+  expect(screen.getByText("Test colleague")).toBeTruthy();
+  expect(calls.filter(op => op === "chat.linkedIdentity")).toHaveLength(2);
+  expect(calls).not.toContain("chat.direct");
+});
+
+it("refreshes both authorized inbox partitions on request with no steady idle reads", async () => {
+  setupInbox();
   await act(async () => { render(React.createElement(Messages, { account: "a", session: "s", expectedProfile: "12" })); });
   expect(screen.getByText("Pilot thread")).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });

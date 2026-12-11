@@ -16,5 +16,5 @@ function DeliveryView(props:Props&{identity:string}){
  return <div className="space-y-4"><div className="flex justify-between gap-3"><h1 className="text-xl font-semibold">Delivery Logs</h1><Button variant="outline" onClick={read.refresh}>Refresh delivery logs</Button></div>
  <p className="text-sm text-muted-foreground">Search and filters cover all permitted delivery metadata. Recorded sent is not inbox confirmation. Raw provider messages and errors are excluded from this list.</p>
  {read.failed&&<p role="alert">Delivery logs could not be verified. Refresh to retry.</p>}
- <DeliveryLogsTable logs={read.rows} serverRead={read.serverRead} loading={read.busy||read.failed}/></div>;
+ <DeliveryLogsTable logs={read.rows} serverRead={read.serverRead} loading={read.busy}/></div>;
 }

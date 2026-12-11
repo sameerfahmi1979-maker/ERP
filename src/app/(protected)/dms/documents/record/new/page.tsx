@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { getDmsNewDocumentDefaults,prepareDmsManualOrigin } from "@/server/actions/dms/documents";
+import { DmsLoadError } from "@/features/dms/documents/dms-load-error";
 import { DmsDocumentRecordForm, type DmsEntityContext } from "@/features/dms/documents/dms-document-record-form";
 import {parseDmsUploadContext} from '@/lib/dms/upload-context';
 
@@ -35,8 +36,10 @@ export default async function DmsDocumentNewPage({
   }
 
   const defaultsResult = await getDmsNewDocumentDefaults();
-  const documentTypes = defaultsResult.data?.documentTypes ?? [];
-  const categories = defaultsResult.data?.categories ?? [];
+  if (!defaultsResult.success || !defaultsResult.data) {
+    return <DmsLoadError subject="document types and categories" />;
+  }
+  const { documentTypes, categories } = defaultsResult.data;
 
   return (
     <div className="h-full">

@@ -209,6 +209,12 @@ export function Messages({
     setJump(message);
     setTab("inbox");
   };
+  const changeWorkspace = (next: Mode) => {
+    setMode(next);
+    setArchived(false);
+    setFilter("");
+    open("");
+  };
   if (locked) return <p role="alert">Your ERP session changed. Sign in to open Messages.</p>;
   return (
     <main className="chat-desk">
@@ -219,12 +225,7 @@ export function Messages({
             Workspace
             <select
               value={mode}
-              onChange={(e) => {
-                setMode(e.target.value as Mode);
-                setId("");
-                setTab("inbox");
-                setArchived(false);
-              }}
+              onChange={(e) => changeWorkspace(e.target.value as Mode)}
             >
               <option value="participant">My conversations</option>
               <option value="review">Authorized history review</option>
@@ -292,10 +293,17 @@ export function Messages({
               <button onClick={actor.refresh}>Check availability</button>
             </section>
           ) : !scope ? (
-            <p role="alert">History review is unavailable for this account.</p>
+            <section className="chat-settings">
+              <p role="alert">History review is unavailable for this account.</p>
+              <button onClick={() => changeWorkspace("participant")}>Return to my conversations</button>
+            </section>
           ) : tab === "directory" ? (
             <>
               <Issue text={linked.issue} />
+              {employeeId && linked.issue && <button onClick={linked.refresh}>Retry employee lookup</button>}
+              {employeeId && !linked.issue && linked.data === undefined && (
+                <p role="status">Checking employee messaging access…</p>
+              )}
               {(!employeeId || linked.data !== undefined) && (
                 <Directory
                   key={linked.data?.profileId ?? "directory"}

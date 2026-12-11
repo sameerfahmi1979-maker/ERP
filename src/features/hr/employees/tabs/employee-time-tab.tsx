@@ -29,6 +29,8 @@ import {
 } from "@/lib/hr/time/status";
 import { invalidateHrEmployeeTime } from "@/lib/query/invalidation";
 import type { AuthContext } from "@/lib/rbac/check";
+import { canUseApplication, hasPermission } from "@/lib/rbac/scope";
+import { canUseHrChild } from "@/lib/hr/child-authority";
 import {useHrTimeRecords} from "@/hooks/use-hr-time-records";
 import {timeRecordsReadIdentity} from "@/lib/reads/hr-time-records-schema";
 import {useTimeReadAdmission, useTimeChildOpen} from "../time/time-read-admission";
@@ -63,16 +65,6 @@ type Props = {
   onChildOpen?: (open: boolean) => void;
 };
 
-// ── Permission helper (client-safe, no server imports) ─────────────────────────
-
-function checkPerm(ctx: AuthContext, code: string): boolean {
-  return (
-    ctx.permissionCodes.includes(code) ||
-    ctx.roleCodes.includes("system_admin") ||
-    ctx.roleCodes.includes("group_admin")
-  );
-}
-
 // ── Format date safe ───────────────────────────────────────────────────────────
 
 function fmtDate(d: string | null | undefined): string {
@@ -106,12 +98,12 @@ function TimeSession({employeeId, authContext, onChildOpen}: Props) {
   }, [qc, identity]);
   const [subjectDenied, setSubjectDenied] = useState(false);
   const denySubject = useCallback(() => {setSubjectDenied(true); onChildOpen?.(false);}, [onChildOpen]);
-  const active = authContext.isAccountActive && !authContext.profile?.must_change_password;
+  const active = canUseApplication(authContext);
   // Existing F03 suffixes are request hints, never subject grants.
-  const canViewAttendance = ["hr.attendance.view", "hr.attendance.view.self", "hr.attendance.view.team"].some(code => checkPerm(authContext, code));
-  const canManageAttendance = checkPerm(authContext, "hr.attendance.manage");
-  const canViewLeave = ["hr.leave.view", "hr.leave.view.self", "hr.leave.view.team", "hr.leave.manage"].some(code => checkPerm(authContext, code));
-  const canManageLeave = checkPerm(authContext, "hr.leave.manage");
+  const canViewAttendance = ["hr.attendance.view", "hr.attendance.view.self", "hr.attendance.view.team"].some(code => hasPermission(authContext, code));
+  const canManageAttendance = canUseHrChild(authContext, "attendance-summary");
+  const canViewLeave = ["hr.leave.view", "hr.leave.view.self", "hr.leave.view.team", "hr.leave.manage"].some(code => hasPermission(authContext, code));
+  const canManageLeave = canUseHrChild(authContext, "leave-request");
   const canUseAssistedLeave = assistedLeaveCapabilities.some(code => authContext.permissionCodes.includes(code));
 
   if (!active || subjectDenied || !canViewAttendance && !canViewLeave && !canUseAssistedLeave) {

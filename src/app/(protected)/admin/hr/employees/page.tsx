@@ -8,6 +8,7 @@ import { EmployeesTable } from "@/features/hr/employees/employees-table";
 import { EmploymentChangeReview } from "@/features/hr/employees/employment-change-controls";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { HrReportsMenu } from "@/components/erp/hr-reports-menu";
+import { availableHrReports } from "@/server/report-screen-access";
 import { isHrAiFeatureEnabled } from "@/lib/hr/ai/feature-flags";
 import {employeeDashboardStatus} from '@/lib/hr/dashboard-metrics';
 
@@ -44,10 +45,10 @@ export default async function EmployeesPage({searchParams}:{searchParams?:Promis
         ]}
         actions={
           <HrReportsMenu
-            reports={[
+            reports={availableHrReports(authContext, [
               { reportCode: "HR_EMPLOYEE_LIST", label: "Employee List" },
               { reportCode: "HR_COMPLIANCE_EXPIRY", label: "Compliance Expiry" },
-            ]}
+            ])}
           />
         }
       />

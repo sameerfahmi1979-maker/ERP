@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { getAuthContext, hasPermission,hasGlobalPermission, type AuthContext } from "@/lib/rbac/check";
 import { getCurrencies } from "@/features/master-data/finance-basics/actions";
+import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { CurrenciesTable } from "@/features/master-data/finance-basics/components/currencies-table";
 
@@ -14,12 +15,7 @@ async function CurrenciesContent({ authContext }: { authContext: AuthContext }) 
   const result = await getCurrencies();
 
   if (!result.success || !result.data) {
-    return (
-      <div className="text-center py-12">
-        <p className="text-muted-foreground">Failed to load currencies</p>
-        <p className="text-sm text-destructive mt-2">{result.error}</p>
-      </div>
-    );
+    return <LoadError title="Currencies" retryHref="/admin/master-data/finance-basics/currencies" />;
   }
 
   return <CurrenciesTable currencies={result.data} authContext={authContext} />;
@@ -47,8 +43,9 @@ export default async function CurrenciesPage() {
 
       <Suspense
         fallback={
-          <div className="flex items-center justify-center py-12">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+          <div role="status" className="flex items-center justify-center py-12">
+            <span className="sr-only">Loading currencies</span>
+            <div aria-hidden="true" className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
           </div>
         }
       >

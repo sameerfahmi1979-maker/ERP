@@ -64,6 +64,18 @@ beforeEach(()=>{
 });
 
 describe("shared authorization and command transport",()=>{
+  it("keeps the terms requirement for global admins without disclosing peer restrictions", async () => {
+    const command = {op: "chat.direct", args: {peerProfileId: "24", clientMutationId: mutation}};
+    const admin = {...actor, isGlobalSystemAdmin: true};
+    fake.rpc.mockResolvedValueOnce({error: {code: "42501", message: "Current terms required"}})
+      .mockResolvedValueOnce({error: {code: "42501", message: "Direct communication unavailable"}});
+    await expect(dispatchChat(command, admin)).rejects.toMatchObject({
+      status: 403, code: "permission_denied", message: expect.stringContaining("Messages privacy settings"),
+    });
+    await expect(dispatchChat(command, admin)).rejects.toMatchObject({
+      status: 403, code: "permission_denied", message: "Your account cannot perform this action.",
+    });
+  });
   it("rejects missing and malformed bearer credentials",async()=>{
     const work=vi.fn();
     for (const h of [{},{authorization:"Bearer bad"},{authorization:"Basic a",cookie:"sb-ref-auth-token=a"}]) {

@@ -68,6 +68,46 @@ describe("procurement goods receipt history", () => {
 describe.each([
   { kind: "inventory", queue: "stock-review" }, { kind: "procurement", queue: "receiving" },
 ] as const)("$kind action queue", ({ kind, queue }) => {
+  it.each(["0", "invalid", "2.2e1", "", ["22", "22"]].map(branch => ({ branch })))(
+    "does not substitute a sole authorized branch for invalid branch $branch", async ({ branch }) => {
+      const html = renderToStaticMarkup(await SupplyPage({ kind, branch, queuePage: "1", receiptPage: "1" }));
+      expect(html).toContain("This branch is unavailable");
+      expect(mock.workspace).not.toHaveBeenCalled();
+      expect(mock.queue).not.toHaveBeenCalled();
+      expect(mock.history).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an unqualified branch link usable for the sole authorized branch", async () => {
+    await SupplyPage({ kind });
+    expect(mock.workspace).toHaveBeenCalledWith(22, kind);
+  });
+
+  it("keeps the Global System Administrator in the overview without workflow grants", async () => {
+    mock.auth.mockResolvedValue({
+      profile: { id: 1 }, isAccountActive: true, roleCodes: ["system_admin"], permissionCodes: [],
+      roleAssignments: [{ roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+    });
+    const view = await SupplyPage({ kind, branch: "22", queuePage: "1", receiptPage: "1" });
+    expect(view.props).toMatchObject({ route: "/modules/" + kind, canOperate: false });
+    expect(mock.branches).not.toHaveBeenCalled();
+    expect(mock.workspace).not.toHaveBeenCalled();
+  });
+
+  it("does not combine a global capability with an unrelated operating role", async () => {
+    const codes = kind === "procurement" ? ["supply.purchase"] : ["supply.stock"];
+    mock.auth.mockResolvedValue({
+      profile: { id: 1 }, isAccountActive: true, roleCodes: ["system_admin", "operator"], permissionCodes: codes,
+      roleAssignments: [
+        { roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: codes },
+        { roleId: 2, roleCode: "operator", ownerCompanyId: 7, branchId: 22, permissionCodes: ["fleet.assets.view"] },
+      ],
+    });
+    const view = await SupplyPage({ kind, branch: "22" });
+    expect(view.props).toMatchObject({ route: "/modules/" + kind });
+    expect(mock.branches).not.toHaveBeenCalled();
+  });
+
   it("loads the branch workspace without reading unopened action choices", async () => {
     await SupplyPage({ kind, branch: "22" });
     expect(mock.workspace).toHaveBeenCalledWith(22, kind);

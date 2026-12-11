@@ -9,7 +9,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import type { UserWithRoles, Role, UserRoleAssignment } from "@/types/domain";
+import type { UserRoleAssignment } from "@/types/domain";
+import type { UserDirectoryRecord, UserRoleOption } from "@/server/queries/users";
 import { scopeOptionsForOperation, type UserCompanyOption, type UserBranchOption } from "@/lib/users/scope-options";
 import { createUser, adminUpdateUserProfile, removeRoleFromUser } from "@/server/actions/users";
 import { RequiredLabel } from "@/components/erp/required-label";
@@ -38,25 +39,26 @@ import { SecuritySection } from "./user-security-section";
 import { UserSecurityHistorySection } from "./user-security-history-section";
 import { UserEffectiveAccessSection } from "./user-effective-access-section";
 import { EmployeeIdentityLink } from "./employee-identity-link";
-import { isGlobalAdmin, hasPermission } from "@/lib/rbac/scope";
+import { directoryActions } from "./directory-actions";
+import { isGlobalAdmin, hasPermission, hasGlobalPermission, hasPermissionInScope } from "@/lib/rbac/scope";
 import { administratorRoleLabel, administratorScope, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
 import { formatRoleScopeLabel } from "@/lib/users/role-scope";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 
 type UserWorkspaceFormProps = {
-  user?: UserWithRoles | null;
+  user?: UserDirectoryRecord | null;
   mode: "add" | "edit" | "view";
   authContext: AuthContext;
   companies?: UserCompanyOption[];
   branches?: UserBranchOption[];
-  roles?: Role[];
+  roles?: UserRoleOption[];
 };
 
 const FORM_ID = "user-workspace-form";
 const EMPTY = "-";
 
-function filterAssignableRoles(roles: Role[]): Role[] {
+function filterAssignableRoles(roles: UserRoleOption[]): UserRoleOption[] {
   return roles.filter((r) => r.is_active && r.is_assignable !== false);
 }
 
@@ -89,6 +91,11 @@ export function UserWorkspaceForm({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const creationOperation = useRef<string | null>(null);
+  const actions = user ? directoryActions(authContext, user) : null;
+  const canAssignRoles = mode === "edit" && actions?.assign === true;
+  const canRemoveRole = (role: UserRoleAssignment) => canAssignRoles && (role.owner_company_id === null
+    ? role.branch_id === null && hasGlobalPermission(authContext, "users.roles.assign")
+    : hasPermissionInScope(authContext, "users.roles.assign", role.owner_company_id, role.branch_id));
   const sections = mode === "add"
     ? [
         { id: "auth", label: "Authentication", icon: Key },
@@ -112,15 +119,15 @@ export function UserWorkspaceForm({
   const [isRemovingRole, setIsRemovingRole] = useState(false);
   const [confirmedRoleChange, setConfirmedRoleChange] = useState(false);
   const [profileCancelOpen, setProfileCancelOpen] = useState(false);
-  const [showTechDetails, setShowTechDetails] = useState(false);
 
   const isEditing = mode === "edit";
   const isViewing = mode === "view";
+  const profileReadOnly = isViewing || (isEditing && !actions?.update);
   const grantOptions = scopeOptionsForOperation(authContext, companies, branches, "users.roles.assign");
   const profileOptions = scopeOptionsForOperation(authContext, companies, branches,
-    isViewing ? "users.view" : isEditing ? "users.update" : "users.create");
+    profileReadOnly ? "users.view" : isEditing ? "users.update" : "users.create");
 
-  const { isDirty, resetDirty } = useFormDirty({ formId: FORM_ID, enabled: !isViewing });
+  const { isDirty, resetDirty } = useFormDirty({ formId: FORM_ID, enabled: !profileReadOnly });
 
   useEffect(() => {
     if (activeTab?.id) markDirty(activeTab.id, isDirty);
@@ -128,7 +135,7 @@ export function UserWorkspaceForm({
 
   const { getDraftDefault, syncDraft, writeDraftField, clearDraft } = useWorkspaceFormDraft({
     formId: FORM_ID,
-    enabled: !isViewing,
+    enabled: !profileReadOnly,
   });
   const [sendInvite, setSendInvite] = useState(() => getDraftDefault("send_invite_email", "true") === "true");
   const [selectedCompanyId, setSelectedCompanyId] = useState<number | null>(() => {
@@ -164,7 +171,7 @@ export function UserWorkspaceForm({
   };
 
   const handleSave = async (): Promise<boolean> => {
-    if (isViewing) return false;
+    if (profileReadOnly) return false;
     const form = document.getElementById(FORM_ID) as HTMLFormElement | null;
     if (!form) return false;
     setIsSubmitting(true);
@@ -270,7 +277,7 @@ export function UserWorkspaceForm({
   };
 
   const handleRemoveRoleConfirm = async () => {
-    if (!roleToRemove) return;
+    if (!roleToRemove || !canRemoveRole(roleToRemove)) return;
     setIsRemovingRole(true);
     try {
       const result = await removeRoleFromUser({ user_role_id: roleToRemove.user_role_id });
@@ -309,13 +316,13 @@ export function UserWorkspaceForm({
  return invalid ? 'Needs scope selection — '+invalid : formatRoleScopeLabel(role.scope,role.scope_company_name,role.scope_branch_name);
 }},
 {accessorKey:"assigned_at",header:"Assigned",meta:{filter:{type:"date"}},cell:({row})=>format(new Date(row.original.assigned_at),"d MMM yyyy HH:mm")},
-{id:"actions",header:"Actions",enableHiding:false,enableSorting:false,cell:({row})=>isViewing?null:<Button type="button" variant="outline" onClick={()=>setRoleToRemove(row.original)} aria-label={`Remove role ${row.original.role_name}`}>Remove</Button>}];
+{id:"actions",header:"Actions",enableHiding:false,enableSorting:false,cell:({row})=>!canRemoveRole(row.original)?null:<Button type="button" variant="outline" onClick={()=>setRoleToRemove(row.original)} aria-label={`Remove role ${row.original.role_name}`}>Remove</Button>}];
 
   return (
     <>
       <ERPRecordWorkspaceForm
         mode={mode}
-        title={isViewing ? "View User" : isEditing ? "Edit User Profile" : "New User Account"}
+        title={isViewing ? "View User" : profileReadOnly ? "Manage User Access" : isEditing ? "Edit User Profile" : "New User Account"}
         subtitle={
           user
             ? `${user.display_name ?? user.full_name ?? "Unnamed"} - ${user.email ?? user.user_code ?? ""}`
@@ -326,8 +333,8 @@ export function UserWorkspaceForm({
         activeSection={activeSection}
         onSectionChange={setActiveSection}
         isDirty={isDirty}
-        onSave={isViewing ? undefined : handleSave}
-        onSaveAndClose={isViewing ? undefined : handleSaveAndClose}
+        onSave={profileReadOnly ? undefined : handleSave}
+        onSaveAndClose={profileReadOnly ? undefined : handleSaveAndClose}
         onRequestClose={handleRequestClose}
         onCancel={isEditing ? handleProfileCancel : undefined}
         isSubmitting={isSubmitting}
@@ -340,17 +347,12 @@ export function UserWorkspaceForm({
             <ERPRecordSectionPanel id="overview" activeId={activeSection} title="User Overview">
               <div className="grid grid-cols-12 gap-4">
                 {/* Status + must_change_password banners */}
-                {user.must_change_password && (
+                {user.can_manage_security && user.must_change_password === true && (
                   <div className="col-span-12 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3 py-2.5 text-sm text-amber-800 dark:text-amber-300">
                     <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
                     <span>
                       <strong>Password change required.</strong> This user must change their
                       password on next login.
-                      {user.must_change_password_reason && (
-                        <span className="ml-1 text-amber-700">
-                          Reason: {user.must_change_password_reason}
-                        </span>
-                      )}
                     </span>
                   </div>
                 )}
@@ -409,7 +411,7 @@ export function UserWorkspaceForm({
                     {user.roles && user.roles.length > 0 ? (
                       <span>{user.roles.length} role{user.roles.length !== 1 ? "s" : ""}</span>
                     ) : (
-                      <span className="text-amber-600 text-xs font-medium">No role assigned</span>
+                      <span className="text-amber-600 text-xs font-medium">No visible roles</span>
                     )}
                   </div>
                 </div>
@@ -452,19 +454,19 @@ export function UserWorkspaceForm({
             <div className="grid grid-cols-12 gap-4">
               <div className="col-span-6 space-y-1.5">
                 <RequiredLabel htmlFor="full_name">Full Name</RequiredLabel>
-                <Input id="full_name" name="full_name" required defaultValue={getDraftDefault("full_name", user?.full_name ?? "")} disabled={isViewing} />
+                <Input id="full_name" name="full_name" required defaultValue={getDraftDefault("full_name", user?.full_name ?? "")} disabled={profileReadOnly} />
               </div>
               <div className="col-span-6 space-y-1.5">
                 <Label htmlFor="display_name" className="text-muted-foreground text-xs">Display Name</Label>
-                <Input id="display_name" name="display_name" defaultValue={getDraftDefault("display_name", user?.display_name ?? "")} disabled={isViewing} />
+                <Input id="display_name" name="display_name" defaultValue={getDraftDefault("display_name", user?.display_name ?? "")} disabled={profileReadOnly} />
               </div>
               <div className="col-span-6 space-y-1.5">
                 <Label htmlFor="phone" className="text-muted-foreground text-xs">Phone Number</Label>
-                <Input id="phone" name="phone" defaultValue={getDraftDefault("phone", user?.phone ?? "")} placeholder="+971 XX XXX XXXX" disabled={isViewing} />
+                <Input id="phone" name="phone" defaultValue={getDraftDefault("phone", user?.phone ?? "")} placeholder="+971 XX XXX XXXX" disabled={profileReadOnly} />
               </div>
               <div className="col-span-6 space-y-1.5">
                 <RequiredLabel htmlFor="status">Status</RequiredLabel>
-                <select id="status" name="status" defaultValue={getDraftDefault("status", user?.status ?? "active")} disabled={isViewing} className={selectClass}>
+                <select id="status" name="status" defaultValue={getDraftDefault("status", user?.status ?? "active")} disabled={profileReadOnly} className={selectClass}>
                   <option value="active">Active</option>
                   <option value="inactive">Inactive</option>
                   <option value="suspended">Suspended</option>
@@ -472,17 +474,17 @@ export function UserWorkspaceForm({
               </div>
               <div className="col-span-6 space-y-1.5">
                 <Label htmlFor="job_title" className="text-muted-foreground text-xs">Job Title</Label>
-                <Input id="job_title" name="job_title" defaultValue={getDraftDefault("job_title", user?.job_title ?? "")} disabled={isViewing} />
+                <Input id="job_title" name="job_title" defaultValue={getDraftDefault("job_title", user?.job_title ?? "")} disabled={profileReadOnly} />
               </div>
               <div className="col-span-6 space-y-1.5">
                 <Label htmlFor="department" className="text-muted-foreground text-xs">Department</Label>
-                <Input id="department" name="department" defaultValue={getDraftDefault("department", user?.department ?? "")} disabled={isViewing} />
+                <Input id="department" name="department" defaultValue={getDraftDefault("department", user?.department ?? "")} disabled={profileReadOnly} />
               </div>
               {isEditing && (
                 <>
                   <div className="col-span-6 space-y-1.5">
                     <Label htmlFor="employee_reference" className="text-muted-foreground text-xs">Employee Reference</Label>
-                    <Input id="employee_reference" name="employee_reference" defaultValue={getDraftDefault("employee_reference", user?.employee_reference ?? "")} disabled={isViewing} />
+                    <Input id="employee_reference" name="employee_reference" defaultValue={getDraftDefault("employee_reference", user?.employee_reference ?? "")} disabled={profileReadOnly} />
                   </div>
                   <div className="col-span-6 space-y-1.5">
                     <Label className="text-muted-foreground text-xs">User Code</Label>
@@ -493,7 +495,7 @@ export function UserWorkspaceForm({
               {(isEditing || isViewing) && (
                 <div className="col-span-12 space-y-1.5">
                   <Label htmlFor="notes" className="text-muted-foreground text-xs">Notes</Label>
-                  <Input id="notes" name="notes" defaultValue={getDraftDefault("notes", user?.notes ?? "")} disabled={isViewing} />
+                  <Input id="notes" name="notes" defaultValue={getDraftDefault("notes", user?.notes ?? "")} disabled={profileReadOnly} />
                 </div>
               )}
             </div>
@@ -509,7 +511,7 @@ export function UserWorkspaceForm({
                   name="owner_company_id"
                   value={selectedCompanyId ?? ""}
                   onChange={(e) => { const v = e.target.value ? Number(e.target.value) : null; setSelectedCompanyId(v); writeDraftField("owner_company_id", v ?? ""); }}
-                  disabled={isViewing}
+                  disabled={profileReadOnly}
                   className={selectClass}
                 >
                   <option value="">None / Select company...</option>
@@ -524,7 +526,7 @@ export function UserWorkspaceForm({
                   id="branch_id"
                   name="branch_id"
                   defaultValue={getDraftDefault("branch_id", user?.branch_id ?? "")}
-                  disabled={isViewing || !selectedCompanyId}
+                  disabled={profileReadOnly || !selectedCompanyId}
                   className={selectClass}
                 >
                   <option value="">None / Select branch...</option>
@@ -588,7 +590,7 @@ export function UserWorkspaceForm({
               <div className="space-y-3">
                 <p className="text-sm text-muted-foreground">Each row is one company or branch assignment. Add more assignments as needed; removing one does not remove the others.</p>
                 <ERPDataTable presentation="embedded" tableId={`user.roles:${user?.id}`} resultsLabel="Assigned roles" data={user?.roles ?? []} columns={assignedRoleColumns} enableRowSelection={false}/>
-                {!isViewing && user && user.id !== authContext.profile?.id && hasPermission(authContext, "users.roles.assign") && (
+                {canAssignRoles && user && (
                   <Button
                     type="button"
                     variant="outline"
@@ -607,7 +609,7 @@ export function UserWorkspaceForm({
           {mode !== "add" && (
             <ERPRecordSectionPanel id="security" activeId={activeSection} title="Security" lazyMount>
               {user ? (
-                <SecuritySection user={user} authContext={authContext} readOnly={isViewing} />
+                <SecuritySection userProfileId={user.id} permitted={actions?.security === true} readOnly={isViewing} />
               ) : (
                 <p className="text-sm text-muted-foreground">Security information unavailable.</p>
               )}
@@ -619,7 +621,7 @@ export function UserWorkspaceForm({
             <ERPRecordSectionPanel id="access" activeId={activeSection} title="Effective Access" lazyMount>
               {user ? (
                 <div className="space-y-5">
-                  {(authContext.permissionCodes.includes("users.employee_link.manage") || authContext.roleCodes.some(r=>["system_admin","group_admin"].includes(r))) && <EmployeeIdentityLink profileId={user.id} readOnly={isViewing} />}
+                  {actions?.employeeLink && <EmployeeIdentityLink profileId={user.id} readOnly={isViewing} />}
                   <UserEffectiveAccessSection userProfileId={user.id} authContext={authContext} />
                 </div>
               ) : (
@@ -666,21 +668,6 @@ export function UserWorkspaceForm({
                     <Label className="text-muted-foreground text-xs">Timezone</Label>
                     <div className="text-sm">{user.timezone ?? "UTC"}</div>
                   </div>
-                  <div className="col-span-12">
-                    <button
-                      type="button"
-                      onClick={() => setShowTechDetails((v) => !v)}
-                      className="text-xs text-muted-foreground hover:text-foreground underline"
-                    >
-                      {showTechDetails ? "Hide" : "Show"} Technical Details
-                    </button>
-                    {showTechDetails && (
-                      <div className="mt-2 space-y-1">
-                        <Label className="text-muted-foreground text-xs">Auth User ID</Label>
-                        <div className="text-xs font-mono text-muted-foreground truncate">{user.auth_user_id}</div>
-                      </div>
-                    )}
-                  </div>
                 </div>
               ) : (
                 <p className="text-sm text-muted-foreground">Audit information available after saving.</p>
@@ -690,7 +677,7 @@ export function UserWorkspaceForm({
         </form>
       </ERPRecordWorkspaceForm>
 
-      {user && (
+      {user && canAssignRoles && (
         <AssignRoleDialog
           user={user}
           open={assignRoleOpen}
@@ -703,7 +690,7 @@ export function UserWorkspaceForm({
         />
       )}
 
-      <AlertDialog open={Boolean(roleToRemove)} onOpenChange={(open) => { if (!open && !isRemovingRole) setRoleToRemove(null); }}>
+      <AlertDialog open={!!roleToRemove && canRemoveRole(roleToRemove)} onOpenChange={(open) => { if (!open && !isRemovingRole) setRoleToRemove(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role</AlertDialogTitle>

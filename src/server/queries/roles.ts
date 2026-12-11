@@ -1,17 +1,17 @@
 import { createClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
-import { getAuthContext, hasPermission, type AuthContext } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, type AuthContext } from "@/lib/rbac/check";
 import { readAllPages } from "@/server/reads/all-pages";
 import type { Role } from "@/types/domain";
 
 /**
  * List all roles.
- * USERS.1 — Explicit permission guard; defense-in-depth on top of RLS.
+ * USERS.1 â€” Explicit permission guard; defense-in-depth on top of RLS.
  */
 export async function listRoles(context?: AuthContext): Promise<Role[]> {
   const ctx = context ?? await getAuthContext();
-  if (!hasPermission(ctx, "roles.view")) {
-    logger.warn("listRoles: access denied — missing roles.view");
+  if (!hasGlobalPermission(ctx, "roles.view") && !hasGlobalPermission(ctx, "permissions.view")) {
+    logger.warn("listRoles: access denied without global role or permission catalog access");
     return [];
   }
 
@@ -23,36 +23,33 @@ export async function listRoles(context?: AuthContext): Promise<Role[]> {
       .order("role_name")
       .order("id")
       .range(from, to),
-    { identity: row => row.id },
+    { identity: row => row.id, allowShortPages: true },
   );
 }
 
 /**
  * List only active + assignable roles.
- * USERS.3 — used to populate Assign Role dialog and server-side enforcement.
+ * Scoped Users selectors use their own minimal projection.
  */
 export async function listAssignableRoles(): Promise<Role[]> {
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "roles.view")) {
-    logger.warn("listAssignableRoles: access denied — missing roles.view");
+  if (!hasGlobalPermission(ctx, "roles.view")) {
+    logger.warn("listAssignableRoles: access denied â€” missing roles.view");
     return [];
   }
 
   const supabase = await createClient();
 
-  const { data, error } = await supabase
-    .from("roles")
-    .select("*")
-    .eq("is_active", true)
-    .neq("is_assignable", false)
-    .order("role_name", { ascending: true });
-
-  if (error) {
-    logger.error("listAssignableRoles error", error.message);
-    return [];
-  }
-
-  return data ?? [];
+  return readAllPages<Role>(
+    async (from, to) => supabase.from("roles")
+      .select("*", { count: "exact" })
+      .eq("is_active", true)
+      .neq("is_assignable", false)
+      .order("role_name")
+      .order("id")
+      .range(from, to),
+    { identity: row => row.id, allowShortPages: true },
+  );
 }
 
 /**
@@ -61,8 +58,8 @@ export async function listAssignableRoles(): Promise<Role[]> {
  */
 export async function getRoleById(id: number, context?: AuthContext): Promise<Role | null> {
   const ctx = context ?? await getAuthContext();
-  if (!hasPermission(ctx, "roles.view")) {
-    logger.warn("getRoleById: access denied — missing roles.view");
+  if (!hasGlobalPermission(ctx, "roles.view")) {
+    logger.warn("getRoleById: access denied â€” missing roles.view");
     return null;
   }
 

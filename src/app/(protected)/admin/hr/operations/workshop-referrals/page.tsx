@@ -15,7 +15,7 @@ export default async function WorkshopReferralsPage({ searchParams }: { searchPa
   const actor = await getAuthContext();
   const params = await searchParams;
   const canOperate = actor.permissionCodes.includes("hr.workshop.referrals.view");
-  const admission = operationsOverviewAdmission(actor, canOperate, params.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, params.scope, "/admin/hr/operations/workshop-referrals");
   if (admission === "overview") return <OperationsAdminOverview route={"/admin/hr/operations/workshop-referrals"} requestedScope={params.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const before = fleetId.safeParse(Number(params.before)).data;

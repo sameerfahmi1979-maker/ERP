@@ -465,8 +465,9 @@ export function DmsIntelligenceAdminPageClient({ stats, canOpenAiObservability }
 
       // Refresh queue summary after enqueue
       if (effectiveMode === "enqueue") {
-        const summary = await getDmsOcrBackfillQueueSummary();
-        if (summary.success && summary.data) setOcrQueueSummary(summary.data);
+        const summary = await getDmsOcrBackfillQueueSummary().catch(() => null);
+        setOcrQueueSummary(summary?.success && summary.data ? summary.data : null);
+        if (!summary?.success || !summary.data) toast.error("OCR queue status is unavailable.");
       }
     } else {
       toast.error(`OCR backfill failed: ${res.error}`);
@@ -593,8 +594,9 @@ export function DmsIntelligenceAdminPageClient({ stats, canOpenAiObservability }
       );
       setSemanticResult(res.data as unknown as Record<string, unknown>);
       if (semanticMode !== "dry_run") {
-        const summary = await getSemanticIndexQueueSummary();
-        if (summary.success && summary.data) setSemanticQueueSummary(summary.data);
+        const summary = await getSemanticIndexQueueSummary().catch(() => null);
+        setSemanticQueueSummary(summary?.success && summary.data ? summary.data : null);
+        if (!summary?.success || !summary.data) toast.error("Semantic index queue status is unavailable.");
       }
     } else {
       toast.error(`Semantic backfill failed: ${res.error}`);

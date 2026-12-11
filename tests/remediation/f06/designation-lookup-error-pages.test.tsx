@@ -136,3 +136,11 @@ it('confirmed dashboard counts and recent labels render without modifying the ac
   for(const text of ['3','4','2','25%','Retained category','Retained value'])expect(screen.getByText(text)).toBeTruthy();
   expect(data).toEqual(before);expect(screen.queryByRole('alert')).toBeNull();expect(screen.queryByText('No recent updates')).toBeNull();
 });
+
+it.each([false, true])("dashboard quick links require global lookup access (global %s)", async global => {
+  const lookup = "master_data.lookups.view";
+  port.auth.mockResolvedValue(context(["master_data.dashboard.view", lookup], global ? [lookup] : []));
+  render(await dashboardTree());
+  expect(screen.queryByText("Quick Links") !== null).toBe(global);
+  expect(screen.queryAllByRole("link").filter(link => link.getAttribute("href")?.includes("/lookups/"))).toHaveLength(global ? 3 : 0);
+});

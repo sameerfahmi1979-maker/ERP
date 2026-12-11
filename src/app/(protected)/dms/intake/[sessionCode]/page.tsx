@@ -1,3 +1,4 @@
+import { DmsLoadError } from "@/features/dms/documents/dms-load-error";
 import { getAiIntakeSession } from "@/server/actions/dms/ai-intake";
 import { getDmsDocumentTypes } from "@/server/actions/dms/document-types";
 import { DmsAiIntakePageClient } from "@/features/dms/intake/dms-ai-intake-page-client";
@@ -12,22 +13,23 @@ type IntakePageProps = {
 export default async function DmsIntakePage({ params }: IntakePageProps) {
   const { sessionCode } = await params;
 
-  const [result, docTypesResult] = await Promise.all([
-    getAiIntakeSession(sessionCode),
-    getDmsDocumentTypes({ is_active: true }),
-  ]);
-
+  const result = await getAiIntakeSession(sessionCode);
   if (!result.success || !result.data) {
-    notFound();
+    if (result.readFailure === "denied") redirect("/access-denied");
+    if (result.readFailure === "missing") notFound();
+    return <DmsLoadError subject="this intake review" />;
   }
 
   const session = result.data;
-  const documentTypes = docTypesResult.data ?? [];
-
-  // If already approved — redirect to the final document
   if (session.intake_status === "approved" && session.document_id) {
     redirect(`/dms/documents/record/${session.document_id}`);
   }
+
+  const docTypesResult = await getDmsDocumentTypes({ is_active: true });
+  if (!docTypesResult.success || !docTypesResult.data) {
+    return <DmsLoadError subject="document types for this review" />;
+  }
+  const documentTypes = docTypesResult.data;
 
   return <DmsAiIntakePageClient session={session} documentTypes={documentTypes} />;
 }

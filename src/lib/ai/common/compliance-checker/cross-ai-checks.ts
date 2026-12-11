@@ -47,7 +47,7 @@ export async function evaluateFieldSuggestionConflictFindings(
   const limit = input.limit ?? 50;
   const { data, error, count } = await supabase
     .from("erp_ai_field_suggestions")
-    .select("id, field_code, field_label, suggestion_type, confidence_score",{count:"exact"})
+    .select("id, target_field, field_label, suggestion_type, confidence_score",{count:"exact"})
     .eq("entity_type", input.entityType)
     .eq("entity_id", input.entityId)
     .eq("status", "pending")
@@ -64,7 +64,7 @@ export async function evaluateFieldSuggestionConflictFindings(
     entityType: input.entityType,
     entityId: input.entityId,
     sourceFieldSuggestionId: row.id as number,
-    fieldCode: (row.field_code as string | null) ?? null,
+    fieldCode: (row.target_field as string | null) ?? null,
     confidenceScore: Number(row.confidence_score) || 0.85,
     evidenceJson: {
       fieldLabel: row.field_label,
@@ -82,7 +82,8 @@ export async function evaluatePartyLicenseDmsExpiryMismatch(
     .from("party_licenses")
     .select("id, party_id, expiry_date, dms_license_document_id",{count:"exact"})
     .eq("party_id", input.partyId)
-    .is("deleted_at", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
     .not("expiry_date", "is", null)
     .not("dms_license_document_id", "is", null)
     .limit(input.limit ?? 20);
@@ -137,19 +138,21 @@ export async function evaluateTrnMismatchForParty(
 ): Promise<ComplianceRuleResult[]> {
   const { data: taxRegs, error: taxError } = await supabase
     .from("party_tax_registrations")
-    .select("trn")
+    .select("tax_registration_number")
     .eq("party_id", input.partyId)
-    .is("deleted_at", null)
-    .not("trn", "is", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
+    .not("tax_registration_number", "is", null)
+    .neq("tax_registration_number", "")
     .order("id").limit(1);
   if (taxError || !taxRegs) throw new Error("Compliance tax registration read failed");
 
-  const partyTrn = (taxRegs?.[0] as { trn?: string } | undefined)?.trn?.trim().toUpperCase();
+  const partyTrn = taxRegs[0]?.tax_registration_number?.trim();
   if (!partyTrn) return [];
 
   const { data: candidates, error, count } = await supabase
     .from("erp_ai_duplicate_candidates")
-    .select("id, source_document_id, value_a, value_b",{count:"exact"})
+    .select("id, source_document_id",{count:"exact"})
     .eq("status", "pending")
     .eq("candidate_type", "conflict_trn_value")
     .is("deleted_at", null)

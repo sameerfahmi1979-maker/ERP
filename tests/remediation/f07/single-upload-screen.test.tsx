@@ -119,3 +119,27 @@ it('Inbox discard needs explicit confirmation and keeps an uncertain request ret
  await waitFor(()=>expect(screen.queryByRole('alertdialog')).toBeNull());expect(m.cancel.mock.calls).toEqual([[session.id],[session.id]]);
  expect(m.success).toHaveBeenCalledWith(expect.stringContaining('Files and history are retained'));
 });
+
+it("view-only Inbox skips the protected upload scope picker and verification", () => {
+  render(<QueryClientProvider client={new QueryClient()}><DmsUploadInboxPageClient
+    initialSessions={[]} documents={[]} canUpload={false} canStartAi={false} canAttach={false} />
+  </QueryClientProvider>);
+  expect(screen.getByText("Upload Sessions")).toBeTruthy();
+  expect(screen.queryByLabelText("Synthetic upload")).toBeNull();
+  expect(screen.queryByText("Retry stored verification")).toBeNull();
+  expect(m.choices).not.toHaveBeenCalled();
+});
+
+it("upload-only Inbox verifies the file without mounting the session list or offering a forbidden document read", async () => {
+  render(<QueryClientProvider client={new QueryClient()}><DmsUploadInboxPageClient
+    initialSessions={[]} documents={[]} canViewInbox={false} canStartAi={false} autoStartEnabled />
+  </QueryClientProvider>);
+  expect(screen.queryByText("Upload Sessions")).toBeNull();
+  await screen.findByRole("option", { name: "Synthetic company" });
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "7002:0" } });
+  select();
+  expect(await screen.findByText("Upload verified")).toBeTruthy();
+  expect(screen.queryByText("Create Manually")).toBeNull();
+  expect(screen.queryByText("Upload & AI Fill")).toBeNull();
+  expect(m.ack).toHaveBeenCalledOnce();
+});

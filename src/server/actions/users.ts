@@ -256,27 +256,34 @@ export async function adminUpdateUserProfile(
       return { success: false, error: "You do not have permission to perform this action." };
     }
 
-    // 3. Get old values for audit
+    // Verify every active assignment on the target before reading editable values.
     const supabase = await createClient();
+    const unavailable = { success: false, error: "This account is unavailable or outside your administrative scope." };
+    const authority = await supabase.rpc("administrator_can_manage_identity", {
+      target_profile: id, capability: "users.update",
+    });
+    if (authority.error || authority.data !== true) return unavailable;
+
+    // Authenticated sessions cannot select password or confirmation metadata.
     const { data: oldData, error: readError } = await supabase
       .from("user_profiles")
-      .select("*")
+      .select("id,user_code,updated_at,last_admin_updated_at,status,full_name,display_name,phone,job_title,department,owner_company_id,branch_id,notes,employee_reference")
       .eq("id", id)
       .single();
 
-    if (readError || !oldData) {
-      return { success: false, error: "User profile not found" };
-    }
-
-    const authority = await supabase.rpc('administrator_can_manage_identity', {target_profile:id,capability:'users.update'});
-    if (authority.error || authority.data !== true) return {success:false,error:'This account has authority outside your administrative scope.'};
+    if (readError || oldData?.id !== id) return unavailable;
+    const canUpdateScope = (company: number | null, branch: number | null) =>
+      company === null
+        ? branch === null && hasGlobalPermission(ctx, "users.update")
+        : hasPermissionInScope(ctx, "users.update", company, branch);
+    if (!canUpdateScope(oldData.owner_company_id, oldData.branch_id)) return unavailable;
 
     // An empty optional field and a legacy blank string both represent a cleared value.
     const changes = Object.fromEntries(
       Object.entries(updates).flatMap(([field, value]) => {
         if (value === undefined) return [];
         const next = value === "" ? null : value;
-        const saved = oldData[field];
+        const saved = oldData[field as keyof typeof updates];
         return next === (saved === "" ? null : saved ?? null) ? [] : [[field, next]];
       }),
     );
@@ -298,8 +305,7 @@ export async function adminUpdateUserProfile(
     if ("owner_company_id" in changes || "branch_id" in changes) {
       const company = updates.owner_company_id === undefined ? oldData.owner_company_id : updates.owner_company_id;
       const branch = updates.branch_id === undefined ? oldData.branch_id : updates.branch_id;
-      if (id === ctx.profile?.id || (company == null && branch != null) ||
-          !(company == null ? hasGlobalPermission(ctx, "users.update") : hasPermissionInScope(ctx, "users.update", company, branch))) {
+      if (id === ctx.profile?.id || !canUpdateScope(company, branch)) {
         return { success: false, error: "This account cannot be moved to the requested scope." };
       }
       if (Object.keys(changes).some(key => key !== "owner_company_id" && key !== "branch_id")) {
@@ -324,7 +330,8 @@ export async function adminUpdateUserProfile(
 
     if (error) {
       logger.error("adminUpdateUserProfile error", error);
-      return { success: false, error: error.message };
+      if (error.code === "42501") return unavailable;
+      return { success: false, error: "The profile update could not be confirmed. Reload this user before retrying." };
     }
     if (updated?.id !== id) return { success: false, error: staleMessage };
 

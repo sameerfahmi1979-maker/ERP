@@ -1,8 +1,9 @@
 ﻿import { HrReportsMenu } from "@/components/erp/hr-reports-menu";
 import { Card, CardContent } from "@/components/ui/card";
+import { availableHrReports } from "@/server/report-screen-access";
 import { LoadError } from "@/components/erp/load-error";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
-import { getRecruitmentSummary } from "@/server/actions/hr/recruitment";
+import { readRecruitmentSummary } from "@/server/reads/hr-recruitment-summary";
 import { ArrowRight, Briefcase, Calendar, CheckSquare, Gift, Users } from "lucide-react";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -12,7 +13,7 @@ export default async function RecruitmentHubPage() {
   const canView = hasPermission(ctx, "hr.recruitment.view") || hasPermission(ctx, "hr.recruitment.manage");
   if (!canView) redirect("/access-denied");
 
-  const summaryRes = await getRecruitmentSummary();
+  const summaryRes = await readRecruitmentSummary({}, ctx);
   const summary = summaryRes.success ? summaryRes.data : undefined;
 
   const cards = [
@@ -82,11 +83,11 @@ export default async function RecruitmentHubPage() {
           <h1 className="text-2xl font-bold text-slate-900">Recruitment & Onboarding</h1>
           <p className="text-muted-foreground mt-1">Manage your recruitment pipeline from job requisitions to employee onboarding.</p>
         </div>
-        <HrReportsMenu reports={[
+        <HrReportsMenu reports={availableHrReports(ctx, [
           { reportCode: "HR_CANDIDATE_PIPELINE", label: "Candidate Pipeline" },
           { reportCode: "HR_REQUISITIONS", label: "Job Requisitions" },
           { reportCode: "HR_ONBOARDING_TASKS", label: "Onboarding Tasks" },
-        ]} />
+        ])} />
       </div>
 
       {summary ? (

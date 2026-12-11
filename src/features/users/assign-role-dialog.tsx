@@ -6,7 +6,7 @@ import { ERPCombobox } from "@/components/erp/combobox";
 import { ShieldCheck, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { useRouter } from "next/navigation";
-import type { UserWithRoles, Role } from "@/types/domain";
+import type { UserDirectoryRecord, UserRoleOption } from "@/server/queries/users";
 import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
 import { assignRoleToUser } from "@/server/actions/users";
 import { administratorScope, administratorRoleLabel, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
@@ -21,17 +21,17 @@ const HIGH_PRIVILEGE_ROLE_CODES = new Set([
 ]);
 
 type AssignRoleDialogProps = {
-  user: UserWithRoles;
+  user: UserDirectoryRecord;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved?: () => void;
-  roles?: Role[];
+  roles?: UserRoleOption[];
   canAssignGlobal?: boolean;
   companies?: UserCompanyOption[];
   branches?: UserBranchOption[];
 };
 
-function filterAssignableRoles(roles: Role[]): Role[] {
+function filterAssignableRoles(roles: UserRoleOption[]): UserRoleOption[] {
   return roles.filter((r) => r.is_active && r.is_assignable !== false);
 }
 

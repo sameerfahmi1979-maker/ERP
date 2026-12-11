@@ -25,8 +25,9 @@ const categoryLabels: Record<string, string> = {
   group_summary: "Group Summary",
 };
 
+type RegistryRow = ReportRegistryEntry & { canRun: boolean; canOpenEmployees: boolean };
 interface Props {
-  entries: ReportRegistryEntry[];
+  entries: RegistryRow[];
 }
 
 /**
@@ -43,7 +44,7 @@ const EMPLOYEE_DOCUMENT_CATEGORIES = new Set([
   "badge",
 ]);
 
-const columns: ColumnDef<ReportRegistryEntry>[] = [
+const columns: ColumnDef<RegistryRow>[] = [
   {
     id: "report_code",
     accessorKey: "report_code",
@@ -141,6 +142,7 @@ const columns: ColumnDef<ReportRegistryEntry>[] = [
     cell: ({ row }) => {
       if (!row.original.is_active) return null;
       if (EMPLOYEE_DOCUMENT_CATEGORIES.has(row.original.report_category)) {
+        if (!row.original.canOpenEmployees) return null;
         return (
           <Link href="/admin/hr/employees" title="Generate from the employee's Letters & Forms area">
             <Button variant="ghost" size="sm" className="h-7 px-2 text-xs gap-1 text-muted-foreground">
@@ -150,8 +152,9 @@ const columns: ColumnDef<ReportRegistryEntry>[] = [
           </Link>
         );
       }
+      if (!row.original.canRun) return null;
       return (
-        <Link href={`/admin/reports/run/${row.original.report_code}`}>
+        <Link href={`/admin/reports/run/${encodeURIComponent(row.original.report_code)}`}>
           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs gap-1">
             <Play className="h-3 w-3" />
             Run

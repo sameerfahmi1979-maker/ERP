@@ -2,7 +2,7 @@
 import {readAllPages} from "@/server/reads/all-pages";
 
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
@@ -115,7 +115,7 @@ export async function createDmsTag(input: CreateDmsTagInput): Promise<ActionResu
       return { success: false, error: parsed.error.issues.map((i) => i.message).join("; ") };
     }
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_tags")) {
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_tags")) {
       return { success: false, error: "Permission denied" };
     }
     const supabase = await createClient();
@@ -149,7 +149,7 @@ export async function createDmsTag(input: CreateDmsTagInput): Promise<ActionResu
 export async function updateDmsTag(id: number, input: Partial<CreateDmsTagInput>): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_tags").select("tag_name").eq("id", id).single();
     const { error } = await supabase
@@ -168,7 +168,7 @@ export async function updateDmsTag(id: number, input: Partial<CreateDmsTagInput>
 export async function activateDmsTag(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_tags").select("tag_name").eq("id", id).single();
     const { error } = await supabase.from("dms_tags").update({ is_active: true, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -184,7 +184,7 @@ export async function activateDmsTag(id: number): Promise<ActionResult> {
 export async function deactivateDmsTag(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_tags")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_tags").select("tag_name").eq("id", id).single();
     const { error } = await supabase.from("dms_tags").update({ is_active: false, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -200,12 +200,14 @@ export async function deactivateDmsTag(id: number): Promise<ActionResult> {
 export async function deleteDmsTag(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
     const supabase = await createClient();
-    const { data: existing } = await supabase.from("dms_tags").select("tag_name, is_system").eq("id", id).single();
+    const { data: existing, error: recordError } = await supabase.from("dms_tags").select("tag_name, is_system").eq("id", id).single();
+    if (recordError || !existing) return { success: false, error: "Could not verify the catalog record. Please retry." };
     if (existing?.is_system) return { success: false, error: "System tags cannot be deleted" };
-    const { count } = await supabase.from("dms_document_tags").select("id", { count: "exact", head: true }).eq("tag_id", id);
-    if ((count ?? 0) > 0) return { success: false, error: "Tag is in use — deactivate instead" };
+    const { count, error: countError } = await supabase.from("dms_document_tags").select("tag_id", { count: "exact", head: true }).eq("tag_id", id);
+    if (countError || count === null) return { success: false, error: "Could not verify catalog usage. Please retry." };
+    if (count > 0) return { success: false, error: "Tag is in use — deactivate instead" };
     const { error } = await supabase.from("dms_tags").update({ deleted_at: new Date().toISOString(), updated_by: ctx.profile?.id ?? null }).eq("id", id);
     if (error) return { success: false, error: error.message };
     await logAudit({ module_code: "DMS", entity_name: "dms_tags", entity_id: id, entity_reference: existing?.tag_name ?? String(id), action: "DMS_TAG_DELETED" });

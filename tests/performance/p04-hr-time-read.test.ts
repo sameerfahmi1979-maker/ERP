@@ -2,6 +2,8 @@ import {afterEach, expect, it, vi} from "vitest";
 const s = vi.hoisted(() => ({active: true, password: false, permission: true, global: false, authReads: 0, calls: [] as unknown[][], result: {} as unknown, queue: [] as unknown[]}));
 vi.mock("@/lib/rbac/check", () => ({getAuthContext: async () => {s.authReads++; return {profile: {id: 6, must_change_password: s.password}, isAccountActive: s.active};}, hasPermission: (_c: unknown, permission: string) => s.permission && permission === "hr.leave.view", isGlobalAdmin: () => s.global, canUseApplication: (c: {profile: {must_change_password?: boolean} | null; isAccountActive: boolean}) => c.isAccountActive && !!c.profile && !c.profile.must_change_password}));
 vi.mock("@/lib/supabase/server", () => ({createClient: async () => ({from: (...v: unknown[]) => {s.calls.push(["from", ...v]); const q: Record<string, unknown> = {then: (resolve: (r: unknown) => unknown) => Promise.resolve(s.queue.length ? s.queue.shift() : s.result).then(resolve)}; for (const n of ["select", "is", "or", "ilike", "eq", "gte", "lte", "order", "range"]) q[n] = (...v: unknown[]) => {s.calls.push([n, ...v]); return q;}; return q;}})}));
+vi.mock("@/server/actions/hr/child-mutation", () => ({mutateHrChild: vi.fn()}));
+import {listLeaveRequests} from "@/server/actions/hr/time";
 import {readHrTime} from "@/server/reads/hr-time";
 import {POST} from "@/app/api/reads/hr-time/route";
 import {HR_TIME_KINDS, HR_TIME_CONFIG, hrTimeCriteriaSchema, hrTimePageSchema} from "@/lib/reads/hr-time-schema";
@@ -77,4 +79,21 @@ it("count reconciliation failure and ordinary failures remain failures without i
 it("safe read route validates method body, carries no-store and correlation on failure", async () => {
   s.result = {data: [], count: 0, error: null}; const ok = await POST(new Request("http://localhost/api/reads/hr-time", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "attendance"})})); expect(ok.status).toBe(200); expect(ok.headers.get("Cache-Control")).toContain("no-store"); expect(hrTimePageSchema.safeParse((await ok.json()).data).success).toBe(true);
   s.result = {error: {message: "PRIVATE-SYNTHETIC"}, data: null, count: null}; const failed = await POST(new Request("http://localhost/api/reads/hr-time", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "attendance"})})); expect(failed.status).toBe(503); expect(failed.headers.get("X-ERP-Correlation")).toBeTruthy(); expect(await failed.text()).not.toContain("PRIVATE-SYNTHETIC");
+});
+
+it("keeps the legacy leave request list scoped beyond the employee response cap without selecting medical columns", async () => {
+  s.result = {data: [rows.leave], count: 1101, error: null};
+  const result = await listLeaveRequests({page: 12, page_size: 100});
+  expect(result).toMatchObject({success: true, data: {count: 1101, data: [rows.leave]}});
+  expect(s.calls.filter(c => c[0] === "from")).toEqual([["from", "employee_leave_requests"]]);
+  const projection = String(s.calls.find(c => c[0] === "select")?.[1]);
+  expect(projection).toContain("employee_leave_requests_employee_id_fkey!inner(");
+  expect(projection).not.toMatch(/\*|\b(?:reason|notes|sick_cert_dms_id)\b/);
+  expect(s.calls).toContainEqual(["is", "employee.deleted_at", null]);
+  expect(s.calls).toContainEqual(["range", 1100, 1199]);
+  expect(s.calls).toContainEqual(["order", "id"]);
+});
+it("a failed employee intersection cannot look like a successful empty leave list", async () => {
+  s.result = {data: null, count: null, error: {message: "Employee intersection unavailable"}};
+  expect(await listLeaveRequests()).toMatchObject({success: false});
 });

@@ -38,6 +38,7 @@ import {
   type DmsTagRow,
 } from "@/server/actions/dms/tags";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 import { format } from "date-fns";
 
 type Props = {
@@ -58,15 +59,6 @@ const emptyForm: FormState = {
   color_hex: "#6366f1",
   is_active: true,
 };
-
-function canManage(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_tags") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
 
 const PRESET_COLORS = [
   "#6366f1", "#8b5cf6", "#ec4899", "#ef4444",
@@ -155,7 +147,7 @@ const DMS_LIST_FIELDS: DmsListField[] = [
 
 export function DmsTagsTable({ rows, authContext }: Props) {
   const router = useRouter();
-  const manage = canManage(authContext);
+  const manage = hasGlobalPermission(authContext, "dms.documents.manage_tags");
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DmsTagRow | null>(null);

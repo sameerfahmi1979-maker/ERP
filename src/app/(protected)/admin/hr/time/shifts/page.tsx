@@ -13,10 +13,7 @@ export const revalidate = 0;
 export default async function GlobalShiftsPage() {
   const authContext = await getAuthContext();
 
-  if (
-    !hasPermission(authContext, "hr.attendance.view") &&
-    !authContext.roleCodes?.includes("system_admin")
-  ) {
+  if (!hasPermission(authContext, "hr.attendance.view")) {
     redirect("/admin/hr/time");
   }
 

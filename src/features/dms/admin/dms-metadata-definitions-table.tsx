@@ -32,6 +32,7 @@ import {
 import { ALLOWED_FIELD_TYPES } from "@/features/dms/admin/dms-constants";
 import type { DmsDocumentTypeChoice } from "@/server/actions/dms/document-types";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 import { linesToJsonStringArray } from "@/lib/dms/metadata/metadata-definition-shared";
 import {
   DmsMetadataDefinitionFormBody,
@@ -75,24 +76,6 @@ const FIELD_TYPE_LABELS: Record<string, string> = {
   area_ref: "Area/Zone Reference",
   json: "JSON",
 };
-
-function canManage(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
-
-function canDelete(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
 
 function buildSearchText(row: DmsMetadataDefinitionRow): string {
   return [
@@ -174,8 +157,8 @@ function formToPayload(form: MetadataDefinitionFormState): CreateDmsMetadataDefi
 
 export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFailed = false, authContext }: Props) {
   const router = useRouter();
-  const manage = canManage(authContext);
-  const allowDelete = canDelete(authContext);
+  const manage = hasGlobalPermission(authContext, "dms.documents.manage_types");
+  const manageMappings = manage || hasGlobalPermission(authContext, "dms.admin");
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DmsMetadataDefinitionRow | null>(null);
@@ -222,8 +205,13 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
   const [aiModel, setAiModel] = useState<string | null>(null);
 
   useEffect(() => {
-    checkDmsAiProviderAvailable().then((r) => setAiProviderAvailable(r.available));
-  }, []);
+    if (!manageMappings) return;
+    let active = true;
+    void checkDmsAiProviderAvailable()
+      .then(result => { if (active) setAiProviderAvailable(result.available); })
+      .catch(() => { if (active) setAiProviderAvailable(false); });
+    return () => { active = false; };
+  }, [manageMappings]);
 
   const [filterTypeId, setFilterTypeId] = useState<string>("all");
   const [filterFieldType, setFilterFieldType] = useState<string>("all");
@@ -460,7 +448,7 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
         ),
         meta: { exportHeader: "Status", exportValue: (row) => (row.is_active ? "Active" : "Inactive") },
       },
-      ...(manage
+      ...(manageMappings
         ? [
             {
               id: "actions",
@@ -477,25 +465,25 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
                   >
                     <Network className="h-3.5 w-3.5 text-blue-500" />
                   </Button>
-                  <Button aria-label="Edit"
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    onClick={() => openEdit(row.original)}
-                    title="Edit"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button aria-label={row.original.is_active ? "Deactivate" : "Activate"}
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    onClick={() => handleToggle(row.original)}
-                    title={row.original.is_active ? "Deactivate" : "Activate"}
-                  >
-                    <Power className="h-3.5 w-3.5" />
-                  </Button>
-                  {allowDelete && (
+                  {manage && <>
+                    <Button aria-label="Edit"
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      onClick={() => openEdit(row.original)}
+                      title="Edit"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button aria-label={row.original.is_active ? "Deactivate" : "Activate"}
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      onClick={() => handleToggle(row.original)}
+                      title={row.original.is_active ? "Deactivate" : "Activate"}
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                    </Button>
                     <Button aria-label="Delete (only if unused)"
                       size="icon"
                       variant="ghost"
@@ -505,7 +493,7 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
-                  )}
+                  </>}
                 </div>
               ),
               meta: { exportable: false },
@@ -514,7 +502,7 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
         : []),
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [manage, allowDelete]
+    [manage, manageMappings]
   );
 
   const toolbarFilters = (
@@ -591,7 +579,7 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
           Add Field
         </Button>
       )}
-      {manage && filterTypeId !== "all" && (() => {
+      {manageMappings && filterTypeId !== "all" && (() => {
         const existingForType = rows.filter((r) => String(r.document_type_id) === filterTypeId);
         const buttonLabel =
           existingForType.length === 0 ? "Suggest Fields with AI" : "Suggest Additional Fields";

@@ -18,7 +18,7 @@ import {captureQuestionParents,publishQuestionArtifact,questionTextHash} from "@
 
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { getDmsAiProvider } from "@/lib/dms/ai/factory";
 import { revalidatePath } from "next/cache";
@@ -517,7 +517,7 @@ export async function bulkGenerateMissingSummaries(
 
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!isAdminUser(ctx)) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
 
     if (!(await isDmsAiSummaryEnabled())) {
       return { success: false, error: "DMS AI Summary feature is not enabled." };

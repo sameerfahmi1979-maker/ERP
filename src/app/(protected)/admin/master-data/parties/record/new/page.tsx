@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
-import { getAuthContext, hasPermission, hasGlobalPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
+import { canCreateParty, canReadPartyOverview } from "@/lib/master-data/party-permissions";
 import { PartyWorkspaceForm } from "@/features/master-data/parties/party-workspace-form";
 
 export const dynamic = "force-dynamic";
@@ -25,11 +26,11 @@ type Props = {
 export default async function PartyNewPage({ searchParams }: Props) {
   const authContext = await getAuthContext();
 
-  if (!hasPermission(authContext, "master_data.parties.view")) {
+  if (!canReadPartyOverview(authContext)) {
     redirect("/access-denied");
   }
 
-  if (!hasPermission(authContext, "master_data.parties.create") || !hasGlobalPermission(authContext,"numbering.rules.generate")) {
+  if (!canCreateParty(authContext)) {
     redirect("/admin/master-data/parties");
   }
 
@@ -38,6 +39,10 @@ export default async function PartyNewPage({ searchParams }: Props) {
   // Validate — ignore unknown or unsupported codes safely
   const defaultTypeCode =
     defaultType && ALLOWED_DEFAULT_TYPE_CODES.has(defaultType) ? defaultType : undefined;
+
+  if (defaultTypeCode && !hasGlobalPermission(authContext, "master_data.parties.manage_types")) {
+    redirect("/admin/master-data/parties");
+  }
 
   return (
     <div className="h-full">

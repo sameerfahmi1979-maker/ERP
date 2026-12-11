@@ -61,7 +61,7 @@ const NOTIFICATION_SELECT = `
   bridge_status, bridge_attempt_count, bridged_at, last_bridge_error,
   email_delivery_status, email_sent_at, global_notification_id, global_email_queue_id,
   document:dms_documents!document_id(id, document_no, title),
-  recipient:user_profiles!recipient_user_id(full_name, email)
+  recipient:user_profiles!recipient_user_id(full_name)
 `;
 
 // ── getDmsNotifications ────────────────────────────────────────────────────────
@@ -100,7 +100,13 @@ export async function getDmsNotifications(
 
     const { data, error } = await query;
     if (error) return { success: false, error: error.message };
-    return { success: true, data: (data as unknown as DmsNotificationRow[]) ?? [] };
+    // The queue stores the delivery address. A profile may be hidden by RLS.
+    type QueueRow = Omit<DmsNotificationRow, "recipient"> & { recipient: { full_name: string | null } | null };
+    const rows = (data ?? []) as unknown as QueueRow[];
+    return { success: true, data: rows.map(row => ({
+      ...row,
+      recipient: row.recipient ? { ...row.recipient, email: row.recipient_email } : null,
+    })) };
   } catch (e) {
     return { success: false, error: String(e) };
   }

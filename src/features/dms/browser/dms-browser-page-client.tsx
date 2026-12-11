@@ -16,24 +16,11 @@ import {askDmsDocumentsQuestion} from "@/server/actions/dms/ai-search";
 import {filterSearchCandidateIds} from "@/server/actions/ai/search-candidates";
 import {semanticSearchDmsDocuments} from "@/server/actions/dms/semantic-search";
 import type {DmsAiSearchResult, DmsSemanticSearchResult, DmsSearchIntent} from "@/lib/dms/ai/types";
+import {reusePendingSearch} from "./pending-search";
 import {DmsLoadingStatus} from "@/features/dms/dms-loading-status";
 
 const COL_WIDTH_KEY = "dms-browser-col-widths-v1", COL_DEFAULT = 380, COL_MIN = 280, COL_MAX = 640;
 const PAGE_SIZE = 25, AI_WORD_THRESHOLD = 4;
-type ProviderRequest<T> = { response: Promise<T>; settled: boolean };
-function reuseProviderRequest<T>(requests: Map<string, ProviderRequest<T>>, key: string, start: () => Promise<T>): Promise<T> {
-  const existing = requests.get(key);
-  if (existing) return existing.response;
-  const request: ProviderRequest<T> = { response: start(), settled: false };
-  requests.set(key, request);
-  const settle = () => {
-    request.settled = true;
-    const completed = [...requests].filter(([, entry]) => entry.settled);
-    for (const [oldest] of completed.slice(0, Math.max(0, completed.length - 10))) requests.delete(oldest);
-  };
-  void request.response.then(settle, settle);
-  return request.response;
-}
 function searchKey(query: string, filters: DmsBrowserActiveFilters) {
   return JSON.stringify([query.trim(), [...new Set(filters.documentTypeIds)].sort((a, b) => a - b),
     filters.status, filters.issueDateFrom, filters.issueDateTo, filters.linkedEntityType, filters.semanticOn]);
@@ -88,8 +75,8 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
   const [isAiSearching, setIsAiSearching] = useState(false), [providerFailed, setProviderFailed] = useState(false);
   const epoch = useRef(0), mounted = useRef(true);
   const lastSearch = useRef(searchKey("", DEFAULT_FILTERS));
-  const aiRequests = useRef(new Map<string, ProviderRequest<Awaited<ReturnType<typeof askDmsDocumentsQuestion>>>>());
-  const semanticRequests = useRef(new Map<string, ProviderRequest<Awaited<ReturnType<typeof semanticSearchDmsDocuments>>>>());
+  const aiRequests = useRef(new Map<string, ReturnType<typeof askDmsDocumentsQuestion>>());
+  const semanticRequests = useRef(new Map<string, ReturnType<typeof semanticSearchDmsDocuments>>());
   useEffect(() => {mounted.current = true; return () => {mounted.current = false;};}, []);
   const onDenied = useCallback(() => {
     aiRequests.current.clear(); semanticRequests.current.clear();
@@ -129,7 +116,7 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
     if (query.trim().split(/\s+/).filter(Boolean).length >= AI_WORD_THRESHOLD) {
       setIsAiSearching(true);
       const key = query.trim();
-      const request = reuseProviderRequest(aiRequests.current, key, () => askDmsDocumentsQuestion(key));
+      const request = reusePendingSearch(aiRequests.current, key, () => askDmsDocumentsQuestion(key));
       void request.then(async result => {
         if (!current()) return;
         if (result.success && result.data) {const rows=await constrain(result.data.results);if(current()){setAiRows(rows.map(row => suggestion(row, row.matchReason || row.contentSnippet))); setAiIntent(result.data.intent);}} else setProviderFailed(true);
@@ -137,7 +124,7 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
     }
     if (active.semanticOn && query.trim()) {
       const key = query.trim();
-      const request = reuseProviderRequest(semanticRequests.current, key, () => semanticSearchDmsDocuments(key));
+      const request = reusePendingSearch(semanticRequests.current, key, () => semanticSearchDmsDocuments(key));
       void request.then(async result => {
         if (!current()) return;
         if (result.success && result.data) {const rows=await constrain(result.data,"semantic");if(current())setSemanticRows(rows.map(row => suggestion(row, row.aiSummarySnippet || row.matchReason)));} else setProviderFailed(true);

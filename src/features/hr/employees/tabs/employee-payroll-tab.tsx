@@ -4,6 +4,7 @@ import { RecordCollection } from "@/components/erp/table/record-collection";
 import { QueryReadBoundary } from "@/components/erp/query-read-boundary";
 import {PayrollReadScope,usePayrollReadScope, usePayrollPoint, usePayrollRecords} from "@/hooks/use-hr-payroll-records";
 import{PayrollRecordEditor}from'../payroll-record-editor';
+import {SalaryComponentReviews} from "../salary-component-reviews";
 import {SalaryReviewButton} from "../salary-review";
 import{HrChildRecoveryPanel}from'../hr-child-recovery-panel';
 import{useReadLifetime}from'@/hooks/use-read-lifetime';
@@ -39,7 +40,7 @@ import {
 import {
   invalidateHrEmployeePayroll,
   invalidateHrEmployeePayrollHolds,
-  invalidateHrEmployeeSalaryComponents,
+
   invalidateHrEmployeeSalaryRevisions,
   invalidateHrEmployeeWps,
 } from "@/lib/query/invalidation";
@@ -222,6 +223,7 @@ function SalaryComponentsSection({employeeId,authContext,canManage,onChildOpen}:
         )}
       </div>
 
+      {canManage && <SalaryComponentReviews employeeId={employeeId} identity={hrReadIdentity(authContext)} onDenied={scope.onDenied} onChildOpen={onChildOpen} enabled={uiRead1.ready && !dialogOpen}/>}
       <p className="text-xs text-muted-foreground">Component records retain their configured values. Dated, independently applied salary revisions may override Basic without rewriting these records; calculated salary values include those applied revisions.</p>
         <div className="divide-y text-sm">
           <RecordCollection presentation="embedded" {...uiRead1.collection} id="hr.employee-payroll-tab.SalaryComponentsSection.components" rows={components} fields={[{"id":"component_type_name_en","path":"component_type.name_en","label":"Component"},{"id":"effective_from","path":"effective_from","label":"Effective From"},{"id":"effective_to","path":"effective_to","label":"Effective To"}]} renderRecord={(comp) => (
@@ -257,7 +259,7 @@ function SalaryComponentsSection({employeeId,authContext,canManage,onChildOpen}:
 
 
     </div></QueryReadBoundary>
- {dialogOpen&&<PayrollRecordEditor kind="salary-component"employeeId={employeeId}authContext={authContext}target={target}canDispatch={()=>owner.active&&canManage&&uiRead1.canDispatch()}blocked={!canManage||!uiRead1.ready}retry={()=>{void uiRead1.refetch();}}onDenied={scope.onDenied}onClose={()=>setDialogOpen(false)}onSaved={()=>{if(!owner.active)return;invalidateHrEmployeeSalaryComponents(qc,employeeId);toast.success('Payroll change saved');}}/>}
+ {dialogOpen&&<PayrollRecordEditor kind="salary-component"employeeId={employeeId}authContext={authContext}target={target}canDispatch={()=>owner.active&&canManage&&uiRead1.canDispatch()}blocked={!canManage||!uiRead1.ready}retry={()=>{void uiRead1.refetch();}}onDenied={scope.onDenied}onClose={()=>setDialogOpen(false)}onSaved={()=>{if(!owner.active)return;void qc.invalidateQueries({queryKey:['hr','h06-component-reviews',employeeId]});toast.success('Salary component submitted for independent review');}}/>}
  </>;
 }
 

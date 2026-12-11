@@ -25,13 +25,13 @@ WHERE auth_user_id IN(SELECT id FROM auth.users WHERE email LIKE 't03-%@example.
 
 INSERT INTO public.permissions(permission_code,permission_name,module_code,action_code,administrator_scope)
 SELECT code,code,'HR','test','held' FROM unnest(ARRAY['hr.recruitment.manage','hr.employees.create','hr.employees.view.self',
- 'hr.employees.update','numbering.rules.generate','users.employee_link.manage']) code ON CONFLICT(permission_code) DO NOTHING;
+ 'hr.employees.update','numbering.rules.generate','users.employee_link.manage','hr.payroll.view','hr.payroll.manage']) code ON CONFLICT(permission_code) DO NOTHING;
 INSERT INTO public.roles(role_code,role_name,is_system_role)
 SELECT 't03_'||r,r,false FROM unnest(ARRAY['hr','accept','reader','self','number']) r;
 INSERT INTO public.role_permissions(role_id,permission_id)
 SELECT r.id,p.id FROM (VALUES
   ('t03_hr',ARRAY['hr.employment.lifecycle.manage','hr.employment.lifecycle.accept','hr.recruitment.manage','hr.recruitment.view','hr.employees.view','hr.employees.create','hr.employees.update','integrated.policy.view']),
-  ('t03_accept',ARRAY['hr.employment.lifecycle.accept','hr.employees.view','integrated.policy.view']),
+  ('t03_accept',ARRAY['hr.employment.lifecycle.accept','hr.employees.view','integrated.policy.view','hr.recruitment.manage','hr.payroll.view','hr.payroll.manage']),
   ('t03_reader',ARRAY['hr.employees.view']),('t03_self',ARRAY['hr.employees.view.self']),
   ('t03_number',ARRAY['numbering.rules.generate'])
 ) use_case(code,caps) JOIN public.roles r ON r.role_code=use_case.code
@@ -296,6 +296,12 @@ DO $$
 DECLARE draft jsonb;
 BEGIN
  PERFORM pg_temp.t03_actor(1);
+ BEGIN
+  UPDATE public.employees SET employee_status='terminated',inactive_date=pg_temp.t03_day(-1),inactive_reason='Synthetic direct termination' WHERE id=920001;
+  RAISE EXCEPTION 'Generic termination admitted with missing employment history';
+ EXCEPTION WHEN insufficient_privilege THEN
+  IF SQLERRM NOT LIKE '%reviewed departure lifecycle%' THEN RAISE; END IF;
+ END;
  draft:=public.t03_propose_employment_change(920001,(SELECT workspace_revision FROM public.employees WHERE id=920001),
   'confirm',pg_temp.t03_day(-15),NULL,NULL,NULL,NULL,'Existing staff record verified from this date',pg_temp.t03_op(30));
  PERFORM pg_temp.t03_actor(2);

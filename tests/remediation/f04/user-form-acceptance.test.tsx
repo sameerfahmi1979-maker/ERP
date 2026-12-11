@@ -21,7 +21,7 @@ import type { ReactNode } from 'react';
 import type { AuthContext } from '@/lib/rbac/check';
 import type { Role } from '@/types/domain';
 import { UserWorkspaceForm } from '@/features/users/user-workspace-form';
-const mount=()=>render(<UserWorkspaceForm mode="add" authContext={{profile:{id:1},permissionCodes:[],roleCodes:[]} as AuthContext} companies={[{id:1,legal_name_en:'Synthetic A',company_code:'A'},{id:2,legal_name_en:'Synthetic B',company_code:'B'}]} branches={[{id:11,owner_company_id:1,branch_name_en:'A1',branch_code:'A1'},{id:22,owner_company_id:2,branch_name_en:'B1',branch_code:'B1'}]}/>);
+const mount=()=>render(<UserWorkspaceForm mode="add" authContext={{profile:{id:1},isAccountActive:true,permissionCodes:['users.create','users.roles.assign'],roleCodes:['custom'],roleAssignments:[{roleId:7,roleCode:'custom',ownerCompanyId:null,branchId:null,permissionCodes:['users.create','users.roles.assign']}]} as AuthContext} companies={[{id:1,legal_name_en:'Synthetic A',company_code:'A'},{id:2,legal_name_en:'Synthetic B',company_code:'B'}]} branches={[{id:11,owner_company_id:1,branch_name_en:'A1',branch_code:'A1'},{id:22,owner_company_id:2,branch_name_en:'B1',branch_code:'B1'}]}/>);
 beforeEach(()=>{ctx.store=createWorkspaceDraftStore();});afterEach(cleanup);
 it('invite choice survives remount but a temporary password never does',()=>{
  const ui=mount();fireEvent.click(ui.getByRole('checkbox',{name:'Send Invite Email'}));fireEvent.input(ui.getByLabelText('Temporary Password'),{target:{value:'Synthetic-Not-A-Credential-42'}});ui.unmount();
@@ -32,7 +32,7 @@ it('role company change clears branch and both values survive the form remount',
  const next=mount();expect((next.getByLabelText('Role Scope: Company') as HTMLSelectElement).value).toBe('2');const scope=next.getByLabelText('Role Scope: Branch') as HTMLSelectElement;expect(scope.value).toBe('');expect(Array.from(scope.options).some(o=>o.value==='11')).toBe(false);
 });
 
-const adminForm=()=>render(<UserWorkspaceForm mode="add" authContext={{profile:{id:1},isAccountActive:true,permissionCodes:[],roleCodes:['system_admin'],roleAssignments:[{roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]} as AuthContext} roles={[
+const adminForm=()=>render(<UserWorkspaceForm mode="add" authContext={{profile:{id:1},isAccountActive:true,permissionCodes:[],roleCodes:['system_admin'],roleAssignments:[{roleId:1,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]} as AuthContext} roles={[
  {id:1,role_code:'system_admin',role_name:'System Administrator',is_active:true},
  {id:3,role_code:'company_admin',role_name:'Company Administrator',is_active:true},
  {id:4,role_code:'branch_admin',role_name:'Branch Administrator',is_active:true},

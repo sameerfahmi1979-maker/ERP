@@ -216,7 +216,8 @@ function WorkerControlCard({
     projectionConfirmedAt && Date.parse(projectionConfirmedAt) > Date.parse(state.runNowAt)
   ));
   const runRequestedAt = runProjectionCurrent ? projection?.runNowAt : state?.runNowAt;
-  const nextRunAt = projection?.schedule?.nextRunAt ?? state?.nextRunAt;
+  const nextRunAt = !state?.enabled || state.paused || state.mode === "observe" ? null
+    : projection?.schedule ? projection.schedule.nextRunAt : state.nextRunAt;
   const lastRun = projection?.lastRunAt && (!state?.lastRunAt || Date.parse(projection.lastRunAt) > Date.parse(state.lastRunAt))
     ? { at: projection.lastRunAt, status: projection.lastRunStatus }
     : { at: state?.lastRunAt, status: state?.lastRunStatus };
@@ -352,6 +353,7 @@ function WorkerControlCard({
             </button>
             <button type="button" onClick={event => prepare("run_now", event.currentTarget)}
               disabled={state.mode === "observe" || !state.enabled || state.paused || !!runRequestedAt
+                || projection?.windowOpen === false || projection?.workerGrantsPresent === false
                 || pending || !!draft || !settingsCurrent}>
               <Play size={15} aria-hidden="true" />Run now
             </button>
@@ -364,12 +366,13 @@ function WorkerControlCard({
         <dl className="ac-worker-settings">
           <div><dt>Mode</dt><dd>{modeLabels[state.mode]}{state.mode === "observe" && " · heartbeat only"}</dd></div>
           {agent === "dms.review" && <div><dt>Filing</dt><dd>Requires an active policy and a scheduled run</dd></div>}
-          <div><dt>Schedule</dt><dd>{workerScheduleLabel(state)}
+          <div><dt>Schedule</dt><dd>{!state.dailyTime && !state.windowStart ? "Always On" : "Scheduled"}
+            {" · "}{workerScheduleLabel(state)}
             {" · "}{state.timeZone}</dd></div>
           {state.windowStart && state.windowEnd && <div><dt>Working window</dt><dd>{state.windowStart} to {state.windowEnd}</dd></div>}
           {!children && <div><dt>Next run</dt><dd>{nextRunAt ? <GulfTime value={nextRunAt} /> : "No run scheduled"}</dd></div>}
           {runRequestedAt && <div><dt>Manual run requested</dt><dd><GulfTime value={runRequestedAt} /></dd></div>}
-          {!children && lastRun.at && <div><dt>Last run</dt><dd><GulfTime value={lastRun.at} />
+          {!children && lastRun.at && <div><dt>Last cycle</dt><dd><GulfTime value={lastRun.at} />
             {lastRun.status === "completed" ? " · Completed" : lastRun.status === "failed" ? " · Failed" : ""}</dd></div>}
           {!acknowledged && <div><dt>Control</dt><dd role="status">Waiting for the worker to apply this change</dd></div>}
         </dl>

@@ -16,7 +16,7 @@ function actor(codes=["reports.run","reports.export","reports.email","hr.employe
 }
 let schedule:Record<string,unknown>,rpc:ReturnType<typeof vi.fn>,ctx:AuthContext;
 const q={id:11,lease_owner:"worker",lease_token:"token",attempt_count:1,max_attempts:3,
- source_entity_id:5,report_schedule_run_id:13,source_revision:"revision",created_by:7} as DeliveryClaim;
+ to_emails:["recipient@example.invalid"],cc_emails:[],source_entity_id:5,report_schedule_run_id:13,source_revision:"revision",created_by:7} as DeliveryClaim;
 const signal=()=>new AbortController().signal;
 beforeEach(()=>{
  vi.clearAllMocks();ctx=actor();
@@ -84,6 +84,15 @@ describe("fresh queue and report permissions",()=>{
  it("never falls back to unbranded output",async()=>{
   mocks.brand.mockRejectedValue(Error("synthetic unavailable"));await expect(prepareScheduleMessage(q,signal())).rejects.toThrow();
   expect(mocks.render).not.toHaveBeenCalled();
+ });
+ it.each([{to_emails:["changed@example.invalid"]},{cc_emails:["changed@example.invalid"]},{bcc_emails:["changed@example.invalid"]}])("T26 refuses changed scheduled destinations %#",async patch=>{
+  await expect(prepareScheduleMessage({...q,...patch},signal())).rejects.toThrow();
+  expect(mocks.run).not.toHaveBeenCalled();
+ });
+ it("T26 refuses a new schedule revision after rendering",async()=>{
+  rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});
+  await expect(prepareScheduleMessage(q,signal())).rejects.toThrow();
+  expect(rpc).not.toHaveBeenCalledWith("f09_record_report_preparation",expect.anything());
  });
  it("rejects malformed recipients before expensive report work",async()=>{
   schedule.recipient_to=["not-email"];await expect(prepareScheduleMessage(q,signal())).rejects.toThrow();

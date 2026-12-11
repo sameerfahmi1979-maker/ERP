@@ -49,7 +49,7 @@ export const outsideWorkspace = z.object({
   orders: z.array(z.object({
     id, revision: id, state: text, supplier: nilId, supplier_name: nilText, reference: text, comparison: nilText,
     promised_return: text, estimate: amount, actual: amount, invoice: nilText, outcome: nilText,
-    dispatched: nilText, completed: nilText, returned: nilText, late: z.boolean(), can_approve: z.boolean(),
+    dispatched: nilText, completed: nilText, returned: nilText, late: z.boolean(), can_approve: z.boolean(), scope_stale: z.boolean().optional(),
     can_approve_variance: z.boolean(), can_stage_finance: z.boolean(),
     finance_receipt: z.object({ id, state: text, amount: z.number(), invoice: text, at: text }).nullable(),
     events: z.array(z.object({ action: text, at: nilText, recorded_at: text, reason: nilText, milestone: nilText, by: text,

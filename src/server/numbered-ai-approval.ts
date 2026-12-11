@@ -45,7 +45,8 @@ export async function approveDmsFourNumberedIntake(input:unknown,operationId:str
 
 function matchesFilingSource(request:z.infer<typeof aiApprovalInputSchema>,snapshot:z.infer<typeof aiApprovalSnapshotSchema>,actor:number){
  const {source}=snapshot;
- return source.uploaded_by!==actor&&source.owning_company_id===request.owningCompanyId&&source.owning_branch_id===request.owningBranchId
+ return source.id===request.uploadSessionId&&snapshot.type.id===request.documentTypeId&&!!snapshot.analysis_fingerprint
+  &&source.uploaded_by!==actor&&source.owning_company_id===request.owningCompanyId&&source.owning_branch_id===request.owningBranchId
   &&request.aiResultId!=null&&source.ai_result_id===request.aiResultId&&snapshot.analysis_result_id===request.aiResultId
   &&source.sha256_hash!=null&&(!request.prepared||source.sha256_hash.toLowerCase()===request.prepared.content_sha256);
 }
@@ -65,6 +66,7 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
    const grants=ctx.roleAssignments?.filter(a=>a.ownerCompanyId===request.owningCompanyId&&a.branchId===request.owningBranchId)
     .flatMap(a=>a.permissionCodes)??[];
    if(!ctx.isAccountActive||ctx.profile.must_change_password||hasPermission(ctx,'numbering.rules.generate')||
+    ctx.roleAssignments?.some(a=>a.permissionCodes.includes('numbering.rules.generate'))||
     !request.owningCompanyId||!request.owningBranchId||!request.aiResultId||request.allowDuplicate||
     !['dms.documents.upload','dms.documents.view','dms.documents.preview','dms.documents.review_ai','dms.documents.view.hr'].every(code=>grants.includes(code))||
     (request.prepared&&!matchesFilingSource(request,request.prepared,ctx.profile.id)))return preparationFailure(failure('42501'));
@@ -119,7 +121,7 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
   await storage.storage.from('dms-documents').upload(p.storage_path,original.blob,{contentType:original.proof.mime,upsert:false});
   const recheck=await reserve();
   const current=aiApprovalPlanSchema.safeParse(recheck.data);
-  if(recheck.error||!current.success||['documentId','documentNo','operation_id','upload_session_id','approve_run_id','storage_path','actor_id','auth_session_id'].some(key=>current.data[key as keyof typeof current.data]!==p[key as keyof typeof p]))return failure(recheck.error?.code,retained);
+  if(recheck.error||!current.success||['reference_id','documentId','documentNo','operation_id','upload_session_id','approve_run_id','storage_path','actor_id','auth_session_id'].some(key=>current.data[key as keyof typeof current.data]!==p[key as keyof typeof p]))return failure(recheck.error?.code,retained);
   if(current.data.completed){
    const replay=aiApprovalReceiptSchema.safeParse({documentId:p.documentId,documentNo:p.documentNo,upload_session_id:p.upload_session_id,operation_id:p.operation_id,
     approve_run_id:p.approve_run_id,file_id:current.data.file_id,completed:true,replayed:true});

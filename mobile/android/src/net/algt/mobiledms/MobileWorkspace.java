@@ -427,8 +427,16 @@ final class MobileWorkspace implements OfflineOrigin.Host {
             String note=a.value(comment);
             if(!approve && note.length()<5){comment.setError("Enter at least 5 characters.");comment.requestFocus();return;}
             dialog.dismiss();
-            a.run("Updating approval",()->a.api.call(object("op","approvalAction","documentId",documentId,
-                "approvalId",approvalId,"decision",approve?"approve":"reject","comment",note)),ignored->tasks("approvals",1));
+            JSONObject decision=object("op","approvalAction","documentId",documentId,
+                "approvalId",approvalId,"decision",approve?"approve":"reject","comment",note);
+            a.run("Updating approval",()->owner.api.dmsOnce(decision,owner::visible),receipt->{
+                String state=str(receipt,"approvalStatus");
+                boolean pending="pending_approval".equals(state);
+                if(receipt.optLong("approvalId")<=0 || !Boolean.valueOf(pending).equals(receipt.opt("pending"))
+                    || !(approve ? pending || "approved".equals(state) : "rejected".equals(state)))
+                    throw new java.io.IOException("The decision was not confirmed. Refresh approvals before trying again.");
+                tasks("approvals",1);
+            });
         }));
         a.showTrackedDialog(dialog);
     }
@@ -494,22 +502,46 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
 
     private void chooseReplacement(long requestId, long oldId, String query, Runnable parent) {
-        a.dms.onlinePage(TASK,parent,()->chooseReplacement(requestId,oldId,query,parent)); a.title("Choose renewed document");
-        EditText search = a.field(a.content, "Search replacement", query, 200, InputType.TYPE_CLASS_TEXT);
+        chooseReplacement(requestId, oldId, query, null, parent);
+    }
+
+    private void chooseReplacement(long requestId, long oldId, String query, Long before, Runnable parent) {
+        a.dms.onlinePage(TASK,parent,()->chooseReplacement(requestId,oldId,query,before,parent));
+        DmsWorkspace.Ticket owner=a.dms.current;
+        a.title("Choose renewed document");
+        EditText search = a.field(a.content, "Search replacement", query, 100, InputType.TYPE_CLASS_TEXT);
         a.action("Search", () -> chooseReplacement(requestId, oldId, a.value(search), parent), true);
         if (query.trim().isEmpty()) { a.subtitle("Search for the replacement already saved in DMS."); return; }
-        a.run("Finding replacements", () -> a.api.get(object("op", "documents", "search", query, "page", 1)), result -> {
+        a.run("Finding replacements", () -> owner.api.dmsOnce(object("op","renewalCandidates",
+            "requestId",requestId,"query",query,"before",before),owner::visible), result -> {
             JSONArray rows = result.getJSONArray("rows");
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject doc = rows.getJSONObject(i);
-                if (doc.optLong("id") == oldId) continue;
-                a.card(str(doc, "title"), join(str(doc, "number"), expiry(str(doc, "expiry"))), () -> a.dialogBuilder()
-                    .setTitle("Complete renewal with this document?").setMessage(join(str(doc, "title"), str(doc, "number")))
-                    .setNegativeButton("Cancel", null).setPositiveButton("Complete renewal", (d,w) -> a.run("Completing renewal",
-                        () -> a.api.call(object("op", "renewalComplete", "requestId", requestId, "replacementDocumentId", doc.optLong("id"), "notes", "Completed in ALGT ERP System")),
-                        ignored -> tasks("renewals", 1))).show());
+                long replacement=doc.getLong("id");
+                if (replacement==oldId || doc.getLong("original_document_id")!=oldId)
+                    throw new java.io.IOException("The renewal changed. Refresh your tasks.");
+                // Freeze the exact reviewed pair before confirmation, including a null expiry.
+                JSONObject completion=object("op","renewalComplete","requestId",requestId,
+                    "replacementDocumentId",replacement,"replacementVersionId",doc.getLong("current_version_id"),
+                    "originalDocumentId",oldId,"originalVersionId",doc.getLong("original_version_id"),
+                    "reviewDigest",doc.getString("review_digest"),"expiryDate",doc.get("expiry_date"),
+                    "notes","Completed in ALGT ERP System");
+                String details=join(str(doc,"document_no"),"Version ID "+doc.getLong("current_version_id"),expiry(str(doc,"expiry_date")));
+                a.card(str(doc,"title"),details,()->a.dialogBuilder()
+                    .setTitle("Complete renewal with this document?").setMessage(join(str(doc,"title"),details))
+                    .setNegativeButton("Cancel",null).setPositiveButton("Complete renewal",(d,w)->{
+                        if (!owner.visible() || a.busy) return;
+                        a.run("Completing renewal",()->owner.api.dmsOnce(completion,owner::visible),receipt->{
+                            if (receipt.optLong("renewalId")!=requestId || receipt.optLong("documentId")!=oldId
+                                || receipt.optLong("replacementDocumentId")!=replacement || !"renewed".equals(str(receipt,"status")))
+                                throw new java.io.IOException("The renewal was not confirmed. Refresh your tasks before trying again.");
+                            tasks("renewals",1);
+                        });
+                    }).show());
             }
-            a.subtitle("Only the first matching page is shown. Refine your search to locate the exact replacement.");
+            if (rows.length()==0) a.subtitle("No eligible documents found.");
+            long next=result.optLong("nextBefore");
+            if (next>0) a.action("More replacements",()->chooseReplacement(requestId,oldId,query,next,parent),false);
         });
     }
 

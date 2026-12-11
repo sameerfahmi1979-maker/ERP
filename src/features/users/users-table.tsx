@@ -23,6 +23,7 @@ import {
 import { formatRoleScopeLabel } from "@/lib/users/role-scope";
 import { cn } from "@/lib/utils";
 import { adminUpdateUserProfile, deleteUser } from "@/server/actions/users";
+import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
 import type { Branch, OwnerCompany, Role, UserWithRoles } from "@/types/domain";
 import type { ColumnDef } from "@tanstack/react-table";
 import { format } from "date-fns";
@@ -71,6 +72,8 @@ type UsersTableProps = {
   noRoleFilter?: boolean;
   roles?: Role[];
   canAssignGlobal?: boolean;
+  canAssignRoles?: boolean;
+  grantOptions?: { companies: UserCompanyOption[]; branches: UserBranchOption[] };
   roleChoicesAvailable?: boolean;
   companies?: OwnerCompany[];
   branches?: Branch[];
@@ -112,6 +115,8 @@ export function UsersTable({
   noRoleFilter = false,
   roles = [],
   canAssignGlobal = false,
+  canAssignRoles = false,
+  grantOptions,
   roleChoicesAvailable = true,
   companies = [],
   branches = [],
@@ -294,7 +299,7 @@ export function UsersTable({
                   <Pencil className="mr-2 h-4 w-4" />
                   Edit Profile
                 </DropdownMenuItem>
-                <DropdownMenuItem disabled={!roleChoicesAvailable} onClick={() => setAssigningRoleUser(user)}>
+                <DropdownMenuItem disabled={!canAssignRoles || !roleChoicesAvailable || user.id === userProfileId} onClick={() => setAssigningRoleUser(user)}>
                   <UserPlus className="mr-2 h-4 w-4" />
                   Assign Role
                 </DropdownMenuItem>
@@ -377,7 +382,7 @@ export function UsersTable({
         pageSizeOptions={[10, 25, 50, 100]}
       />
 
-      {roleChoicesAvailable && assigningRoleUser && (
+      {canAssignRoles && roleChoicesAvailable && assigningRoleUser && assigningRoleUser.id !== userProfileId && (
         <AssignRoleDialog
           user={assigningRoleUser}
           canAssignGlobal={canAssignGlobal}
@@ -386,8 +391,8 @@ export function UsersTable({
             if (!open) setAssigningRoleUser(null);
           }}
           roles={roles}
-          companies={companies}
-          branches={branches}
+          companies={grantOptions?.companies ?? []}
+          branches={grantOptions?.branches ?? []}
         />
       )}
 

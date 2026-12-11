@@ -31,3 +31,19 @@ it("renders the physical custody dates and flags independently under the Fleet w
   expect(html).toContain("Record actual return");
   expect(html).not.toContain("Release one hold");
 });
+
+it.each([false, true])("offers a loan decision only with per-request review eligibility %s", (eligible) => {
+  const workspace: CustodyWorkspace = {
+    asset: 1, asset_no: "T20", asset_name: "Synthetic Fleet", company: 2, category: "light_vehicle",
+    can_manage: true, can_plan: false, can_approve: true, can_hse: false, can_workshop: false, can_policy: false,
+    policies: [], policy_choices: null, signed_choices: [], commitments: [], holds: [],
+    loans: [{
+      id: 10, commitment: null, revision: null, employee_name: "Synthetic worker", site_name: "Synthetic site",
+      start: "2026-12-11T04:00:00Z", until: "2026-12-12T04:00:00Z", status: "pending", can_review: eligible,
+    }],
+  };
+  const html = renderToStaticMarkup(<FleetCustodyPanel workspace={workspace} choices={{ workers: [], sites: [] }} />);
+  expect(html.includes("Approve loan")).toBe(eligible);
+  expect(html).toContain("Transfer custody");
+  expect(html).toContain("Synthetic worker");
+});

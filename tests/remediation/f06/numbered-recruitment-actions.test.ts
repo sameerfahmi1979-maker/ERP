@@ -8,7 +8,7 @@ vi.mock('next/cache',()=>({revalidatePath:m.cache}));
 import {createJobRequisition,convertCandidateToEmployee} from '@/server/actions/hr/recruitment';
 const op='5e6a4fad-ad32-4c77-9774-78411fbdb954';
 const requisition={requisition_title:'Synthetic request',vacancies_count:1,requisition_status:'draft',priority:'normal'};
-const conversion={owner_company_id:10,joining_date:'2026-10-04',offer_id:61,offer_revision:'4',offer_terms_version:'1',requisition_id:62,employee_status:'active',emergency_contact_name:'Synthetic contact',emergency_contact_mobile:'0000000000'};
+const conversion={owner_company_id:10,joining_date:'2026-10-04',offer_id:61,offer_revision:'4',offer_terms_version:'1',requisition_id:62,employee_status:'inactive',emergency_contact_name:'Synthetic contact',emergency_contact_mobile:'0000000000'};
 const reqReceipt={id:41,requisition_code:'SYN-001',operation_id:op,replayed:false,reference_id:51};
 const conversionReceipt={employee_id:42,employee_code:'SYN-002',candidate_id:7,candidate_revision:'4',employee_revision:'1',link_id:43,operation_id:op,replayed:false,reference_id:52};
 const capabilities=['hr.recruitment.manage','hr.recruitment.view','hr.employees.create','hr.employees.view','hr.employees.update','numbering.rules.generate'];
@@ -51,4 +51,15 @@ it.each(w16RecruitmentCalls.flatMap(row=>['40003','08007'].map(code=>({...row,co
  expect(await run()).toMatchObject({success:false,uncertain:true});expect(m.rpc).toHaveBeenCalledOnce();
  expect(await run()).toMatchObject({success:true,data:{replayed:true}});expect(m.rpc.mock.calls[1]).toEqual(m.rpc.mock.calls[0]);
  if('candidate_id' in receipt)expect(m.rpc.mock.calls[1][1]).toEqual({p_candidate:7,p_operation:op,p_revision:'3',p_data:conversion});
+});
+
+it.each(['active','probation','terminated','suspended'])('rejects %s at the conversion boundary',async employee_status=>{
+ const result=await Reflect.apply(convertCandidateToEmployee,null,[7,{...conversion,employee_status},{operationId:op,revision:'3'}]);
+ expect(result.success).toBe(false);
+ expect(m.rpc).not.toHaveBeenCalled();
+});
+it('defaults a new hire to an inactive draft',async()=>{
+ m.rpc.mockResolvedValue({data:conversionReceipt,error:null});
+ await Reflect.apply(convertCandidateToEmployee,null,[7,{...conversion,employee_status:undefined},{operationId:op,revision:'3'}]);
+ expect(m.rpc).toHaveBeenCalledWith('convert_candidate_to_employee_atomic',expect.objectContaining({p_data:expect.objectContaining({employee_status:'inactive'})}));
 });

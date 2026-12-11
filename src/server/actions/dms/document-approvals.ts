@@ -20,6 +20,7 @@ export type ActionResult<T = unknown> = {
   error?: string;
   uncertain?: boolean;
   failure?: "workflow";
+  conflict?: boolean;
 };
 
 // ── Revalidation paths ────────────────────────────────────────────────────────
@@ -135,9 +136,14 @@ async function transitionApproval(documentId:number, approvalId:number|null, ope
     const supabase = await createClient();dispatched=true;
     const {data,error} = await supabase.rpc("f05_transition_document_approval", {document_id:documentId,approval_id:approvalId,operation,comment_text:comment??null,reason_text:reason??null});
     if (error?.code === "55000" && operation === "submit") return { success: false, failure: "workflow", error: workflowUnavailable };
-    if (error) return {success:false,uncertain:!(/^(?:22|23|42|P0|PT)[A-Z0-9]{3}$/.test(error.code??'')||error.code==='55000'),error:error.code==="PT409" ? "The reviewed content, workflow or approval changed. Refresh; withdraw and resubmit an outdated review before deciding." : error.code==="55000" ? "The workflow needs administrator review before this action can continue." : "The approval action was not confirmed. Check your access and refresh the document before retrying."};
+    if (error?.code === "PT409") return {success:false, conflict:true, uncertain:false,
+      error:"The reviewed content, workflow or approval changed. Refresh and review the current task before deciding."};
+    if (error) return {success:false,uncertain:!(/^(?:22|23|42|P0|PT)[A-Z0-9]{3}$/.test(error.code??'')||error.code==='55000'),error:error.code==="55000" ? "The workflow needs administrator review before this action can continue." : "The approval action was not confirmed. Check your access and refresh the document before retrying."};
     const parsed=z.object({approvalId:positiveInt,approvalStatus:z.enum(['pending_approval','approved','rejected','withdrawn']),pending:z.boolean(),requiresRole:z.string().nullable()}).strict().safeParse(data);
-    if(!parsed.success||parsed.data.pending!==(parsed.data.approvalStatus==='pending_approval'))return {success:false,uncertain:true,error:'The approval outcome could not be verified. Refresh before another action.'};
+    if(!parsed.success || parsed.data.pending!==(parsed.data.approvalStatus==='pending_approval') ||
+        !Number.isSafeInteger(parsed.data.approvalId) ||
+        (operation==='approve' && !['pending_approval','approved'].includes(parsed.data.approvalStatus)) ||
+        (operation==='reject' && parsed.data.approvalStatus!=='rejected'))return {success:false,uncertain:true,error:'The approval outcome could not be verified. Refresh before another action.'};
     return {success:true,data:parsed.data};
   }catch{return {success:false,uncertain:dispatched,error:'The approval response is unavailable. Refresh this document to reconcile its current stage before retrying.'};}
 }
@@ -465,7 +471,7 @@ export async function approveDocument(
     };
 
     if (d.approval_status !== "pending_approval") {
-      return { success: false, error: "Document is not pending approval" };
+      return { success: false, conflict: true, error: "This document is no longer pending approval. Refresh the task." };
     }
     if (["archived", "deleted"].includes(d.status)) {
       return { success: false, error: "Cannot approve an archived or deleted document" };
@@ -519,8 +525,8 @@ export async function rejectDocument(
   documentId: number,
   approvalId: number,
   input: { reason: string; comment?: string },
-): Promise<ActionResult> {
-  let confirmed:ActionResult|undefined;
+): Promise<ActionResult<ApprovalTransition>> {
+  let confirmed:ActionResult<ApprovalTransition>|undefined;
   try {
     const validDoc = positiveInt.safeParse(documentId);
     const validAp = positiveInt.safeParse(approvalId);
@@ -553,7 +559,7 @@ export async function rejectDocument(
     };
 
     if (d.approval_status !== "pending_approval") {
-      return { success: false, error: "Document is not pending approval" };
+      return { success: false, conflict: true, error: "This document is no longer pending approval. Refresh the task." };
     }
     if (["archived", "deleted"].includes(d.status)) {
       return { success: false, error: "Cannot reject an archived or deleted document" };
@@ -564,7 +570,7 @@ export async function rejectDocument(
 
     const transition = await transitionApproval(documentId, approvalId, "reject", parsed.data.comment, parsed.data.reason);
     if (!transition.success || !transition.data) return transition;
-    confirmed={success:true};
+    confirmed={success:true,data:transition.data};
 
 
 
@@ -584,7 +590,7 @@ export async function rejectDocument(
     revalidatePath(PATHS.dmsApprovals);
     revalidatePath(PATHS.notifications);
 
-    return { success: true };
+    return confirmed;
   } catch (err) {
     logger.error("rejectDocument error", err);
     if(confirmed)return confirmed;

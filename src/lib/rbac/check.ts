@@ -7,9 +7,9 @@ import type { UserProfile } from "@/types/domain";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logger } from "@/lib/logger";
-import { hasPermission } from "./scope";
+import { hasGlobalPermission, hasPermission, hasPermissionsInScope, requiresGlobalPermission, type PermissionScope } from "./scope";
 import { assignmentScopeError } from "./administrator-policy";
-export { canUseApplication, hasRole, hasPermission, isGlobalAdmin, hasGlobalPermission, hasPermissionInScope } from "./scope";
+export { canUseApplication, hasRole, hasPermission, isGlobalAdmin, hasGlobalPermission, hasPermissionInScope, hasPermissionsInScope, hasTransferPermission, type PermissionScope } from "./scope";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -115,15 +115,22 @@ type AuthGraph = z.infer<typeof authGraph>;
 /** Internal worker entry point. Never expose this through a Server Action. */
 export async function getAuthContextForProfileId(profileId: number): Promise<AuthContext> {
   if (!Number.isSafeInteger(profileId) || profileId <= 0) throw new Error("Invalid principal");
-  const { data: profile, error } = await createAdminClient().from("user_profiles")
-    .select("*").eq("id", profileId).maybeSingle();
-  if (error || !profile) throw new Error("Principal not found");
-  const ctx = await buildAuthContext(profile as UserProfile, null);
+  const admin = createAdminClient();
+  const { data: profile, error } = await admin.from("user_profiles")
+    .select("auth_user_id").eq("id", profileId).maybeSingle();
+  if (error || !profile?.auth_user_id) throw new Error("Principal not found");
+  // Resolve the complete graph in one snapshot, including active tenant membership.
+  // Recheck both identifiers in case the profile changed between these two reads.
+  const result = await admin.rpc("erp_current_auth_graph", { p_auth_user_id: profile.auth_user_id });
+  const graph = authGraphEnvelope.safeParse(result.data);
+  if (result.error || !graph.success || graph.data.profile.id !== profileId ||
+      graph.data.profile.auth_user_id !== profile.auth_user_id) throw new Error("Unable to resolve authorization context");
+  const ctx = await buildAuthContext(graph.data.profile as UserProfile, null, graph.data);
   assertAccountActive(ctx);
   return ctx;
 }
 
-async function buildAuthContext(profile: UserProfile, email: string | null, graph?: AuthGraph): Promise<AuthContext> {
+async function buildAuthContext(profile: UserProfile, email: string | null, graph: AuthGraph): Promise<AuthContext> {
   const rawStatus = profile.status as string;
   const accountStatus: AccountStatus =
     rawStatus === "active" || rawStatus === "inactive" || rawStatus === "suspended"
@@ -132,10 +139,11 @@ async function buildAuthContext(profile: UserProfile, email: string | null, grap
   const isAccountActive = accountStatus === "active";
   if (!isAccountActive || profile.must_change_password === true) return { profile, email, roleCodes: [], permissionCodes: [], roleAssignments: [], globalPermissionCodes: [], accountStatus, isAccountActive };
 
-  const { assignments, roles, links, permissions } = graph ?? await readWorkerAuthGraph(profile.id);
+  const { assignments, roles, links, permissions } = graph;
   const roleNames = new Map(roles.map(role => [role.id, role.role_code]));
   const validAssignments = assignments.filter(assignment =>
-    !assignmentScopeError(roleNames.get(assignment.role_id) ?? "", assignment.owner_company_id, assignment.branch_id));
+    assignment.role_id > 0 && !!roleNames.get(assignment.role_id)?.trim() &&
+    !assignmentScopeError(roleNames.get(assignment.role_id)!, assignment.owner_company_id, assignment.branch_id));
   const assignedRoles = new Set(validAssignments.map(assignment => assignment.role_id));
   const globalRoles = new Set(validAssignments
     .filter(assignment => assignment.owner_company_id === null && assignment.branch_id === null)
@@ -162,7 +170,7 @@ async function buildAuthContext(profile: UserProfile, email: string | null, grap
       const global = globalRoles.has(roleId);
       if (global) globalPermissionSet.add(code);
       // These capabilities require global authority even when attached to a scoped role.
-      if (global || (code !== "erp.admin" && !code.startsWith("settings.") && !code.startsWith("numbering.rules.") && !["roles.manage", "permissions.manage"].includes(code))) permissionSet.add(code);
+      if (global || !requiresGlobalPermission(code)) permissionSet.add(code);
     }
   }
 
@@ -186,32 +194,6 @@ async function buildAuthContext(profile: UserProfile, email: string | null, grap
       permissionCodes: rolePermissions.get(assignment.role_id) ?? [],
     })),
   };
-}
-
-// Worker workflows identify their principal by profile ID and keep their
-// existing transport. Reuse the same scope and capability mapping above.
-async function readWorkerAuthGraph(profileId: number): Promise<AuthGraph> {
-  const admin = createAdminClient();
-  const assignments = await admin.from("user_roles").select("role_id, owner_company_id, branch_id")
-    .eq("user_profile_id", profileId).eq("is_active", true);
-  if (assignments.error) throw new Error("Unable to resolve role assignments");
-
-  const roleIds = (assignments.data ?? []).map(row => row.role_id as number).filter(Boolean);
-  if (roleIds.length === 0) return { assignments: assignments.data ?? [], roles: [], links: [], permissions: [] };
-
-  const roles = await admin.from("roles").select("id, role_code").in("id", roleIds).eq("is_active", true);
-  if (roles.error) throw new Error("Unable to resolve active roles");
-  const activeRoleIds = (roles.data ?? []).map(row => row.id as number).filter(Boolean);
-  if (activeRoleIds.length === 0) return { assignments: assignments.data ?? [], roles: roles.data ?? [], links: [], permissions: [] };
-
-  const links = await admin.from("role_permissions").select("role_id, permission_id").in("role_id", activeRoleIds);
-  if (links.error) throw new Error("Unable to resolve role permissions");
-  const permissionIds = (links.data ?? []).map(row => row.permission_id as number).filter(Boolean);
-  if (permissionIds.length === 0) return { assignments: assignments.data ?? [], roles: roles.data ?? [], links: links.data ?? [], permissions: [] };
-
-  const permissions = await admin.from("permissions").select("id, permission_code").in("id", permissionIds).eq("is_active", true);
-  if (permissions.error) throw new Error("Unable to resolve permissions");
-  return { assignments: assignments.data ?? [], roles: roles.data ?? [], links: links.data ?? [], permissions: permissions.data ?? [] };
 }
 
 // ── Boolean helpers ───────────────────────────────────────────────────────────
@@ -266,16 +248,21 @@ export async function requireActiveAuthContext(): Promise<AuthContext> {
 // ── Permission guards ─────────────────────────────────────────────────────────
 
 /**
- * Requires a valid active session + the specified permission.
+ * Without an explicit database-resolved record scope, require global authority.
  * Throws if account is inactive/suspended (USERS.1) or permission missing.
  */
-export async function requirePermission(permissionCode: string): Promise<AuthContext> {
+export async function requirePermission(
+  permissionCode: string, scope?: PermissionScope, sensitivity: readonly string[] = [],
+): Promise<AuthContext> {
   const ctx = await getAuthContext();
   if (!ctx.profile) {
     throw new Error("Unauthorized");
   }
   assertAccountActive(ctx);
-  if (!hasPermission(ctx, permissionCode)) {
+  const allowed = scope === undefined
+    ? sensitivity.length === 0 && hasGlobalPermission(ctx, permissionCode)
+    : hasPermissionsInScope(ctx, [permissionCode, ...sensitivity], scope.companyId, scope.branchId);
+  if (!allowed) {
     throw new Error("Forbidden");
   }
   return ctx;

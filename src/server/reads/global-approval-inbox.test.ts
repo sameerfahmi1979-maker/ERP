@@ -1,0 +1,219 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthContext } from "@/lib/rbac/check";
+import type { WorkQueuePage, WorkQueueScope } from "@/lib/operations/work-queue-contract";
+import { canViewApprovalInbox, orderApprovals, type ApprovalItem } from "@/lib/global-approvals/inbox";
+import { readApprovalInbox } from "./global-approval-inbox";
+import { eligibleKinds, readWorkflowItem } from "./global-approval-workflows";
+
+const mocks = vi.hoisted(() => ({
+  auth: vi.fn(), documents: vi.fn(), hr: vi.fn(), time: vi.fn(), from: vi.fn(), rpc: vi.fn(), queue: vi.fn(), scopes: vi.fn(),
+  payroll: vi.fn(), exit: vi.fn(), fleet: vi.fn(), workshop: vi.fn(), recovery: vi.fn(),
+}));
+vi.mock("@/lib/rbac/check", () => ({ getAuthContext: mocks.auth }));
+vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ rpc: mocks.rpc, from: mocks.from }) }));
+vi.mock("./dms-approvals", () => ({ readDmsApprovals: mocks.documents }));
+vi.mock("./hr-action-inquiries", () => ({ readHrActionInquiry: mocks.hr }));
+vi.mock("./hr-time", () => ({ readHrTime: mocks.time }));
+vi.mock("./work-queues", () => ({ readWorkQueue: mocks.queue, readWorkQueueScopes: mocks.scopes }));
+vi.mock("@/server/actions/hr/payroll-approvals", () => ({ readPayrollReview: mocks.payroll }));
+vi.mock("@/server/actions/hr/final-settlement", () => ({ readExitWorkspace: mocks.exit }));
+vi.mock("@/server/actions/fleet/trip-allowances", () => ({ readAllowanceOrder: mocks.fleet }));
+vi.mock("@/server/actions/workshop/workshop", () => ({ readWorkshopAsset: mocks.workshop }));
+vi.mock("@/server/actions/hr/recoveries", () => ({ readRecoveryWorkspace: mocks.recovery }));
+
+function actor(...permissionCodes: string[]): AuthContext {
+  return {
+    profile: { id: 5, auth_user_id: "actor", must_change_password: false } as AuthContext["profile"],
+    email: null, accountStatus: "active", isAccountActive: true, permissionCodes, roleCodes: ["reviewer"],
+    roleAssignments: [{ roleCode: "reviewer", roleId: 1, ownerCompanyId: 11, branchId: 22, permissionCodes }],
+  };
+}
+const scope: WorkQueueScope = {
+  company: 11, branch: 22, company_name: "Test company", branch_name: "Test branch",
+  kinds: ["payroll", "workshop", "recovery", "proof", "exit"],
+};
+const reviewId = "dd8afea0-97fd-454c-a1d9-038be466b43a";
+const payroll: WorkQueuePage["rows"][number] = {
+  kind: "payroll", source_type: "payroll-review", source_id: reviewId, reference: "Payroll 2026-11",
+  title: "Payroll approval", responsible: "Approver", assignee: null, action: "Review exact version",
+  state: "submitted", opened_on: "2026-11-25", due_on: null, overdue_days: null, age_days: 3,
+  evidence: "in-workflow", href: "/admin/hr/payroll/approvals?scope=11.22&month=2026-11&review=" + reviewId,
+};
+function doc(id: number) {
+  return { documentId: id, currentApprovalId: 1000 + id, documentNo: "DOC-" + id, title: "Document " + id,
+    approvalStatus: "pending_approval", canAct: true, isRedacted: false, submittedAt: null, ownerName: "private" };
+}
+const documents = (rows: object[], totalCount = rows.length) => ({
+  success: true, data: { criteria: { mode: "queue" }, rows, totalCount },
+});
+const hr = (rows: object[]) => ({ success: true, data: { kind: "approvals", rows, totalCount: rows.length } });
+const request = { id: 1, employee_id: 45, request_status: "pending", approval_type: "hr_action", request_title: "Work change", requested_at: "2026-11-25T00:00:00Z" };
+
+beforeEach(() => { vi.resetAllMocks(); });
+
+describe("current user's consolidated approvals", () => {
+  it("denies ungranted, inactive and forced-change users before reading queues", async () => {
+    const context = actor("dms.approvals.act");
+    expect(canViewApprovalInbox(actor("hr.actions.view"))).toBe(false);
+    expect(await readApprovalInbox({ ...context, isAccountActive: false })).toBeNull();
+    expect(await readApprovalInbox({ ...context, profile: { ...context.profile!, must_change_password: true } })).toBeNull();
+    expect(mocks.documents).not.toHaveBeenCalled();
+    expect(mocks.scopes).not.toHaveBeenCalled();
+  });
+
+  it("combines permitted native work only, excludes observer, restricted, stale and unassigned cases", async () => {
+    const context = actor("dms.approvals.act", "hr.actions.view", "hr.actions.manage");
+    mocks.auth.mockResolvedValue(context);
+    mocks.documents.mockResolvedValue(documents([doc(1), { ...doc(2), canAct: false }, { ...doc(3), isRedacted: true },
+      { ...doc(4), currentApprovalId: null }, { ...doc(5), approvalStatus: "approved" }]));
+    mocks.hr.mockResolvedValue(hr([request, { ...request, id: 2, request_title: "No authority" }]));
+    mocks.rpc.mockResolvedValue({ data: [{ id: 1, revision: 2, can_approve: false, can_reject: true }] });
+    const result = await readApprovalInbox(context);
+    expect(result?.items).toHaveLength(2);
+    expect(result?.items.find(item => item.id === "document/1001")?.target).toEqual({
+      kind: "document", documentId: 1, approvalId: 1001, href: null,
+    });
+    expect(result?.items.find(item => item.id === "employee/1")?.target).toEqual({
+      kind: "employee", employeeId: 45, requestId: 1, approve: false, reject: true,
+    });
+    expect(mocks.rpc).toHaveBeenCalledWith("global_hr_inbox_authority", { p_kind: "approval", p_ids: [1, 2] });
+    expect(JSON.stringify(result)).not.toMatch(/private|No authority/);
+    expect(mocks.scopes).not.toHaveBeenCalled();
+  });
+
+  it("loads leave, attendance and overtime in distinct batches, projecting no medical or employee name fields", async () => {
+    const context = actor("hr.leave.view", "hr.leave.manage", "hr.attendance.view", "hr.attendance.manage");
+    mocks.auth.mockResolvedValue(context);
+    const row = { id: 7, employee_id: 45, approval_status: "pending" };
+    mocks.time.mockImplementation(async ({ kind }) => ({ success: true, data: { kind, totalCount: 1,
+      rows: [kind === "leave" ? { ...row, start_date: "2026-11-01", end_date: "2026-11-02", total_days: 2,
+        employee: { full_name_en: "Private subject" }, leave_type: { name_en: "Medical absence" } }
+        : { ...row, attendance_date: "2026-11-02", total_hours: 7 }] } }));
+    const overtime = { select: vi.fn().mockReturnThis(), is: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(), range: vi.fn().mockResolvedValue({ count: 1, data: [
+        { ...row, overtime_date: "2026-11-03", hours: 2, workspace_revision: 4 },
+      ] }) };
+    mocks.from.mockReturnValue(overtime);
+    mocks.rpc.mockResolvedValue({ data: [{ id: 7, revision: 4, can_approve: true, can_reject: true }] });
+    const result = await readApprovalInbox(context);
+    expect(result?.items.map(item => item.id)).toEqual(["attendance-summary/7", "leave-request/7", "overtime/7"]);
+    expect(result?.items[0].target).toMatchObject({ approve: true, reject: false });
+    expect(mocks.rpc).toHaveBeenCalledTimes(3);
+    expect(mocks.from).toHaveBeenCalledWith("employee_overtime_records");
+    expect(JSON.stringify(result)).not.toMatch(/Private subject|Medical absence/);
+  });
+
+  it("rejects duplicate and foreign authority claims without exposing their native records", async () => {
+    const context = actor("hr.actions.view", "hr.actions.manage");
+    mocks.auth.mockResolvedValue(context);
+    mocks.hr.mockResolvedValue(hr([request]));
+    const grant = { id: 1, revision: 2, can_approve: true, can_reject: false };
+    for (const data of [[grant, grant], [{ ...grant, id: 99 }], [{ ...grant, can_approve: null }]]) {
+      mocks.rpc.mockResolvedValue({ data });
+      const result = await readApprovalInbox(context);
+      expect(result?.items).toEqual([]);
+      expect(result?.warnings[0].reason).toBe("unavailable");
+    }
+  });
+
+  it("does not expose a stale result after a sibling scope change or session revocation", async () => {
+    const context = actor("dms.approvals.act");
+    mocks.documents.mockResolvedValue(documents([doc(1)]));
+    mocks.auth.mockResolvedValueOnce({ ...context, roleAssignments: [{ ...context.roleAssignments![0], branchId: 23 }] })
+      .mockResolvedValueOnce({ ...context, profile: null });
+    expect(await readApprovalInbox(context)).toBeNull();
+    expect(await readApprovalInbox(context)).toBeNull();
+  });
+
+  it("keeps authorized results when a separate authority check fails, without leaking its data or error", async () => {
+    const context = actor("hr.actions.view", "hr.actions.manage", "dms.approvals.act", "dms.documents.view");
+    mocks.auth.mockResolvedValue(context);
+    mocks.documents.mockResolvedValue(documents([doc(3)]));
+    mocks.hr.mockResolvedValue(hr([request]));
+    mocks.rpc.mockResolvedValue({ data: true, error: { message: "internal diagnostic" } });
+    const result = await readApprovalInbox(context);
+    expect(result?.items.map(item => item.id)).toEqual(["document/1003"]);
+    expect(result?.warnings).toEqual([{ label: "HR requests", href: "/admin/hr/actions/approvals", reason: "unavailable" }]);
+    expect(JSON.stringify(result)).not.toMatch(/Work change|internal diagnostic/);
+  });
+
+  it("scans past a nonactionable first page and detects count drift", async () => {
+    const context = actor("dms.approvals.act", "dms.documents.view");
+    mocks.auth.mockResolvedValue(context);
+    const first = documents(Array.from({ length: 100 }, (_, index) => ({ ...doc(index + 1), canAct: false })), 101);
+    mocks.documents.mockResolvedValueOnce(first).mockResolvedValueOnce(documents([doc(101)], 101))
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(documents([], 100));
+    const result = await readApprovalInbox(context);
+    expect(result?.items[0].target).toMatchObject({ href: "/dms/documents/record/101" });
+    const changed = await readApprovalInbox(context);
+    expect(changed?.items).toEqual([]);
+    expect(changed?.warnings[0].reason).toBe("unavailable");
+  });
+
+  it("labels a bounded result as incomplete and points to its native continuation", async () => {
+    const context = actor("dms.approvals.act");
+    mocks.auth.mockResolvedValue(context);
+    mocks.documents.mockImplementation(async ({ page }) =>
+      documents(Array.from({ length: 100 }, (_, i) => doc((page - 1) * 100 + i + 1)), 501));
+    const result = await readApprovalInbox(context);
+    expect(result?.items).toHaveLength(500);
+    expect(result?.warnings).toEqual([{ label: "Documents", href: "/dms/approvals", reason: "incomplete" }]);
+  });
+
+  it("keeps one case per owning decision and gives overdue work precedence", async () => {
+    const context = actor("hr.payroll.run.approve");
+    mocks.auth.mockResolvedValue(context);
+    mocks.scopes.mockResolvedValue({ status: "ok", data: [scope, scope] });
+    mocks.queue.mockResolvedValue({ status: "ok", data: { rows: [payroll], total: 1 } });
+    mocks.payroll.mockResolvedValue({ can_approve: true, review: { id: reviewId, state: "submitted", actions: ["approve"], number: 7 } });
+    const result = await readApprovalInbox(context);
+    expect(result?.items).toHaveLength(1);
+    expect(result?.items[0].title).toContain("Version 7");
+    const first = result!.items[0];
+    const overdue: ApprovalItem = { ...first, id: "late", due: "2026-12-01", overdue: true };
+    expect(orderApprovals([first, overdue])[0]).toBe(overdue);
+  });
+});
+
+describe("native worklist authorization", () => {
+  it("never unions two companies or sibling branches, and refuses mismatched workflow links", async () => {
+    const context = actor("hr.payroll.run.approve");
+    context.roleAssignments!.push({ ...context.roleAssignments![0], ownerCompanyId: 13, branchId: 27 });
+    expect(eligibleKinds(context, scope)).toEqual(["payroll"]);
+    expect(eligibleKinds(context, { ...scope, branch: 27 })).toEqual([]);
+    expect(eligibleKinds(context, { ...scope, company: 13 })).toEqual([]);
+    for (const href of ["//other.invalid", payroll.href.replace("11.22", "11.27"), payroll.href.replace(reviewId, "wrong")]) {
+      expect(await readWorkflowItem(context, scope, { ...payroll, href })).toBeNull();
+    }
+    expect(mocks.payroll).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh action on the exact payroll version and never promotes oversight to a decision", async () => {
+    const context = actor("hr.payroll.run.approve");
+    mocks.payroll.mockResolvedValueOnce({ can_approve: true, review: { id: reviewId, state: "submitted", actions: ["withdraw"] } })
+      .mockResolvedValueOnce({ can_approve: true, review: { id: reviewId, state: "approved", actions: ["approve"] } });
+    expect(await readWorkflowItem(context, scope, payroll)).toBeNull();
+    expect(await readWorkflowItem(context, scope, payroll)).toBeNull();
+    expect(mocks.payroll).toHaveBeenCalledWith({ company: 11, branch: 22, month: "2026-11-01", review: reviewId });
+  });
+
+  it("checks the actual Fleet exception, independent QC, recovery case and exit action", async () => {
+    const context = actor("fleet.allowance.approve", "workshop.jobs.release", "hr.recovery.review", "hr.exit.settlement.view", "hr.exit.settlement.approve");
+    const base = { ...payroll, source_id: "42" };
+    const proof = { ...base, kind: "proof", source_type: "trip-leg", state: "pending-exception-review",
+      href: "/modules/fleet/allowances?order=9", evidence: "available" } as const;
+    mocks.fleet.mockResolvedValue({ id: 9, can_approve: true, legs: [{ id: 42, exceptions: [{ state: "pending", can_decide: true }] }] });
+    expect(await readWorkflowItem(context, scope, proof)).toMatchObject({ area: "Fleet proof" });
+    expect(await readWorkflowItem(context, scope, { ...proof, evidence: "restricted" })).toBeNull();
+    const job = { ...base, kind: "workshop", source_type: "workshop-job", state: "qc", href: "/modules/workshop?asset=9&before=6" } as const;
+    mocks.workshop.mockResolvedValue({ asset: 9, cases: [{ id: 5, release: true, jobs: [{ id: 42, state: "qc", independent_qc: false }] }] });
+    expect(await readWorkflowItem(context, scope, job)).toBeNull();
+    const recovery = { ...base, kind: "recovery", source_type: "recovery-case", state: "hr-review",
+      href: "/admin/hr/operations/recoveries?branch=22&month=2026-11&case=42" } as const;
+    mocks.recovery.mockResolvedValue({ can_review: true, case: { id: 42, hr_basis: "allowed" } });
+    expect(await readWorkflowItem(context, scope, recovery)).toMatchObject({ area: "Recoveries" });
+    const exit = { ...base, kind: "exit", source_type: "exit-case", state: "submitted", href: "/admin/hr/actions/final-settlement?scope=11.22&eos=42" } as const;
+    mocks.exit.mockResolvedValue({ access: { approve: true }, selected: { id: 42, actions: ["withdraw"], cases: [], approval: null, draft: null } });
+    expect(await readWorkflowItem(context, scope, exit)).toBeNull();
+  });
+});

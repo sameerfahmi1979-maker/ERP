@@ -80,10 +80,13 @@ function monitorState(runtime: Monitor["runtimes"][number] | undefined): Omit<Mo
   }
   if (runtime.enabled === false) return { label: "Off", status: "off" };
   if (runtime.paused) return { label: "Paused", status: "paused" };
+  if (runtime.workerGrantsPresent === false) return { label: "Worker authority missing", status: "degraded" };
   if (runtime.heartbeatStatus === "offline") return { label: "Offline", status: "offline" };
   if (runtime.heartbeatStatus === "stale") return { label: "Stale heartbeat", status: "stale" };
   if (runtime.discoveryActive) return { label: "Scanning SharePoint", status: "running" };
   if (runtime.queue.running > 0) return { label: "Running", status: "running" };
+  if (runtime.windowOpen === false) return { label: "Working window closed", status: "scheduled" };
+  if (runtime.mode === "observe") return { label: "Heartbeat only", status: "idle" };
   if (runtime.queue.waiting > 0) return { label: "Waiting", status: "waiting" };
   if (runtime.queue.held > 0) return { label: "Attention required", status: "review" };
   if (runtime.schedule?.nextRunAt) return { label: "Scheduled", status: "scheduled" };
@@ -478,10 +481,16 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
                   ? <>{runtime.heartbeatStatus === "offline" ? "Offline · " : runtime.heartbeatStatus === "stale" ? "Stale · " : null}
                     <time dateTime={runtime.heartbeatAt}>{dateTime.format(new Date(runtime.heartbeatAt))} GST</time></>
                   : runtime.heartbeatStatus === "offline" ? "Offline" : "Unavailable"}</dd></div>
-                <div><dt>Last run</dt><dd>{runtime.lastRunAt
+                <div><dt>Last cycle</dt><dd>{runtime.lastRunAt
                   ? <><time dateTime={runtime.lastRunAt}>{dateTime.format(new Date(runtime.lastRunAt))} GST</time>
                     {runtime.lastRunStatus === "completed" ? " · Completed" : runtime.lastRunStatus === "failed" ? " · Failed" : ""}</>
                   : "Unavailable"}</dd></div>
+                {runtime.stage === "intake" && <div><dt>Last successful scan</dt><dd>{runtime.lastScanAt
+                  ? <time dateTime={runtime.lastScanAt}>{dateTime.format(new Date(runtime.lastScanAt))} GST</time>
+                  : runtime.lastScanAt === null ? "None recorded" : "Unavailable"}</dd></div>}
+                <div><dt>Last completed job</dt><dd>{runtime.lastWorkAt
+                  ? <time dateTime={runtime.lastWorkAt}>{dateTime.format(new Date(runtime.lastWorkAt))} GST</time>
+                  : runtime.lastWorkAt === null ? "None visible" : "Unavailable"}</dd></div>
                 <div><dt>Next run</dt><dd>{runtime.schedule?.nextRunAt
                   ? <time dateTime={runtime.schedule.nextRunAt}>{dateTime.format(new Date(runtime.schedule.nextRunAt))} GST</time>
                   : runtime.schedule ? "No run scheduled" : "Unavailable"}</dd></div>

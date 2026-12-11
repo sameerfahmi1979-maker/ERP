@@ -3,6 +3,7 @@ import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { listExitScopes, readExitWorkspace } from "@/server/actions/hr/final-settlement";
 import { ExitSettlementCommand } from "./exit-settlement-command";
+import { TreasuryReleaseReview } from "../payroll-settlement/treasury-release-review";
 import { ExitAdjustments, ExitPolicies } from "./exit-configuration";
 import {
   caseUrl, commandOptions, dateLabel, exitPath, label, maskedReference, money, positiveInteger, scopeKey, selectClassName,
@@ -203,6 +204,12 @@ function ExitDetail({ caseDetails, scope, access }: { caseDetails: ExitCase; sco
       <div className="space-y-4">
         <Settlement caseDetails={caseDetails} />
         <Payment caseDetails={caseDetails} />
+        {access.pay && caseDetails.approval?.state === "approved" && caseDetails.clearance.blocking_count === 0
+          && caseDetails.payment?.state === "unstarted" && caseDetails.payment_channels.map(channel =>
+            (channel === "exit-bank-transfer" || channel === "exit-cheque") && caseDetails.approval &&
+            <TreasuryReleaseReview key={caseDetails.approval.version + channel}
+              release={{ workflow: "exit", subject: caseDetails.approval.version, lane: channel }}
+              label={label(channel)} />)}
       </div>
       <div className="space-y-4">
         <Clearance caseDetails={caseDetails} />

@@ -9,6 +9,7 @@ import {
 } from "@/lib/hr/payroll/settlement-contract";
 import { listPayrollSettlementScopes, readPayrollBankHistory, readPayrollSettlement } from "@/server/actions/hr/payroll-settlement";
 import { AllocationForm, HandoffForm, PrepareFiles, RecordPaymentForm, ReversePaymentForm } from "./payroll-settlement-forms";
+import { TreasuryReleaseReview } from "./treasury-release-review";
 
 type Params = Record<string, string | string[] | undefined>;
 type Selection = { scope: PayrollSettlementScope; month: string; review?: string; employee?: number; after?: number };
@@ -138,6 +139,8 @@ function BankFiles({ batch, issue, scope }: { batch: Batch; issue: boolean; scop
         <summary className="cursor-pointer">File checksum</summary>
         <code className="mt-1 block break-all">{file.sha256}</code>
       </details>
+      {issue && !file.superseded && file.state === "prepared" && <TreasuryReleaseReview key={batch.id + file.id}
+        release={{ workflow: "monthly", subject: batch.id, lane: file.id }} label="WPS file" />}
       {issue && !file.superseded && <HandoffForm scope={scope} batch={batch.id} wpsFile={file.id} actions={file.actions}
         retainedReference={file.reference} />}
     </li>)}
@@ -150,6 +153,8 @@ function AlternateChannels({ batch, issue, scope }: { batch: Batch; issue: boole
     {batch.alternate.map(lane => <li key={lane.channel} className="space-y-2 p-3">
       <p className="text-sm font-medium">{channels[lane.channel]}</p>
       <p className="text-xs text-muted-foreground">{bankLabels[lane.state] ?? title(lane.state)}</p>
+      {issue && lane.state === "prepared" && <TreasuryReleaseReview key={batch.id + lane.channel}
+        release={{ workflow: "monthly", subject: batch.id, lane: lane.channel }} label={channels[lane.channel]} />}
       {issue && <HandoffForm scope={scope} batch={batch.id} actions={lane.actions} retainedReference={lane.reference} />}
     </li>)}
   </ul>;

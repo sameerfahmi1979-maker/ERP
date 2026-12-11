@@ -1,7 +1,9 @@
+import { scopeOptionsForOperation } from "@/lib/users/scope-options";
 import { isGlobalAdmin } from "@/lib/rbac/scope";
 import { Suspense } from "react";
 import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
+import { AccessReviews } from "@/features/users/access-reviews";
 import { UsersTable } from "@/features/users/users-table";
 import { AddUserDialog } from "@/features/users/add-user-dialog";
 import { getAuthContext, hasPermission, canManageUsers } from "@/lib/rbac/check";
@@ -104,11 +106,15 @@ export default async function AdminUsersPage({
         ]}
         actions={canManage ? <AddUserDialog /> : null}
       />
+      {(hasPermission(ctx, "users.roles.assign") || hasPermission(ctx, "users.update")) &&
+        <Suspense fallback={null}><AccessReviews /></Suspense>}
       {!roleChoicesAvailable && <LoadError title="User filter and role choices" retryHref={retryHref} />}
       {usersResult === null ? <LoadError title="Users and their role assignments" retryHref={retryHref} /> :
         <Suspense fallback={<div className="p-4 text-sm text-muted-foreground">Loading users…</div>}>
         <UsersTable
           canAssignGlobal={isGlobalAdmin(ctx)}
+          grantOptions={scopeOptionsForOperation(ctx, organizations ?? [], branches ?? [], "users.roles.assign")}
+          canAssignRoles={hasPermission(ctx, "users.roles.assign")}
           data={usersResult.rows}
           totalCount={usersResult.totalCount}
           page={usersResult.page}

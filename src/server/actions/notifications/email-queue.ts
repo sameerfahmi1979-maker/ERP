@@ -7,6 +7,7 @@ import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
 import { requireQueuePermission } from "@/lib/email/queue/policy";
 import { processQueuedEmail, processQueuedBatch } from "@/lib/email/queue/service";
+import { exactQueueTest, QUEUE_TEST } from "@/lib/email/test-message";
 import { boundedQuery } from "@/lib/email/queue/runtime-limits";
 import { QUEUE_LIST_COLUMNS, QUEUE_SORT_COLUMNS, QUEUE_STATUSES, queuePageSchema, queueSearchFilter, type QueuePageOptions } from "@/lib/email/queue/list-contract";
 const REVALIDATE_PATH = "/admin/notifications/email-queue";
@@ -122,6 +123,8 @@ export async function queueEmail(input: QueueEmailInput, options?: {
         if (!parsed.success)
             return { success: false, error: parsed.error.issues[0]?.message };
         const { request_id, ...payload } = parsed.data;
+        if (payload.template_code === QUEUE_TEST.template_code && !exactQueueTest(payload, ctx.email))
+            return {success:false,error:"Queue the fixed diagnostic only to your own sign-in email."};
         if (payload.to_emails.length + (payload.cc_emails?.length ?? 0) + (payload.bcc_emails?.length ?? 0) > 100)
             return {success:false,error:'At most 100 recipients are allowed.'};
         if (!payload.notification_id && !request_id)

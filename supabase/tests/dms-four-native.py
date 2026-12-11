@@ -24,7 +24,9 @@ def main():
     fill = migration("dms_four_fenced_native_fill")
     if not control.name < queue.name < fill.name:
         raise RuntimeError("Expected control, queue, then native Fill migrations")
-    migration_paths = (control, queue, fill)
+    monitor = migration("dms_agent_monitor_authorized_scope")
+    schedule = migration("global_dms_worker_schedule")
+    migration_paths = (control, queue, fill, monitor, schedule)
     checksums = [hashlib.sha256(path.read_bytes()).hexdigest() for path in migration_paths]
 
     name = "dms-four-agent-native"
@@ -52,6 +54,7 @@ def main():
         for path, checksum in zip(migration_paths, checksums):
             print(f"Applying {path.name} with SHA-256 {checksum}", flush=True)
             psql(database, "-f", str(path))
+        psql(database, "-f", str(HERE / "global-dms-worker-schedule.native.sql"))
         psql(database, "-f", str(HERE / "dms-four-checks.sql"))
         if [hashlib.sha256(path.read_bytes()).hexdigest() for path in migration_paths] != checksums:
             raise RuntimeError("A migration changed while the native test was running")

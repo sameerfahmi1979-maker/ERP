@@ -12,10 +12,25 @@ const row={id:51,employee_id:7,workspace_revision:4,...values,request_status:'pe
 beforeEach(()=>{vi.resetAllMocks();m.auth.mockResolvedValue({profile:{id:7},isAccountActive:true,permissionCodes:rights});m.rpc.mockResolvedValue({data:receipt,error:null});const q={select:m.select,eq:m.eq,is:m.is,maybeSingle:m.single};m.from.mockReturnValue(q);m.select.mockReturnValue(q);m.eq.mockReturnValue(q);m.is.mockReturnValue(q);m.single.mockResolvedValue({error:null,data:row});});
 it('create dispatches only ordinary session RPC and rendered fields',async()=>{expect(await mutateHrChild(request,contract)).toEqual({success:true,data:receipt});expect(m.rpc).toHaveBeenCalledWith('f11_mutate_approval',{p_kind:'approval',p_employee:7,p_id:null,p_revision:null,p_operation:op,p_action:'create',p_data:values});});
 it.each(rights)('missing %s prevents mutation and opening',async missing=>{m.auth.mockResolvedValue({profile:{id:7},isAccountActive:true,permissionCodes:rights.filter(p=>p!==missing)});expect((await mutateHrChild(request,contract)).success).toBe(false);expect(await readApprovalOpening(7,51,'approve')).toMatchObject({success:false,denied:true});expect(m.rpc).not.toHaveBeenCalled();expect(m.from).not.toHaveBeenCalled();});
-it('opening returns only title type and revision for a different reviewer',async()=>{expect(await readApprovalOpening(7,51,'approve')).toEqual({success:true,revision:'4',values});expect(m.from).toHaveBeenCalledWith('employee_approval_requests');expect(m.eq.mock.calls).toEqual([['id',51],['employee_id',7]]);});
+it('opening returns only title type and revision for a different reviewer',async()=>{m.rpc.mockResolvedValue({data:true,error:null});expect(await readApprovalOpening(7,51,'approve')).toEqual({success:true,revision:'4',values});expect(m.from).toHaveBeenCalledWith('employee_approval_requests');expect(m.eq.mock.calls).toEqual([['id',51],['employee_id',7]]);});
 it.each(['requested_by','created_by']as const)('the %s actor cannot decide their request',async field=>{m.single.mockResolvedValue({error:null,data:{...row,[field]:7}});expect(await readApprovalOpening(7,51,'approve')).toMatchObject({success:false,error:expect.stringContaining('cannot decide')});});
 it.each(['requested_by','created_by']as const)('missing %s is held, not guessed',async field=>{m.single.mockResolvedValue({error:null,data:{...row,[field]:null}});const result=await readApprovalOpening(7,51,'reject');expect(result).toMatchObject({success:false,error:expect.stringContaining('unresolved')});expect(result.denied).toBeUndefined();});
-it('role-labelled request is held without retiring unrelated permitted records',async()=>{m.single.mockResolvedValue({error:null,data:{...row,approval_role_id:12}});expect(await readApprovalOpening(7,51,'approve')).toMatchObject({success:false,error:expect.stringContaining('mapping review')});expect((await readApprovalOpening(7,51,'approve')).denied).toBeUndefined();});
+it.each(['approve','reject'])('checks an assigned role for %s with the native resolver',async action=>{
+ m.single.mockResolvedValue({error:null,data:{...row,approval_role_id:12}});
+ m.rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});
+ expect(await readApprovalOpening(7,51,action)).toMatchObject({success:true,revision:'4',values});
+ expect(m.rpc).toHaveBeenCalledWith('global_hr_can_decide_request',{p_request_id:51,p_action:action});
+ expect(await readApprovalOpening(7,51,action)).toMatchObject({success:false,error:expect.stringContaining('independent reviewer')});
+});
+it.each([false,null,{},'true'])('unassigned requests require an explicit positive result (%j)',async data=>{
+ m.rpc.mockResolvedValue({data,error:null});
+ expect((await readApprovalOpening(7,51,'approve')).success).toBe(false);
+});
+it('assignment lookup errors do not expose native diagnostics or offer a decision',async()=>{
+ m.rpc.mockResolvedValue({data:true,error:{message:'INTERNAL_ONLY'}});
+ const result=await readApprovalOpening(7,51,'approve');
+ expect(result.success).toBe(false);expect(result.error).not.toContain('INTERNAL_ONLY');
+});
 it('requester cancellation is still admitted with current scoped authority',async()=>{m.single.mockResolvedValue({error:null,data:{...row,requested_by:7,created_by:7}});expect((await readApprovalOpening(7,51,'cancel')).success).toBe(true);});
 it('unrendered role and linked record fields cannot be smuggled into create',async()=>{expect((await mutateHrChild({...request,values:{...values,approval_role_id:1,related_record_id:8}},contract)).success).toBe(false);expect(m.rpc).not.toHaveBeenCalled();});
 it.each(['reject','cancel'])('%s requires nonblank reason and cannot include field edits',action=>{for(const reason of['',' \t\n','\u00a0\ufeff'])expect(childMutationSchema.safeParse({...request,id:51,revision:'4',action,values:{reason}}).success).toBe(false);expect(childMutationSchema.safeParse({...request,id:51,revision:'4',action,values:{reason:'Synthetic',request_title:'Changed'}}).success).toBe(false);});

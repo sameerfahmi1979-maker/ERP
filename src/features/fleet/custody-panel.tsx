@@ -154,12 +154,12 @@ function CustodyActionForm({workspace,choices,action}:{
   const loan=workspace.loans.find(item=>item.id===Number(approval));
   const selected=workspace.commitments.find(item=>item.id===Number(reference||loan?.commitment));
   const solo=["checkout","dispatch"].includes(action);
-  const activeItems=workspace.commitments.filter(item=>!item.managed_by_operation&&item.status==="active"&&(action!=="transfer"||item.kind==="custody"));
+  const activeItems=workspace.commitments.filter(item=>!item.managed_by_operation&&item.status==="active"&&(!["transfer","request-loan"].includes(action)||item.kind==="custody"));
   const reservations=workspace.commitments.filter(item=>!item.managed_by_operation&&item.kind==="reservation"&&(
     action==="confirm"?item.status==="tentative":action==="cancel"?item.status==="tentative"||item.status==="confirmed":item.status==="confirmed"));
   const requireReference=["return","transfer","confirm","cancel"].includes(action);
   const selectable=["return","transfer","request-loan"].includes(action)?activeItems:reservations;
-  const pendingLoans=workspace.loans.filter(item=>item.status==="pending");
+  const pendingLoans=workspace.loans.filter(item=>item.status==="pending"&&item.can_review);
   const approvedLoans=workspace.loans.filter(item=>item.status==="approved"&&(
     action==="transfer"?item.commitment!==null:item.commitment===null));
   const eligibleHolds=workspace.holds.filter(h=>h.released_at===null&&(h.kind==="workshop"?workspace.can_workshop:workspace.can_hse));
@@ -350,7 +350,7 @@ export function FleetCustodyPanel({workspace,choices}:{workspace:CustodyWorkspac
   const router=useRouter();
   const visibleActions:CustodyAction[]=[];
   if (workspace.can_manage) visibleActions.push("checkout","return","transfer","request-loan");
-  if (workspace.can_approve) visibleActions.push("approve-loan");
+  if (workspace.can_approve&&workspace.loans.some(item=>item.can_review)) visibleActions.push("approve-loan");
   if (workspace.can_plan) visibleActions.push("tentative","reserve","confirm","cancel","dispatch");
   if (workspace.can_workshop||workspace.can_hse) visibleActions.push("place-hold","release-hold");
   const held=workspace.holds.filter(h=>h.released_at===null);

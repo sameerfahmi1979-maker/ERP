@@ -15,8 +15,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { readActiveReportRegistryEntry, REPORT_CONFIGURATION_LOAD_ERROR } from "@/server/reads/report-registry-entry";
 import { runReport, createReportRunLog } from "@/lib/report-center/report-runner";
 import { resolveReportBranding } from "@/lib/report-center/branding-resolver";
+import { reportAuthorityIdentity } from "@/lib/report-center/result-identity";
+import { reportArtifactProof } from "@/lib/email/report-release";
 import { screenPageSchema } from "@/lib/report-center/analytical-screen-page";
-import { usesFreshAnalyticalExport } from "@/lib/report-center/recruitment-reports";
+
 import type {
   ReportRunRequest,
   ReportRunResult,
@@ -40,6 +42,7 @@ const runReportSchema = z.object({
   templateId: z.number().int().positive().optional(),
   ownerCompanyIds: z.array(z.number().int().positive()).optional(),
   screenPage: screenPageSchema.optional(),
+  emailAttachmentFormat: z.enum(["pdf", "excel", "csv"]).optional(),
 });
 
 const resolveTemplateSchema = z.object({
@@ -94,8 +97,33 @@ export async function runReportAction(
       requestedByUserId: ctx.profile.id,
     };
 
-    const result = await runReport(request, ctx, usesFreshAnalyticalExport(request.reportCode)
-      ? {refreshInteractiveActor: getAuthContext} : undefined);
+    const result = await runReport(request, ctx, {refreshInteractiveActor: getAuthContext});
+
+    if (result.success && parsed.data.emailAttachmentFormat) {
+      const format = parsed.data.emailAttachmentFormat;
+      if (request.outputFormat !== "email" || !result.runId || !result.data)
+        return {success: false, error: "Email report preparation was not authorized."};
+      const registry = await readActiveReportRegistryEntry(request.reportCode);
+      if (registry.state !== "found" || !registry.entry.default_output_formats.includes(format) ||
+          registry.entry.sensitive_profile !== "normal")
+        return {success: false, error: "This report requires a separate controlled delivery route."};
+      const {generateServerAttachmentByType} = await import("@/lib/export/server-attachment");
+      const {resolveTemplateForExport} = await import("@/lib/report-center/template-export");
+      const branding = result.resolvedTemplateId ? await resolveTemplateForExport({
+        templateId: result.resolvedTemplateId, reportCode: request.reportCode, principalId: ctx.profile.id,
+      }) : undefined;
+      if (result.resolvedTemplateId && !branding) return {success:false, error:"Report branding unavailable."};
+      const attachment = await generateServerAttachmentByType(format, {
+        title: registry.entry.report_name_en, filename: request.reportCode,
+        orientation: registry.entry.default_orientation, branding: branding ?? undefined,
+        columns: result.data.columns.map(key => ({key, header: key.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase())})),
+        data: result.data.rows,
+      });
+      const current = await getAuthContext();
+      if (reportAuthorityIdentity(current) !== reportAuthorityIdentity(ctx) || !hasPermission(current,"reports.email") || !hasPermission(current,"reports.export"))
+        return {success:false, error:"Report email access changed."};
+      result.emailArtifact = {attachment, proof: reportArtifactProof(ctx.profile.id, result.runId, request.reportCode, result, attachment)};
+    }
 
     if (result.success && !parsed.data.screenPage?.receipt) {
       await logAudit({

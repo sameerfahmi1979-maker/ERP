@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Send, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { processEmailQueue, queueEmail } from "@/server/actions/notifications/email-queue";
+import { QUEUE_TEST } from "@/lib/email/test-message";
 import {createWorkspaceSaveAttempt} from "@/lib/workspace/save-contract";
 
 interface EmailQueueProcessPanelProps {
@@ -56,10 +57,7 @@ export function EmailQueueProcessPanel({ pendingCount, onRefresh, canQueue = fal
     const payload = {
       source_module: "SYSTEM",
       to_emails: [testEmail],
-      subject: "ALGT ERP Test Email",
-      html_body: "<p>This is a test email from <strong>ALGT ERP</strong>.</p>",
-      text_body: "This is a test email from ALGT ERP.",
-      template_code: "SYSTEM_TEST_EMAIL",
+      ...QUEUE_TEST,
       priority: "high" as const,
       max_attempts: 3,
     };
@@ -109,7 +107,7 @@ export function EmailQueueProcessPanel({ pendingCount, onRefresh, canQueue = fal
       </div>
 
       {canQueue && <div className="border-t pt-3">
-        <p className="text-xs font-medium text-muted-foreground mb-2">Queue a Test Email</p>
+        <p className="text-xs font-medium text-muted-foreground mb-2">Queue a test to your own sign-in email</p>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
             type="email"

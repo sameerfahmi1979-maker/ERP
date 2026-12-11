@@ -8,6 +8,7 @@ import { dmsEmailDocumentLabel, dmsEmailEvent, isContextualDmsEmail, renderDmsEm
 import {notificationDocumentSubjectsAllowed} from '@/server/notification-document-authority';
 import {boundedQuery} from './runtime-limits';
 import { DeliveryPolicyError, requireQueuePermission } from "./policy";
+import { exactQueueTest, QUEUE_TEST } from "../test-message";
 import type { EmailClaim } from "./worker";
 import type { EmailMessageInput } from "../providers/types";
 export interface DeliveryClaim extends EmailClaim {
@@ -22,6 +23,7 @@ export interface DeliveryClaim extends EmailClaim {
     to_emails: string[];
     cc_emails: string[] | null;
     bcc_emails: string[] | null;
+    template_code?: string | null;
     subject: string;
     html_body: string | null;
     text_body: string | null;
@@ -127,7 +129,12 @@ export async function prepareQueueMessage(q: DeliveryClaim, signal: AbortSignal)
     const actor = await getAuthContextForProfileId(q.created_by);
     requireQueuePermission(actor, "manage");
     requireQueuePermission(actor, "process");
-    return { to: q.to_emails, cc: q.cc_emails ?? undefined, bcc: q.bcc_emails ?? undefined,
-        subject: q.subject, htmlBody: q.html_body ?? undefined, textBody: q.text_body ?? undefined,
-        replyTo: q.reply_to_email ?? undefined };
+    // A generic queue row carries no reviewed business source. Only the
+    // built-in diagnostic to the operator’s current confirmed mailbox is valid.
+    if (!actor.profile?.auth_user_id || q.source_module !== "SYSTEM") throw new DeliveryPolicyError();
+    const mailbox = await createAdminClient().auth.admin.getUserById(actor.profile.auth_user_id);
+    if (mailbox.error) throw Error("Test mailbox lookup failed");
+    const email = confirmedDeliveryMailbox(mailbox.data.user);
+    if (!email || !exactQueueTest(q, email)) throw new DeliveryPolicyError();
+    return {to: [email], subject: QUEUE_TEST.subject, htmlBody: QUEUE_TEST.html_body, textBody: QUEUE_TEST.text_body};
 }

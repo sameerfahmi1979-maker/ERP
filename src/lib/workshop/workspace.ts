@@ -32,6 +32,8 @@ export const workshopJob = z.object({
   plan_start: text, plan_end: text, actual_start: text, actual_end: text, actual_work: text, estimate: amount,
   cost: amount, warranty: text, warranty_until: text, qc: text, returned: text, proof: fleetId.nullable(),
   independent_qc: z.boolean(), workers: z.array(person).nullable(),
+  repair_review: z.enum(["estimate", "overrun"]).nullable().optional(),
+  can_authorize_repair: z.boolean().optional(), outside_variance_pending: z.boolean().optional(),
   events: z.array(z.object({ revision: fleetId, operation: z.string(), at: z.string(), reason: z.string(), by: z.string() })).nullable(),
 });
 const findingKind = z.enum(["custody-return", "dispatch-inspection", "inspection", "incident", "reported-failure", "planned-service"]);
@@ -71,7 +73,7 @@ export const workshopReferrals = z.array(z.object({
 const scalar = z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()]);
 export const workshopRequest = z.object({
   nonce: z.string().uuid(), asset: fleetId,
-  action: z.enum(["report", "assess", "plan", "start", "submit-qc", "return-to-work", "release", "reopen", "create",
+  action: z.enum(["report", "assess", "plan", "authorize-repair", "start", "submit-qc", "return-to-work", "release", "reopen", "create",
     "edit", "activate-reminder", "deactivate-reminder", "record-service", "reading"]),
   data: z.record(z.string(), z.union([scalar, z.object({ document: fleetId, version: fleetId, file: fleetId })])),
 });

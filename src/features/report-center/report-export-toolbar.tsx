@@ -20,11 +20,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ERPSendEmailDialog } from "@/components/erp/email/erp-send-email-dialog";
+import { ReportMailReview } from "./report-mail-review";
 import { sendReportEmail } from "@/server/actions/email";
 import { useLegacyEmailAccess } from "@/hooks/use-legacy-email-access";
-import { generatePDFAttachment, generateExcelAttachment, generateCSVAttachment } from "@/lib/export/generate-attachment";
 import type { ReportDataResult, ReportRegistryEntry } from "@/lib/report-center/types";
-import type { ExportBrandingContext, ERPExportOptions } from "@/lib/export/export-types";
+import type { ExportBrandingContext } from "@/lib/export/export-types";
 import {usesOfficialDocumentSurface} from '@/lib/report-center/output-surface';
 
 interface ReportExportToolbarProps {
@@ -37,24 +37,23 @@ interface ReportExportToolbarProps {
   isExporting?: boolean;
   runId?: number;
   resolvedBranding?: ExportBrandingContext;
-  loadEmailReport?: () => Promise<{data: ReportDataResult; runId?: number}>;
+  loadEmailReport?: (format: "pdf" | "excel" | "csv") => Promise<{data: ReportDataResult; runId?: number; emailArtifact?: import("@/lib/report-center/types").ReportRunResult["emailArtifact"]}>;
 }
 
 export function ReportExportToolbar({
   registryEntry,
-  data,
   onExport,
   canUseData,
   rowCount,
   isExporting,
   runId,
-  resolvedBranding,
   loadEmailReport,
 }: ReportExportToolbarProps) {
   const [showEmailDialog, setShowEmailDialog] = useState(false);
-  const canEmail = useLegacyEmailAccess();
+  const [pending,setPending] = useState<number>();
+  const canEmail = useLegacyEmailAccess() && !!loadEmailReport && registryEntry.sensitive_profile === "normal";
   const currentEmailAccess = useRef(false);
-  const preparedRuns = useRef(new WeakMap<object, {runId?: number; rowCount: number}>());
+  const preparedRuns = useRef(new WeakMap<object, {runId?: number; rowCount: number; artifactProof?: string}>());
   useLayoutEffect(() => {
     currentEmailAccess.current = canEmail;
     return () => {currentEmailAccess.current = false;};
@@ -72,35 +71,14 @@ export function ReportExportToolbar({
   const dateStr = new Date().toISOString().split("T")[0];
   const filenameBase = `${registryEntry.report_code}_${dateStr}`;
 
-  const buildExportOptions = ({columns, rows}: ReportDataResult): ERPExportOptions<Record<string, unknown>> => {
-    const exportColumns = columns.map((col) => ({
-      key: col,
-      header: col.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
-    }));
-    const exportData = rows.map((row) =>
-      Object.fromEntries(columns.map((col) => [col, row[col] ?? ""]))
-    );
-    return {
-      title: registryEntry.report_name_en,
-      filename: filenameBase,
-      columns: exportColumns,
-      data: exportData,
-      orientation: registryEntry.default_orientation,
-      branding: resolvedBranding,
-    };
-  };
-
   // A closed/retired dialog may still retain a generation promise or callback.
   // Do not hand attachment bytes back to it after the report owner changes.
   const prepareAttachment = async (format: "pdf" | "excel" | "csv") => {
-    if (!canUseEmail()) throw new Error(unavailable);
-    const report = loadEmailReport ? await loadEmailReport() : {data, runId};
-    if (!canUseEmail()) throw new Error(unavailable);
-    const options = buildExportOptions(report.data);
-    const attachment = await (format === "pdf" ? generatePDFAttachment(options)
-      : format === "excel" ? generateExcelAttachment(options) : generateCSVAttachment(options));
-    if (!canUseEmail()) throw new Error(unavailable);
-    if (loadEmailReport) preparedRuns.current.set(attachment, {runId: report.runId, rowCount: report.data.rows.length});
+    if (!canUseEmail() || !loadEmailReport) throw new Error(unavailable);
+    const report = await loadEmailReport(format);
+    if (!canUseEmail() || !report.emailArtifact?.proof || !report.runId) throw new Error(unavailable);
+    const {attachment, proof} = report.emailArtifact;
+    preparedRuns.current.set(attachment, {runId: report.runId, rowCount: report.data.rows.length, artifactProof: proof});
     return attachment;
   };
 
@@ -191,7 +169,7 @@ export function ReportExportToolbar({
               className="h-7 text-xs gap-1"
               onClick={() => {if (canUseEmail()) setShowEmailDialog(true);}}
               disabled={isExporting || !canEmail}
-              title={!canEmail ? "Legacy Email Export temporarily requires global sending authority" : undefined}
+              title={!canEmail ? "This report needs a supported delivery route and global sending authority" : undefined}
             >
               <Mail className="h-3 w-3" />
               {canEmail ? "Email" : "Email restricted"}
@@ -200,6 +178,8 @@ export function ReportExportToolbar({
         </div>
       </div>
 
+      {loadEmailReport && registryEntry.sensitive_profile === "normal" && <ReportMailReview
+        key={String(runId)+"-"+String(pending)} reportCode={registryEntry.report_code} canUse={canUseData} pending={pending}/>}
       {showEmailDialog && (
         <ERPSendEmailDialog
           open={showEmailDialog}
@@ -208,6 +188,7 @@ export function ReportExportToolbar({
           subtitle={registryEntry.report_code}
           defaultSubject={`${registryEntry.report_name_en} — ${dateStr}`}
           attachmentOptions={attachmentOptions}
+          defaultAttachmentType={hasPdf ? "pdf" : hasExcel ? "excel" : "csv"}
           recordCount={rowCount}
           moduleCode="REPORTS"
           onPreparedSend={async (input) => {
@@ -216,24 +197,30 @@ export function ReportExportToolbar({
               return { success: false, error: "Attachment not ready." };
             }
             const prepared = preparedRuns.current.get(input.attachment);
-            if (loadEmailReport && !prepared) return {success: false, error: "Prepare the report attachment again before sending."};
+            if (!prepared) return {success: false, error: "Prepare the report attachment again before sending."};
             const result = await sendReportEmail({
               to: input.to.split(",").map((e) => e.trim()).filter(Boolean),
               cc: input.cc ? input.cc.split(",").map((e) => e.trim()).filter(Boolean) : [],
+              bcc: input.bcc ? input.bcc.split(",").map((e) => e.trim()).filter(Boolean) : [],
               subject: input.subject,
+              artifactProof: prepared.artifactProof,
               body: input.body,
               attachment: input.attachment,
-              runId: prepared ? prepared.runId : runId,
+              runId: prepared.runId,
               attachmentFormat: input.attachmentType,
               attachmentFilename: input.attachment.filename,
               attachmentSizeBytes: input.attachment.sizeBytes,
-              context: { moduleCode: "REPORTS", recordCount: prepared?.rowCount ?? rowCount },
+              context: { moduleCode: "REPORTS", recordCount: prepared.rowCount },
             });
             // An already-dispatched server mutation may have committed. Keep
             // its outcome truthful but do not announce it to another owner.
             if (!canUseEmail()) return result;
-            if (result.success) {
-              toast.success("Report emailed successfully.");
+            if (result.pendingRunId) {
+              setPending(result.pendingRunId);
+              setShowEmailDialog(false);
+              toast.info(result.error);
+            } else if (result.success) {
+              toast.success("The provider accepted the report. Inbox delivery is unconfirmed.");
             } else {
               toast.error(result.error ?? "Email failed.");
             }

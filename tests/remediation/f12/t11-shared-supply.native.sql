@@ -124,21 +124,33 @@ BEGIN
  response:=pg_temp.t11_stock(branch,'opening',payload);
  IF pg_temp.t11_id(response,'layer')<>layer THEN RAISE EXCEPTION 'Rejected opening lost retained physical identity'; END IF;
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',pg_temp.t11_id(response),'outcome','approved'));
+ -- T22. Plain approval, independent posting, original retry and cross-operation replay.
+ approval:=pg_temp.t11_id(response);
+ response:=pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',approval,'outcome','approved'));
+ IF response->>'posted' IS DISTINCT FROM 'false' OR response->>'movement' IS NOT NULL
+   OR (pg_temp.t11_layer(branch,layer)->>'on_hand')::numeric IS DISTINCT FROM 0 THEN
+  RAISE EXCEPTION 'A vote alone posted opening stock'; END IF;
  PERFORM pg_temp.t06_actor(1);
+ data:=jsonb_build_object('review',approval,'reason','Book the inspected opening');
+ response:=public.t11_stock_command(pg_temp.t06_op(1122),branch,'post',data);
+ IF response->>'movement' IS NULL OR (pg_temp.t11_layer(branch,layer)->>'on_hand')::numeric IS DISTINCT FROM 5
+  OR public.t11_stock_command(pg_temp.t06_op(1122),branch,'post',data) IS DISTINCT FROM response||'{"replayed":true}' THEN
+  RAISE EXCEPTION 'Opening receipt did not reconcile'; END IF;
+ BEGIN PERFORM pg_temp.t11_stock(branch,'post',data);
+  RAISE EXCEPTION 'Opening posted twice'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  now_revision:=(pg_temp.t11_layer(branch,layer)->>'revision')::bigint;
  data:=jsonb_build_object('layer',layer,'revision',now_revision,'quantity',8,'uom',each);
  req_a:=pg_temp.t11_id(pg_temp.t11_stock(branch,'count',data));
  req_b:=pg_temp.t11_id(pg_temp.t11_stock(branch,'count',data));
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_a,'outcome','approved'));
- BEGIN PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_b,'outcome','approved'));
+ PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_a,'outcome','approved','post',true));
+ BEGIN PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_b,'outcome','approved','post',true));
   RAISE EXCEPTION 'Stale count duplicated found stock'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  IF (pg_temp.t11_layer(branch,layer)->>'count_total')::numeric<>8 THEN RAISE EXCEPTION 'Found stock missing from count group'; END IF;
  PERFORM pg_temp.t06_actor(1);
  req_b:=pg_temp.t11_id(pg_temp.t11_stock(branch,'count',data||jsonb_build_object('revision',(pg_temp.t11_layer(branch,layer)->>'revision')::bigint)));
  PERFORM pg_temp.t06_actor(4);
- IF pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_b,'outcome','approved'))->>'movement' IS NOT NULL
+ IF pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',req_b,'outcome','approved','post',true))->>'movement' IS NOT NULL
  THEN RAISE EXCEPTION 'Repeating a correct count inflated stock'; END IF;
 
  PERFORM pg_temp.t06_actor(1);
@@ -178,7 +190,7 @@ BEGIN
  PERFORM pg_temp.t06_actor(1);
  review:=pg_temp.t11_id(pg_temp.t11_stock(branch,'correction',jsonb_build_object('movement',first_move,'mode','unused-return','uom',each,'quantity',1)));
  PERFORM pg_temp.t06_actor(4);
- undo:=pg_temp.t11_id(pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved')),'movement');
+ undo:=pg_temp.t11_id(pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved','post',true)),'movement');
  PERFORM pg_temp.t06_actor(5);
  IF (public.t11_movement_receipt(first_move)->>'amount')::numeric<>50 OR
   (public.t11_movement_receipt(undo)->>'amount')::numeric<>12.5 OR (public.t11_movement_receipt(undo)->>'reference')::bigint<>first_move THEN
@@ -186,7 +198,7 @@ BEGIN
  PERFORM pg_temp.t06_actor(1);
  review:=pg_temp.t11_id(pg_temp.t11_stock(branch,'correction',jsonb_build_object('movement',first_move,'mode','reverse','uom',each,'quantity',4)));
  PERFORM pg_temp.t06_actor(4);
- BEGIN PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved'));
+ BEGIN PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved','post',true));
   RAISE EXCEPTION 'Reversal exceeded unreversed issue'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
 
  PERFORM pg_temp.t06_actor(1);
@@ -218,7 +230,7 @@ BEGIN
  review:=pg_temp.t11_id(pg_temp.t11_stock(branch_b,'count',jsonb_build_object('layer',transfer_layer,
   'revision',pg_temp.t11_id(pg_temp.t11_layer(branch_b,transfer_layer),'revision'),'quantity',2,'uom',each)));
  PERFORM pg_temp.t06_actor(4);
- piece:=pg_temp.t11_id(pg_temp.t11_stock(branch_b,'decide',jsonb_build_object('review',review,'outcome','approved')),'movement');
+ piece:=pg_temp.t11_id(pg_temp.t11_stock(branch_b,'decide',jsonb_build_object('review',review,'outcome','approved','post',true)),'movement');
  later_move:=pg_temp.t11_id(public.t11_movement_receipt(piece),'to_layer');
  PERFORM pg_temp.t06_actor(9);
  BEGIN PERFORM pg_temp.t11_stock(branch_b,'value',jsonb_build_object('layer',later_move,'currency','AED','unit_cost',10,'finance_ref','WRONG-OWNER'));
@@ -228,7 +240,7 @@ BEGIN
   RAISE EXCEPTION 'Transfer correction accepted wrong UOM'; EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
  review:=pg_temp.t11_id(pg_temp.t11_stock(branch,'correction',jsonb_build_object('movement',transfer_move,'mode','reverse','uom',each,'quantity',1)));
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved'));
+ PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved','post',true));
  IF (pg_temp.t11_layer(branch_b,transfer_layer)->>'on_hand')::numeric<>0
   OR (pg_temp.t11_layer(branch_b,later_move)->>'on_hand')::numeric<>1 THEN
   RAISE EXCEPTION 'Transfer correction changed independently counted destination stock'; END IF;
@@ -265,8 +277,10 @@ BEGIN
  BEGIN PERFORM pg_temp.t11_buy(branch,'receive',data||'{"delivery_note":"DN-OVER","quantity":4,"accepted":4,"rejected":0,"quarantined":0}');
   RAISE EXCEPTION 'Supplier return erased received order history and permitted overdelivery'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_buy(branch,'quarantine',jsonb_build_object('receipt',rec,'outcome','accepted','quantity',1,'uom',each,'bin',shelf));
- PERFORM pg_temp.t11_buy(branch,'quarantine',jsonb_build_object('receipt',rec,'outcome','rejected','quantity',1,'uom',each));
+ PERFORM pg_temp.t11_buy(branch,'quarantine',jsonb_build_object('inspection_ref','INSP-A','receipt',rec,'outcome','accepted','quantity',1,'uom',each,'bin',shelf));
+ BEGIN PERFORM pg_temp.t11_buy(branch,'quarantine',jsonb_build_object('inspection_ref',' insp-a ','receipt',rec,'outcome','accepted','quantity',1,'uom',each,'bin',shelf));
+  RAISE EXCEPTION 'A new operation repeated the same partial inspection'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
+ PERFORM pg_temp.t11_buy(branch,'quarantine',jsonb_build_object('inspection_ref','INSP-R','receipt',rec,'outcome','rejected','quantity',1,'uom',each));
  PERFORM pg_temp.t06_actor(1);
  PERFORM pg_temp.t11_buy(branch,'supplier-return',jsonb_build_object('receipt',rec,'movement',later_move,'uom',each,'quantity',1,'reference','RTS-Q'));
  stats:=public.t11_supply_workspace(branch,'procurement');
@@ -287,7 +301,7 @@ BEGIN
  response:=pg_temp.t11_stock(branch,'opening',jsonb_build_object('item',fuelitem,'owner',owner,'bin',tank,'uom',lit,'quantity',15));
  fuel_layer:=pg_temp.t11_id(response,'layer');
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',pg_temp.t11_id(response),'outcome','approved'));
+ PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',pg_temp.t11_id(response),'outcome','approved','post',true));
  PERFORM pg_temp.t06_actor(1);
  data:=jsonb_build_object('reference','V-01','source','tank','source_ref','YARD-TANK-01','source_bin',tank,'source_item',fuelitem,
   'source_owner',owner,'occurred',pg_temp.t06_when(-8),'litres',3.750,'meter_unit','km','meter_value',512.125,'reason','Synthetic pump voucher',
@@ -300,7 +314,14 @@ BEGIN
  IF response->>'stock_movement' IS NOT NULL OR response->>'posted_cost' IS NOT NULL
   OR (pg_temp.t11_layer(branch,fuel_layer)->>'on_hand')::numeric<>15 THEN RAISE EXCEPTION 'Recording voucher changed stock or produced cost'; END IF;
  PERFORM pg_temp.t06_actor(4);
- PERFORM public.t11_fuel_command(pg_temp.t06_op(1112),980102,'verify',jsonb_build_object('voucher',fuel,'reason','Independent fuel check'));
+ payload:=jsonb_build_object('voucher',fuel,'reason','Independent fuel check');
+ response:=public.t11_fuel_command(pg_temp.t06_op(1112),980102,'verify',payload);
+ IF public.t11_fuel_command(pg_temp.t06_op(1112),980102,'verify',payload) IS DISTINCT FROM response||'{"replayed":true}'
+  OR response->>'verified' IS DISTINCT FROM 'true' OR response->>'posted_cost' IS NOT NULL OR response->>'stock_movement' IS NOT NULL
+  OR (pg_temp.t11_layer(branch,fuel_layer)->>'on_hand')::numeric IS DISTINCT FROM 15 THEN
+  RAISE EXCEPTION 'Fuel acceptance retry changed stock or cost'; END IF;
+ BEGIN PERFORM public.t11_fuel_command(pg_temp.t06_op(1112),980102,'verify',payload||'{"reason":"Changed evidence"}');
+  RAISE EXCEPTION 'Changed fuel confirmation replayed'; EXCEPTION WHEN SQLSTATE 'P0409' THEN NULL; END;
  PERFORM public.t11_fuel_command(pg_temp.t06_op(1113),980102,'verify',jsonb_build_object('voucher',external_fuel,'reason','Independent station check'));
  PERFORM pg_temp.t06_actor(1);
  payload:=jsonb_build_object('fuel',fuel,'source_line','METER','item',fuelitem,'owner',owner,'uom',lit,'quantity',3.750);
@@ -310,7 +331,7 @@ BEGIN
  response:=pg_temp.t11_stock(branch,'opening',jsonb_build_object('item',fuelitem,'owner',owner,'bin',shelf,'uom',lit,'quantity',15));
  stale:=pg_temp.t11_id(response,'layer');
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',pg_temp.t11_id(response),'outcome','approved'));
+ PERFORM pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',pg_temp.t11_id(response),'outcome','approved','post',true));
  PERFORM pg_temp.t06_actor(1);
  payload:=jsonb_build_object('layer',fuel_layer,'demand',fuel_demand,'reference','FUEL-ISSUE','uom',lit,'quantity',3.750);
  BEGIN PERFORM pg_temp.t11_stock(branch,'reserve',payload||jsonb_build_object('layer',stale));
@@ -328,7 +349,7 @@ BEGIN
   PERFORM pg_temp.t06_actor(1);
   review:=pg_temp.t11_id(pg_temp.t11_stock(branch,'correction',jsonb_build_object('movement',first_move,'mode','reverse','uom',lit,'quantity',1.25)));
   PERFORM pg_temp.t06_actor(4);
-  undo:=pg_temp.t11_id(pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved')),'movement');
+  undo:=pg_temp.t11_id(pg_temp.t11_stock(branch,'decide',jsonb_build_object('review',review,'outcome','approved','post',true)),'movement');
   PERFORM pg_temp.t06_actor(5);
   round_total:=round_total+(public.t11_movement_receipt(undo)->>'amount')::numeric;
  END LOOP;

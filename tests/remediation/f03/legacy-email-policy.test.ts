@@ -32,6 +32,6 @@ it('inactive or forced-change accounts cannot send even with global grants',()=>
  state.ctx.globalPermissionCodes=['reports.email','reports.export'];state.ctx.isAccountActive=false;expect(canSendLegacyExport(state.ctx)).toBe(false);
  state.ctx.isAccountActive=true;state.ctx.profile.must_change_password=true;expect(canSendLegacyExport(state.ctx)).toBe(false);
 });
-it('globally authorized sender retains legacy delivery (mock transport only)',async()=>{
- state.ctx.globalPermissionCodes=['reports.email','reports.export'];expect((await sendExportEmail(input)).success).toBe(true);expect(state.send).toHaveBeenCalledOnce();
+it('global send authority alone cannot release a browser attachment',async()=>{
+ state.ctx.globalPermissionCodes=['reports.email','reports.export'];expect((await sendExportEmail(input)).statusCode).toBe(403);expect(state.send).not.toHaveBeenCalled();
 });

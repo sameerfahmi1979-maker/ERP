@@ -1,5 +1,6 @@
 import "server-only";
 import {z} from "zod";
+import androidBuilds from "./android-builds.json";
 import {NextRequest} from "next/server";
 import {createHash} from "node:crypto";
 import {canUseApplication,hasPermission,type AuthContext} from "@/lib/rbac/check";
@@ -45,7 +46,10 @@ export async function readMobileProfile(ctx:AuthContext){
   if(r.data){const row=z.object({id:z.number(),full_name_en:z.string(),employee_code:z.string().nullable()}).parse(r.data);if(row.id!==linked)throw new MobileDmsError("Employee identity mismatch.");employee={id:linked,label:row.full_name_en,code:row.employee_code};}
  }
  return {apiVersion:2,userId:ctx.profile!.auth_user_id,name:ctx.profile!.full_name,employee,
-  latestRelease:{versionName:"5.0.0",versionCode:11},
+  // The employee APK and signed Android candidate have separate release gates.
+  latestRelease:androidBuilds.latestRelease.profile,
+  signedCandidate:androidBuilds.signedCandidate.profile,
+  decisionContract:{approvalIdRequired:true,renewalReviewRequired:true},
   capabilities:{...mobileCapabilities(ctx),personal:employee!==null&&allowed(ctx,"dms.documents.view")}};
 }
 
@@ -216,17 +220,30 @@ export async function readMobileTasks(input:MobileTasksInput,ctx:AuthContext){
 export async function actOnMobileApproval(input:MobileApprovalInput,ctx:AuthContext){
  admitted(ctx);if(!mobileCapabilities(ctx).approvals)denied();
  const r=await readDmsApprovals({mode:"state",documentId:input.documentId},ctx);
- if(!r.success||!("record" in r.data))throw new MobileDmsError(!r.success?r.error:"Approval unavailable.");
+ if(!r.success)throw new MobileDmsError(r.error,r.kind==="forbidden"?403:503);
+ if(!("record" in r.data))throw new MobileDmsError("Approval unavailable.");
  const state=r.data.record;
  if(state.currentApprovalId!==input.approvalId)throw new MobileDmsError("The selected approval step changed or was resolved. Refresh the task before acting again.",409);
  if(!(input.decision==="approve"?state.canApprove:state.canReject))throw new MobileDmsError("This approval is no longer available to you.",403);
- return input.decision==="approve"?approveDocument(input.documentId,input.approvalId,{comment:input.comment}):rejectDocument(input.documentId,input.approvalId,{reason:input.comment,comment:input.comment});
+ // The submitted approval row pins the review and workflow fingerprints. The
+ // shared F05 writer rechecks them under lock, including races after this read.
+ const outcome=input.decision==="approve"
+  ?await approveDocument(input.documentId,input.approvalId,{comment:input.comment})
+  :await rejectDocument(input.documentId,input.approvalId,{reason:input.comment,comment:input.comment});
+ if(!outcome.success&&outcome.conflict)
+  throw new MobileDmsError(outcome.error??"The approval changed. Refresh the task before deciding.",409);
+ return outcome;
 }
-export async function completeMobileRenewal(input:{requestId:number;replacementDocumentId:number;notes:string},ctx:AuthContext){
+export async function completeMobileRenewal(input:{
+ requestId:number;replacementDocumentId:number;replacementVersionId:number;originalDocumentId:number;
+ originalVersionId:number;reviewDigest:string;expiryDate:string|null;notes:string;
+},ctx:AuthContext){
  admitted(ctx);if(!allowed(ctx,"dms.renewals.manage"))denied();
- const result=await getDmsDocumentRecordData(input.replacementDocumentId);if(!result.success||!result.data)throw new MobileDmsError("The selected replacement is unavailable.",404);
- const doc=result.data;if(doc.id!==input.replacementDocumentId||!doc.current_version_id)throw new MobileDmsError("Choose a replacement with a current version.",400);
- return completeDmsRenewalRequest(input.requestId,{replacement_document_id:doc.id,replacement_version_id:doc.current_version_id,new_expiry_date:doc.expiry_date??undefined,notes:input.notes});
+ return completeDmsRenewalRequest(input.requestId,{
+  original_document_id:input.originalDocumentId,original_version_id:input.originalVersionId,
+  replacement_document_id:input.replacementDocumentId,replacement_version_id:input.replacementVersionId,
+  new_expiry_date:input.expiryDate,review_digest:input.reviewDigest,notes:input.notes,
+ });
 }
 
 /** Legacy originals use the same authorized/audited delivery as the eventual

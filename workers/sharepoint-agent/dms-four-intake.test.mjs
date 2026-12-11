@@ -1102,3 +1102,100 @@ test('a registered item with a new confirmed version survives the end of a full 
   assert.equal(gone.changes.length, 1);
   assert.equal(gone.changes[0].kind, 'unavailable');
 });
+
+test('HR never scans the drive on a missing scope flag, and old leases can only reconcile existing effects', async () => {
+  for (const flag of [undefined, 'false']) {
+    const handler = boundIntake({ ...hrSettings(), DMS_FOUR_WORKER_SCOPED_DELTA: flag });
+    await assert.rejects(handler.scan({ job: { checkpoint: null },
+      assertCurrent: async () => assert.fail('drive scan') }), /scoped_delta_required/);
+    const job = { ...config, operationId, stage: 'intake', sourceVersion: item.version, sourceItem: item };
+    await assert.rejects(handler.intake({ job, assertCurrent: async () => assert.fail('new claim') }), /scoped_delta_required/);
+    const effectReceipt = { originalHash, byteCount: item.size, mime: item.mime };
+    const result = await handler.intake({ job: { ...job, reconcile: true, effectReceipt }, assertCurrent: async () => {},
+      recoverIntake: async () => ({ status: 'uploaded', intakeId: 123, ...effectReceipt }) });
+    assert.equal(result.intakeId, 123);
+    const uncertain = await handler.intake({ job: { ...job, reconcile: true, effectReceipt }, assertCurrent: async () => {},
+      recoverIntake: async () => ({ status: 'unconfirmed' }) });
+    assert.equal(uncertain.outcome, 'held');
+  }
+});
+
+test('a partial child listing protects unseen siblings from a missing-file sweep', async () => {
+  const f = fixture({ graph: {
+    readReconciliationPage: async () => ({ entries: [{ unavailable: 'unknown', reason: 'source_metadata_unconfirmed' },
+      { file: item }], next: null }),
+    inventoryWindowUnchanged: async () => assert.fail('incomplete metadata cannot prove a quiet full walk'),
+  } });
+  const result = await f.adapter.scan({ checkpoint: null, fence: async () => true });
+  assert.equal(result.checkpoint.fullInventoryIncomplete, true);
+  assert.deepEqual(result.changes.map(change => change.kind), ['unavailable', 'file']);
+});
+
+test('50 MiB streamed Graph original keeps its exact SHA-256 through the signed PUT and lost-ack recovery', async () => {
+  const limit = 52_428_800;
+  const env = { ...censusSettings(), DMS_FOUR_WORKER_SCOPED_DELTA: 'true' };
+  const graphConfig = readConnectionConfig(env, { intakeOnly: true });
+  const file = { ...item, id: 'supported', ancestors: [config.sourceId], size: limit };
+  const parent = id => ({ id, siteId: graphConfig.siteId, driveId: graphConfig.driveId });
+  const hash = createHash('sha256');
+  let chunks = 0;
+  let puts = 0;
+  let sourceReads = 0;
+  let stored;
+  const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, fetch: async input => {
+    const url = new URL(input);
+    if (url.hostname === 'login.microsoftonline.com') return Response.json({
+      access_token: 'fixture', token_type: 'Bearer', expires_in: 3600,
+    });
+    const id = url.pathname.split('/').at(-1);
+    if (id === 'content') {
+      sourceReads++;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          const part = Buffer.alloc(64 * 1024, chunks % 251);
+          if (!chunks) part.write('%PDF-1.7\n');
+          if (++chunks === 800) part.write('%%EOF', part.length - 5);
+          hash.update(part);
+          controller.enqueue(part);
+          if (chunks === 800) controller.close();
+        },
+      }));
+    }
+    if (id === file.id) return Response.json({ id, file: { mimeType: file.mime }, size: limit,
+      name: file.name, eTag: file.etag, cTag: file.version.slice(2), parentReference: parent(config.sourceId) });
+    assert.ok([config.sourceId, graphConfig.indexId, graphConfig.catalogId].includes(id));
+    return Response.json({ id, folder: {}, parentReference: parent(id === config.sourceId ? 'library' : config.sourceId) });
+  } });
+  const transport = createDmsPilotClient(config, { fourWorkerIntake: true, erpOrigin: 'http://localhost:3000',
+    storageOrigin: 'http://localhost:54321', fetch: async (_target, init) => {
+      puts++;
+      assert.equal(init.method, 'PUT');
+      assert.equal(init.headers['x-upsert'], 'false');
+      assert.equal(init.body.length, limit);
+      assert.equal(init.body.buffer.byteLength, limit);
+      stored = createHash('sha256').update(init.body).digest('hex');
+      return new Response(null, { status: 201 });
+    } });
+  const client = { profile: async () => ({ userId: config.authUserId, capabilities: { upload: true, preview: true, numbering: false } }),
+    scopes: async () => [{ companyId: 1, branchId: 2 }], upload: transport.upload };
+  const adapter = createDmsFourIntakeAdapter({ graph, client, config: { ...graphConfig, ...config } });
+  let proof;
+  const args = { item: file, operationId, fence: async () => true,
+    beginEffect: async evidence => { proof = evidence; return { status: 'authorized' }; },
+    admitIntake: async request => {
+      assert.equal(request.metadata.file_size_bytes, limit);
+      assert.equal(request.metadata.sha256_hash, proof.originalHash);
+      return { id: 42, code, duplicate: false, uploadUrl: '/storage/v1/object/upload/sign/dms-temp/sessions/' + code + '/scan.pdf?token=fixture' };
+    },
+    ackIntake: async () => { throw new Error('lost acknowledgment'); } };
+  const over = await adapter.intake({ ...args, item: { ...file, size: limit + 1 } });
+  assert.deepEqual(over, { outcome: 'held', receipt: { reason: 'source_size_exceeded' } });
+  assert.equal(sourceReads, 0);
+  await assert.rejects(adapter.intake(args), /lost acknowledgment/);
+  assert.equal(stored, hash.digest('hex'));
+  assert.deepEqual(proof, { originalHash: stored, byteCount: limit, mime: file.mime });
+  const recovered = await adapter.intake({ ...args, reconcile: true, effectReceipt: proof,
+    recoverIntake: async () => ({ status: 'uploaded', intakeId: 42, ...proof }) });
+  assert.deepEqual(recovered, { outcome: 'uploaded', receipt: proof, intakeId: 42 });
+  assert.deepEqual([chunks, sourceReads, puts], [800, 1, 1]);
+});

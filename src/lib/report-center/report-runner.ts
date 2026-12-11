@@ -30,6 +30,7 @@ import { analyticalBrandingVersion, matchesScreenPageReceipt, pageAnalyticalRows
 import {collectedCompanyIds,reportAuthorityIdentity} from './result-identity';
 import {getEmployeeAccess} from '@/lib/rbac/employee-access';
 import { readActiveReportRegistryEntry, REPORT_CONFIGURATION_LOAD_ERROR } from "@/server/reads/report-registry-entry";
+import { usesOfficialDocumentSurface } from "./output-surface";
 import { brandingPermission } from "@/lib/branding/asset-permissions";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -189,6 +190,9 @@ export async function runReport(
     };
   }
   const registryEntry = registry.entry;
+  if (request.outputFormat !== "screen" && usesOfficialDocumentSurface(registryEntry)) {
+    return {success: false, error: "Use the approved document issuance workflow for this output."};
+  }
 
   // ── 2. Permission check ───────────────────────────────────────────────────
   registryEntry.required_permissions=[...new Set([...registryEntry.required_permissions,...(HR_LETTER_CAPABILITIES[request.reportCode]??[])])];
@@ -328,13 +332,14 @@ export async function runReport(
         await failRun(message);
         return {success: false, error: message, runId};
       }
+      assertAccountActive(outputActor);
       if (reportAuthorityIdentity(outputActor) !== reportAuthorityIdentity(actor)) {
         const message = "Your report permissions changed during collection. Run it again.";
         await failRun(message);
         return {success: false, error: message, runId};
       }
     }
-    if (analytical) {
+    if (analytical || refreshInteractiveActor) {
       brandingCanSign = brandingPermission(outputActor, "reports.sign", brandingResult.resolvedBrandingProfile?.owner_company_id ?? null);
       brandingVersion = analyticalBrandingVersion(registryEntry, brandingResult, brandingCanSign);
     }
@@ -356,7 +361,7 @@ export async function runReport(
       preview = pageAnalyticalRows(sanitizedData, request.screenPage, receipt);
     }
   } catch {
-    const message = "The analytical report result could not be verified. Run the report again.";
+    const message = "The report result could not be verified. Run the report again.";
     await failRun(message);
     return {success: false, error: message, runId};
   }

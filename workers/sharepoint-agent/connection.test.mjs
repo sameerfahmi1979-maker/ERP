@@ -820,3 +820,106 @@ test('HR blocks a move below either reserved folder before download and discards
     assert.equal(f.downloads, 1);
   }
 });
+
+test('scoped HR rejects moved originals, packages and unclassified children without exposing their bytes', async () => {
+  const f = hrFixture(scopedSettings());
+  f.move('sibling');
+  await assert.rejects(f.read(), /reconciliation_file_unverified/);
+  f.move(f.sourceId);
+  f.items.get('leaf').package = {};
+  await assert.rejects(f.read(), /reconciliation_file_unverified/);
+  assert.equal(f.downloads, 0);
+  const child = { id: 'ambiguous', parentReference: f.parent('nested') };
+  f.list = () => Response.json({ value: [child, f.items.get('leaf')] });
+  assert.deepEqual((await f.page('nested')).entries, [
+    { unavailable: child.id, reason: 'source_metadata_unconfirmed' },
+    { unavailable: 'leaf', reason: 'source_location_unconfirmed' },
+  ]);
+  f.items.set(child.id, child);
+  const anchor = folderDelta + '?token=anchor';
+  f.delta = () => Response.json({ value: [{ id: 'leaf' }, { id: child.id }], '@odata.deltaLink': anchor });
+  const delta = await f.graph.readChangePage(anchor, undefined, { includeAllFiles: true });
+  assert.deepEqual(delta.changes, [
+    { id: 'leaf', kind: 'unavailable', reason: 'source_location_unconfirmed' },
+    { id: child.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' },
+  ]);
+});
+
+test('restart catches changes inside a new nested folder after a paged opening walk and a lost listing', async () => {
+  const f = hrFixture(scopedSettings());
+  const anchor = folderDelta + '?token=anchor';
+  const next = root + '/items/' + f.sourceId + '/children?$skiptoken=continue';
+  const after = folderDelta + '?token=after';
+  const auth = { ...f.config, authUserId: env.GRAPH_TENANT_ID, companyId: 1, branchId: 2 };
+  // Recreate the adapter for every page. Its only surviving state is the committed checkpoint.
+  const scan = saved => createDmsFourIntakeAdapter({ graph: f.graph, config: auth }).scan({
+    checkpoint: structuredClone(saved), fence: async () => true,
+  });
+  let failed = false;
+  let phase = 'opening';
+  f.list = (id, url) => {
+    if (id === f.sourceId && !url.searchParams.has('$skiptoken')) {
+      return Response.json({ value: ['nested', ...f.reserved].map(id => f.items.get(id)), '@odata.nextLink': next });
+    }
+    if (id === f.sourceId) {
+      assert.equal(url.href, next);
+      if (!failed) {
+        failed = true;
+        return new Response(null, { status: 503 });
+      }
+      return Response.json({ value: [f.items.get('visible')] });
+    }
+    return Response.json({ value: [...f.items.values()].filter(row => row.parentReference?.id === id) });
+  };
+  f.delta = url => {
+    if (url.searchParams.get('token') === 'latest') return Response.json({ value: [], '@odata.deltaLink': anchor });
+    if (phase === 'opening') return Response.json({ value: [{ id: 'leaf' }], '@odata.deltaLink': after });
+    if (phase === 'renamed') return Response.json({ value: [{ id: 'leaf' }, { id: 'new' }], '@odata.deltaLink': after });
+    return Response.json({ value: [{ id: 'leaf' }], '@odata.deltaLink': folderDelta + '?token=last' });
+  };
+  f.items.get('leaf').cTag = 'content-v1';
+  const opened = await scan(null);
+  assert.deepEqual(opened.changes, []);
+  assert.equal(opened.checkpoint.deltaCursor, anchor);
+  assert.deepEqual(f.listings, []);
+  const first = await scan(opened.checkpoint);
+  const nested = await scan(first.checkpoint);
+  assert.deepEqual(nested.changes.map(row => row.version), ['c:content-v1']);
+  await assert.rejects(scan(nested.checkpoint), /reconciliation_children_http_503/);
+  assert.deepEqual(nested.checkpoint.folders, [{ id: f.sourceId, cursor: next }]);
+  const end = await scan(nested.checkpoint);
+  assert.equal(end.checkpoint.fullInventoryIncomplete, true);
+  assert.equal(end.checkpoint.deltaCursor, anchor);
+  assert.deepEqual(end.changes.map(row => [row.id, row.kind]), [['visible', 'unsupported']]);
+  phase = 'renamed';
+  Object.assign(f.items.get('leaf'), { name: 'renamed.png', eTag: 'v2' });
+  f.items.set('new', { id: 'new', folder: {}, parentReference: f.parent('nested') });
+  f.items.set('arrived', { ...f.items.get('leaf'), id: 'arrived', parentReference: f.parent('new') });
+  const renamed = await scan(end.checkpoint);
+  assert.deepEqual(renamed.changes.map(row => [row.name,row.version]), [['renamed.png','c:content-v1']]);
+  assert.deepEqual(renamed.checkpoint.folders, [{ id: 'new', cursor: null }]);
+  const newFolder = await scan(renamed.checkpoint);
+  assert.deepEqual(newFolder.changes[0].ancestors, ['new','nested',f.sourceId]);
+  assert.equal(newFolder.changes[0].id, 'arrived');
+  phase = 'updated';
+  Object.assign(f.items.get('leaf'), { cTag: 'content-v2', eTag: 'v3' });
+  const updated = await scan(newFolder.checkpoint);
+  assert.deepEqual(updated.changes.map(row => [row.id, row.version]), [['leaf','c:content-v2']]);
+  assert.equal(updated.more, false);
+  assert.ok(f.reserved.every(id => !f.listings.includes(id)));
+  assert.equal(f.downloads, 0);
+});
+
+test('scoped Intake rejects a filtered or ambiguous queued children page before any Graph dispatch', async () => {
+  const f = hrFixture(scopedSettings());
+  const adapter = createDmsFourIntakeAdapter({ graph: f.graph,
+    config: { ...f.config, authUserId: env.GRAPH_TENANT_ID, companyId: 1, branchId: 2 } });
+  const base = root + '/items/nested/children?$skiptoken=opaque';
+  for (const cursor of [base + '&$filter=name', base + '&$expand=children', base + '&$skipToken=other',
+    base + '#', base.replace('nested','other'), base.replace('nested','other/../nested')]) {
+    const checkpoint = { mode: 'inventory', deltaCursor: folderDelta + '?token=anchor',
+      folders: [{ id: 'sibling', cursor: null }, { id: 'nested', cursor }] };
+    await assert.rejects(adapter.scan({ checkpoint, fence: async () => true }), /reconciliation_children_page_invalid/);
+  }
+  assert.deepEqual(f.requests, []);
+});

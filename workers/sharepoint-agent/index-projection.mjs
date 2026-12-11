@@ -2,7 +2,13 @@ import { isDeepStrictEqual } from 'node:util';
 
 const opaqueReference = /^[A-Za-z0-9_!.-]{1,256}$/u;
 const sourceItem = /^[A-Za-z0-9_!-]{1,256}$/u;
-const sourceVersion = /^[ce]:[A-Za-z0-9!"{},.:_ -]{1,510}$/u;
+const sourceVersion = /^[ce]:[A-Za-z0-9!"{},.:_-]{1,510}$/u;
+// Restrict references to the ERP's own namespaces. Never pass arbitrary
+// user-supplied labels through a field intended for an opaque reference.
+const documentNumber = /^DMS-\d{4}-\d{6,12}$/u;
+const intakeReference = /^INTAKE-\d{1,16}$/u;
+const caseReference = /^CASE-\d{1,16}$/u;
+const personalReference = /(?:^|[^a-z0-9])(?:emp(?:loyee)?[-_]?\d+|784-?\d{4}-?\d{7}-?\d)(?:$|[^a-z0-9])/iu;
 const utcTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const statuses = new Set([
   'discovered', 'processing', 'awaiting_review', 'correction_required', 'retry_scheduled', 'complete', 'exception',
@@ -23,7 +29,7 @@ function requireScope(expected, actual) {
 }
 
 function validScope(scope) {
-  return matches(opaqueReference, scope?.connection_id) && positiveInteger(scope.company_id) &&
+  return matches(opaqueReference, scope?.connection_id) && !personalReference.test(scope.connection_id) && positiveInteger(scope.company_id) &&
     (scope.branch_id === null || positiveInteger(scope.branch_id));
 }
 
@@ -34,7 +40,8 @@ function timestamp(value) {
 }
 
 function key(row) {
-  if (!matches(sourceItem, row.source_item_id) || !matches(sourceVersion, row.source_version)) {
+  if (!matches(sourceItem, row.source_item_id) || !matches(sourceVersion, row.source_version) ||
+      personalReference.test(row.source_item_id) || personalReference.test(row.source_version)) {
     throw new Error('invalid_source_reference');
   }
   return row.source_item_id + ':' + row.source_version;
@@ -42,23 +49,22 @@ function key(row) {
 
 function receiptReference(value, pattern = opaqueReference) {
   if (value == null) return null;
-  if (!matches(pattern, value)) throw new Error('invalid_receipt_field');
+  if (!matches(pattern, value) || personalReference.test(value)) throw new Error('invalid_receipt_field');
   return value;
 }
 
-function disposition(receipt, allowEmployeeNumbers, sourceState) {
+function disposition(receipt, sourceState) {
   const status = receipt?.processing_status ?? (sourceState === 'removed' ? 'complete' : 'discovered');
   const outcome = receipt?.outcome ?? null;
   if (!statuses.has(status) || (outcome !== null && (!outcomes.has(outcome) || status !== 'complete'))) {
     throw new Error('invalid_receipt_status');
   }
-  const number = receipt?.document_read_back === true ? receiptReference(receipt.dms_document_number) : null;
+  const number = receipt?.document_read_back === true ? receiptReference(receipt.dms_document_number, documentNumber) : null;
   if (outcome === 'filed' && !number) throw new Error('unverified_filing');
   const linksRecorded = number && (outcome === 'filed' || outcome === 'duplicate_skipped');
   return {
-    employee_number: linksRecorded && allowEmployeeNumbers === true && receipt.employee_link_read_back === true
-      ? receiptReference(receipt.employee_number) : null,
-    dms_intake_reference: receiptReference(receipt?.dms_intake_reference),
+    employee_number: null,
+    dms_intake_reference: receiptReference(receipt?.dms_intake_reference, intakeReference),
     dms_document_number: linksRecorded ? number : null,
     processing_status: status,
     outcome,
@@ -67,7 +73,7 @@ function disposition(receipt, allowEmployeeNumbers, sourceState) {
 
 // The caller reads a complete scoped snapshot and its commit metadata from the ERP.
 // The processing revision may advance while the Graph discovery checkpoint stays the same.
-export function projectAgentIndex({ scope, checkpoint, snapshot, allowEmployeeNumbers = false }) {
+export function projectAgentIndex({ scope, checkpoint, snapshot }) {
   if (!validScope(scope)) throw new Error('invalid_scope');
   requireScope(scope, checkpoint);
   requireScope(scope, snapshot);
@@ -107,9 +113,9 @@ export function projectAgentIndex({ scope, checkpoint, snapshot, allowEmployeeNu
       document_type_code: receiptReference(receipt?.document_type_code, /^[A-Z][A-Z0-9_]{0,63}$/u),
       document_variant: receiptReference(receipt?.document_variant, /^[a-z][a-z0-9_-]{0,63}$/u),
       profile_version: positiveInteger(profile) ? profile : receiptReference(profile, /^[a-z0-9][a-z0-9._-]{0,63}$/u),
-      ...disposition(receipt, allowEmployeeNumbers, source.source_state),
+      ...disposition(receipt, source.source_state),
       last_checked_at: checkedAt,
-      case_reference: receiptReference(receipt?.case_reference),
+      case_reference: receiptReference(receipt?.case_reference, caseReference),
       review_reason: reason == null ? null : reviewReasons.has(reason) ? reason : 'manual_review_required',
     };
   });

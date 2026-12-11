@@ -16,21 +16,29 @@ const scopeSchema = z.object({
 const claimSchema = z.object({
   operationId: z.uuid(), fence: id, intakeId: id, resultId: id, sourceHash: digest,
   receiptOnly: z.boolean().optional(),
-  typeId: id, profileRevision: digest, release: z.object({ subjectLinkMode: z.literal("deferred") }),
+  typeId: id, profileRevision: digest, release: z.looseObject({ subjectLinkMode: z.literal("deferred") }),
 });
-// These facts come from the authenticated native claim. The database keeps the
-// full /2 witness and rechecks its source, citations, policy and comparisons
-// during the fenced approval. A fresh /3 review has its own parser and cannot
-// substitute for that retained evidence.
+// The native service chooses the case. A current review must have its own
+// qualified policy and object-bound evidence. Never relabel a retained review.
 const revision = z.string().trim().min(1);
-const retainedEidClaimSchema = claimSchema.extend({
-  receiptOnly: z.literal(false).optional(),
-  release: claimSchema.shape.release.extend({
-    reviewRevision: z.literal("dms-intake-review/2"),
-    variant: z.enum(["emirates-id/L3", "emirates-id/L3-scan", "emirates-id/L3-scan-unlinked"]),
-    evaluationId: id, datasetId: id, datasetRevision: id, profileRulesHash: digest, schemaHash: digest,
-    rulesRevision: revision, promptRevision: revision, providerId: id, providerModel: revision,
-    providerRevision: z.iso.datetime({ offset: true }),
+const eidRelease = claimSchema.shape.release.extend({
+  variant: z.enum(["emirates-id/L3", "emirates-id/L3-scan", "emirates-id/L3-scan-unlinked"]),
+  evaluationId: id, datasetId: id, datasetRevision: id, profileRulesHash: digest, schemaHash: digest,
+  rulesRevision: revision, promptRevision: revision, providerId: id, providerModel: revision,
+  providerRevision: z.iso.datetime({ offset: true }),
+});
+const retainedEidRelease = eidRelease.extend({
+  reviewRevision: z.literal("dms-intake-review/2"), serviceContract: z.undefined().optional(),
+});
+const instant = z.iso.datetime({ offset: true });
+const currentEidRelease = eidRelease.extend({
+  reviewRevision: z.literal("dms-intake-review/3"), validFrom: instant, expiresAt: instant,
+  serviceContract: z.strictObject({
+    adapter: z.literal("eid-physical-original/1"), action: z.literal("compare_and_file"),
+    typeCode: z.literal("EMIRATES_ID"), authorization: z.literal("qualified_cohort"),
+    policyRevision: id, companyId: id, branchId: id, worker: scopeSchema.shape.serviceId,
+    runId: z.uuid(), controlVersion: scopeSchema.shape.controlVersion,
+    profileRevision: digest, sourceHash: digest, typeId: id, intakeId: id, resultId: id,
   }),
 });
 type Scope = z.infer<typeof scopeSchema>;
@@ -51,7 +59,22 @@ function boundInput(value: unknown, claim: Claim, scope: Scope) {
   return request;
 }
 
-function boundSnapshot(value: unknown, claim: Claim, scope: Scope) {
+function qualifiedType(claim: Claim, scope: Scope, release: unknown) {
+  if (retainedEidRelease.safeParse(release).success) return "EMIRATES_ID";
+  const parsed = currentEidRelease.safeParse(release);
+  if (!parsed.success) return null;
+  const { serviceContract: policy, validFrom, expiresAt } = parsed.data;
+  const now = Date.now();
+  if (Date.parse(validFrom) > now || Date.parse(expiresAt) <= now ||
+      policy.companyId !== scope.companyId || policy.branchId !== scope.branchId ||
+      policy.worker !== scope.serviceId || policy.controlVersion !== scope.controlVersion ||
+      policy.runId !== scope.runId || policy.profileRevision !== claim.profileRevision ||
+      policy.typeId !== claim.typeId || policy.intakeId !== claim.intakeId ||
+      policy.resultId !== claim.resultId || policy.sourceHash !== claim.sourceHash) return null;
+  return policy.typeCode;
+}
+
+function boundSnapshot(value: unknown, claim: Claim, scope: Scope, typeCode: string) {
   const prepared = aiApprovalPreparationSchema.safeParse(value);
   if (!prepared.success || prepared.data.operation_id !== claim.operationId) return null;
   const { snapshot } = prepared.data;
@@ -59,7 +82,7 @@ function boundSnapshot(value: unknown, claim: Claim, scope: Scope) {
   if (snapshot.content_sha256 !== claim.sourceHash || source.sha256_hash?.toLowerCase() !== claim.sourceHash ||
       source.id !== claim.intakeId || source.ai_result_id !== claim.resultId ||
       snapshot.analysis_result_id !== claim.resultId || !snapshot.analysis_fingerprint ||
-      snapshot.type.id !== claim.typeId || snapshot.type.type_code !== "EMIRATES_ID" ||
+      snapshot.type.id !== claim.typeId || snapshot.type.type_code !== typeCode ||
       source.owning_company_id !== scope.companyId || source.owning_branch_id !== scope.branchId) return null;
   return snapshot;
 }
@@ -130,13 +153,16 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
     if (claim.receiptOnly) return unconfirmed;
     // A completed operation remains recoverable after policy expiry. Only a
     // new write needs a full, supported native evidence contract.
-    if (!retainedEidClaimSchema.safeParse(acquired).success) return held;
+    const { release } = claim;
+    const typeCode = qualifiedType(claim, scope.data, release);
+    if (!typeCode) return held;
     const readInput = async () => {
       signal.throwIfAborted();
       return boundInput(await rpc("dms_four_read_filing_input", lease), claim, scope.data);
     };
     const request = await readInput();
-    if (!request || !isDeepStrictEqual(request, await readInput())) return held;
+    if (!request || !isDeepStrictEqual(request, await readInput()) ||
+        qualifiedType(claim, scope.data, release) !== typeCode) return held;
     signal.throwIfAborted();
     try {
       if (await rpc("dms_four_confirm_filing", { ...lease, p_request: request }) !== true) return held;
@@ -145,8 +171,8 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
       // Only an explicit read-only preparation permits the one numbered write.
       if (!result.success && result.prepared && !result.uncertain && !result.retained &&
           !result.recoveryRequired && !result.preparationRejected) {
-        const snapshot = boundSnapshot(result.prepared, claim, scope.data);
-        if (!snapshot) return held;
+        const snapshot = boundSnapshot(result.prepared, claim, scope.data, typeCode);
+        if (!snapshot || qualifiedType(claim, scope.data, release) !== typeCode) return held;
         signal.throwIfAborted();
         result = await approveDmsFourNumberedIntake({ ...request, prepared: snapshot }, operationId, fence);
       }

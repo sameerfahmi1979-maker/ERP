@@ -1,7 +1,7 @@
 import {beforeEach,expect,it,vi}from 'vitest';
 import {qualityWrite,qualityFiltersSchema}from '@/server/ai/quality';
 import {retainedCandidateSchema} from '@/lib/ai/quality/contracts';
-import {getAiQualitySnapshot,submitAiFeedback,saveAiEvaluationDataset,saveAiOperationControl,runAiQualityEvaluation}from '@/server/actions/ai/quality';
+import {approveAiQualityVersion,getAiQualityEvaluationEvidence,getAiQualitySnapshot,submitAiFeedback,saveAiEvaluationDataset,saveAiOperationControl,runAiQualityEvaluation}from '@/server/actions/ai/quality';
 const m=vi.hoisted(()=>({rpc:vi.fn(),auth:vi.fn(),client:vi.fn()}));
 vi.mock('@/lib/supabase/server',()=>({createClient:m.client}));vi.mock('@/lib/rbac/check',()=>({getAuthContext:m.auth,canUseApplication:(c:{profile:unknown})=>!!c.profile}));
 const source={kind:'assistant',id:7,documentId:null},request={source,requestId:'00000000-0000-4000-8000-000000000001',category:'wrong_person',correction:'SYNTHETIC correction',shareForReview:false};
@@ -143,3 +143,33 @@ it.each(['2024-02-29T00:00:00-15:59', '2026-12-01T23:58:60.999999Z', '2026-12-01
     expect(retainedCandidateSchema.parse(value)).toEqual(value);
   },
 );
+
+it('accepts only an evidence-bound run approval and rejects user-supplied reviewer or decision fields', async () => {
+  const version = {kind: 'run', id: 14};
+  const evidenceDigest = 'e'.repeat(64);
+  expect(await approveAiQualityVersion(version)).toMatchObject({success: false, uncertain: false});
+  expect(await approveAiQualityVersion({...version, evidenceDigest, reviewer: 8})).toMatchObject({success: false});
+  expect(m.rpc).not.toHaveBeenCalled();
+  expect(await approveAiQualityVersion({...version, evidenceDigest})).toMatchObject({success: true});
+  expect(m.rpc).toHaveBeenCalledWith('ai_mod05_approve_evidence', {p_evaluation: 14, p_evidence_digest: evidenceDigest});
+});
+
+it('routes a native reference through server resolution without accepting supplied pins', async () => {
+  const run = {datasetId: 14, baselineId: null, requestId: request.requestId,
+    observations: [{caseId: 'SYN', actual: 'hold', evidence: []}],
+    candidate: {...reviewedCandidate, approvalReference: 'DMS-RECEIPT/11/22'}};
+  expect(await runAiQualityEvaluation(run)).toMatchObject({success: true});
+  expect(m.rpc).toHaveBeenCalledWith('ai_mod05_record_receipt', {p_data: run});
+});
+
+it('withdraws exact retained observations on a revoked session or mismatched evaluation', async () => {
+  const detail = {evaluationId: 14, datasetId: 11, datasetSha256: 'a'.repeat(64), evidenceDigest: 'e'.repeat(64),
+    authorId: 3, reviewerId: null, baselineId: null, canApprove: false, status: 'manual',
+    definition: nativeDefinition, observations: [{caseId: ' SYN-REF-1 ', actual: ' retained ', evidence: []}]};
+  m.rpc.mockResolvedValueOnce({data: true}).mockResolvedValueOnce({data: detail}).mockResolvedValueOnce({data: false});
+  expect(await getAiQualityEvaluationEvidence(14)).toMatchObject({success: false});
+  m.rpc.mockResolvedValueOnce({data: true}).mockResolvedValueOnce({data: detail}).mockResolvedValueOnce({data: true});
+  expect(await getAiQualityEvaluationEvidence(15)).toMatchObject({success: false});
+  m.rpc.mockResolvedValueOnce({data: true}).mockResolvedValueOnce({data: detail}).mockResolvedValueOnce({data: true});
+  expect(await getAiQualityEvaluationEvidence(14)).toEqual({success: true, data: detail});
+});

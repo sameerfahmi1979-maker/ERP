@@ -62,16 +62,25 @@ const retainedProviderExecutionSchema = z.strictObject({
   review: z.strictObject({...providerPin, receiptId: id}),
   evidenceSha256: hash.unwrap(),
 });
-const retainedExecutionCandidate = candidateSchema.safeExtend({
+export type RetainedProviderExecution = z.infer<typeof retainedProviderExecutionSchema>;
+// A receipt may predate the execution pins. Preserve its exact labels and never fill in missing evidence.
+const retainedCandidateLabel = retainedLabel.refine(value => value.trim().length > 0);
+const retainedPlainCandidate = candidateSchema.safeExtend({
+  model: retainedCandidateLabel.nullable(),
+  promptVersion: retainedCandidateLabel,
+  rulesVersion: retainedCandidateLabel,
+  approvalReference: retainedCandidateLabel.nullable(),
+});
+const retainedExecutionCandidate = retainedPlainCandidate.safeExtend({
   mode: z.literal('reviewed_provider_results'),
   documentTypeId: id,
-  model: label,
-  approvalReference: label,
+  model: retainedCandidateLabel,
+  approvalReference: retainedCandidateLabel,
   profileRulesHash: hash.unwrap(),
   schemaHash: hash.unwrap(),
   providerExecution: retainedProviderExecutionSchema,
 });
-export const retainedCandidateSchema = z.union([candidateSchema, retainedExecutionCandidate]);
+export const retainedCandidateSchema = z.union([retainedPlainCandidate, retainedExecutionCandidate]);
 export type RetainedQualityCandidate = z.infer<typeof retainedCandidateSchema>;
 
 function observationsWithLabels(text: z.ZodString) {
@@ -83,8 +92,10 @@ export type QualityObservations=z.infer<typeof observationsSchema>;
 export const operationControlSchema=z.strictObject({feature:z.enum(['assistant','dms_jobs']),companyId:id.nullable(),expectedRevision:z.number().int().nonnegative(),paused:z.boolean(),dailyLimit:z.number().int().min(1).max(10000).nullable(),dailyUsd:z.number().finite().positive().max(1000000).nullable().default(null),reason:label,requestId:z.uuid()});
 export type OperationControl=z.infer<typeof operationControlSchema>;
 export interface QualityFeedback {id:number;reference:string;source:QualitySource;category:typeof feedbackCategories[number];correction:string;state:'pending'|'accepted'|'disagreed'|'rejected';createdAt:string;canReview:boolean;provenance:Record<string,unknown>}
-export interface QualityDatasetRow {id:number;reference:string;definition:QualityDataset;state:'draft'|'approved';sha256:string;canApprove:boolean}
-export interface QualityEvaluationRow {id:number;reference:string;datasetId:number;candidate:RetainedQualityCandidate;result:QualityEvaluationResult;state:'draft'|'approved';canApprove:boolean;createdAt:string;reviewedAt:string|null}
+export const qualityApprovalModeSchema = z.enum(['independent_review', 'global_admin_override']).nullish();
+type QualityApprovalMode = z.infer<typeof qualityApprovalModeSchema>;
+export interface QualityDatasetRow {id:number;reference:string;definition:QualityDataset;state:'draft'|'approved';sha256:string;canApprove:boolean;approvalMode?:QualityApprovalMode}
+export interface QualityEvaluationRow {id:number;reference:string;datasetId:number;candidate:RetainedQualityCandidate;result:QualityEvaluationResult;state:'draft'|'approved';canApprove:boolean;createdAt:string;reviewedAt:string|null;approvalMode?:QualityApprovalMode}
 export interface QualityEvaluationResult {total:number;passed:number;criticalFailures:number;regressions:string[];cases:Array<{caseId:string;passed:boolean}>;eligible:boolean;measurement:'synthetic_contract'|'reviewed_provider_results'}
 export interface QualitySnapshot {feedback:QualityFeedback[];datasets:QualityDatasetRow[];evaluations:QualityEvaluationRow[];hasMore:{feedback:boolean;datasets:boolean;evaluations:boolean};canOperate:boolean;canEvaluate:boolean;operations:QualityOperations|null}
 export interface QualityOperations {asOf:string;controls:Array<{feature:'assistant'|'dms_jobs';companyId:number|null;companyName:string|null;revision:number;paused:boolean;dailyLimit:number|null;dailyUsd:number|null}>;versions:{contract:string;preparation:string};queue:Record<string,number>;usage:{calls:number;knownCostUsd:number;unknownCostCalls:number;inputTokens:number|null;outputTokens:number|null;unknownTokenCalls:number;latencySample:number;averageLatencyMs:number|null};profiles:{active:number;draft:number;stale:number};companies:Array<{id:number;name:string}>;models:Array<{code:string;model:string|null;enabled:boolean;purpose:string}>;freshness:{lastIndexUpdate:string|null;pendingChunks:number;failedChunks:number;pendingReviews:number};heldTurns:Array<{id:number;reference:string;state:string;createdAt:string}>}

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { readPassportCandidates, snippetSupportsValue } from "./field-evidence";
 import { metadataInstructionForPrompt } from "@/lib/dms/metadata/metadata-definition-shared";
 import { modelPreparationSchema, preparationHash, preparationEvidenceSchema, type ModelPreparation, type PreparationEvidence, type PreparationSnapshot } from "./contracts";
 
@@ -42,23 +43,37 @@ export function buildPreparationCandidates(source: PreparationSnapshot, raw: unk
   if (!portrait) {
     add("description", "Description", source.current.description, output.description);
     const original = verified ? source.files.find(file => file.id === verified.fileId && file.sha256 === verified.sha256) : undefined;
+    const single = source.files.length === 1 ? source.files[0] : undefined;
+    const passport = !original && source.typeCode === "PASSPORT_COPY" ? readPassportCandidates(
+      single?.text ?? "", source.fields.filter(d => d.aiExtractable).map(d => ({
+        code: d.code, type: d.type, labels: [d.label], required: d.required,
+      })), output.fields, output.issueDate, output.expiryDate,
+    ) : null;
+    if (passport) warnings.push(...passport.warnings, "Verify the passport layout against the original biodata page.");
     const evidenceFor = (key: string): PreparationEvidence[] => {
+      const reading = passport?.evidence.get(key);
+      if (reading && single) return [{ fileId: single.id, versionId: single.versionId, sha256: single.sha256,
+        page: null, snippet: reading.snippet, box: null, locationPrecision: "snippet" }];
       const field = verified?.fields[key];
       if (!original || !field?.raw) return [];
       return [{ fileId: original.id, versionId: original.versionId, sha256: original.sha256, page: field.page,
         snippet: clean(field.raw).slice(0, 2000), box: null, locationPrecision: "page" }];
     };
-    add("issue_date", "Issue date", source.current.issue_date, output.issueDate, evidenceFor("issue_date"));
+    if (!passport || passport.evidence.has("issue_date"))
+      add("issue_date", "Issue date", source.current.issue_date, output.issueDate, evidenceFor("issue_date"));
     if (!output.expiryDate || !output.issueDate || output.expiryDate >= output.issueDate)
-      add("expiry_date", "Expiry date", source.current.expiry_date, output.expiryDate, evidenceFor("expiry_date"));
+      add("expiry_date", "Expiry date", source.current.expiry_date,
+        passport && !passport.evidence.has("expiry_date") ? null : output.expiryDate, evidenceFor("expiry_date"));
     else warnings.push("The suggested expiry precedes the issue date. Review the original; expiry was withheld.");
     const seen = new Set<string>();
     for (const f of output.fields) {
       const def = source.fields.find(d => d.code === f.code), file = source.files.find(s => s.id === f.fileId);
-      if (!def || !def.aiExtractable || seen.has(f.code) || !file) { warnings.push("An unknown, repeated or unsupported field suggestion was withheld."); continue; }
+      if (!def || !def.aiExtractable || seen.has(f.code) || !file ||
+          output.fields.some(other => other.code === f.code && other.value !== f.value)) { warnings.push("An unknown, repeated or unsupported field suggestion was withheld."); continue; }
       seen.add(f.code);
       // Even a genuine excerpt without a page map is snippet-only evidence.
-      const evidence: PreparationEvidence[] = f.snippet && file.text?.includes(f.snippet) ? [{ fileId: file.id, versionId: file.versionId, sha256: file.sha256, page: null, snippet: f.snippet, box: null, locationPrecision: "snippet" }] : [];
+      const evidence: PreparationEvidence[] = passport ? evidenceFor(f.code)
+        : f.snippet && file.text && snippetSupportsValue(file.text, f.snippet, f.value, def.type) ? [{ fileId: file.id, versionId: file.versionId, sha256: file.sha256, page: null, snippet: f.snippet, box: null, locationPrecision: "snippet" }] : [];
       if (f.value?.trim() && !evidence.length) { warnings.push(`Source evidence is missing for ${def.label}; its suggestion was withheld.`); continue; }
       add(`metadata:${def.id}`, def.label, def.current, f.value, evidence, f.confidence);
     }

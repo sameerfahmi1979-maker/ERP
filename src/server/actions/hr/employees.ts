@@ -334,6 +334,7 @@ export async function createEmployee(input: EmployeeCreateInput, contract: Works
   if(!hasPermission(ctx,"hr.employees.create")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
   const parsed=employeeCreateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
+  if(parsed.data.employee_status==="terminated")return {success:false,error:"Create a current employee record and use Employment Lifecycle to review a departure."};
   const result=await saveWorkspaceRecord("employees",null,parsed.data,contract);
   if(result.success){try{revalidatePath("/admin/hr/employees");}catch{logger.warn('Employee saved; list refresh unavailable');}}
   return result;
@@ -348,6 +349,12 @@ export async function updateEmployee(employeeId: number,input: EmployeeUpdateInp
   if(!hasPermission(ctx,"hr.employees.update")&&!ctx.roleCodes?.includes("system_admin")) return {success:false,error:"Permission denied"};
   const parsed=employeeUpdateSchema.safeParse(input);
   if(!parsed.success) return workspaceValidationFailure(parsed.error.issues);
+  if(parsed.data.employee_status==="terminated"){
+    // A full profile save may echo an existing terminal status. The native
+    // transaction still checks the original revision and any status transition.
+    const current=await (await createClient()).from("employees").select("employee_status").eq("id",employeeId).is("deleted_at",null).maybeSingle();
+    if(current.error||current.data?.employee_status!=="terminated")return {success:false,error:"Confirm employment history and use Employment Lifecycle to complete a reviewed departure."};
+  }
   const access=await getEmployeeAccess(ctx,employeeId);
   if(!access.allows("hr.medical.manage")) delete parsed.data.blood_group;
   if(parsed.data.photo_framing){try{const {validateSavedPhotoFraming}=await import('@/server/hr-photo-source');await validateSavedPhotoFraming(employeeId,null,parsed.data.photo_dms_document_id,parsed.data.photo_framing);}catch{return {success:false,error:'Photo source could not be verified. Reopen its current framing before saving.'};}}
@@ -402,6 +409,7 @@ export async function changeEmployeeStatus(
 ): Promise<WorkspaceSaveResult> {
   const status=employeeCreateShape.employee_status.safeParse(newStatus);
   if(!status.success||typeof reason!=='string'||!reason.trim())return {success:false,error:'Select a valid status and enter a reason.'};
+  if(status.data==='terminated')return {success:false,error:'Use Employment Lifecycle for a reviewed departure.'};
   return updateEmployee(employeeId,{employee_status:status.data,employment_change_reason:reason,employment_effective_date:effectiveDate},contract);
 }
 

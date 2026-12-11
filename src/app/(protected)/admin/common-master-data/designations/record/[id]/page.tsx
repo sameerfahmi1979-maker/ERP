@@ -1,4 +1,4 @@
-import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { redirect, notFound } from "next/navigation";
 import { getDesignationById } from "@/server/actions/common-master-data/designations";
 import { DesignationWorkspaceForm } from "@/features/common-master-data/designations/designation-workspace-form";
@@ -10,7 +10,7 @@ export default async function DesignationRecordPage({ params, searchParams }: Pr
   const { id } = await params;
   const { mode: modeParam } = await searchParams;
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "common_md.view") && !hasPermission(ctx, "common_md.designations.view")) redirect("/admin/common-master-data/designations");
+  if (!hasGlobalPermission(ctx, "common_md.view") && !hasGlobalPermission(ctx, "common_md.designations.view")) redirect("/admin/common-master-data/designations");
   const numericId = parseInt(id);
   if (isNaN(numericId)) notFound();
   const result = await getDesignationById(numericId);

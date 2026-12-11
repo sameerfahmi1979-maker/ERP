@@ -345,3 +345,21 @@ it.each([
   expect(screen.getByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeTruthy();
   expect(screen.queryByRole("progressbar", { name: "Worker processing" })).toBeNull();
 });
+
+it("distinguishes a successful empty cycle from an actual job and the last successful scan", () => {
+  const { initial } = monitoredSnapshot();
+  Object.assign(initial.monitor.runtimes[0], {
+    lastScanAt: "2026-12-03T05:45:00Z", lastRunAt: "2026-12-04T06:00:00Z",
+    lastRunStatus: "completed", lastWorkAt: null, windowOpen: false, mode: "recommend",
+  });
+  Object.assign(initial.monitor.runtimes[1], { lastWorkAt: "2026-12-02T09:10:00Z", workerGrantsPresent: false });
+  renderPage(initial);
+  const intake = within(screen.getByRole("region", { name: "Intake worker controls" }));
+  expect(intake.getByText("Working window closed")).toBeTruthy();
+  expect(intake.getByText("None visible")).toBeTruthy();
+  expect(intake.getByText("Last successful scan").parentElement?.textContent).toContain("09:45");
+  expect(intake.getByText("Last cycle").parentElement?.textContent).toContain("10:00");
+  const fill = within(screen.getByRole("region", { name: "AI Fill worker controls" }));
+  expect(fill.getByText("Worker authority missing")).toBeTruthy();
+  expect(fill.getByText("Last completed job").parentElement?.textContent).toContain("13:10");
+});

@@ -5,9 +5,10 @@ import {createAdminClient} from "@/lib/supabase/admin";
 import {getAuthContext} from "@/lib/rbac/check";
 import {getDmsAiProvider} from "@/lib/dms/ai/factory";
 import {loadMetadataFieldsForDocumentType} from "@/lib/dms/ai/load-metadata-fields";
+import {screenIntakeFields} from "@/lib/dms/preparation/field-evidence";
 import {prepareIntakeOutput} from "@/lib/dms/preparation/intake";
 import {preparationId,preparationHash} from "@/lib/dms/preparation/contracts";
-import {PROMPT_VERSION} from "@/lib/dms/ai/prompt-builders";
+import {SOURCE_ROLE_PROMPT_VERSION} from "@/lib/dms/ai/prompt-builders";
 import {FOREIGN_IMMIGRATION_TYPE, hasQatarResidencyPermitHeadings, readQatarWorkResidencyPermit} from "@/lib/dms/ai/qatar-residency-permit";
 import type {DmsAiOutput} from "@/lib/dms/ai/types";
 const request=z.strictObject({uploadSessionId:preparationId,documentTypeId:preparationId,mergeMode:z.enum(["fill_missing_only","replace_ai_values","keep_user_values"])});
@@ -57,7 +58,7 @@ export async function rerunRetainedIntakeMetadata(raw:unknown){
    if(!bound.text?.trim())throw Error("Retained text unavailable");
    if(!configured?.provider.isConfigured())throw Error("Provider unavailable");
    providerCode=configured.provider.providerCode;model=configured.provider.modelId??null;
-   output=await configured.provider.analyze({ocrText:bound.text.slice(0,48000),imageFiles:[],currentTypeCode:bound.typeCode,typeCandidates:[{typeCode:bound.typeCode,nameEn:bound.typeName,description:null,categoryName:null}],metadataFields:defs,originalFilename:bound.filename});
+   output=await configured.provider.analyze({dateEvidenceMode:"source_roles",ocrText:bound.text.slice(0,48000),imageFiles:[],currentTypeCode:bound.typeCode,typeCandidates:[{typeCode:bound.typeCode,nameEn:bound.typeName,description:null,categoryName:null}],metadataFields:defs,originalFilename:bound.filename});
   }
   if(verifiedPermit){
    const aiFields=new Map(output.extraction.fields.map(field=>[field.fieldCode,field]));
@@ -67,10 +68,25 @@ export async function rerunRetainedIntakeMetadata(raw:unknown){
     return {fieldCode,value,confidenceScore:agrees?ai.confidenceScore:0,confidenceLabel:agrees?ai.confidenceLabel:"low",sourceSnippet:`Retained OCR · ${sourceLabel}`};
    });
   }
+  const screening = screenIntakeFields(output, bound.typeCode, defs.map(def => ({
+    code: def.fieldCode, type: def.fieldType, required: def.isRequired,
+    labels: [def.labelEn, def.labelAr, ...(def.aiPossibleLabelsEn ?? []), ...(def.aiPossibleLabelsAr ?? [])],
+  })), bound.text ?? "");
   const fields:Record<string,unknown>={},confidence:Record<string,unknown>={};
-  for(const field of output.extraction.fields){if(!allowed.has(field.fieldCode))continue;fields[field.fieldCode]=field.value;confidence[field.fieldCode]={score:field.confidenceScore,label:field.confidenceLabel,source_snippet:field.sourceSnippet??null};}
-  const preparation=prepareIntakeOutput(output,{typeCode:bound.typeCode,typeName:bound.typeName,originalName:bound.filename,verifiedSubject:null,sourceHash:bound.sourceHash});
-  const published=await createAdminClient().rpc("ai_mod04_intake_stage",{p_action:"complete",p_data:{token:state.token,fields,confidence,preparation,provenance:{provider:providerCode,model,promptVersion:PROMPT_VERSION,durationMs:Date.now()-started,promptTokens:output.promptTokens??null,completionTokens:output.completionTokens??null,inputTruncated:(bound.text?.length??0)>48000}}});
+  for (const field of output.extraction.fields) {
+    if (!allowed.has(field.fieldCode)) continue;
+    const reading = screening.evidence?.get(field.fieldCode);
+    fields[field.fieldCode] = field.value;
+    confidence[field.fieldCode] = {
+      score: field.confidenceScore, label: field.confidenceLabel, source_snippet: field.sourceSnippet ?? null,
+      ...(reading && {source_line: reading.line, source_raw: reading.raw, source_method: "retained_text"}),
+    };
+  }
+  const preparation = {
+    ...prepareIntakeOutput(output,{typeCode:bound.typeCode,typeName:bound.typeName,originalName:bound.filename,verifiedSubject:null,sourceHash:bound.sourceHash}),
+    ...(screening.warnings.length && { evidenceWarnings: screening.warnings }),
+  };
+  const published=await createAdminClient().rpc("ai_mod04_intake_stage",{p_action:"complete",p_data:{token:state.token,fields,confidence,preparation,provenance:{provider:providerCode,model,promptVersion:SOURCE_ROLE_PROMPT_VERSION,durationMs:Date.now()-started,promptTokens:output.promptTokens??null,completionTokens:output.completionTokens??null,inputTruncated:(bound.text?.length??0)>48000}}});
   if(published.error)throw Error("Publication unconfirmed");
   const saved=z.strictObject({state:z.literal("completed"),receipt}).parse(published.data);
   const delivery=await db.rpc("ai_mod04_intake_stage",{p_action:"read",p_data:p});

@@ -341,6 +341,7 @@ export interface ReportRunResult {
   resolvedTemplateId?: number;
   analyticalBrandingVersion?: string;
   analyticalBrandingCanSign?: boolean;
+  emailArtifact?: {attachment: import("@/lib/email/email-types").EmailAttachment; proof: string};
   screenPage?: ReportScreenPage;
 }
 

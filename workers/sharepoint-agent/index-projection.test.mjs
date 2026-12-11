@@ -46,10 +46,10 @@ test('scope-bound manifest uses exact opaque source reference and only approved 
   assert.doesNotMatch(JSON.stringify(manifest), /Employee Name|https|token|full-personal-id|private|EMP-001/u);
 });
 
-test('employee projection requires separately enabled readership and confirmed ERP link', () => {
+test('legacy opt-in cannot expose an employee number even with a confirmed ERP link', () => {
   const value = input();
   value.allowEmployeeNumbers = true;
-  assert.equal(projectAgentIndex(value).files[0].employee_number, 'EMP-001');
+  assert.equal(projectAgentIndex(value).files[0].employee_number, null);
   value.snapshot.receipts = [{ ...filed, employee_link_read_back: false }];
   assert.equal(projectAgentIndex(value).files[0].employee_number, null);
 });
@@ -114,4 +114,14 @@ test('duplicate skip may have a confirmed original or an intake without a filed 
   assert.equal(projected.dms_document_number, null);
   assert.equal(projectAgentIndex(input([current], [{ ...duplicate, document_read_back: true }])).files[0].dms_document_number,
     filed.dms_document_number);
+});
+
+test('typed references reject identity numbers and free text in fields otherwise projected', () => {
+  for (const patch of [
+    { dms_document_number: 'EMP-001' }, { case_reference: '784-1900-0000000-0' },
+    { dms_intake_reference: 'PRIVATE_LABEL' }, { document_type_code: 'EMP_123' },
+  ]) assert.throws(() => projectAgentIndex(input([current], [{ ...filed, ...patch }])), /invalid_receipt_field/u);
+  for (const patch of [
+    { source_item_id: 'EMP-123' }, { source_version: 'e:784190000000000' }, { source_version: 'c:raw OCR text' },
+  ]) assert.throws(() => projectAgentIndex(input([{ ...current, ...patch }], [])), /invalid_source_reference/u);
 });

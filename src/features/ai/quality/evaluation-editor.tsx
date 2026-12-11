@@ -1,23 +1,25 @@
 'use client';
 import {type ReactNode,useState} from 'react';
+import {EvaluationEvidence} from './evaluation-evidence';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
 import {Textarea} from '@/components/ui/textarea';
 import {ERPChildDialogForm} from '@/components/erp/erp-child-dialog-form';
-import type {QualityDataset,QualityDatasetRow,QualityEvaluationRow,QualityFeedback,QualityCandidate,QualityObservations} from '@/lib/ai/quality/contracts';
-type Props={datasets:QualityDatasetRow[];evaluations:QualityEvaluationRow[];feedback:QualityFeedback[];busy:boolean;saveDataset:(v:QualityDataset,onConfirmed:()=>void)=>Promise<boolean>;datasetMessage?:string;run:(v:{datasetId:number;baselineId:number|null;candidate:QualityCandidate;observations:QualityObservations;requestId:string})=>Promise<boolean>;editorRecovery?:ReactNode;approve:(kind:'dataset'|'run',id:number)=>Promise<boolean>};
+import type {QualityDataset,QualityDatasetRow,QualityEvaluationRow,QualityFeedback,QualityCandidate,QualityObservations,RetainedProviderExecution} from '@/lib/ai/quality/contracts';
+type Props={datasets:QualityDatasetRow[];evaluations:QualityEvaluationRow[];feedback:QualityFeedback[];busy:boolean;saveDataset:(v:QualityDataset,onConfirmed:()=>void)=>Promise<boolean>;datasetMessage?:string;run:(v:{datasetId:number;baselineId:number|null;candidate:QualityCandidate;observations:QualityObservations;requestId:string},onConfirmed:()=>void)=>Promise<boolean>;editorRecovery?:ReactNode;approve:(kind:'dataset'|'run',id:number,evidenceDigest?:string)=>Promise<boolean>};
 const emptyCase=()=>({caseId:'',language:'en'as const,category:'incorrect_value'as const,expected:'',evidence:[]as string[],critical:true});
 export function AiEvaluationEditor({datasets,evaluations,feedback,busy,saveDataset,datasetMessage,run,editorRecovery,approve}:Props){
  const [open,setOpen]=useState(false);
  const [selected,setSelected]=useState<QualityDatasetRow|null>(null);
  return <div className="space-y-3"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-medium">Reference cases and version evaluations</h3><Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>setOpen(true)}>New dataset revision</Button></div>
- <p className="text-sm text-muted-foreground">Reference checks are exact fact and evidence comparisons. Synthetic results demonstrate contracts; reviewed provider results need an approved representative sample and budget reference. No model or prompt is activated here.</p>
+ <p className="text-sm text-muted-foreground">Reference checks are exact fact and evidence comparisons. Synthetic results demonstrate contracts. Manual provider observations cannot qualify a profile. Native receipts require independent review. No model or prompt is activated here.</p>
  {datasets.map(dataset => (
   <article key={dataset.id} className="space-y-3 rounded border p-3">
     <div className="flex flex-wrap items-center gap-2">
       <div className="min-w-0 flex-1 text-sm">
         <strong>{dataset.reference} · <bdi className="whitespace-pre-wrap [overflow-wrap:anywhere]">{dataset.definition.title}</bdi></strong>
         <p>{dataset.definition.code} · revision {dataset.definition.revision} · {dataset.definition.cases.length} cases · {dataset.state}</p>
+        <ApprovalModeLabel mode={dataset.approvalMode} />
       </div>
       {dataset.state === 'approved' && (
         <Button type="button" size="sm" disabled={busy} onClick={() => setSelected(dataset)}>Record candidate results</Button>
@@ -26,11 +28,33 @@ export function AiEvaluationEditor({datasets,evaluations,feedback,busy,saveDatas
     <DatasetCaseReview dataset={dataset} busy={busy} approve={approve} />
   </article>
  ))}
- {evaluations.map(e=><article key={e.id} className="rounded border p-3 text-sm"><strong>{e.reference}</strong><p>{datasets.find(d=>d.id===e.datasetId)?.reference??'Original dataset'} · {new Date(e.createdAt).toLocaleString()} · {e.reviewedAt?'Reviewed '+new Date(e.reviewedAt).toLocaleString():'Independent review pending'}</p><p>{e.result.passed}/{e.result.total} reference checks passed · {e.result.criticalFailures} critical failures · {e.result.regressions.length} regressions · {e.state}</p><p className="text-xs text-muted-foreground">{e.candidate.mode==='synthetic_contract'?'Synthetic contract evidence':'Operator-supplied provider observations; independent review required'} · {e.candidate.model??'Model not applicable / unknown'} · {e.candidate.promptVersion}. JSON validity and model confidence do not establish factual accuracy.</p>{e.canApprove&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>void approve('run',e.id)}>Approve this result version</Button>}{!e.result.eligible&&<p className="text-destructive">Activation held: failed or regressed reference cases.</p>}</article>)}
+ {evaluations.map(e => (
+   <article key={e.id} className="rounded border p-3 text-sm">
+     <strong>{e.reference}</strong>
+     <p>{datasets.find(d => d.id === e.datasetId)?.reference ?? 'Original dataset'} · {new Date(e.createdAt).toLocaleString()} · {e.reviewedAt ? 'Decided ' + new Date(e.reviewedAt).toLocaleString() : 'Approval pending'}</p>
+     <ApprovalModeLabel mode={e.approvalMode} />
+     <p>{e.result.passed}/{e.result.total} reference checks passed · {e.result.criticalFailures} critical failures · {e.result.regressions.length} regressions · {e.state}</p>
+     <p className="text-xs text-muted-foreground">
+       {e.candidate.mode === 'synthetic_contract' ? 'Synthetic contract evidence' :
+         'providerExecution' in e.candidate ? 'Recorded provider execution references' : 'Operator-supplied provider observations'}
+       {' · '}{e.candidate.model ?? 'Model not applicable / unknown'} · {e.candidate.promptVersion}. JSON validity and model confidence do not establish factual accuracy.
+     </p>
+     {'providerExecution' in e.candidate && <ProviderExecutionDetails execution={e.candidate.providerExecution} />}
+     <EvaluationEvidence evaluation={e} busy={busy} approve={digest => approve('run', e.id, digest)} />
+     {!e.result.eligible && <p className="text-destructive">Activation is on hold because reference cases failed or regressed.</p>}
+   </article>
+ ))}
  {open&&<DatasetDraftDialog feedback={feedback} busy={busy} saveDataset={saveDataset} datasetMessage={datasetMessage} editorRecovery={editorRecovery} close={()=>setOpen(false)}/>}
- {selected&&<RunEditor key={selected.id} dataset={selected} evaluations={evaluations} busy={busy} run={run} close={()=>setSelected(null)}/>}
+ {selected&&<RunEditor key={selected.id} dataset={selected} evaluations={evaluations} busy={busy} run={run} recoveryActions={editorRecovery} close={()=>setSelected(null)}/>}
  </div>;
 }
+function ApprovalModeLabel({mode}: {mode: QualityDatasetRow['approvalMode']}) {
+  if (!mode) return null;
+  return <p className="text-xs text-muted-foreground">
+    {mode === 'global_admin_override' ? 'Audited Global Admin self-approval · recorded exception only. Recurring use requires independent review.' : 'Independent approval'}
+  </p>;
+}
+
 type DraftDialogProps = Pick<Props, 'feedback' | 'busy' | 'saveDataset' | 'datasetMessage' | 'editorRecovery'> & {close: () => void};
 
 function DatasetDraftDialog({feedback, busy, saveDataset, datasetMessage, editorRecovery, close}: DraftDialogProps) {
@@ -104,6 +128,7 @@ function DatasetCaseReview({dataset, busy, approve}: {dataset: QualityDatasetRow
               </li>
             ))}
           </ol>
+          <p>Dataset approval covers these minimized cases only. A Global Administrator approving their own revision records a pilot exception. Recurring use requires independent dataset and evaluation reviews.</p>
           {dataset.canApprove && (
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void approve('dataset', dataset.id)}>Approve minimized cases</Button>
           )}
@@ -113,7 +138,28 @@ function DatasetCaseReview({dataset, busy, approve}: {dataset: QualityDatasetRow
   );
 }
 
-function RunEditor({dataset,evaluations,busy,run,close}:{dataset:QualityDatasetRow;evaluations:QualityEvaluationRow[];busy:boolean;run:Props['run'];close:()=>void}){
+function ProviderExecutionDetails({execution}: {execution: RetainedProviderExecution}) {
+  return (
+    <dl className="my-2 grid gap-2 text-xs sm:grid-cols-2">
+      <div>
+        <dt className="font-medium">AI Fill execution</dt>
+        <dd>Configuration {execution.fill.configurationId} · result {execution.fill.resultId}</dd>
+        <dd><code>{execution.fill.revision}</code></dd>
+      </div>
+      <div>
+        <dt className="font-medium">Independent Review execution</dt>
+        <dd>Configuration {execution.review.configurationId} · receipt {execution.review.receiptId}</dd>
+        <dd><code>{execution.review.revision}</code></dd>
+      </div>
+      <div className="sm:col-span-2">
+        <dt className="font-medium">Reviewed evidence SHA-256</dt>
+        <dd><code className="break-all">{execution.evidenceSha256}</code></dd>
+      </div>
+    </dl>
+  );
+}
+
+function RunEditor({dataset,evaluations,busy,run,recoveryActions,close}:{dataset:QualityDatasetRow;evaluations:QualityEvaluationRow[];busy:boolean;run:Props['run'];recoveryActions?:ReactNode;close:()=>void}){
  const [mode,setMode]=useState<QualityCandidate['mode']>('synthetic_contract'),[model,setModel]=useState(''),[prompt,setPrompt]=useState(''),[rules,setRules]=useState(''),[approval,setApproval]=useState(''),[baseline,setBaseline]=useState('');
  const [type,setType]=useState(''),[profileHash,setProfileHash]=useState(''),[schemaHash,setSchemaHash]=useState('');
  const [observations,setObservations]=useState(() => dataset.definition.cases.map(c => ({caseId: c.caseId, actual: '', evidenceText: ''})));
@@ -128,10 +174,11 @@ function RunEditor({dataset,evaluations,busy,run,close}:{dataset:QualityDatasetR
      },
      observations: observations.map(({caseId, actual, evidenceText}) => ({caseId, actual, evidence: evidenceText.split('\n').filter(Boolean)})),
      requestId: crypto.randomUUID(),
-   });
+   },close);
  };
- return <ERPChildDialogForm open onOpenChange={v=>{if(!v)close();}} title={`Evaluate ${dataset.definition.title}`} mode="add" size="workbench" isDirty={observations.some(o=>!!o.actual||!!o.evidenceText)||!!prompt} isSubmitting={busy} closeDisabled={busy} onCancel={close} submitDisabled={busy} submitLabel="Retain comparison results" onSubmit={submit}>
- <fieldset disabled={busy} className="space-y-3"><div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Evidence kind<select className="block w-full rounded border bg-background text-foreground p-2" value={mode} onChange={e=>setMode(e.target.value as typeof mode)}><option value="synthetic_contract">Synthetic contract checks</option><option value="reviewed_provider_results">Results from an approved provider evaluation</option></select></label><label className="text-sm">Recorded model<Input required={mode==='reviewed_provider_results'} value={model} maxLength={200} onChange={e=>setModel(e.target.value)}/></label><label className="text-sm">Prompt version<Input required value={prompt} maxLength={200} onChange={e=>setPrompt(e.target.value)}/></label><label className="text-sm">Rules version<Input required value={rules} maxLength={200} onChange={e=>setRules(e.target.value)}/></label><label className="text-sm">Approved sample and budget reference<Input required={mode==='reviewed_provider_results'} value={approval} maxLength={200} onChange={e=>setApproval(e.target.value)}/></label><label className="text-sm">Approved comparison baseline<select className="block w-full rounded border bg-background text-foreground p-2" value={baseline} onChange={e=>setBaseline(e.target.value)}><option value="">First baseline</option>{evaluations.filter(e=>e.datasetId===dataset.id&&e.state==='approved').map(e=><option key={e.id} value={e.id}>{e.reference}</option>)}</select></label></div>
+ return <ERPChildDialogForm open onOpenChange={v=>{if(!v)close();}} title={`Evaluate ${dataset.definition.title}`} mode="add" size="workbench" isDirty={observations.some(o=>!!o.actual||!!o.evidenceText)||!!prompt} isSubmitting={busy} closeDisabled={busy} onCancel={close} submitDisabled={busy} submitLabel="Retain comparison results" onSubmit={submit} recoveryActions={recoveryActions}>
+ <fieldset disabled={busy} className="space-y-3"><div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Evidence kind<select className="block w-full rounded border bg-background text-foreground p-2" value={mode} onChange={e=>setMode(e.target.value as typeof mode)}><option value="synthetic_contract">Synthetic contract checks</option><option value="reviewed_provider_results">Manual provider observations</option></select></label><label className="text-sm">Recorded model<Input required={mode==='reviewed_provider_results'} value={model} maxLength={200} onChange={e=>setModel(e.target.value)}/></label><label className="text-sm">Prompt version<Input required value={prompt} maxLength={200} onChange={e=>setPrompt(e.target.value)}/></label><label className="text-sm">Rules version<Input required value={rules} maxLength={200} onChange={e=>setRules(e.target.value)}/></label><label className="text-sm">Sample approval or native receipt reference<Input required={mode==='reviewed_provider_results'} value={approval} maxLength={200} onChange={e=>setApproval(e.target.value)}/></label><label className="text-sm">Approved comparison baseline<select className="block w-full rounded border bg-background text-foreground p-2" value={baseline} onChange={e=>setBaseline(e.target.value)}><option value="">First baseline</option>{evaluations.filter(e=>e.datasetId===dataset.id&&e.state==='approved').map(e=><option key={e.id} value={e.id}>{e.reference}</option>)}</select></label></div>
+ {mode === 'reviewed_provider_results' && <p className="text-sm">For held-out catalog cases, enter DMS-RECEIPT/ followed by the Fill result ID and Review receipt ID separated by a slash. The server verifies both originals and the exact configuration. Other references retain manual observations only and cannot qualify a provider.</p>}
  <details><summary className="text-sm">Bind a processing-profile evaluation</summary><div className="grid gap-3 sm:grid-cols-3"><label className="text-sm">Document type ID<Input type="number" min={1} value={type} onChange={e=>setType(e.target.value)}/></label><label className="text-sm">Exact rules hash<Input required={!!type} pattern="[a-f0-9]{64}" value={profileHash} onChange={e=>setProfileHash(e.target.value)}/></label><label className="text-sm">Exact schema hash<Input required={!!type} pattern="[a-f0-9]{64}" value={schemaHash} onChange={e=>setSchemaHash(e.target.value)}/></label></div><p className="text-xs text-muted-foreground">Use the hashes from the recorded profile revision. An unrelated or synthetic evaluation cannot enable a live processing profile.</p></details>
  {observations.map((observation, index) => (
    <fieldset key={observation.caseId} className="space-y-2 rounded border p-3">
@@ -153,6 +200,6 @@ function RunEditor({dataset,evaluations,busy,run,close}:{dataset:QualityDatasetR
      </label>
    </fieldset>
  ))}
- <p className="text-xs text-muted-foreground">This records observations; it does not call a paid model. Results are recomputed against every case on the server and require a different authorised approver. Do not claim mocked outputs as real model quality.</p>
+ <p className="text-xs text-muted-foreground">This records observations without calling a paid model. The server checks every case and requires a different authorised approver. A typed reference cannot qualify a provider for recurring use. Only native records can establish provider execution.</p>
  </fieldset></ERPChildDialogForm>;
 }

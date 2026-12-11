@@ -40,13 +40,14 @@ export function JobOutside({ data }: { data: OutsideWorkspace }) {
             {event.proof && <a className="text-primary hover:underline" href={`/api/dms/file?fileId=${event.proof.file}`}>Signed original</a>}
           </li>)}</ul>
         </details>}
+        {order.scope_stale && <p>The repair plan changed. Cancel this commitment and prepare a new one.</p>}
         {order.can_approve && <JobWorkForm parent={data.job} family="outside" action="approve" label="Approve supplier commitment" constants={identity} />}
         {order.can_approve_variance && <JobWorkForm parent={data.job} family="outside" action="approve-variance" label="Approve actual cost variance" constants={identity} />}
         {data.manage && ["prepared", "approved"].includes(order.state) && <details>
           <summary className="mb-2 cursor-pointer">Cancel unstarted supplier work</summary>
           <JobWorkForm parent={data.job} family="outside" action="cancel" label="Cancel commitment" constants={identity} />
         </details>}
-        {data.manage && order.state === "approved" && <JobWorkForm parent={data.job} family="outside" action="dispatch" label="Record supplier handover"
+        {data.manage && !order.scope_stale && order.state === "approved" && <JobWorkForm parent={data.job} family="outside" action="dispatch" label="Record supplier handover"
           constants={identity} map={attach} fields={[dateTime("occurred", "Actual handover"), proof("FLEET_WORKSHOP_OUTSIDE_HANDOVER", "Signed handover")]} />}
         {data.manage && order.state === "with-vendor" && <div className="space-y-3">
           <JobWorkForm parent={data.job} family="outside" action="milestone" label="Record supplier progress" constants={identity}

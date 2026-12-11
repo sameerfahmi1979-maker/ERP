@@ -90,7 +90,9 @@ export function DmsCompleteRenewalDialog({
     : undefined;
   const current = candidates.find((candidate) => candidate.id === reviewed?.id);
   const selectionChanged = current !== undefined && (
-    current.current_version_id !== reviewed?.current_version_id || current.expiry_date !== reviewed?.expiry_date
+    current.original_document_id !== documentId || current.original_version_id !== reviewed?.original_version_id ||
+    current.review_digest !== reviewed?.review_digest || current.current_version_id !== reviewed?.current_version_id ||
+    current.expiry_date !== reviewed?.expiry_date
   );
   const replacement = current && !selectionChanged ? reviewed : undefined;
 
@@ -117,9 +119,12 @@ export function DmsCompleteRenewalDialog({
     setIsSubmitting(true);
     try {
       const result = await completeDmsRenewalRequest(renewalId, {
-        new_expiry_date: replacement.expiry_date ?? undefined,
+        new_expiry_date: replacement.expiry_date,
+        original_document_id: replacement.original_document_id,
+        original_version_id: replacement.original_version_id,
+        review_digest: replacement.review_digest,
         replacement_document_id: replacement.id,
-        ...(replacement.current_version_id !== undefined && { replacement_version_id: replacement.current_version_id }),
+        replacement_version_id: replacement.current_version_id,
         notes: notes || undefined,
       });
 
@@ -215,9 +220,14 @@ export function DmsCompleteRenewalDialog({
                 required
                 emptyText="No matching documents found."
               />
+              {replacement && (
+                <p className="mt-1.5 text-sm text-muted-foreground">
+                  Original version #{replacement.original_version_id} · Replacement version #{replacement.current_version_id}
+                </p>
+              )}
               {selectionChanged && (
                 <p role="status" className="mt-1.5 text-sm text-muted-foreground">
-                  The replacement version or expiry changed. Review and select it again.
+                  The renewal evidence changed. Review both documents and select the replacement again.
                 </p>
               )}
             </>

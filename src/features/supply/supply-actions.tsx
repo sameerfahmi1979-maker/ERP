@@ -45,13 +45,14 @@ function inventoryOperations(data: SupplyWorkspace, queue: SupplyActionQueue | n
     add("setup", "decide", "Decide proposed approval route", [select("policy", "Pending proposal", data.policies.filter(p => p.can_decide)
       .map(p => ({ id: p.id, label: p.domain + " · " + p.reason }))), choice("decision", "Decision", { accepted: "Accept pilot scope", suspended: "Suspend booking" })]);
     add("stock", "decide", "Decide stock review", [select("review", "Pending review", pendingReviews),
-      choice("outcome", "Decision", { approved: "Approve", rejected: "Reject" })]);
+      choice("outcome", "Decision", { approved: rights.has("supply.stock") ? "Approve and post" : "Approve", rejected: "Reject" })]);
   }
   if (rights.has("supply.request")) add("stock", "demand", "Request material or verified internal fuel", [
     select("job", "Workshop job (parts only)", data.jobs ?? [], true), select("fuel", "Internal voucher (fuel only)",
       (data.fuel ?? []).map(row => ({ ...row, label: `${row.label} · ${row.litres} L` })), true),
     text("source_line", "Source line reference"), select("item", "Item", data.items), select("owner", "Stock owner", data.owners), unit, qty("quantity", "Requested quantity")]);
   if (rights.has("supply.stock")) {
+    add("stock", "post", "Post approved adjustment", [actorId("review", "Approved review ID")]);
     add("stock", "opening", "Propose opening stock", [select("item", "Item", data.items), select("owner", "Stock owner", data.owners),
       select("bin", "Receiving bin", available), unit, qty("quantity", "Quantity"), text("lot", "Lot (if required)", true), text("serial", "Serial (if required)", true)]);
     add("stock", "count", "Propose a stock count", [select("layer", "Count group", layers.filter(r => r.count_root === null && r.kind === "available")
@@ -79,7 +80,8 @@ function purchaseOperations(data: SupplyWorkspace, queue: SupplyActionQueue | nu
   const rights = new Set(data.rights);
   const add = (action: string, title: string, fields: Field[]) => list.push({ family: "purchase", action, title, fields });
   const unit = select("uom", "Item unit", data.units);
-  const open = data.purchases ?? [];
+  const reviewLines = queue?.queue === "purchase-approval" || queue?.queue === "purchase-correction"
+    ? queue.rows.map(row => ({ id: row.id, label: `#${row.id} · ${row.label} · ${row.item} · ${row.quantity} ${row.unit} · ${row.supplier ?? "Supplier restricted"} · ${row.reason}` })) : [];
   const receipts = data.receipt_choices ?? (data.receipts ?? []).map(row => ({
     id: row.id, label: row.label,
     needs_inspection: row.quarantined > row.inspections.reduce((sum, inspection) => sum + inspection.quantity, 0),
@@ -89,11 +91,16 @@ function purchaseOperations(data: SupplyWorkspace, queue: SupplyActionQueue | nu
     const receivableLines = queue?.queue === "receiving" ? queue.rows.map(row => ({
       id: row.id, label: `${row.label} · ${row.item} · ${row.remaining} open${row.supplier ? ` · ${row.supplier}` : ""}`,
     })) : [];
-    add("prepare", "Prepare purchase line", [
+    const preparation: Field[] = [
       text("reference", "Purchase order reference"), { key: "line", label: "Line number", type: "integer", initial: "1" },
       select("supplier", "Approved Party Master supplier", data.suppliers ?? []), text("comparison", "Supplier comparison reference", true),
       select("item", "Item", data.items), select("owner", "Stock owner", data.owners),
-      select("demand", "Linked demand", data.demands.filter(row => row.active), true), unit, qty("quantity", "Ordered quantity")]);
+      select("demand", "Linked demand", data.demands.filter(row => row.active), true), unit, qty("quantity", "Ordered quantity")];
+    add("prepare", "Prepare purchase line", preparation);
+    add("correct", "Correct and resubmit a returned line", [
+      select("previous", "Returned purchase line", queue?.queue === "purchase-correction" ? reviewLines : []),
+      ...preparation,
+    ]);
     add("receive", "Record delivered and inspected quantities", [select("purchase", "Approved purchase line", receivableLines),
       text("delivery_note", "Delivery note"), qty("quantity", "Delivered quantity"), qty("accepted", "Accepted", "0"), qty("rejected", "Rejected", "0"),
       qty("quarantined", "Quarantined", "0"), unit, bin, select("quarantine_bin", "Quarantine bin", data.bins.filter(b => b.kind === "quarantine"), true),
@@ -102,19 +109,28 @@ function purchaseOperations(data: SupplyWorkspace, queue: SupplyActionQueue | nu
       actorId("movement", "Exact receipt movement number"), unit, qty("quantity", "Returned quantity"), text("reference", "Supplier return reference")]);
   }
   if (rights.has("supply.purchase.approve")) {
-    add("approve", "Approve an independent purchase line", [select("purchase", "Pending purchase line", open.filter(r => !r.approved_at))]);
+    add("review", "Review an independent purchase line", [
+      select("purchase", "Pending purchase line", queue?.queue === "purchase-approval" ? reviewLines : []),
+      choice("outcome", "Decision", { approved: "Approve quantity only", returned: "Return for correction", rejected: "Reject" }),
+    ]);
     add("quarantine", "Inspect quarantined goods", [select("receipt", "Receipt awaiting disposition", receipts.filter(row => row.needs_inspection)),
       choice("outcome", "Inspection outcome", { accepted: "Accept into stock", rejected: "Reject and retain for supplier return" }),
-      bin, unit, qty("quantity", "Inspected quantity")]);
+      text("inspection_ref", "Inspection reference"), bin, unit, qty("quantity", "Inspected quantity")]);
   }
   return list;
 }
 
-type QueueView = { search: string; page: number; open: boolean; scope?: string; receiptPage?: number; result: SupplyActionQueue | null };
+type QueueKind = SupplyActionQueue["queue"];
+const queueActions: Record<QueueKind, string> = {
+  receiving: "purchase:receive", "stock-review": "stock:decide",
+  "purchase-approval": "purchase:review", "purchase-correction": "purchase:correct",
+};
+type QueueView = { kind?: QueueKind; search: string; page: number; open: boolean; scope?: string; receiptPage?: number; result: SupplyActionQueue | null };
 
 function queueHref(workspace: "inventory" | "procurement", branch: number, view: QueueView, page: number) {
   const params = new URLSearchParams({
     branch: String(branch), ...(view.scope ? { scope: view.scope } : {}),
+    ...(view.kind?.startsWith("purchase-") ? { queueKind: view.kind } : {}),
     queueSearch: view.search, queuePage: String(page),
     ...(view.receiptPage ? { receiptPage: String(view.receiptPage) } : {}),
   });
@@ -129,7 +145,9 @@ function SupplyQueueControls({ view, workspace, branch }: {
   const root = "/modules/" + workspace;
   const result = view.result;
   const target = (page: number) => queueHref(workspace, branch, view, page);
-  const label = workspace === "inventory" ? "Pending stock reviews" : "Purchase lines open for receiving";
+  const label = workspace === "inventory" ? "Pending stock reviews" :
+    view.kind === "purchase-approval" ? "Pending purchase lines" :
+    view.kind === "purchase-correction" ? "Returned purchase lines" : "Purchase lines open for receiving";
   const lastPage = result ? Math.max(1, Math.ceil(result.totalCount / result.pageSize)) : 1;
   const firstRow = result && result.rows.length ? (result.page - 1) * result.pageSize + 1 : 0;
   return <div className="space-y-2 rounded-md border p-3">
@@ -137,6 +155,7 @@ function SupplyQueueControls({ view, workspace, branch }: {
     <Form action={root} className="flex flex-wrap items-end gap-2">
       <input type="hidden" name="branch" value={branch} />
       {view.scope && <input type="hidden" name="scope" value={view.scope} />}
+      {view.kind?.startsWith("purchase-") && <input type="hidden" name="queueKind" value={view.kind} />}
       {view.receiptPage && <input type="hidden" name="receiptPage" value={view.receiptPage} />}
       <label className="grid max-w-sm gap-1 text-sm">
         Search {workspace === "inventory" ? "stock reviews" : "purchase lines"}
@@ -163,23 +182,32 @@ export function SupplyActions({ data, workspace, queueView }: {
 }) {
   const router = useRouter();
   const [opening, startOpening] = useTransition();
-  const queueAction = workspace === "inventory" ? "stock:decide" : "purchase:receive";
+  const queueKind = queueView?.kind ?? queueView?.result?.queue ?? (workspace === "inventory" ? "stock-review" : "receiving");
+  const queueAction = queueActions[queueKind];
   const [selection, setSelection] = useState(queueView?.open ? queueAction : "");
   const result = queueView?.result ?? null;
   const operations = workspace === "inventory" ? inventoryOperations(data, result) : purchaseOperations(data, result);
   const selected = operations.find(op => op.family + ":" + op.action === selection);
   if (!operations.length) return null;
-  const queueNeedsOpening = queueView && !queueView.open && !result;
-  function openQueue() {
-    if (!queueView) return;
-    const destination = queueHref(workspace, data.branch, queueView, queueView.page);
+  const targetKind = (value: string) => (Object.keys(queueActions) as QueueKind[]).find(kind => queueActions[kind] === value);
+  const needsQueue = (value: string) => Boolean(queueView && targetKind(value) &&
+    (value !== queueAction || (!queueView.open && !result)));
+  const queueNeedsOpening = needsQueue(selection);
+  function openQueue(value: string) {
+    const kind = targetKind(value);
+    if (!queueView || !kind) return;
+    const view = kind === queueKind ? queueView : { ...queueView, kind, page: 1, search: "" };
+    const destination = queueHref(workspace, data.branch, view, view.page);
     startOpening(() => router.push(destination));
   }
   function chooseAction(next: string) {
     setSelection(next);
-    if (next === queueAction && queueNeedsOpening) openQueue();
+    if (needsQueue(next)) openQueue(next);
   }
   function transform(form: SupplyRequest["data"]) {
+    if (selected?.family === "stock" && selected.action === "decide" && form.outcome === "approved" && data.rights.includes("supply.stock")) {
+      form.post = true;
+    }
     if (selected?.family === "stock" && ["count", "reserve"].includes(selected.action)) {
       const layer = data.layers?.find(row => row.id === form.layer);
       if (layer) {
@@ -196,13 +224,17 @@ export function SupplyActions({ data, workspace, queueView }: {
       <option value="">Choose an action</option>
       {operations.map(op => <option key={op.family + ":" + op.action} value={op.family + ":" + op.action}>{op.title}</option>)}
     </select>
-    {selected && selection === queueAction && queueNeedsOpening && (opening
+    {selected && queueNeedsOpening && (opening
       ? <p role="status" className="text-sm">Loading actionable records…</p>
       : <p role="alert" className="text-sm">Actionable records could not be loaded.{" "}
-        <Button type="button" variant="outline" size="sm" onClick={openQueue}>Retry queue</Button></p>)}
+        <Button type="button" variant="outline" size="sm" onClick={() => openQueue(selection)}>Retry queue</Button></p>)}
     {selected && selection === queueAction && queueView && !queueNeedsOpening &&
-      <SupplyQueueControls view={queueView} workspace={workspace} branch={data.branch} />}
-    {selected && (selection !== queueAction || !queueNeedsOpening) && <SupplyForm key={selection} parent={data.branch} family={selected.family} action={selected.action} title={selected.title}
+      <SupplyQueueControls view={{ ...queueView, kind: queueKind }} workspace={workspace} branch={data.branch} />}
+    {selected && !queueNeedsOpening && selection === "purchase:review" &&
+      <p className="text-sm">This review authorizes quantities only. Monetary approval requires priced commitments and a finance policy.</p>}
+    {selected && !queueNeedsOpening && selection === "purchase:correct" &&
+      <p className="text-sm">Use an unused line number for the replacement. The returned line remains in the audit history.</p>}
+    {selected && !queueNeedsOpening && <SupplyForm key={selection + ":" + (result?.page ?? "") + ":" + (queueView?.search ?? "")} parent={data.branch} family={selected.family} action={selected.action} title={selected.title}
       fields={selected.fields} transform={transform} />}
   </section>;
 }

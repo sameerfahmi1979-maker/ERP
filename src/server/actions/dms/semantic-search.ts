@@ -1,4 +1,6 @@
 "use server";
+import { isDeepStrictEqual } from "node:util";
+import { verifySearchDelivery } from "@/server/ai/search/security";
 import {markRetryProviderStarted} from "@/server/mobile/dms-v5/orchestration-receipt";
 
 /**
@@ -588,23 +590,27 @@ export async function semanticSearchDmsDocuments(
       queryEmbedding = emb.embedding;
       usedModel = emb.model;
       inputTokens = emb.inputTokenCount ?? null;
-    } catch (err) {
-      return { success: false, error: err instanceof Error ? err.message : "Failed to embed query." };
+    } catch {
+      return { success: false, error: "Failed to embed query." };
     }
 
     const supabase = await createClient();
 
     // ── Phase 11: Try chunk-level search first, fall back to document-level ───
+    const queryVector = toVectorLiteral(queryEmbedding);
     const useChunkSearch = await isSemanticFlagEnabled("DMS_SEMANTIC_SEARCH_CHUNKS");
     let results: DmsSemanticSearchResult[] = [];
     let usedChunkSearch = false;
+    // Replay the exact user-scoped SQL read after logging. A metadata-only
+    // filter cannot detect loss of preview permission on a returned snippet.
+    let verifyCandidates: (() => Promise<boolean>) | undefined;
 
     if (useChunkSearch) {
       try {
-        const { data: chunkData, error: chunkErr } = await supabase.rpc(
+        const readChunks = () => supabase.rpc(
           "search_dms_document_chunks_by_embedding",
           {
-            p_query_embedding:  toVectorLiteral(queryEmbedding),
+            p_query_embedding:  queryVector,
             p_match_count:      SEARCH_MAX_RESULTS * 4, // fetch more to deduplicate
             p_match_threshold:  MATCH_THRESHOLD,
             p_is_admin:         isAdmin,
@@ -612,6 +618,7 @@ export async function semanticSearchDmsDocuments(
           }
         );
 
+        const { data: chunkData, error: chunkErr } = await readChunks();
         if (!chunkErr && chunkData && (chunkData as unknown[]).length > 0) {
           // Group by document_id — keep best (highest similarity) chunk per document
           const chunkRows = chunkData as Array<{
@@ -655,6 +662,10 @@ export async function semanticSearchDmsDocuments(
               };
             });
             usedChunkSearch = true;
+            verifyCandidates = async () => {
+              const current = await readChunks();
+              return !current.error && isDeepStrictEqual(current.data, chunkData);
+            };
           }
         }
       } catch {
@@ -664,14 +675,19 @@ export async function semanticSearchDmsDocuments(
 
     // Fall back to document-level search if chunk search disabled or returned no results
     if (!usedChunkSearch) {
-      const { data, error } = await supabase.rpc("search_dms_documents_by_embedding", {
-        p_query_embedding: toVectorLiteral(queryEmbedding),
+      const readDocuments = () => supabase.rpc("search_dms_documents_by_embedding", {
+        p_query_embedding: queryVector,
         p_match_count: SEARCH_MAX_RESULTS,
         p_match_threshold: MATCH_THRESHOLD,
         p_is_admin: isAdmin,
         p_exclude_document_id: null,
       });
 
+      const { data, error } = await readDocuments();
+      verifyCandidates = async () => {
+        const current = await readDocuments();
+        return !current.error && isDeepStrictEqual(current.data, data);
+      };
       if (error) {
         return { success: false, error: "Semantic search query failed." };
       }
@@ -734,9 +750,13 @@ export async function semanticSearchDmsDocuments(
       new_values: { result_count: results.length, query_char_count: queryText.length },
     });
 
+    await verifySearchDelivery(ctx);
+    if (!verifyCandidates || !(await verifyCandidates())) {
+      return { success: false, error: "Search access or results changed. Please retry." };
+    }
     return { success: true, data: results };
-  } catch (e) {
-    return { success: false, error: String(e) };
+  } catch {
+    return { success: false, error: "Semantic search could not be verified. Please retry." };
   }
 }
 
@@ -763,13 +783,15 @@ export async function findSimilarDmsDocuments(
     const isAdmin = isAdminUser(ctx);
 
     // Load source document embedding + confidentiality
-    const { data: srcDoc, error: srcErr } = await supabase
+    const readSource = () => supabase
       .from("dms_documents")
       .select("id, confidentiality_level, summary_embedding, summary_embedding_status")
       .eq("id", documentId)
       .is("deleted_at", null)
+      .abortSignal(AbortSignal.timeout(15_000))
       .single();
 
+    const { data: srcDoc, error: srcErr } = await readSource();
     if (srcErr || !srcDoc) return { success: false, error: "Document not found." };
 
     const typedSrc = srcDoc as Record<string, unknown>;
@@ -788,13 +810,14 @@ export async function findSimilarDmsDocuments(
     const srcVectorLiteral = String(typedSrc.summary_embedding);
 
     const startMs = Date.now();
-    const { data, error } = await supabase.rpc("search_dms_documents_by_embedding", {
+    const readSimilar = () => supabase.rpc("search_dms_documents_by_embedding", {
       p_query_embedding: srcVectorLiteral,
       p_match_count: SIMILAR_MAX_RESULTS,
       p_match_threshold: MATCH_THRESHOLD,
       p_is_admin: isAdmin,
       p_exclude_document_id: documentId,
     });
+    const { data, error } = await readSimilar();
     const durationMs = Date.now() - startMs;
 
     if (error) return { success: false, error: "Similar-document search failed." };
@@ -840,8 +863,14 @@ export async function findSimilarDmsDocuments(
       new_values: { document_id: documentId, result_count: results.length },
     });
 
+    await verifySearchDelivery(ctx);
+    const [currentSource, currentMatches] = await Promise.all([readSource(), readSimilar()]);
+    if (currentSource.error || currentMatches.error ||
+        !isDeepStrictEqual(currentSource.data, srcDoc) || !isDeepStrictEqual(currentMatches.data, data)) {
+      return { success: false, error: "Search access or results changed. Please retry." };
+    }
     return { success: true, data: results };
-  } catch (e) {
-    return { success: false, error: String(e) };
+  } catch {
+    return { success: false, error: "Similar-document search could not be verified. Please retry." };
   }
 }

@@ -12,6 +12,7 @@ import { emailProviderCreateSchema as createProviderSchema, emailProviderUpdateS
 import { revalidatePath } from "next/cache";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
+import { PROVIDER_TEST } from "@/lib/email/test-message";
 import type {
   EmailProviderConfig,
   EmailFeatureFlag,
@@ -89,9 +90,9 @@ const saveSecretSchema = z.object({
 
 const testSendSchema = z.object({
   to_email: z.string().email(),
-  subject: z.string().min(1).max(500).default("ALGT ERP Email Test"),
-  message: z.string().min(1).max(4000).default("This is a test email from ALGT ERP Email Settings."),
-});
+  subject: z.string().refine(value => value === PROVIDER_TEST.subject),
+  message: z.string().refine(value => value === PROVIDER_TEST.message),
+}).strict();
 
 // ── getEmailProviderConfigs ───────────────────────────────────────────────────
 
@@ -272,8 +273,12 @@ export async function sendTestEmail(
 
     const config = rowToConfig(row as Record<string, unknown>);
 
-    if (!config.isEnabled) {
-      return { success: false, error: "Provider is disabled. Enable it before sending a test email." };
+    if (!config.isEnabled || !config.isActive || config.defaultRecipientForTests !== parsed.data.to_email) {
+      return { success: false, error: "Use the active provider’s configured test recipient." };
+    }
+    const current = await getAuthContext();
+    if (current.profile?.id !== ctx.profile.id || !canTest(current)) {
+      return { success: false, error: "Test email permission changed." };
     }
 
     let sendResult;
@@ -281,8 +286,8 @@ export async function sendTestEmail(
       const provider = new MicrosoftGraphEmailProvider(config);
       sendResult = await provider.sendEmail({
         to: [parsed.data.to_email],
-        subject: parsed.data.subject,
-        htmlBody: `<p>${parsed.data.message}</p><hr/><p style="font-size:11px;color:#888;">Sent from ALGT ERP Settings.2 Email Test</p>`,
+        subject: PROVIDER_TEST.subject,
+        textBody: PROVIDER_TEST.message,
         saveToSentItems: true,
       });
     } else {

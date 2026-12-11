@@ -19,7 +19,8 @@ vi.mock("@/components/layout/read-cache-boundary", () => {
   return { useReadCacheOwner: () => owner };
 });
 
-const candidate = { id: 22, document_no: "DMS-TEST-22", title: "Synthetic replacement", expiry_date: "2028-02-29", status: "active" };
+const evidence = { original_document_id: 11, original_version_id: 77, review_digest: "a".repeat(64) };
+const candidate = { ...evidence, current_version_id: 91, id: 22, document_no: "DMS-TEST-22", title: "Synthetic replacement", expiry_date: "2028-02-29", status: "active" };
 const firstPage = { rows: [candidate], nextBefore: null };
 
 function mount(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
@@ -122,14 +123,15 @@ it("submits the selected version and its reviewed expiry", async () => {
   fireEvent.click(await screen.findByRole("option", { name: "DMS-TEST-22 - Synthetic replacement" }));
   fireEvent.click(screen.getByRole("button", { name: "Complete Renewal" }));
   await waitFor(() => expect(actions.complete).toHaveBeenCalledExactlyOnceWith(8, {
-    replacement_document_id: 22, replacement_version_id: 91, new_expiry_date: "2028-02-29", notes: undefined,
+    ...evidence, replacement_document_id: 22, replacement_version_id: 91, new_expiry_date: "2028-02-29", notes: undefined,
   }));
 });
 
 it.each([
+  { change: "original or same-version hash", digest: "b".repeat(64), version: 91, expiry: "2028-02-29" },
   { change: "version", version: 92, expiry: "2028-02-29" },
   { change: "expiry", version: 91, expiry: "2029-02-28" },
-])("requires a fresh selection after a replacement $change changes", async ({ version, expiry }) => {
+])("requires a fresh selection after a replacement $change changes", async ({ version, expiry, digest = evidence.review_digest }) => {
   const versioned = { ...candidate, current_version_id: 91 };
   actions.search.mockResolvedValue({ success: true, data: { rows: [versioned], nextBefore: null } });
   actions.complete.mockResolvedValue({ success: false, uncertain: true });
@@ -143,10 +145,10 @@ it.each([
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Complete Renewal" });
   expect(submit.disabled).toBe(false);
   client.setQueryData(["dms", "renewals", "replacement-candidates", "fixture-actor", "fixture-scope", 1, 8, "", null], {
-    rows: [{ ...versioned, current_version_id: version, expiry_date: expiry }], nextBefore: null,
+    rows: [{ ...versioned, current_version_id: version, expiry_date: expiry, review_digest: digest }], nextBefore: null,
   });
   await waitFor(() => expect(submit.disabled).toBe(true));
-  expect(screen.getByText(/replacement version or expiry changed/i)).toBeTruthy();
+  expect(screen.getByText(/renewal evidence changed/i)).toBeTruthy();
   expect(screen.getByLabelText<HTMLInputElement>(/New Expiry Date/).value).toBe("");
   fireEvent.click(submit);
   expect(actions.complete).not.toHaveBeenCalled();
@@ -154,7 +156,7 @@ it.each([
   expect(submit.disabled).toBe(false);
   fireEvent.click(submit);
   await waitFor(() => expect(actions.complete).toHaveBeenCalledExactlyOnceWith(8, {
-    replacement_document_id: 22, replacement_version_id: version, new_expiry_date: expiry, notes: undefined,
+    ...evidence, review_digest: digest, replacement_document_id: 22, replacement_version_id: version, new_expiry_date: expiry, notes: undefined,
   }));
 });
 
@@ -181,9 +183,9 @@ it("refreshes open employee document and compliance reads and the DMS lists afte
     fireEvent.click(screen.getByRole("button", { name: "Complete Renewal" }));
     await waitFor(() => expect(keys.map(key => client.getQueryData(key))).toEqual(keys.map(() => "after renewal")));
     expect(actions.complete).toHaveBeenCalledExactlyOnceWith(8, {
-      replacement_document_id: 22, new_expiry_date: "2028-02-29", notes: undefined,
+      ...evidence, replacement_document_id: 22, replacement_version_id: 91, new_expiry_date: "2028-02-29", notes: undefined,
     });
-    expect(actions.complete.mock.calls[0][1]).not.toHaveProperty("replacement_version_id");
+    expect(actions.complete.mock.calls[0][1].review_digest).toEqual(evidence.review_digest);
   } finally {
     subscriptions.forEach(unsubscribe => unsubscribe());
     client.clear();

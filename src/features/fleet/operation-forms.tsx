@@ -232,7 +232,7 @@ function allowedCommands(data:OperationDetail):Kind[] {
   if (data.kind==="rental"&&["active","review"].includes(data.status)) {
     if (data.can_manage&&data.usage.some(item=>item.state!=="signed"||!item.evidence_current)) result.push("resolve-sheet");
     if (data.can_manage||data.can_approve||data.can_commercial) result.push("rental-event");
-    if (data.can_approve) result.push("extend-rental");
+    if (data.can_approve&&data.can_commercial&&data.terms.some(item=>item.approved)) result.push("extend-rental");
   }
   if (data.kind==="rental"&&data.can_approve_handover&&["authorized","active","review"].includes(data.status)&&
     data.assignments.some(item=>item.state==="planned"&&!item.handover_approved)) result.push("approve-handover");
@@ -371,7 +371,11 @@ function OperationActionForm({data,choices,action}:{data:OperationDetail;choices
     {action==="rental-event"&&<Select name="milestone" label="Milestone" value={milestone} onChange={setMilestone}
       options={milestones.filter(item=>item==="technical-clearance"?data.can_approve:item==="off-hire"?data.can_manage:
         data.can_commercial&&(!item.startsWith("supplier")||data.supplier!==null)).map(id=>({id,label:formatKind(id)}))} />}
-    {action==="extend-rental"&&<Field name="until" label="New planned return (Dubai time)" type="datetime-local" />}
+    {action==="extend-rental"&&<>
+      <Field name="until" label="New planned return (Dubai time)" type="datetime-local" />
+      <Select name="terms" label="Approved terms covering the extension" options={data.terms.filter(item=>item.approved)
+        .map(item=>({id:item.id,label:`${item.lpo} / ${item.currency} ${item.rate} per ${item.unit} / ${item.from} to ${item.until}`}))} />
+    </>}
     {action==="record-sheet"&&<div className="space-y-3 sm:col-span-2">
       {rows.map((n,index)=><fieldset key={n} className="grid gap-2 rounded-md border p-3 sm:grid-cols-2">
         <legend className="px-1 text-sm">Interval {index+1}</legend>

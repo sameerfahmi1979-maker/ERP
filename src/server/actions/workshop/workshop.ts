@@ -58,7 +58,8 @@ export async function saveWorkshopAction(input: unknown): Promise<OperationsComm
     if (!canUseApplication(await getAuthContext())) return { ok: false, uncertain: false, error: "Sign in again to continue." };
     const { asset, nonce, action, data } = parsed.data;
     const isMaintenance = maintenance.has(action);
-    const rpc = isMaintenance ? "t10_maintenance_command" : "t10_workshop_command";
+    const rpc = isMaintenance ? "t10_maintenance_command"
+      : action === "authorize-repair" ? "t21_authorize_repair" : "t10_workshop_command";
     const client = await createClient();
     dispatched = true;
     const { data: raw, error } = await client.rpc(rpc, { p_operation: nonce, p_asset: asset, p_action: action, p_data: data });

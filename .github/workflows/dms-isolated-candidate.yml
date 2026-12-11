@@ -136,6 +136,7 @@ jobs:
       - if: matrix.suite == 'focus'
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
+          node --experimental-strip-types --test tooling/dms/profile-drafts.test.mjs
           ./node_modules/.bin/vitest run src/lib/dms/__tests__/pdf-rendering-offline.test.ts src/lib/ai/observability/__tests__/log-dms-ai-usage.test.ts src/server/actions/dms/__tests__/cicpa-introduction-native-intake.test.ts
           ./node_modules/.bin/vitest run --config tests/ai-mod05/vitest.config.mts tests/ai-mod05/actions.test.ts
           ./node_modules/.bin/vitest run src/lib/dms/preparation/catalog-proposal.test.ts src/lib/ai-agent-center/__tests__/live-monitor-controls.test.ts src/lib/ai-agent-center/__tests__/worker-schedule.test.ts src/lib/ai-agent-center/__tests__/controls.test.ts src/lib/ai-agent-center/__tests__/monitor-aggregate-security.test.ts src/lib/ai-agent-center/__tests__/progress.test.ts src/lib/dms/ai src/lib/dms/phase2 src/server/__tests__/dms-four src/server/__tests__/dms-eid-physical-original src/server/__tests__/dms-intake-agent-review src/server/__tests__/dms-sharepoint-worker tests/integration/dms/sharepoint-packet-admission.test.ts src/server/__tests__/dms-ai-tag

@@ -218,15 +218,18 @@ async function control(db, stage, action, version) {
   ));
 }
 
-async function seedDatabase(db, bindings) {
+async function seedDatabase(db, bindings, empty) {
+  // Keep the empty-source runs under operator control for the entire restart
+  // test. The original interrupted-effect rehearsal uses the native defaults.
   const rows = stages.map(stage => '(' + [
     identity.companyId, identity.branchId, stage, bindings[stage].serviceId, fixtureActor(stage), 'recommend',
-  ].map(quote).join(', ') + ')');
+  ].map(quote).join(', ') + (empty ? ', 60)' : ', DEFAULT)'));
   await db.sql(
     'insert into erp_private.dms_pipeline_agent_controls ' +
-    '(company_id, branch_id, stage_key, worker_id, worker_auth_user_id, mode) values ' + rows.join(', '),
+    '(company_id, branch_id, stage_key, worker_id, worker_auth_user_id, mode, interval_minutes) values ' + rows.join(', '),
   );
   for (const stage of stages) await control(db, stage, 'on', 0);
+  if (empty) return;
   await control(db, 'intake', 'pause', 1);
   await control(db, 'review', 'run_now', 1);
   await control(db, 'lifecycle', 'run_now', 1);
@@ -256,12 +259,12 @@ function accepted(response, data) {
   json(response, { success: true, data });
 }
 
-function createFixture(db, bindings) {
+function createFixture(db, bindings, empty) {
   const firstProviderGate = deferred();
   const stoppedFillGate = deferred();
   const storageGate = deferred();
   const observed = {
-    claims: [], idle: new Set(), provider: [], downstream: [], scans: [], uploads: [], admissions: [], intakePolls: [],
+    claims: [], idle: new Set(), provider: [], downstream: [], scans: [], uploads: [], admissions: [], intakePolls: [], requests: [],
   };
   const errors = [];
   let post;
@@ -397,9 +400,15 @@ function createFixture(db, bindings) {
     const url = new URL(request.url, 'http://127.0.0.1:' + server.address().port);
     if (url.pathname === workerEndpoint) {
       const bytes = await body(request);
+      const cmd = JSON.parse(bytes);
+      const event = { stage: cmd.agent, action: cmd.action, observedVersion: cmd.observedVersion };
+      observed.requests.push(event);
       const result = await post(new Request(url, { method: 'POST', headers: request.headers, body: bytes }));
       const payload = await result.json();
-      const cmd = JSON.parse(bytes);
+      if (result.ok && cmd.action === 'heartbeat') {
+        const { revision, acknowledgedRevision, enabled, paused, workerBuild } = payload.data;
+        Object.assign(event, { revision, acknowledgedRevision, enabled, paused, workerBuild });
+      }
       if (cmd.action === 'claim' && result.ok && payload.data === null) observed.idle.add(cmd.agent);
       if (cmd.agent === 'intake' && ['heartbeat', 'scan_claim'].includes(cmd.action)) {
         observed.intakePolls.push({ action: cmd.action, status: result.status, observedVersion: cmd.observedVersion,
@@ -429,7 +438,7 @@ function createFixture(db, bindings) {
       eTag: 'fixture-etag', cTag: 'fixture-content', size: fixtureSource.length,
       parentReference: { driveId: 'FixtureDrive', siteId: fixtureSiteId, id: 'FixtureSource' } };
     if (url.pathname.endsWith('/items/FixtureSource')) return json(response, source);
-    if (url.pathname.endsWith('/items/FixtureSource/children')) return json(response, { value: [file] });
+    if (url.pathname.endsWith('/items/FixtureSource/children')) return json(response, { value: empty ? [] : [file] });
     if (url.pathname.endsWith('/root/delta')) {
       return json(response, { value: [], '@odata.deltaLink': url.origin + graphDrivePath + '/root/delta?token=synthetic' });
     }
@@ -466,7 +475,8 @@ async function writeSyntheticUpload(db, { intakeId, companyId, branchId, hash, p
 async function installProductionRoute(context, fixture, bindings) {
   const storage = new AsyncLocalStorage();
   const capabilities = ['dms.documents.view', 'dms.documents.upload', 'dms.documents.preview', 'dms.documents.review_ai'];
-  const target = 'dmsFourRehearsalFixture';
+  // Do not reuse the first route's cached imports or synthetic actors in a later rehearsal.
+  const target = 'dmsFourRehearsalFixture_' + randomBytes(12).toString('hex');
   globalThis[target] = {
     async getAuthContext() {
       const actor = Object.values(bindings).find(entry => entry.accessToken === storage.getStore());
@@ -554,11 +564,13 @@ async function installProductionRoute(context, fixture, bindings) {
     if (oldBindings === undefined) delete process.env.DMS_FOUR_WORKER_BINDINGS;
     else process.env.DMS_FOUR_WORKER_BINDINGS = oldBindings;
   });
-  const route = await import(pathToFileURL(join(repository, 'src/app/api/internal/dms/agent-worker/route.ts')).href);
+  const routeUrl = pathToFileURL(join(repository, 'src/app/api/internal/dms/agent-worker/route.ts'));
+  routeUrl.searchParams.set('rehearsal', target);
+  const route = await import(routeUrl.href);
   fixture.installRoute(route.POST);
 }
 
-test('four isolated DMS worker processes share the real ERP route and durable queue', { timeout: 180_000 }, async context => {
+async function startRehearsal(context, { empty = false } = {}) {
   let closeFixture = async () => {};
   const db = await startDatabase(context, () => closeFixture());
   const bindings = Object.fromEntries(stages.map((stage, index) => [stage, {
@@ -570,8 +582,8 @@ test('four isolated DMS worker processes share the real ERP route and durable qu
     email: stage + '@example.invalid',
     password: 'synthetic-only',
   }]));
-  await seedDatabase(db, bindings);
-  const fixture = createFixture(db, bindings);
+  await seedDatabase(db, bindings, empty);
+  const fixture = createFixture(db, bindings, empty);
   await installProductionRoute(context, fixture, bindings);
   const port = await listen(fixture.server);
   const origin = 'http://127.0.0.1:' + port;
@@ -605,7 +617,11 @@ test('four isolated DMS worker processes share the real ERP route and durable qu
   const firstPids = Object.fromEntries(stages.map(stage => [stage, launch(stage).pid]));
   assert.equal(new Set(Object.values(firstPids)).size, 4);
   context.diagnostic('Started independent workers ' + JSON.stringify(firstPids));
+  return { db, bindings, fixture, observed, origin, processes, launch, until, firstPids };
+}
 
+test('four isolated DMS worker processes share the real ERP route and durable queue', { timeout: 180_000 }, async context => {
+  const { db, bindings, fixture, observed, origin, processes, launch, until, firstPids } = await startRehearsal(context);
   const firstReview = () => observed.downstream.find(record => record.stage === 'review' && record.intakeId === 5101);
   const firstLifecycle = () => observed.downstream.find(record => record.stage === 'lifecycle' && record.intakeId === 5101);
   await until(() => observed.idle.has('review') && observed.provider.includes(5101),
@@ -679,3 +695,73 @@ test('four isolated DMS worker processes share the real ERP route and durable qu
   assert.deepEqual(fixture.errors, []);
   context.diagnostic('First review started ' + (firstReview().time - observed.filledAt[5101]) + ' ms after publication');
 });
+
+test('each stage restarts paused while its three peers run, then resumes on its own new revision',
+  { timeout: 300_000 }, async context => {
+    const { db, fixture, observed, processes, launch, until, firstPids } = await startRehearsal(context, { empty: true });
+    const revisions = new Map(stages.map(stage => [stage, 1]));
+    const acknowledged = (stage, paused, from) => observed.requests.slice(from).some(event =>
+      event.stage === stage && event.action === 'heartbeat' && event.enabled === true && event.paused === paused &&
+      event.workerBuild === identity.buildRevision && event.observedVersion === revisions.get(stage) &&
+      event.revision === event.observedVersion && event.acknowledgedRevision === event.revision);
+
+    async function runAndVerify(ready) {
+      const runs = await Promise.all(ready.map(async stage => {
+        const revision = revisions.get(stage);
+        const { receipt, state } = await control(db, stage, 'run_now', revision);
+        assert.equal(receipt.acceptedRevision, revision);
+        assert.ok(receipt.acceptedRunId && !receipt.replayed);
+        assert.equal(state.enabled && !state.paused && state.acknowledgedRevision === revision, true);
+        return '(id = ' + quote(receipt.acceptedRunId) + ' and stage_key = ' + quote(stage) +
+          ' and control_version = ' + revision + ')';
+      }));
+      await until(async () => Number(await db.sql(
+        'select count(*) from erp_private.dms_pipeline_agent_runs where company_id = ' + identity.companyId +
+        ' and branch_id = ' + identity.branchId + " and trigger_kind = 'manual' and status = 'completed'" +
+        ' and attempts = 1 and finished_at is not null and lease_until is null and (' + runs.join(' or ') + ')',
+      )) === ready.length, 'Missing independent run receipts for ' + ready.join(', '));
+    }
+
+    async function assertNoWork() {
+      assert.equal(await db.sql('select (select count(*) from erp_private.dms_pipeline_cases),' +
+        ' (select count(*) from erp_private.dms_pipeline_jobs), (select count(*) from public.dms_upload_sessions),' +
+        ' (select count(*) from erp_private.dms_four_fill_dispatches)'), '0|0|0|0');
+      for (const field of ['claims', 'admissions', 'uploads', 'provider', 'downstream']) assert.deepEqual(observed[field], []);
+      assert.equal(observed.requests.some(event => event.action === 'service_file'), false);
+      assert.deepEqual(fixture.errors, []);
+    }
+
+    await until(() => stages.every(stage => acknowledged(stage, false, 0) && observed.idle.has(stage)),
+      'Every stage must acknowledge its own initial empty queue', 40_000);
+    await assertNoWork();
+    for (const stage of stages) {
+      const peers = stages.filter(peer => peer !== stage);
+      const peerPids = peers.map(peer => processes.get(peer).pid);
+      await processes.get(stage).stop();
+      const paused = await control(db, stage, 'pause', revisions.get(stage));
+      assert.equal(paused.receipt.acceptedRevision, revisions.get(stage) + 1);
+      revisions.set(stage, paused.receipt.acceptedRevision);
+      const start = observed.requests.length;
+      const replacement = launch(stage);
+      assert.notEqual(replacement.pid, firstPids[stage]);
+      await until(() => acknowledged(stage, true, start), stage + ' did not acknowledge its pause on restart', 35_000);
+      await assert.rejects(control(db, stage, 'run_now', revisions.get(stage)),
+        error => /\b55000\b/.test(error.stderr) && error.stderr.includes('Run now is unavailable'));
+      await runAndVerify(peers);
+      assert.deepEqual(peers.map(peer => processes.get(peer).pid), peerPids);
+      assert.ok(observed.requests.slice(start).every(event => event.stage !== stage || event.action === 'heartbeat'),
+        stage + ' attempted work while paused');
+
+      const resumed = await control(db, stage, 'resume', revisions.get(stage));
+      assert.equal(resumed.receipt.acceptedRevision, revisions.get(stage) + 1);
+      revisions.set(stage, resumed.receipt.acceptedRevision);
+      await until(() => acknowledged(stage, false, start), stage + ' did not acknowledge resume', 45_000);
+      await runAndVerify([stage]);
+      assert.ok(replacement.running());
+      await assertNoWork();
+      context.diagnostic(stage + ' restarted paused, three peers completed, resumed and completed its own run');
+    }
+    assert.equal(new Set([...processes.values()].map(worker => worker.pid)).size, 4);
+    assert.ok(observed.scans.length > 0 && observed.scans.every(scan => scan.changes.length === 0));
+    assert.equal(await db.sql('select count(*) from erp_private.dms_pipeline_agent_runs'), '16');
+  });

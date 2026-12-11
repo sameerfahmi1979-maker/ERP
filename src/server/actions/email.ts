@@ -1,306 +1,206 @@
-/**
- * Email Server Actions
- * Phase 002E.3D - Export Menu Integration + Server Action
- * Phase REPORT.5 - Report Email Delivery with delivery log
- * Phase SETTINGS.2 - Migrated to DB-backed email provider factory
- *
- * Config is loaded from erp_email_provider_configs (Admin -> Settings -> Email Settings).
- */
-
 "use server";
 
-import { logger } from "@/lib/logger";
-import { getDefaultEmailProvider } from "@/lib/email/providers/factory";
-import { logAudit } from "./audit";
-import { getAuthContext } from "@/lib/rbac/check";
-import { canSendLegacyExport } from "@/lib/email/legacy-export-policy";
-import { createAdminClient } from "@/lib/supabase/admin";
-import type { SendEmailResult, EmailAttachment } from "@/lib/email/email-types";
+import {randomUUID} from "node:crypto";
+import {z} from "zod";
+import {getDefaultEmailProvider} from "@/lib/email/providers/factory";
+import {getAuthContext, type AuthContext} from "@/lib/rbac/check";
+import {canSendLegacyExport} from "@/lib/email/legacy-export-policy";
+import {createAdminClient} from "@/lib/supabase/admin";
+import {createClient} from "@/lib/supabase/server";
+import type {SendEmailResult, EmailAttachment} from "@/lib/email/email-types";
+import {releaseDigest, releaseMessage, reportArtifactProof, type ReleaseMessage} from "@/lib/email/report-release";
+import {runReport} from "@/lib/report-center/report-runner";
+import {logAudit} from "./audit";
 
-/**
- * Input for sendExportEmail server action
- * 
- * Simpler than SendEmailInput (uses string arrays instead of EmailRecipient[])
- */
 export type SendExportEmailInput = {
-  /** To recipients (array of email strings) */
   to: string[];
-  /** CC recipients (array of email strings) */
   cc?: string[];
-  /** BCC recipients (array of email strings) */
   bcc?: string[];
-  /** Email subject */
   subject: string;
-  /** Email body (plain text) */
   body: string;
-  /** Optional for body-only expiry messages. Report messages still require an attachment. */
   attachment?: EmailAttachment;
-  /** Context metadata for audit logging */
-  context?: {
-    moduleCode?: string;
-    recordCount?: number;
-    exportMode?: "selected" | "filtered" | "all";
-  };
+  release?: ReportMailReference;
+  artifactProof?: string;
+  context?: {moduleCode?: string; recordCount?: number; exportMode?: "selected" | "filtered" | "all"};
 };
-
-export async function getLegacyEmailExportAccess(): Promise<boolean> {
-  try { return canSendLegacyExport(await getAuthContext()); } catch { return false; }
-}
-
-/**
- * Send export email via Microsoft Graph
- * 
- * Phase 002E.3D implementation
- * 
- * Features:
- * - RBAC permission check
- * - Server-side validation
- * - Microsoft Graph config loading
- * - Attachment size validation
- * - Recipient deduplication
- * - Audit logging
- * - Graceful error handling
- * 
- * @param input - Email input with string arrays for recipients
- * @returns SendEmailResult with success/error
- * 
- * @example
- * ```typescript
- * const result = await sendExportEmail({
- *   to: ["user@example.com"],
- *   subject: "Organizations Report",
- *   body: "Dear Sir/Madam, ...",
- *   attachment: pdfAttachment,
- *   context: {
- *     moduleCode: "organizations",
- *     recordCount: 50,
- *     exportMode: "selected",
- *   },
- * });
- * 
- * if (result.success) {
- *   toast.success("Email sent!");
- * } else {
- *   toast.error(result.error);
- * }
- * ```
- */
-export async function sendExportEmail(input: SendExportEmailInput): Promise<SendEmailResult> {
-  try {
-    // 1. Get auth context
-    const ctx = await getAuthContext();
-    
-    if (!ctx.profile) {
-      logger.error("[sendExportEmail] No authenticated user");
-      return {
-        success: false,
-        provider: "microsoft_graph",
-        error: "Authentication required",
-        statusCode: 401,
-      };
-    }
-    
-    // D03: client metadata and attachments cannot establish company provenance.
-    const requiredPermission = "global reports.email and reports.export";
-    const permitted = canSendLegacyExport(ctx);
-    if (!permitted) {
-      logger.warn(`[sendExportEmail] Permission denied for user ${ctx.profile.id}: ${requiredPermission}`);
-      
-      // Log denied attempt
-      await logAudit({
-        module_code: input.context?.moduleCode || "email",
-        entity_name: "email_send",
-        entity_id: null,
-        entity_reference: input.subject.substring(0, 50),
-        action: "email_send_denied",
-        new_values: {
-          reason: "Permission denied",
-          required_permission: requiredPermission,
-        },
-      }).catch((err) => logger.error("[sendExportEmail] Audit log failed:", err));
-      
-      return {
-        success: false,
-        provider: "microsoft_graph",
-        error: "Legacy Email Export is temporarily limited to globally authorized senders. You can still view and download reports permitted by your access.",
-        statusCode: 403,
-      };
-    }
-    
-    // 3. Load email provider from DB (Admin -> Settings -> Email Settings)
-    let provider;
-    try {
-      provider = await getDefaultEmailProvider();
-    } catch (providerErr) {
-      logger.error("[sendExportEmail] No email provider configured:", providerErr);
-      await logAudit({
-        module_code: input.context?.moduleCode || "email",
-        entity_name: "email_send",
-        entity_id: null,
-        entity_reference: input.subject.substring(0, 50),
-        action: "email_send_failed",
-        new_values: { reason: "No email provider configured" },
-      }).catch((err) => logger.error("[sendExportEmail] Audit log failed:", err));
-      return {
-        success: false,
-        provider: "erp_provider",
-        error: "Email service is not configured. Please contact administrator to configure an email provider in Admin → Settings → Email Settings.",
-        statusCode: 500,
-      };
-    }
-
-    // 4. Deduplicate and filter recipients
-    const toList = [...new Set(input.to.map((e) => e.trim()).filter(Boolean))];
-    const ccList = input.cc
-      ? [...new Set(input.cc.map((e) => e.trim()).filter(Boolean))]
-      : undefined;
-    const bccList = input.bcc
-      ? [...new Set(input.bcc.map((e) => e.trim()).filter(Boolean))]
-      : undefined;
-
-    if (!toList.length) {
-      return { success: false, provider: provider.config.providerCode, error: "No valid recipients provided.", statusCode: 400 };
-    }
-
-    // 5. Send email
-    logger.info(`[sendExportEmail] Sending via provider "${provider.config.providerCode}": ${input.subject} to ${toList.length} recipients`);
-    const providerResult = await provider.sendEmail({
-      to: toList,
-      cc: ccList,
-      bcc: bccList,
-      subject: input.subject,
-      textBody: input.body,
-      attachments: input.attachment ? [
-        {
-          filename: input.attachment.filename,
-          contentType: input.attachment.contentType,
-          base64Content: input.attachment.base64Content,
-          sizeBytes: input.attachment.sizeBytes,
-        },
-      ] : [],
-    });
-
-    const success = providerResult.ok;
-
-    // 6. Log audit event
-    await logAudit({
-      module_code: input.context?.moduleCode || "email",
-      entity_name: "email_send",
-      entity_id: null,
-      entity_reference: input.subject.substring(0, 50),
-      action: success ? "email_send_success" : "email_send_failed",
-      new_values: {
-        provider: provider.config.providerCode,
-        to_count: toList.length,
-        cc_count: ccList?.length || 0,
-        subject: input.subject,
-        attachment_filename: input.attachment?.filename ?? null,
-        attachment_content_type: input.attachment?.contentType ?? null,
-        attachment_size_bytes: input.attachment?.sizeBytes ?? 0,
-        attachment_size_mb: ((input.attachment?.sizeBytes ?? 0) / (1024 * 1024)).toFixed(2),
-        record_count: input.context?.recordCount,
-        export_mode: input.context?.exportMode,
-        success,
-        error: providerResult.message,
-      },
-    }).catch((err) => logger.error("[sendExportEmail] Audit log failed:", err));
-
-    if (success) {
-      logger.info(`[sendExportEmail] Email sent successfully: ${input.subject}`);
-    } else {
-      logger.error(`[sendExportEmail] Email send failed: ${providerResult.message}`);
-    }
-
-    return {
-      success,
-      provider: provider.config.providerCode,
-      error: success ? undefined : providerResult.message,
-      statusCode: success ? 200 : 500,
-    };
-  } catch (error) {
-    logger.error("[sendExportEmail] Unexpected error:", error);
-    await logAudit({
-      module_code: input.context?.moduleCode || "email",
-      entity_name: "email_send",
-      entity_id: null,
-      entity_reference: input.subject.substring(0, 50),
-      action: "email_send_error",
-      new_values: { error: error instanceof Error ? error.message : String(error) },
-    }).catch((err) => logger.error("[sendExportEmail] Audit log failed:", err));
-    return {
-      success: false,
-      provider: "erp_provider",
-      error: error instanceof Error ? error.message : "Unknown error occurred",
-      statusCode: 500,
-    };
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// sendReportEmail — Report-specific email with delivery log
-// Phase REPORT.5
-// ─────────────────────────────────────────────────────────────────────────────
-
 export type SendReportEmailInput = SendExportEmailInput & {
   attachment: EmailAttachment;
   runId?: number;
+  artifactProof?: string;
   attachmentFormat?: string;
   attachmentFilename?: string;
   attachmentSizeBytes?: number;
 };
 
-/**
- * Send a report via email and log to erp_report_delivery_logs.
- * Requires reports.email permission.
- * Browser attachments cannot prove redaction or company scope. Temporarily
- * requires global export AND email authorization until F08 replaces this path.
- */
-export async function sendReportEmail(
-  input: SendReportEmailInput
-): Promise<SendEmailResult> {
+const unavailable = "Report delivery could not be authorized. Check the report, current access and approval policy.";
+function denied(error = unavailable, statusCode = 403): SendEmailResult {
+  return {success:false, provider:"erp_provider", error, statusCode};
+}
+
+export async function getLegacyEmailExportAccess(): Promise<boolean> {
+  try { return canSendLegacyExport(await getAuthContext()); } catch { return false; }
+}
+
+/** Caller-supplied bytes, module names and even global grants are not a release.
+ * A source without a trusted renderer must use its own authorized delivery adapter. */
+export async function sendExportEmail(input: SendExportEmailInput): Promise<SendEmailResult> {
   const ctx = await getAuthContext();
+  if (!ctx.profile) return denied("Authentication required.",401);
+  if (!canSendLegacyExport(ctx)) return denied();
+  const ref = reference.safeParse(input.release);
+  if (!ref.success) return denied("This export has no verified release. Use Report Center to prepare a report for approval.");
+  const message = {...input};
+  delete message.context;
+  delete message.release;
+  const parsed = releaseMessage.safeParse({...message,runId:ref.data.runId});
+  if (!parsed.success || releaseDigest(parsed.data) !== ref.data.digest) return denied();
+  return dispatchReportEmail(ref.data);
+}
 
-  if (!ctx.profile) {
-    return { success: false, provider: "microsoft_graph", error: "Authentication required.", statusCode: 401 };
-  }
+const id = z.number().int().safe().positive();
+const reference = z.strictObject({
+  runId:id, digest:z.string().regex(/^[a-f0-9]{64}$/), requestId:z.uuid(), operationId:z.uuid(), step:id,
+});
+export type ReportMailReference = z.infer<typeof reference>;
+const stored = reference.omit({runId:true}).extend({
+  state:z.string(), mine:z.boolean(), reportCode:z.string(), payload:releaseMessage,
+});
 
-  if (!canSendLegacyExport(ctx)) {
-    return { success: false, provider: "microsoft_graph", error: "Legacy Email Export is temporarily limited to globally authorized senders.", statusCode: 403 };
-  }
+async function step(runId: number, digest: string | null, command: Record<string,unknown>) {
+  const db = await createClient();
+  const {data,error} = await db.rpc("global_report_mail_step", {p_run:runId,p_digest:digest,p_command:command});
+  if (error || !data) throw Error(unavailable);
+  return data;
+}
 
-  const result = await sendExportEmail({
-    to: input.to,
-    cc: input.cc,
-    bcc: input.bcc,
-    subject: input.subject,
-    body: input.body,
-    attachment: input.attachment,
-    // Use lowercase "reports" so sendExportEmail builds "reports.view" matching DB permissions.
-    context: { moduleCode: "reports", recordCount: input.context?.recordCount },
-  });
+async function currentArtifact(ctx: AuthContext, mail:ReleaseMessage, mine:boolean) {
+  if (!ctx.profile || (mine && !canSendLegacyExport(ctx))) throw Error(unavailable);
+  const {data:r,error} = await createAdminClient().from("erp_report_runs")
+    .select("run_by,report_code,owner_company_ids,filters_json,selected_template_id")
+    .eq("id",mail.runId).eq("run_status","success").eq("output_format","email").eq("sensitive_profile","normal").maybeSingle();
+  if (error || !r || (mine && r.run_by !== ctx.profile.id) || !r.run_by || r.owner_company_ids?.length !== 1)
+    throw Error(unavailable);
+  const result = await runReport({
+    reportCode:r.report_code, outputFormat:"email", requestedByUserId:ctx.profile.id,
+    ownerCompanyIds:r.owner_company_ids, filters:r.filters_json, templateId:r.selected_template_id ?? undefined,
+  },ctx,{refreshInteractiveActor:getAuthContext});
+  if (reportArtifactProof(r.run_by,mail.runId,r.report_code,result,mail.attachment) !== mail.artifactProof)
+    throw Error(unavailable);
+  return r.report_code as string;
+}
 
+export type ReportMailSubmission = SendEmailResult & {pendingRunId?:number};
+/** Submission never sends. The material snapshot is immutable even across an uncertain retry. */
+export async function sendReportEmail(input:SendReportEmailInput):Promise<ReportMailSubmission> {
   try {
-    const db = createAdminClient();
-    await db.from("erp_report_delivery_logs").insert({
-      run_id: input.runId ?? null,
-      delivery_type: "email",
-      recipient_to: input.to,
-      recipient_cc: input.cc ?? [],
-      subject: input.subject,
-      body_preview: input.body.substring(0, 200),
-      attachment_format: input.attachmentFormat ?? input.attachment.contentType,
-      attachment_filename: input.attachmentFilename ?? input.attachment.filename,
-      attachment_size_bytes: input.attachmentSizeBytes ?? input.attachment.sizeBytes,
-      provider: result.provider ?? "erp_provider",
-      delivery_status: result.success ? "sent" : "failed",
-      success: result.success,
-      sent_at: result.success ? new Date().toISOString() : null,
-      error_message: result.success ? null : result.error,
-      created_by: ctx.profile.id,
+    const ctx = await getAuthContext();
+    if (!ctx.profile || !canSendLegacyExport(ctx)) return denied();
+    const {attachmentFilename,attachmentSizeBytes,attachmentFormat,...message} = input;
+    delete message.context;
+    const parsed = releaseMessage.safeParse(message);
+    if (!parsed.success) return denied();
+    const mail = parsed.data;
+    if ((attachmentFilename !== undefined && attachmentFilename !== mail.attachment.filename) ||
+        (attachmentSizeBytes !== undefined && attachmentSizeBytes !== mail.attachment.sizeBytes) ||
+        (attachmentFormat !== undefined && !["csv","excel","pdf"].includes(attachmentFormat))) return denied();
+    await currentArtifact(ctx,mail,true);
+    const digest = releaseDigest(mail);
+    const stage = await createAdminClient().rpc("global_report_mail_stage",{
+      p_run:mail.runId, p_actor:ctx.profile.id, p_digest:digest, p_payload:mail,
     });
-  } catch (logErr) {
-    logger.error("[sendReportEmail] Failed to log delivery:", logErr);
-  }
+    if (stage.error || stage.data !== true) return denied();
+    const result = await step(mail.runId,digest,{kind:"submit",idempotencyKey:randomUUID(),reason:"Request external report delivery"});
+    if (!["awaiting","authorized"].includes(result.state)) return denied("Check the existing delivery record before retrying.");
+    return {success:false,provider:"erp_provider",statusCode:202,pendingRunId:mail.runId,
+      error:"Report email #"+mail.runId+" is awaiting release. No email was sent."};
+  } catch { return denied(); }
+}
 
-  return result;
+async function readRelease(runId:number) {
+  const ctx = await getAuthContext();
+  if (!ctx.profile) throw Error(unavailable);
+  const authorized = await step(id.parse(runId),null,{kind:"read"});
+  const payload = await createAdminClient().rpc("global_report_mail_payload",{p_run:runId,p_digest:authorized.digest});
+  if (payload.error) throw Error(unavailable);
+  const row = stored.parse({...authorized,payload:payload.data});
+  if (row.payload.runId !== runId || releaseDigest(row.payload) !== row.digest) throw Error(unavailable);
+  if (await currentArtifact(ctx,row.payload,row.mine) !== row.reportCode) throw Error(unavailable);
+  return {row,ctx};
+}
+
+export async function readReportEmailRelease(runId:number) {
+  try {
+    const {row} = await readRelease(runId);
+    const {payload,...info} = row;
+    return {success:true as const, data:{...info,runId,to:payload.to,cc:payload.cc,bcc:payload.bcc,
+      subject:payload.subject,body:payload.body,attachment:payload.attachment}};
+  } catch { return {success:false as const,error:unavailable}; }
+}
+
+export async function decideReportEmail(ref:ReportMailReference, decision:"approve"|"reject"|"return", reason:string) {
+  try {
+    const valid = reference.parse(ref);
+    const {ctx,row} = await readRelease(valid.runId);
+    if (row.mine || row.digest !== valid.digest || row.state !== "awaiting" || !ctx.profile) throw Error(unavailable);
+    const result = await step(valid.runId,valid.digest,{
+      kind:"decide",requestId:valid.requestId,step:valid.step,principalId:ctx.profile.id,
+      decision:z.enum(["approve","reject","return"]).parse(decision),
+      reason:z.string().trim().min(1).max(2000).parse(reason),idempotencyKey:randomUUID(),
+    });
+    return {success:true,state:String(result.state)};
+  } catch { return {success:false,error:unavailable}; }
+}
+
+/** The send boundary accepts only an exact reviewed reference. No caller bytes or recipients. */
+export async function dispatchReportEmail(ref:ReportMailReference):Promise<SendEmailResult> {
+  let reserved = false;
+  try {
+    const valid = reference.parse(ref);
+    const {row} = await readRelease(valid.runId);
+    if (!row.mine || row.state !== "authorized" || row.digest !== valid.digest ||
+      row.requestId !== valid.requestId || row.operationId !== valid.operationId || row.step !== valid.step) return denied();
+    const provider = await getDefaultEmailProvider();
+    const command = {requestId:row.requestId,operationId:row.operationId,step:row.step};
+    const claim = await step(valid.runId,row.digest,{...command,kind:"claim",idempotencyKey:randomUUID(),reason:"Release approved report email"});
+    if (claim.mayExecute !== true || claim.replayed !== false || claim.state !== "executing" ||
+        claim.operationId !== valid.operationId || claim.requestId !== valid.requestId) return denied();
+    reserved = true;
+    const mail = row.payload;
+    const result = await provider.sendEmail({to:mail.to,cc:mail.cc,bcc:mail.bcc,subject:mail.subject,
+      textBody:mail.body,attachments:[mail.attachment]}).catch(() => ({ok:false}));
+    const accepted = result.ok === true;
+    const receipt = await createAdminClient().rpc("global_report_mail_record",{
+      p_run:valid.runId,p_operation:valid.operationId,p_accepted:accepted,p_provider:provider.config.providerCode,
+    });
+    if (receipt.error || receipt.data !== true) throw Error("Unconfirmed");
+    const finished = await step(valid.runId,row.digest,{...command,kind:"finish",idempotencyKey:randomUUID(),
+      reason:accepted ? "Provider accepted the report email" : "Provider acceptance unconfirmed"});
+    await logAudit({module_code:"REPORTS",entity_name:"erp_report_runs",entity_id:valid.runId,
+      entity_reference:valid.operationId,action:accepted?"email_send_success":"email_send_failed",
+      new_values:{digest:valid.digest,provider_accepted:accepted}}).catch(() => {});
+    if (finished.state !== "completed" || !accepted) throw Error("Unconfirmed");
+    return {success:true,provider:provider.config.providerCode,statusCode:202};
+  } catch {
+    return reserved ? denied("Delivery is unconfirmed. Check the operation and provider log before retrying.",409) : denied();
+  }
+}
+
+export async function listReportEmailReviews(reportCode:string,before?:number) {
+  try {
+    const ctx=await getAuthContext();
+    if (!ctx.profile || !z.string().min(1).max(100).safeParse(reportCode).success) throw Error(unavailable);
+    const candidates=await createAdminClient().rpc("global_report_mail_candidates",{
+      p_actor:ctx.profile.id,p_code:reportCode,p_before:before===undefined?null:id.parse(before),
+    });
+    if (candidates.error) throw Error(unavailable);
+    const rows=z.array(z.strictObject({run_id:id})).max(11).parse(candidates.data);
+    const items=await Promise.all(rows.slice(0,10).map(async ({run_id})=>{
+      const checked=await step(run_id,null,{kind:"read"}).catch(()=>null);
+      if (!checked || checked.reportCode!==reportCode) return null;
+      return {runId:run_id,state:String(checked.state),mine:checked.mine===true};
+    }));
+    const current=await getAuthContext();
+    if (current.profile?.id!==ctx.profile.id) throw Error(unavailable);
+    return {success:true as const,items:items.filter(item=>item!==null),more:rows.length>10?rows[9].run_id:undefined};
+  } catch {return {success:false as const,error:unavailable};}
 }

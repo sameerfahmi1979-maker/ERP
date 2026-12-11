@@ -1,16 +1,25 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { assertAccountActive, canUseApplication, isGlobalAdmin, type AuthContext } from "./check";
+import { hasAssignmentInScope, requiresGlobalPermission } from "./scope";
 
 export type EmployeeSubject = { id: number; owner_company_id: number; branch_id: number | null; reporting_manager_id: number | null };
+function hasEmployeeAccess(
+  ctx: AuthContext, subject: EmployeeSubject, linkedEmployeeId: number | null, required: readonly string[],
+): boolean {
+  if (!Number.isSafeInteger(subject.id) || subject.id <= 0 || required.some(code => !code.trim())) return false;
+  return hasAssignmentInScope(ctx, subject.owner_company_id, subject.branch_id, a => {
+    if (a.roleCode === "system_admin" || a.roleCode === "group_admin") return true;
+    const permits = (code: string) => (a.ownerCompanyId === null || !requiresGlobalPermission(code)) &&
+      (a.permissionCodes.includes(code) ||
+        (linkedEmployeeId === subject.id && a.permissionCodes.includes(code + ".self")) ||
+        (linkedEmployeeId !== null && linkedEmployeeId !== subject.id && linkedEmployeeId === subject.reporting_manager_id &&
+          a.permissionCodes.includes(code + ".team")));
+    return (permits("hr.employees.view") || permits("hr.employee_profile.view")) && required.every(permits);
+  });
+}
 export function hasEmployeePermission(ctx: AuthContext, subject: EmployeeSubject, linkedEmployeeId: number | null, code: string): boolean {
-  if (!canUseApplication(ctx)) return false;
-  if (isGlobalAdmin(ctx)) return true;
-  return !!ctx.roleAssignments?.some(a =>
-    ((a.ownerCompanyId === null && a.branchId === null) || (a.ownerCompanyId === subject.owner_company_id && (a.branchId === null || a.branchId === subject.branch_id))) &&
-    (a.permissionCodes.includes(code) ||
-      (linkedEmployeeId === subject.id && a.permissionCodes.includes(code + ".self")) ||
-      (linkedEmployeeId !== null && linkedEmployeeId !== subject.id && linkedEmployeeId === subject.reporting_manager_id && a.permissionCodes.includes(code + ".team"))));
+  return hasEmployeeAccess(ctx, subject, linkedEmployeeId, [code]);
 }
 export function canBrowseEmployees(ctx: AuthContext): boolean {
   return canUseApplication(ctx) && (isGlobalAdmin(ctx) || ["hr.employees.view", "hr.employees.view.self", "hr.employees.view.team", "hr.employee_profile.view"].some(c => ctx.permissionCodes.includes(c)));
@@ -66,8 +75,6 @@ export async function getAuthorizedReportEmployees(ctx: AuthContext, required: s
   const {data,error,count}=await query.order("id").limit(1000);
   if(error || count===null) throw new Error("Report access scope could not be verified");
   if(count>1000) throw new Error("This report exceeds the current 1,000-employee access-scope limit. Ask an administrator to use a narrower role scope; no partial report was generated.");
-  const subjects=(data as EmployeeSubject[]).filter(e=>
-    (hasEmployeePermission(ctx,e,linked,"hr.employees.view")||hasEmployeePermission(ctx,e,linked,"hr.employee_profile.view")) &&
-    required.every(code=>hasEmployeePermission(ctx,e,linked,code)));
+  const subjects=(data as EmployeeSubject[]).filter(e => hasEmployeeAccess(ctx, e, linked, required));
   return {ids:subjects.map(e=>e.id),subjects};
 }

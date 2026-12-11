@@ -14,7 +14,7 @@ const projections = {
   pro: "id,employee_id,process_title,process_status,priority,request_date,target_date,created_at",
   actions: "id,employee_id,action_title,action_type,action_status,action_date,due_date",
   performance: "id,employee_id,review_type,status,review_date,review_period_start,review_period_end,rating",
-  disciplinary: "id,employee_id,subject,disciplinary_type,severity,status,record_date,incident_date,acknowledged_by_employee",
+  disciplinary: "id,employee_id,subject,disciplinary_type,severity,status,record_date,incident_date,acknowledged_by_employee,delivered_at,employee_ack_profile_id",
   notes: "id,employee_id,note_type,visibility,created_at",
   approvals: "id,employee_id,request_title,request_status,approval_type,requested_at",
   eos: "id,employee_id,eos_type,case_status,last_working_date,notice_date,final_settlement_status,clearance_completed,created_at",

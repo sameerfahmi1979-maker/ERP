@@ -70,6 +70,18 @@ const native = {
 const ok = (data: unknown) => ({ data, error: null });
 const run = (signal = new AbortController().signal) => runDmsFourServiceFiling(scope, signal);
 
+const qualified = {
+  ...claim.release, reviewRevision: "dms-intake-review/3",
+  validFrom: "2020-01-01T00:00:00Z", expiresAt: "2099-01-01T00:00:00Z",
+  serviceContract: {
+    adapter: "eid-physical-original/1", action: "compare_and_file", typeCode: "EMIRATES_ID",
+    authorization: "qualified_cohort", policyRevision: 123, companyId: scope.companyId, branchId: scope.branchId,
+    worker: scope.serviceId, controlVersion: scope.controlVersion, runId: scope.runId,
+    typeId: claim.typeId, intakeId: claim.intakeId, resultId: claim.resultId, sourceHash,
+    profileRevision: claim.profileRevision,
+  },
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
   take.mockResolvedValue(ok(claim));
@@ -82,6 +94,55 @@ beforeEach(() => {
 });
 
 describe("fenced Review service filing", () => {
+  it("processes two independently reviewed originals under one qualified policy with separate native operations", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: qualified }));
+    expect(await run()).toEqual({ status: "filed" });
+    const next = {
+      ...scope, runId: "44444444-4444-4444-8444-444444444444", leaseToken: "55555555-5555-4555-8555-555555555555",
+    };
+    const second = { intakeId: 50, resultId: 51, sourceHash: "9".repeat(64) };
+    const operation = "66666666-6666-4666-8666-666666666666";
+    const secondInput = { ...request, uploadSessionId: second.intakeId, aiResultId: second.resultId };
+    const secondReceipt = { ...native, operation_id: operation, upload_session_id: second.intakeId,
+      documentId: 52, documentNo: "SYNTHETIC-52", file_id: 53, approve_run_id: 54 };
+    take.mockResolvedValueOnce(ok({ ...claim, ...second, operationId: operation, release: {
+      ...qualified, serviceContract: { ...qualified.serviceContract, ...second, runId: next.runId },
+    } }));
+    readInput.mockResolvedValue(ok(secondInput));
+    readReceipt.mockResolvedValueOnce(ok(null)).mockResolvedValueOnce(ok(secondReceipt));
+    mock.approve.mockResolvedValueOnce({ success: false, prepared: { operation_id: operation, snapshot: {
+      ...snapshot, content_sha256: second.sourceHash, analysis_result_id: second.resultId,
+      source: { ...snapshot.source, id: second.intakeId, ai_result_id: second.resultId, sha256_hash: second.sourceHash },
+    } } }).mockResolvedValueOnce({ success: true, data: secondReceipt });
+    expect(await runDmsFourServiceFiling(next, new AbortController().signal)).toEqual({ status: "filed" });
+    expect(ack.mock.calls).toEqual([[{ p_operation: operationId }], [{ p_operation: operation }]]);
+    expect(mock.approve.mock.calls.map(([, op]) => op)).toEqual([operationId, operationId, operation, operation]);
+  });
+
+  it.each([
+    { action: "renew" }, { authorization: "evaluated_original" }, { typeCode: "PASSPORT" },
+    { adapter: "unknown" }, { policyRevision: 0 }, { companyId: 3 }, { branchId: 4 },
+    { worker: "other" }, { controlVersion: 22 }, { runId: operationId }, { typeId: 19 },
+    { profileRevision: "f".repeat(64) }, { sourceHash: "a".repeat(63) + "e" }, { intakeId: 11 }, { resultId: 12 },
+  ])("holds a changed qualified contract before protected reads or writes %#", async patch => {
+    take.mockResolvedValue(ok({ ...claim, release: {
+      ...qualified, serviceContract: { ...qualified.serviceContract, ...patch },
+    } }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(readInput).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([{ expiresAt: "2020-01-01T00:00:00Z" }, { validFrom: "2099-01-01T00:00:00Z" },
+    { reviewRevision: "dms-intake-review/2" }, { serviceContract: null }])(
+    "blocks expired, downgraded or incomplete service authority %#", async patch => {
+      take.mockResolvedValue(ok({ ...claim, release: { ...qualified, ...patch } }));
+      expect(await run()).toEqual({ status: "held" });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps fresh Review on its own revision and never rewrites a retained claim", async () => {
     expect(INTAKE_AGENT_REVIEW_REVISION).toBe("dms-intake-review/3");
     const frozen = Object.freeze({ ...claim, release: Object.freeze({ ...claim.release }) });
@@ -89,6 +150,22 @@ describe("fenced Review service filing", () => {
     expect(await run()).toEqual({ status: "filed" });
     expect(frozen.release.reviewRevision).toBe("dms-intake-review/2");
     expect(confirm).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId, p_fence: 4, p_request: request });
+  });
+
+  it("stops before numbering when qualified authority expires during preparation", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-01-01T00:00:00Z"));
+    try {
+      take.mockResolvedValue(ok({ ...claim, release: qualified }));
+      mock.approve.mockReset().mockImplementationOnce(async () => {
+        clock.mockReturnValue(Date.parse(qualified.expiresAt));
+        return { success: false, prepared };
+      });
+      expect(await run()).toEqual({ status: "held" });
+      expect(mock.approve).toHaveBeenCalledExactlyOnceWith(request, operationId, 4);
+      expect(ack).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it.each([

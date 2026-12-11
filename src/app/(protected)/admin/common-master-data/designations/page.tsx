@@ -1,6 +1,6 @@
 import { CatalogueControls } from "@/features/common-master-data/catalogue-controls";
 import { catalogueCriteria } from "@/lib/master-data/catalogue-page";
-import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { redirect } from "next/navigation";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { ERPEmptyState } from "@/components/erp/empty-state";
@@ -16,7 +16,7 @@ export default async function DesignationsPage({ searchParams }: { searchParams?
   const ctx = await getAuthContext();
   let query;
   try { query = catalogueCriteria(await searchParams ?? {}); } catch { return <LoadError title="Catalogue" retryHref={BASE} />; }
-  if (!hasPermission(ctx, "common_md.view") && !hasPermission(ctx, "common_md.designations.view")) {
+  if (!hasGlobalPermission(ctx, "common_md.view") && !hasGlobalPermission(ctx, "common_md.designations.view")) {
     redirect("/access-denied");
   }
   const canManage = hasGlobalPermission(ctx, "common_md.manage") || hasGlobalPermission(ctx, "common_md.designations.manage");

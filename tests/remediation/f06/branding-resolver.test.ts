@@ -4,7 +4,7 @@ import type {BrandingAsset} from '@/lib/branding/types';
 const m=vi.hoisted(()=>({admin:vi.fn(),sign:vi.fn(),profile:null as Record<string,unknown>|null,assets:[] as unknown[],profileError:null as unknown,assetError:null as unknown,bucket:vi.fn()}));
 vi.mock('server-only',()=>({}));vi.mock('@/lib/supabase/admin',()=>({createAdminClient:m.admin}));
 import {resolveReportBrandingProfileAssetUrls} from '@/lib/branding/resolve-report-branding-assets';
-const actor=(sign=false)=>({isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.view',...(sign?['reports.sign']:[])],globalPermissionCodes:[],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view',...(sign?['reports.sign']:[])]}]}) as unknown as AuthContext;
+const actor=(sign=false)=>({isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:['synthetic'],permissionCodes:['reports.view',...(sign?['reports.sign']:[])],globalPermissionCodes:[],roleAssignments:[{roleId:101,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view',...(sign?['reports.sign']:[])]}]}) as unknown as AuthContext;
 const asset=(patch:Partial<BrandingAsset>={})=>({id:1,asset_scope:'report',owner_company_id:1,branding_profile_id:4,app_settings_id:null,asset_type:'report_logo',storage_bucket:'erp-branding-assets',storage_path:'report/company-1/profile-4/report_logo/v1.png',mime_type:'image/png',version_no:1,is_active:true,deleted_at:null,...patch}) as BrandingAsset;
 beforeEach(()=>{
  vi.clearAllMocks();m.profile={id:4,owner_company_id:1,is_active:true};m.assets=[asset()];m.profileError=null;m.assetError=null;

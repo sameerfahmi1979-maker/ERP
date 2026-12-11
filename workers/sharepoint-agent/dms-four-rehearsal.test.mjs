@@ -118,7 +118,10 @@ async function startDatabase(context, stopFixture) {
 
   const migrations = join(repository, 'supabase/migrations');
   const names = await readdir(migrations);
-  for (const suffix of ['_dms_four_agent_controls.sql', '_dms_four_agent_queue.sql', '_dms_four_fenced_native_fill.sql']) {
+  for (const suffix of [
+    '_dms_four_agent_controls.sql', '_dms_four_agent_queue.sql', '_dms_four_fenced_native_fill.sql',
+    '_global_dms_intake_reconciliation.sql', '_global_dms_worker_schedule.sql',
+  ]) {
     const migration = names.find(name => name.endsWith(suffix));
     assert.ok(migration, 'Missing migration ' + suffix);
     const path = join(migrations, migration);
@@ -130,11 +133,37 @@ async function startDatabase(context, stopFixture) {
   const sql = statement => psql(['-c', statement]);
   return {
     sql,
+    checkReconciliation: () => psql(['-f', join(repository, 'supabase/tests/dms-four-intake-reconciliation.sql')]),
     async rpc(name, args) {
       const rows = await sql('set role service_role; select to_jsonb(public.' + name +
         '(' + Object.entries(args).map(([key, value]) => key + ' => ' + quote(value)).join(', ') + '))');
       return rows ? JSON.parse(rows) : null;
     },
+  };
+}
+
+// Exercise the HR-root release contract with synthetic pins and a loopback
+// Graph source. Never load a deployed manifest, tenant, or folder registry.
+function fixtureGraph(empty) {
+  const tenantId = '92000000-0000-4000-8000-000000000001';
+  const clientId = '92000000-0000-4000-8000-000000000002';
+  const shared = { GRAPH_TENANT_ID: tenantId, GRAPH_CLIENT_ID: clientId, GRAPH_SITE_ID: fixtureSiteId,
+    GRAPH_DRIVE_ID: 'FixtureDrive', GRAPH_SOURCE_FOLDER_ID: 'FixtureSource', GRAPH_CLIENT_SECRET: 'synthetic-only' };
+  if (empty) return { ...shared, DMS_FOUR_INTAKE_SCOPE: 'pilot', GRAPH_PILOT_FOLDER_ID: 'FixtureSource' };
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const scope = ['hr_root', identity.companyId, identity.branchId, 'fixture-source', tenantId, clientId,
+    fixtureSiteId, 'FixtureDrive', 'FixtureSource', 'TestIndex', 'TestCatalog'];
+  const registry = { completeInventory: true, unconfirmedTestNameCount: 0, testItems: [],
+    scope: { tenantId, siteId: fixtureSiteId, driveId: 'FixtureDrive', sourceId: 'FixtureSource' },
+    reservedSubtrees: [{ role: '_agentindex', itemId: 'TestIndex' }, { role: '_document_catalog', itemId: 'TestCatalog' }] };
+  return {
+    ...shared, DMS_FOUR_INTAKE_SCOPE: 'hr_root', DMS_FOUR_INTAKE_SOURCE_KEY: 'fixture-source',
+    GRAPH_HR_ROOT_FOLDER_ID: 'FixtureSource', GRAPH_INDEX_FOLDER_ID: 'TestIndex', GRAPH_CATALOG_FOLDER_ID: 'TestCatalog',
+    DMS_FOUR_WORKER_SCOPED_DELTA: 'true', DMS_FOUR_WORKER_SOURCE_EXCLUSIONS: JSON.stringify(registry),
+    DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256: digest(registry),
+    DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify({ sourceCommit: 'a'.repeat(40),
+      workerImage: 'fixture/worker@sha256:' + 'b'.repeat(64), intakeArtifactSha256: 'c'.repeat(64),
+      intakeScope: 'hr_root', intakeScopeSha256: digest(scope) }),
   };
 }
 
@@ -152,14 +181,6 @@ function startWorker(stage, origin, serviceId, bearer, extra = {}) {
         DMS_FOUR_WORKER_BRANCH_ID: String(identity.branchId),
         DMS_FOUR_WORKER_SERVICE_ID: serviceId,
         DMS_FOUR_WORKER_BUILD_REVISION: identity.buildRevision,
-        GRAPH_TENANT_ID: '92000000-0000-4000-8000-000000000001',
-        GRAPH_CLIENT_ID: '92000000-0000-4000-8000-000000000002',
-        GRAPH_DRIVE_ID: 'FixtureDrive',
-        GRAPH_SOURCE_FOLDER_ID: 'FixtureSource',
-        DMS_FOUR_INTAKE_SCOPE: 'pilot',
-        GRAPH_PILOT_FOLDER_ID: 'FixtureSource',
-        GRAPH_SITE_ID: fixtureSiteId,
-        GRAPH_CLIENT_SECRET: 'synthetic-only',
         DMS_FOUR_WORKER_AUTH_USER_ID: fixtureActor(stage),
         DMS_FOUR_WORKER_EMAIL: stage + '@example.invalid',
         DMS_FOUR_WORKER_PASSWORD: 'synthetic-only',
@@ -437,10 +458,15 @@ function createFixture(db, bindings, empty) {
     const file = { id: 'FixturePDF', file: { mimeType: 'application/pdf' }, name: 'synthetic.pdf',
       eTag: 'fixture-etag', cTag: 'fixture-content', size: fixtureSource.length,
       parentReference: { driveId: 'FixtureDrive', siteId: fixtureSiteId, id: 'FixtureSource' } };
+    for (const [id, name] of [['TestIndex', '_AgentIndex'], ['TestCatalog', '_Document_Catalog']]) {
+      if (url.pathname.endsWith('/items/' + id)) return json(response, { id, name, folder: {},
+        parentReference: { driveId: 'FixtureDrive', siteId: fixtureSiteId, id: 'FixtureSource' } });
+    }
     if (url.pathname.endsWith('/items/FixtureSource')) return json(response, source);
     if (url.pathname.endsWith('/items/FixtureSource/children')) return json(response, { value: empty ? [] : [file] });
-    if (url.pathname.endsWith('/root/delta')) {
-      return json(response, { value: [], '@odata.deltaLink': url.origin + graphDrivePath + '/root/delta?token=synthetic' });
+    const delta = empty ? '/root/delta' : '/items/FixtureSource/delta';
+    if (url.pathname === graphDrivePath + delta) {
+      return json(response, { value: [], '@odata.deltaLink': url.origin + graphDrivePath + delta + '?token=synthetic' });
     }
     if (url.pathname.endsWith('/items/FixturePDF/content')) {
       response.writeHead(200, { 'content-type': 'application/pdf' });
@@ -570,10 +596,8 @@ async function installProductionRoute(context, fixture, bindings) {
   fixture.installRoute(route.POST);
 }
 
-async function startRehearsal(context, { empty = false } = {}) {
-  let closeFixture = async () => {};
-  const db = await startDatabase(context, () => closeFixture());
-  const bindings = Object.fromEntries(stages.map((stage, index) => [stage, {
+function fixtureBindings() {
+  return Object.fromEntries(stages.map((stage, index) => [stage, {
     token: randomBytes(36).toString('base64url'),
     accessToken: 'synthetic.' + stage + '.jwt',
     serviceId: 'fixture-' + stage,
@@ -582,6 +606,12 @@ async function startRehearsal(context, { empty = false } = {}) {
     email: stage + '@example.invalid',
     password: 'synthetic-only',
   }]));
+}
+
+async function startRehearsal(context, { empty = false } = {}) {
+  let closeFixture = async () => {};
+  const db = await startDatabase(context, () => closeFixture());
+  const bindings = fixtureBindings();
   await seedDatabase(db, bindings, empty);
   const fixture = createFixture(db, bindings, empty);
   await installProductionRoute(context, fixture, bindings);
@@ -589,7 +619,8 @@ async function startRehearsal(context, { empty = false } = {}) {
   const origin = 'http://127.0.0.1:' + port;
   const processes = new Map();
   const launch = stage => {
-    const worker = startWorker(stage, origin, bindings[stage].serviceId, bindings[stage].token);
+    const worker = startWorker(stage, origin, bindings[stage].serviceId, bindings[stage].token,
+      stage === 'intake' ? fixtureGraph(empty) : {});
     processes.set(stage, worker);
     return worker;
   };
@@ -645,6 +676,10 @@ test('four isolated DMS worker processes share the real ERP route and durable qu
 
   await control(db, 'intake', 'resume', 2);
   await control(db, 'intake', 'run_now', 3);
+  // Model loss of the interactive operator session. The service actors must
+  // finish their own work and recover without borrowing the operator's grant.
+  await db.sql('update erp_private.dms_four_test_principals set active = false where id = ' + quote(fixtureAuthUser));
+  await assert.rejects(control(db, 'intake', 'pause', 3), error => /\b42501\b/.test(error.stderr));
   await until(() => observed.uploads.length === 1, 'Intake did not scan and upload while AI Fill was blocked', 75_000);
   assert.equal(observed.downstream.some(record => record.intakeId === 5102), false);
 
@@ -663,8 +698,13 @@ test('four isolated DMS worker processes share the real ERP route and durable qu
   await until(() => observed.staleDenied, 'Abandoned execution could still publish after the new fence');
 
   fixture.storageGate.release();
-  await until(() => observed.scans.length >= 2, 'Intake did not complete its inventory and delta pages', 20_000);
-  assert.equal(observed.scans[0].changes[0]?.id, 'FixturePDF');
+  await until(() => observed.scans.length >= 3, 'Intake did not complete its inventory and delta pages', 20_000);
+  const anchor = observed.scans[0];
+  assert.equal(anchor.checkpoint.mode, 'inventory');
+  assert.deepEqual(anchor.changes, []);
+  assert.deepEqual(anchor.checkpoint.folders, [{ id: 'FixtureSource', cursor: null }]);
+  assert.ok(anchor.checkpoint.deltaCursor.includes('/items/FixtureSource/delta?token=synthetic'));
+  assert.deepEqual(observed.scans.flatMap(page => page.changes.map(change => change.id)), ['FixturePDF']);
   assert.equal(observed.scans.at(-1).checkpoint.mode, 'delta');
   await until(() => observed.downstream.some(record => record.stage === 'review' && record.intakeId === 5401),
     'New Graph PDF did not traverse storage, AI Fill and review after upload was released');
@@ -764,4 +804,100 @@ test('each stage restarts paused while its three peers run, then resumes on its 
     assert.equal(new Set([...processes.values()].map(worker => worker.pid)).size, 4);
     assert.ok(observed.scans.length > 0 && observed.scans.every(scan => scan.changes.length === 0));
     assert.equal(await db.sql('select count(*) from erp_private.dms_pipeline_agent_runs'), '16');
+  });
+
+test('pausing each active claim fences stale replicas and preserves peer leases and retry identity',
+  { timeout: 120_000 }, async context => {
+    const db = await startDatabase(context, async () => {});
+    await db.checkReconciliation();
+    context.diagnostic('Verified Graph version replay and retained-intake reconciliation in a rolled-back fixture');
+    const bindings = fixtureBindings();
+    const fixture = createFixture(db, bindings, false);
+    await seedDatabase(db, bindings, false);
+    await control(db, 'intake', 'resume', 2);
+    const scope = { p_company: identity.companyId, p_branch: identity.branchId };
+    const worker = stage => ({ ...scope, p_stage: stage, p_worker: bindings[stage].serviceId });
+    const heartbeat = (stage, version) => db.rpc('dms_pipeline_agent_schedule', {
+      ...worker(stage), p_build: identity.buildRevision, p_action: 'heartbeat', p_observed_version: version,
+    });
+    const claim = (stage, version) => fixture.rpc('dms_agent_queue_claim', {
+      ...worker(stage), p_control_version: version,
+    });
+    const lease = job => ({ ...worker(job.stage), p_control_version: job.controlVersion,
+      p_job: job.jobId, p_fence: job.fence });
+    const retry = job => db.rpc('dms_agent_queue_finish', {
+      ...lease(job), p_outcome: 'retry', p_receipt: { reason: 'synthetic_timeout' },
+    });
+    const initialVersion = stage => stage === 'intake' ? 3 : 1;
+    await Promise.all(stages.map(stage => heartbeat(stage, initialVersion(stage))));
+    await db.rpc('dms_agent_queue_seed', { ...scope, p_worker: bindings.intake.serviceId,
+      p_control_version: 3, p_source_key: 'fixture-pause', p_source_version: 'v1' });
+
+    // Publish one retained result to give Review and Lifecycle real, independent
+    // work. The second retained upload keeps AI Fill busy during their pauses.
+    const first = await claim('ai_fill', 1);
+    assert.equal(first.intakeId, 5101);
+    fixture.firstProviderGate.release();
+    const result = await fixture.fill({ ...first, workerId: bindings.ai_fill.serviceId, uploadSessionId: first.intakeId });
+    const publish = { ...lease(first), p_outcome: 'filled', p_receipt: { extractionRevision: result.extractionRevision },
+      p_intake: first.intakeId, p_result: result.resultId, p_profile_revision: result.profileRevision,
+      p_policy_revision: 'recommend-only-v1' };
+    assert.deepEqual(await Promise.all([db.rpc('dms_agent_queue_finish', publish),
+      db.rpc('dms_agent_queue_finish', publish)]), [true, true]);
+    assert.equal(await db.rpc('dms_agent_queue_finish', { ...publish, p_result: result.resultId + 1 }), false);
+    const active = new Map(await Promise.all(stages.map(async stage => {
+      const job = await claim(stage, initialVersion(stage));
+      assert.equal(job?.stage, stage);
+      return [stage, job];
+    })));
+    assert.equal(await db.rpc('dms_agent_queue_begin_effect', { ...lease(active.get('intake')),
+      p_effect: { originalHash: fixtureSourceHash, byteCount: fixtureSource.length, mime: 'application/pdf' } }), true);
+
+    for (const stage of stages) {
+      const old = active.get(stage);
+      const paused = await control(db, stage, 'pause', old.controlVersion);
+      const pausedVersion = paused.receipt.acceptedRevision;
+      assert.equal((await heartbeat(stage, pausedVersion)).paused, true);
+      assert.equal(await retry(old), false);
+      assert.equal(await claim(stage, pausedVersion), null);
+      await Promise.all(stages.filter(peer => peer !== stage).map(async peer => {
+        assert.equal(await db.rpc('dms_agent_queue_lease', lease(active.get(peer))), true, peer);
+      }));
+      const resumed = await control(db, stage, 'resume', pausedVersion);
+      const version = resumed.receipt.acceptedRevision;
+      assert.equal(await claim(stage, version), null, 'wait for acknowledgement of the new revision');
+      assert.equal((await heartbeat(stage, version)).acknowledgedRevision, version);
+      const winners = (await Promise.all([claim(stage, version), claim(stage, version)])).filter(Boolean);
+      assert.equal(winners.length, 1, stage + ' must admit exactly one replacement');
+      const [next] = winners;
+      assert.equal(next.operationId, old.operationId);
+      assert.equal(next.jobId, old.jobId);
+      assert.equal(next.attempt, old.attempt + 1);
+      assert.ok(next.fence > old.fence);
+      assert.equal(next.reconcile, stage === 'intake');
+      assert.equal(await retry(old), false);
+      active.set(stage, next);
+      context.diagnostic(stage + ' fenced the paused claim, preserved three peer leases and admitted one replacement');
+    }
+
+    // Replay an uncertain response, exhaust only that operation's bounded retry
+    // budget, and verify it stays available for reconciliation without redispatch.
+    let pending = active.get('intake');
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      assert.equal(pending.attempt, attempt);
+      assert.equal(await retry(pending), true);
+      assert.equal(await retry(pending), true);
+      assert.equal(await claim('intake', pending.controlVersion), null);
+      if (attempt === 5) break;
+      await db.sql("update erp_private.dms_pipeline_jobs set due_at = clock_timestamp() - interval '1 second' where id = " + pending.jobId);
+      const next = await claim('intake', pending.controlVersion);
+      assert.ok(next?.reconcile && next.fence > pending.fence);
+      assert.equal(next.operationId, pending.operationId);
+      assert.equal(next.effectReceipt.originalHash, fixtureSourceHash);
+      pending = next;
+    }
+    assert.equal(await db.sql('select status, outcome, attempt, effect_pending from erp_private.dms_pipeline_jobs where id = ' +
+      pending.jobId), 'blocked|reconcile|5|t');
+    assert.equal(await db.sql("select count(*) from erp_private.dms_pipeline_events where stage_key in ('review','lifecycle') and state = 'pending'"), '2');
+    assert.deepEqual(fixture.observed.provider, [5101]);
   });

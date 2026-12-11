@@ -142,7 +142,27 @@ async function advance(
     const job = await rpc("dms_agent_queue_claim", { ...stage, p_control_version: control.data.revision });
     return job ? { ...job, controlVersion: control.data.revision } : null;
   }
-  if (cmd.action === "cycle_claim") return schedule("claim");
+  if (cmd.action === "cycle_claim") {
+    const cycle = await schedule("claim");
+    if (!cycle || cmd.agent !== "ai_fill" || process.env.DMS_FOUR_RECONCILE_RETAINED !== "enabled") return cycle;
+    // Retained originals use the Fill actor's current subject and review authority.
+    // An observer or Intake credential cannot choose an upload or submit a hash.
+    const { runId, leaseToken, controlVersion } = scheduleInput.parse(cycle);
+    try {
+      const client = await createClient();
+      const { data, error } = await client.rpc("dms_four_reconcile_retained", {
+        ...scope, p_control_version: controlVersion, p_run: runId, p_run_token: leaseToken,
+      }).retry(false).abortSignal(signal);
+      if (error || !z.strictObject({ examined: z.int().nonnegative(), queued: z.int().nonnegative(),
+        held: z.int().nonnegative() }).safeParse(data).success) {
+        throw new WorkerError(error?.code === "42501" ? 403 : 409);
+      }
+      return cycle;
+    } catch (error) {
+      await schedule("finish", { p_run: runId, p_token: leaseToken, p_success: false }).catch(() => {});
+      throw error;
+    }
+  }
   if (cmd.action === "cycle_finish") {
     return schedule("finish", { p_run: cmd.runId, p_token: cmd.leaseToken, p_success: cmd.success });
   }

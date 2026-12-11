@@ -29,6 +29,22 @@ The server recomputes every expected fact/evidence comparison. Missing, duplicat
 
 An evaluated/approved/active preparation profile must reference its exact eligible independently approved provider-result version. Synthetic checks cannot enable it. The claimed worker verifies both configured and actual returned model/prompt before publishing a candidate. Existing OCR routing remains authoritative; no provider or feature is enabled by this migration.
 
+### Review and recurring eligibility
+
+The review panel loads the retained case definition, observations and reviewer profile from the same authorized evaluation. It compares exact text, matched references, missing references, additional references and regressions. A reviewer submits the digest of that specific evidence. Refresh and inspect the source again if its hash, authority or configuration changes.
+
+| Decision | What it covers | Effect on recurring DMS filing |
+| --- | --- | --- |
+| Independent dataset approval | The exact minimized cases and their revision | Requires separate evaluation approval |
+| Synthetic result approval | Comparison behavior for these cases | Cannot qualify a provider |
+| Manual observation or typed reference | An operator's retained comparison | Cannot qualify a provider |
+| Recorded Global Administrator override | The original, separately authorized exception | Cannot replace independent approval |
+| Independently approved native execution | The matched dataset, scope, profile, provider revisions and test receipts | Both the preparation and filing evaluations must remain current. Service authorization and all document checks still apply. |
+
+For the existing catalog adapter, select an independently approved minimized dataset with distinct critical recognition and hold originals. Each case must carry the catalog family, layout, scope, original, provider and prompt references checked by the native catalog verifier. Enter `DMS-RECEIPT/<Fill result ID>/<Review receipt ID>` in the reference field and provide the exact document type, schema and rules hashes, prompt, rules version and model. The database resolves the referenced records and verifies both originals, provider revisions and participant independence. An entered ID alone grants no authority. The adapter verifies the retained positive execution and the separate negative reference original. It does not run a new negative inference or authorize a provider charge.
+
+The migration depends on the existing native catalog adapter and its source permissions. Historical approvals have no new independent review receipt. They remain history until a new controlled evaluation passes. Use `tests/ai-mod05/review-evidence-isolated.sql` with psql only in an empty disposable PostgreSQL cluster. Its synthetic catalog, scoring and access dependencies test the migration in isolation. A target rehearsal must still verify the real catalog, RLS, concurrent revocation and service behavior.
+
 ## Operations and recovery
 
 Existing configuration/observability permissions govern global monitoring and processing controls. Source review remains separately scoped. The panel reads existing usage logs, queue/attempts, profiles, model configuration, index timestamps and pending reviews. It exposes operational aggregates without OCR text, conversation content, credentials or private source hashes. Known USD estimates are partial when prices are missing. Missing tokens remain unknown. Last index update is not proof every source is indexed.

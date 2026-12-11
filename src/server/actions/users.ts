@@ -29,6 +29,7 @@ export type ActionResult<T = unknown> = {
   data?: T;
   error?: string;
   warning?: string;
+  pendingReview?: string;
 };
 
 // ── USERS.1 — Last system-admin protection ────────────────────────────────────
@@ -129,17 +130,35 @@ export async function createUser(input: CreateUserInput): Promise<ActionResult<{
       const shapeError = assignmentScopeError(selected.data.role_code, validated.initial_role_scope_company_id ?? null, validated.initial_role_scope_branch_id ?? null);
       if (shapeError) return { success: false, error: shapeError };
     }
-    if (validated.branch_id) {
-      const { data: branch, error } = await admin.from("branches").select("owner_company_id").eq("id",validated.branch_id).single();
-      if (error || branch.owner_company_id !== validated.owner_company_id) return { success: false, error: "The selected branch does not belong to the selected company." };
+    if (validated.owner_company_id != null) {
+      const company = await admin.from("owner_companies").select("id").eq("id", validated.owner_company_id).eq("status", "active").maybeSingle();
+      if (company.error || company.data?.id !== validated.owner_company_id) return { success: false, error: "The selected company is unavailable." };
+    }
+    if (validated.branch_id != null) {
+      const branch = await admin.from("branches").select("owner_company_id").eq("id", validated.branch_id).eq("status", "active").maybeSingle();
+      if (branch.error || branch.data?.owner_company_id !== validated.owner_company_id) return { success: false, error: "Choose an active branch belonging to the selected company." };
     }
     operationId = validated.creation_operation_id ?? randomUUID();
     const emailHash = createHash("sha256").update(validated.email).digest("hex");
-    const journal = await admin.from("erp_account_provisioning_operations").insert({ id: operationId, actor_profile_id: ctx.profile!.id, target_email_hash: emailHash, stages });
+    // Bind retries to the requested profile and grant. Never persist a password or
+    // password digest. An acknowledged retry cannot update the original password.
+    const { temporary_password: omittedPassword, ...receiptInput } = validated;
+    void omittedPassword;
+    const requestHash = createHash("sha256").update(JSON.stringify(receiptInput)).digest("hex");
+    const journal = await admin.from("erp_account_provisioning_operations").insert({
+      id: operationId, actor_profile_id: ctx.profile!.id, target_email_hash: emailHash, request_hash: requestHash, stages,
+    });
     if (journal.error) {
       // A repeated request may acknowledge its completed account, never create it twice.
-      const prior = await admin.from("erp_account_provisioning_operations").select("state,profile_id,stages").eq("id",operationId).eq("actor_profile_id",ctx.profile!.id).eq("target_email_hash",emailHash).maybeSingle();
-      if (!prior.error && prior.data?.profile_id && ["completed","partial"].includes(prior.data.state)) return { success: true, data: {user_profile_id:prior.data.profile_id,stages:prior.data.stages}, error: "This account already exists from this request. Review its setup status; no duplicate was created." };
+      const prior = await admin.from("erp_account_provisioning_operations").select("state,profile_id,stages")
+        .eq("id", operationId).eq("actor_profile_id", ctx.profile!.id).eq("target_email_hash", emailHash).eq("request_hash", requestHash).maybeSingle();
+      if (!prior.error && prior.data?.profile_id && ["completed", "partial"].includes(prior.data.state)) {
+        const db = await createClient();
+        const current = await db.rpc("administrator_can_manage_identity", { target_profile: prior.data.profile_id, capability: "users.view" });
+        if (!current.error && current.data === true) {
+          return { success: true, data: {user_profile_id:prior.data.profile_id,stages:prior.data.stages}, error: "This account already exists from this request. No additional changes were made." };
+        }
+      }
       return { success: false, error: `Creation is pending or could not be journaled. Review operation ${operationId}; do not repeat account creation.` };
     }
     journalStarted = true;
@@ -178,8 +197,9 @@ export async function createUser(input: CreateUserInput): Promise<ActionResult<{
     if (validated.initial_role_id) {
       const assigned = await assignRoleToUser({ user_profile_id: profile.id, role_id: validated.initial_role_id,
         owner_company_id: validated.initial_role_scope_company_id, branch_id: validated.initial_role_scope_branch_id, is_active: true });
-      stages.role = assigned.success ? "assigned" : "failed";
-      if (!assigned.success) warnings.push("Initial role was not assigned. Review the account and assign only the permitted scope.");
+      stages.role = assigned.pendingReview ? "pending_review" : assigned.success ? "assigned" : "failed";
+      if (assigned.pendingReview) warnings.push("The initial role awaits independent approval. It has not been granted.");
+      else if (!assigned.success) warnings.push("Initial role was not assigned. Review the account and assign only the permitted scope.");
     }
     if (validated.send_invite_email) {
       const site = process.env.NEXT_PUBLIC_SITE_URL ?? "https://erp.algt.net";
@@ -273,6 +293,22 @@ export async function adminUpdateUserProfile(
       if (adminGuard) return { success: false, error: adminGuard };
     }
 
+    // Missing fields preserve their previous values. Explicit null can widen a branch
+    // to its entire company and must never be treated as an ordinary profile edit.
+    if ("owner_company_id" in changes || "branch_id" in changes) {
+      const company = updates.owner_company_id === undefined ? oldData.owner_company_id : updates.owner_company_id;
+      const branch = updates.branch_id === undefined ? oldData.branch_id : updates.branch_id;
+      if (id === ctx.profile?.id || (company == null && branch != null) ||
+          !(company == null ? hasGlobalPermission(ctx, "users.update") : hasPermissionInScope(ctx, "users.update", company, branch))) {
+        return { success: false, error: "This account cannot be moved to the requested scope." };
+      }
+      if (Object.keys(changes).some(key => key !== "owner_company_id" && key !== "branch_id")) {
+        return { success: false, error: "Save ordinary profile edits separately before requesting a scope change." };
+      }
+      if (!expected_updated_at) return { success: false, error: staleMessage };
+      return requestAccessReview(supabase, id, null, company, branch, expected_updated_at);
+    }
+
     const updatePayload = {
       ...changes,
       last_admin_updated_at: new Date().toISOString(),
@@ -337,6 +373,12 @@ export async function assignRoleToUser(
     const validated = userRoleAssignmentSchema.parse(input);
     const ctx = await getAuthContext();
     assertAccountActive(ctx);
+    if (ctx.profile?.id === validated.user_profile_id) {
+      return { success: false, error: "You cannot grant a role to yourself." };
+    }
+    if (validated.branch_id != null && validated.owner_company_id == null) {
+      return { success: false, error: "A branch requires its company." };
+    }
     if (!hasPermission(ctx, "users.roles.assign")) {
       await logAudit({
         module_code: "users", entity_name: "user_roles", entity_id: 0,
@@ -355,6 +397,10 @@ export async function assignRoleToUser(
       assignment_active: validated.is_active,
     });
     if (error) {
+      if (error.code === "PT428" && validated.is_active) {
+        return requestAccessReview(supabase, validated.user_profile_id, validated.role_id,
+          validated.owner_company_id ?? null, validated.branch_id ?? null, null);
+      }
       logger.error("assignRoleToUser error", error);
       if (error.code === "23505" && error.message.includes("user_roles_scope_unique")) {
         return { success: false, error: "This role assignment already exists for this user with the same scope." };
@@ -425,6 +471,45 @@ export async function removeRoleFromUser(
     logger.error("removeRoleFromUser exception", error);
     return { success: false, error: sanitizeServerActionError(error) };
   }
+}
+
+async function requestAccessReview(
+  db: Awaited<ReturnType<typeof createClient>>, target: number, role: number | null,
+  company: number | null, branch: number | null, version: string | null,
+): Promise<{ success: false; pendingReview?: string; error: string }> {
+  try {
+    const result = await db.rpc("erp_request_admin_access", {
+      p_target: target, p_role: role, p_company: company, p_branch: branch, p_version: version,
+    });
+    if (!result.error && typeof result.data === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(result.data)) {
+      return { success: false, pendingReview: result.data, error: "Awaiting independent approval. No access has changed." };
+    }
+  } catch { /* The request may already exist. Never retry with a direct write. */ }
+  return { success: false, error: "The access request could not be confirmed. Reload the account before retrying." };
+}
+
+export async function decideAdminAccess(id: string, approve: boolean, reason: string): Promise<ActionResult> {
+  try {
+    if (typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ||
+      typeof approve !== "boolean" || typeof reason !== "string" || !reason.trim() || reason.length > 1000) {
+      return { success: false, error: "Choose a request and provide a decision reason." };
+    }
+    const ctx = await getAuthContext();
+    assertAccountActive(ctx);
+    if (!hasPermission(ctx, "users.view") || !(hasPermission(ctx, "users.roles.assign") || hasPermission(ctx, "users.update"))) {
+      return { success: false, error: "This request is unavailable." };
+    }
+    const db = await createClient();
+    const result = await db.rpc("erp_decide_admin_access", { p_id: id, p_approve: approve, p_reason: reason.trim() });
+    if (!result.error && approve && result.data === "awaiting") {
+      refreshUserListAfterRoleChange();
+      return { success: true, warning: "Vote recorded. Further independent decisions are required before access changes." };
+    }
+    if (!result.error && result.data === (approve ? "approved" : "rejected")) {
+      return { success: true, warning: refreshUserListAfterRoleChange() };
+    }
+  } catch { /* Only a native decision receipt is success. */ }
+  return { success: false, error: "Decision unconfirmed. Refresh the pending requests and check current access." };
 }
 
 function refreshUserListAfterRoleChange(): string | undefined {

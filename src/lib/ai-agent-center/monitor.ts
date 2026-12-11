@@ -45,6 +45,11 @@ const runtime = z.strictObject({
   lastRunAt: timestamp.nullable(),
   lastRunStatus: z.enum(["completed", "failed"]).nullable(),
   heartbeatAt: timestamp.nullable(),
+  // Absent with an older monitor RPC, null when no visible evidence exists.
+  lastWorkAt: timestamp.nullable().optional(),
+  lastScanAt: timestamp.nullable().optional(),
+  workerGrantsPresent: z.boolean().nullable().optional(),
+  windowOpen: z.boolean().nullable().optional(),
   discoveryActive: z.boolean().optional(),
   heartbeatStatus: z.enum(["unbound", "online", "stale", "offline"]),
   queue: z.strictObject({ waiting: count, running: count, held: count, retryScheduled: count }),

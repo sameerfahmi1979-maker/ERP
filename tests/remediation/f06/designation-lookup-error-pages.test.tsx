@@ -25,8 +25,8 @@ const designationTree=()=>DesignationsPage({searchParams:Promise.resolve({})});
 const secret='PRIVATE_PAGE_READ_DETAIL';
 function context(codes:string[],globalCodes:string[]=[]):AuthContext{
   return {profile:{id:41,must_change_password:false},isAccountActive:true,roleCodes:[],permissionCodes:[...codes,...globalCodes],globalPermissionCodes:globalCodes,
-    roleAssignments:[{roleCode:'synthetic_reader',ownerCompanyId:7,branchId:8,permissionCodes:codes},
-      ...(globalCodes.length ? [{roleCode:'synthetic_global',ownerCompanyId:null,branchId:null,permissionCodes:globalCodes}] : [])]} as unknown as AuthContext;
+    roleAssignments:[{roleId:1,roleCode:'synthetic_reader',ownerCompanyId:7,branchId:8,permissionCodes:codes},
+      ...(globalCodes.length ? [{roleId:2,roleCode:'synthetic_global',ownerCompanyId:null,branchId:null,permissionCodes:globalCodes}] : [])]} as unknown as AuthContext;
 }
 function zeroStats():LookupDashboardStats{return {total_categories:0,active_categories:0,inactive_categories:0,locked_categories:0,total_values:0,active_values:0,inactive_values:0,locked_values:0,recently_updated:[]};}
 function rows():DesignationRow[]{return [{id:12,designation_code:'RETAINED',designation_name_en:'Retained inactive title',designation_name_ar:null,
@@ -48,7 +48,7 @@ async function dashboardTree(){
 }
 beforeEach(()=>{
   vi.resetAllMocks();port.props=null;
-  port.auth.mockResolvedValue(context(['common_md.view','master_data.dashboard.view']));
+  port.auth.mockResolvedValue(context(['master_data.dashboard.view'],['common_md.view']));
   port.designations.mockResolvedValue({success:true,data:[],totalCount:0});port.dashboard.mockResolvedValue({success:true,data:zeroStats()});
 });
 afterEach(cleanup);
@@ -64,8 +64,8 @@ for(const [name,page,read,view,href,title] of [
       expect(screen.queryByRole('link',{name:/Add Designation/})).toBeNull();
     }
     it.each(['none','inactive','password','manage-only'])('%s is denied before business read and redirect is not caught',async mode=>{
-      const ctx=context(mode==='manage-only'?['common_md.manage','common_md.designations.manage']:[view]);
-      if(mode==='none')ctx.permissionCodes=[];
+      const codes=mode==='none'?[]:mode==='manage-only'?['common_md.manage','common_md.designations.manage']:[view];
+      const ctx=name==='designations'?context([],codes):context(codes);
       if(mode==='inactive')ctx.isAccountActive=false;
       if(mode==='password')ctx.profile={...ctx.profile!,must_change_password:true};
       port.auth.mockResolvedValue(ctx);
@@ -77,7 +77,7 @@ for(const [name,page,read,view,href,title] of [
       await expect(page()).rejects.toThrow('REDIRECT:/access-denied');expect(read).toHaveBeenCalledOnce();expect(port.redirect).toHaveBeenCalledWith('/access-denied');noSuccess();
     });
     it.each(['failed','missing-result','null-result','missing-data','null-data','rejected'])('%s mounts safe real alert/native same-route retry without success UI',async mode=>{
-      port.auth.mockResolvedValue(context([view,'common_md.manage']));
+      port.auth.mockResolvedValue(name==='designations'?context([],[view,'common_md.manage']):context([view,'common_md.manage']));
       if(mode==='rejected')read.mockRejectedValue(new Error(secret));
       else read.mockResolvedValue(mode==='failed'?{success:false,kind:'failed',error:secret}:mode==='missing-result'?undefined:mode==='null-result'?null:{success:true,...(mode==='null-data'?{data:null}:{})});
       render(await page());
@@ -98,8 +98,12 @@ for(const [name,page,read,view,href,title] of [
   });
 }
 
+it.each(['common_md.view','common_md.designations.view'])('branch-only %s is denied before designation data loads',async code=>{
+  port.auth.mockResolvedValue(context([code]));await expect(designationTree()).rejects.toThrow('REDIRECT:/access-denied');
+  expect(port.designations).not.toHaveBeenCalled();
+});
 it.each([{},'not an array'])('designation malformed successful payload %j does not reach Add/empty/list',async data=>{
-  port.auth.mockResolvedValue(context(['common_md.view','common_md.manage']));port.designations.mockResolvedValue({success:true,data});
+  port.auth.mockResolvedValue(context([],['common_md.view','common_md.manage']));port.designations.mockResolvedValue({success:true,data});
   render(await designationTree());expect(screen.getByRole('alert')).toBeTruthy();expect(port.props).toBeNull();
   expect(screen.queryByText('No designations yet')).toBeNull();expect(screen.queryByRole('link',{name:/Add Designation/})).toBeNull();
 });
@@ -110,12 +114,12 @@ it.each([
   {scoped:[],global:['common_md.manage']},
   {scoped:[],global:['common_md.designations.manage']},
 ])('genuine designation empty exposes creation only for global management $scoped $global',async({scoped,global})=>{
-  port.auth.mockResolvedValue(context(['common_md.designations.view',...scoped],global));render(await designationTree());
+  port.auth.mockResolvedValue(context(scoped,['common_md.designations.view',...global]));render(await designationTree());
   expect(screen.getByText('No designations match this page')).toBeTruthy();expect(screen.getByText('Change the search or return to the first page.')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();expect(!!screen.queryByRole('link',{name:/Add Designation/})).toBe(global.length>0);
 });
 it.each([false,true])('verified rows and canManage=%s reach the unchanged success consumer',async manage=>{
-  const data=rows(),before=structuredClone(data);port.auth.mockResolvedValue(context(['common_md.view'],manage?['common_md.manage']:[]));
+  const data=rows(),before=structuredClone(data);port.auth.mockResolvedValue(context([],manage?['common_md.view','common_md.manage']:['common_md.view']));
   port.designations.mockResolvedValue({success:true,data,totalCount:1});render(await designationTree());
   expect(port.props?.designations).toBe(data);expect(port.props?.canManage).toBe(manage);expect(data).toEqual(before);
   expect(screen.getByText('Retained inactive title')).toBeTruthy();expect(screen.queryByRole('alert')).toBeNull();expect(port.designations).toHaveBeenCalledWith({page:1,search:""});

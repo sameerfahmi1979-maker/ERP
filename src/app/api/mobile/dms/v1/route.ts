@@ -25,7 +25,8 @@ import {dispatchMobileDmsV5,deliverMobileDmsV5File,dmsErrorResponse} from "@/ser
 import {DmsError,readDmsFeatureAvailability} from "@/server/mobile/dms-v5/access";
 import {mobileDocumentCriteria,mobileTaskCriteria,mobileApprovalCriteria,offlinePermitCriteria} from "@/server/mobile/contracts";
 import {MobileDmsError,readMobileProfile,readMobileDocuments,readMobileFolder,readMobileRecords,readMobileTasks,actOnMobileApproval,completeMobileRenewal,authorizeOfflineDocument} from "@/server/mobile/dms";
-import {createDmsRenewalRequest} from "@/server/actions/dms/renewals";
+import {createDmsRenewalRequest,searchDmsDocumentsForRenewalReplacement} from "@/server/actions/dms/renewals";
+import {renewalReviewDigest} from "@/lib/dms/renewal-completion";
 
 export const runtime = "nodejs";
 
@@ -44,7 +45,9 @@ const legacyCommand = z.discriminatedUnion("op", [
   mobileTaskCriteria.extend({op:z.literal("tasks")}),
   mobileApprovalCriteria.safeExtend({op:z.literal("approvalAction")}),
   z.strictObject({op:z.literal("renewalRequest"),documentId:id,priority:z.enum(["normal","high"]),notes:z.string().trim().max(4000)}),
-  z.strictObject({op:z.literal("renewalComplete"),requestId:id,replacementDocumentId:id,notes:z.string().trim().max(4000)}),
+  z.strictObject({op:z.literal("renewalCandidates"),requestId:id,query:text,before:id.nullable()}),
+  z.strictObject({op:z.literal("renewalComplete"),requestId:id,replacementDocumentId:id,replacementVersionId:id,
+    originalDocumentId:id,originalVersionId:id,reviewDigest:renewalReviewDigest,expiryDate:z.iso.date().nullable(),notes:z.string().trim().max(4000)}),
   offlinePermitCriteria.safeExtend({op:z.literal("offlinePermit")}),
   z.strictObject({ op: z.literal("document"), id }),
   z.strictObject({ op: z.literal("scopes"), search: text, after: z.strictObject({ companyId: id, branchId: z.number().int().nonnegative() }).nullable() }),
@@ -72,7 +75,7 @@ const isV5=(v:Command):v is MobileDmsV5Command=>!legacyOps.has(v.op);
 const headers = { "Cache-Control": "private, no-store", Vary: "Authorization", "X-Content-Type-Options": "nosniff", "Referrer-Policy":"no-referrer" };
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers });
 const ok = (data: unknown) => json({ success: true, data });
-const fail = (error: string, status = 400) => json({ success: false, error, code:status===401?"authentication_required":status===403?"permission_denied":status===404?"unavailable":status===429?"rate_limited":status===503?"temporarily_unavailable":"invalid_request" }, status);
+const fail = (error: string, status = 400) => json({ success: false, error, code:status===401?"authentication_required":status===403?"permission_denied":status===404?"unavailable":status===409?"source_changed":status===429?"rate_limited":status===503?"temporarily_unavailable":"invalid_request" }, status);
 const bearer = (request: Request) => /^Bearer ([\w-]+\.[\w-]+\.[\w-]+)$/i.exec(request.headers.get("Authorization")?.slice(0, 8193) ?? "")?.[1];
 
 async function readCommand(request: Request) {
@@ -88,7 +91,16 @@ async function readCommand(request: Request) {
       if (size > 262_144) { await reader.cancel(); throw new DmsError(413,"request_limit","The request exceeds 262,144 bytes."); }
       chunks.push(value);
     }
-    return command.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
+    const body: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    // Only missing bindings identify an incompatible client. Other malformed
+    // input stays a validation error and never reaches the approval reader.
+    if (body && typeof body === "object" && "op" in body) {
+      if (body.op === "approvalAction" && !("approvalId" in body))
+        throw new DmsError(400, "upgrade_required", "This app did not send the approval ID. Update the app and refresh the task before deciding.");
+      if (body.op === "renewalComplete" && ["replacementVersionId","originalDocumentId","originalVersionId","reviewDigest","expiryDate"].some(key => !(key in body)))
+        throw new DmsError(400, "upgrade_required", "Update the app and select the replacement again to verify both document versions.");
+    }
+    return command.safeParse(body);
   } catch (e) {if(e instanceof DmsError)throw e;return null;}
 }
 
@@ -152,6 +164,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       if(!allowed("dms.renewals.manage"))return fail("Renewal management permission required.",403);
       return json(await createDmsRenewalRequest({document_id:input.documentId,priority:input.priority,notes:input.notes}));
     }
+    case "renewalCandidates": return json(await searchDmsDocumentsForRenewalReplacement(input.requestId,input.query,input.before));
     case "renewalComplete": return json(await completeMobileRenewal(input,ctx));
     case "offlinePermit": return ok(await authorizeOfflineDocument({documentId:input.documentId,fileId:input.fileId,days:input.days,leaseVersion:input.leaseVersion},ctx));
     case "document": {

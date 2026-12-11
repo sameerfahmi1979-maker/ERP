@@ -269,7 +269,9 @@ it("indexes synthetic documents through the queue handler and delivers only curr
   expect(semanticResult.data.rows[0]).not.toHaveProperty("created_at");
   expect(JSON.stringify(semanticResult)).not.toContain("Synthetic extraction");
   expect(semanticResult.data.rows.map((row: { id: number }) => row.id)).toEqual([101]);
-  expect(searchCandidates).toHaveBeenCalledOnce();
+  expect(searchCandidates).toHaveBeenCalledTimes(2);
+  // The delivery check reuses the embedding for a second scoped SQL read.
+  expect(provider).toHaveBeenCalledTimes(5);
   expect(privilegedSearch).toBe(false);
 
   const keyword = await search("keyword");
@@ -290,5 +292,5 @@ it("indexes synthetic documents through the queue handler and delivers only curr
   expect((await search("keyword")).status).toBe(503);
   fixture.ctx.isAccountActive = false;
   expect((await search()).status).toBe(403);
-  expect(searchCandidates).toHaveBeenCalledOnce();
+  expect(searchCandidates).toHaveBeenCalledTimes(2);
 });

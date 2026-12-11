@@ -2,7 +2,7 @@ import {expect,it} from 'vitest';
 import type {AuthContext} from '@/lib/rbac/check';
 import {canManageCalendar,canOpenCalendarEditor} from '@/lib/master-data/calendar-permissions';
 const code='common_md.work_calendars.manage';
-const actor=(company:number|null,branch:number|null=null)=>({profile:{id:1},isAccountActive:true,permissionCodes:[code],globalPermissionCodes:company===null?[code]:[],roleCodes:[],roleAssignments:[{roleCode:'synthetic_manager',ownerCompanyId:company,branchId:branch,permissionCodes:[code]}]} as unknown as AuthContext);
+const actor=(company:number|null,branch:number|null=null)=>({profile:{id:1},isAccountActive:true,permissionCodes:[code],globalPermissionCodes:company===null?[code]:[],roleCodes:[],roleAssignments:[{roleId:1,roleCode:'synthetic_manager',ownerCompanyId:company,branchId:branch,permissionCodes:[code]}]} as unknown as AuthContext);
 it('company manager sees editor but cannot change global or another company calendars',()=>{
  const ctx=actor(1);expect(canOpenCalendarEditor(ctx)).toBe(true);expect(canManageCalendar(ctx,1)).toBe(true);expect(canManageCalendar(ctx,2)).toBe(false);expect(canManageCalendar(ctx,null)).toBe(false);
 });

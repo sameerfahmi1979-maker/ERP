@@ -298,3 +298,51 @@ describe("authenticated inventory observation", () => {
     expect(mocks.workerRpc).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("retained originals in a leased AI Fill cycle", () => {
+  const runId = "90000000-0000-4000-8000-000000000001";
+  const leaseToken = "90000000-0000-4000-8000-000000000002";
+  const cycle = { runId, leaseToken, controlVersion: 4, batchLimit: 25 };
+  const claim = { agent: "ai_fill", action: "cycle_claim" };
+  const abortSignal = vi.fn();
+  beforeEach(() => {
+    vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({ ai_fill: intake }));
+    vi.stubEnv("DMS_FOUR_RECONCILE_RETAINED", "enabled");
+    mocks.adminRpc.mockResolvedValue({ data: { ...graph,
+      links: [...graph.links, { role_id: 1, permission_id: 3 }],
+      permissions: [...graph.permissions, { id: 3, permission_code: "dms.documents.review_ai" }] } });
+    mocks.workerRpc.mockResolvedValue({ data: cycle });
+    abortSignal.mockResolvedValue({ data: { examined: 2, queued: 1, held: 1 } });
+    mocks.userRpc.mockImplementation(name => name === "f03_current_session_valid"
+      ? Promise.resolve({ data: true }) : { retry: () => ({ abortSignal }) });
+  });
+
+  it("reuses the signed-in actor and server lease and returns only the original cycle", async () => {
+    const response = await post(claim);
+    expect(await response.json()).toEqual({ success: true, data: cycle });
+    expect(mocks.userRpc).toHaveBeenCalledWith("dms_four_reconcile_retained", {
+      p_company: 12, p_branch: 34, p_worker: scope.serviceId,
+      p_control_version: 4, p_run: runId, p_run_token: leaseToken,
+    });
+    expect(mocks.workerRpc).toHaveBeenCalledTimes(1);
+    expect(abortSignal).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves an unregistered or idle cycle unchanged", async () => {
+    vi.stubEnv("DMS_FOUR_RECONCILE_RETAINED", "");
+    expect((await post(claim)).status).toBe(200);
+    vi.stubEnv("DMS_FOUR_RECONCILE_RETAINED", "enabled");
+    mocks.workerRpc.mockResolvedValueOnce({ data: null });
+    expect(await (await post(claim)).json()).toEqual({ success: true, data: null });
+    expect(abortSignal).not.toHaveBeenCalled();
+    expect((await post({ ...claim, intakeId: 55 })).status).toBe(400);
+  });
+
+  it("fails the leased cycle if the reconciliation response is unconfirmed", async () => {
+    abortSignal.mockResolvedValue({ data: { examined: 1, queued: 1, held: 0, private: true } });
+    expect((await post(claim)).status).toBe(409);
+    expect(mocks.workerRpc).toHaveBeenLastCalledWith("dms_pipeline_agent_schedule", expect.objectContaining({
+      p_action: "finish", p_run: runId, p_token: leaseToken, p_success: false,
+    }));
+  });
+});

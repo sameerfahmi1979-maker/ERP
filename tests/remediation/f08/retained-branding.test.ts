@@ -4,7 +4,7 @@ import type { AuthContext } from '@/lib/rbac/check';
 const m=vi.hoisted(()=>({from:vi.fn(),info:vi.fn(),download:vi.fn(),sign:vi.fn(),version:'v1',revision:'1',mime:'image/png',bad:false,size:0}));
 vi.mock('@/lib/supabase/admin',()=>({createAdminClient:()=>({from:m.from,storage:{from:()=>({info:m.info,download:m.download,createSignedUrl:m.sign})}})}));
 import { resolveReportBrandingProfileAssets } from '@/lib/branding/resolve-report-branding-assets';
-const actor=(sign=false)=>({isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:[],permissionCodes:['reports.view',...(sign?['reports.sign']:[])],globalPermissionCodes:[],roleAssignments:[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view',...(sign?['reports.sign']:[])]}]}) as unknown as AuthContext;
+const actor=(sign=false)=>({isAccountActive:true,profile:{id:1,must_change_password:false},roleCodes:[],permissionCodes:['reports.view',...(sign?['reports.sign']:[])],globalPermissionCodes:[],roleAssignments:[{roleId:1,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:['reports.view',...(sign?['reports.sign']:[])]}]}) as unknown as AuthContext;
 beforeEach(async()=>{
  vi.resetAllMocks();m.version='v1';m.revision='1';m.mime='image/png';m.bad=false;
  const png=await sharp({create:{width:3,height:2,channels:4,background:'blue'}}).png().toBuffer();m.size=png.length;
@@ -17,6 +17,11 @@ beforeEach(async()=>{
 });
 it('retains actual decoded raster bytes rather than a temporary signed URL',async()=>{
  const result=await resolveReportBrandingProfileAssets(4,actor(),'1',['report_logo']);expect(result.urls.report_logo).toMatch(/^data:image\/png;base64,iVBOR/);expect(result.assets).toHaveLength(1);expect(m.sign).not.toHaveBeenCalled();
+});
+it('refuses a malformed assignment before any branding object is downloaded',async()=>{
+ const malformed=actor();malformed.roleAssignments![0].roleId=0;
+ await expect(resolveReportBrandingProfileAssets(4,malformed,'1',['report_logo'])).rejects.toThrow(/not authorized/);
+ expect(m.download).not.toHaveBeenCalled();
 });
 it('a changing object version cannot become a retained resource',async()=>{
  m.download.mockImplementation(async()=>{m.version='v2';return {data:new Blob([Buffer.alloc(m.size)]),error:null};});

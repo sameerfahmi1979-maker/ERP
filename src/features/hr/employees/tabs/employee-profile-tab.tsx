@@ -407,11 +407,12 @@ export function EmployeeProfileTab({
             <ERPCombobox name="employee_status" ariaLabel="Employee Status"
               value={form.employee_status}
               onValueChange={(v) => setForm((p) => ({ ...p, employee_status: v as string }))}
-              options={STATUS_OPTIONS}
+              options={form.employee_status === "terminated" ? STATUS_OPTIONS : STATUS_OPTIONS.filter(option => option.value !== "terminated")}
               placeholder="Select status..."
-              disabled={disabled}
+              disabled={disabled || form.employee_status === "terminated"}
               required
             />
+            <p className="text-xs text-muted-foreground">Use Employment Lifecycle for termination or rehire.</p>
           </div>
           <div className="col-span-12 sm:col-span-6 xl:col-span-4 space-y-1.5">
             <Label>Primary Work Site</Label>

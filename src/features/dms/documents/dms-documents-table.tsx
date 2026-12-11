@@ -283,8 +283,8 @@ function DmsDocumentsTableSession({
     if (!canArchive) return;
     startTransition(async () => {
       const result = doc.is_archived
-        ? await unarchiveDmsDocument(doc.id)
-        : await archiveDmsDocument(doc.id);
+        ? await unarchiveDmsDocument(doc.id, doc.updated_at)
+        : await archiveDmsDocument(doc.id, doc.updated_at);
       if (result.success) {
         toast.success(doc.is_archived ? "Document unarchived" : "Document archived");
         void uiReadDocuments.refetch();

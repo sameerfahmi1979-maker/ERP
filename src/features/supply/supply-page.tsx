@@ -37,7 +37,7 @@ function ReceiptHistory({ page, result, filters }: {
           {(row.lot || row.serial) && <p>{row.lot ? "Lot " + row.lot : "Serial " + row.serial}</p>}
           {row.accepted_movement && <p>Accepted movement #{row.accepted_movement}</p>}
           {row.quarantine_movement && <p>Quarantine movement #{row.quarantine_movement}</p>}
-          {row.inspections.map(item => <p key={item.id}>Inspection · {item.quantity} {item.outcome}{item.movement && ` · Movement #${item.movement}`}</p>)}
+          {row.inspections.map(item => <p key={item.id}>Inspection{item.inspection_ref && " " + item.inspection_ref} · {item.quantity} {item.outcome}{item.movement && ` · Movement #${item.movement}`}</p>)}
           {row.returns.map(item => <p key={item.id}>Physical return {item.reference} · {item.quantity} · Movement #{item.movement}</p>)}
         </li>)}</ul>
         {(page > 1 || page < lastPage) && <nav className="flex flex-wrap gap-3 text-sm" aria-label="Goods receipt pages">
@@ -55,9 +55,10 @@ function ProcurementHistory({ data, history }: { data: SupplyWorkspace; history:
       <h2 className="font-semibold">Recent purchase lines</h2>
       {!data.purchases?.length && <p className="text-sm text-muted-foreground">No purchase lines in this branch.</p>}
       <ul className="divide-y">{data.purchases?.map(row => <li key={row.id} className="py-2 text-sm">
-        <p className="font-medium">{row.label} · {row.approved_at ? "Approved" : "Awaiting approval"}</p>
+        <p className="font-medium">{row.label} · {row.approved_at ? "Approved" : row.disposition === "corrected" ? "Replaced by #" + row.replacement :
+            row.disposition === "returned" ? "Returned for correction" : row.disposition === "rejected" ? "Rejected" : "Awaiting approval"}</p>
         <p>{data.items.find(item => item.id === row.item_id)?.label} · {row.supplier ?? "Supplier restricted"}</p>
-        <p className="text-muted-foreground">Ordered {row.quantity} · Delivered {row.delivered} · Open to receive {row.quantity - row.delivered}</p>
+        <p className="text-muted-foreground">Ordered {row.quantity} · Delivered {row.delivered} · Open to receive {row.approved_at ? row.quantity - row.delivered : 0}</p>
       </li>)}</ul>
     </section>
     {history}
@@ -103,7 +104,7 @@ function InventoryHistory({ data }: { data: SupplyWorkspace }) {
       <h2 className="font-semibold">Recent stock reviews</h2>
       {!data.reviews?.length && <p className="text-sm text-muted-foreground">No counts or corrections for review.</p>}
       <ul className="divide-y text-sm">{data.reviews?.map(row => <li key={row.id} className="py-2">
-        #{row.id} · {row.label} · {row.quantity} · {row.outcome ?? "Waiting for independent review"}
+        #{row.id} · {row.label} · {row.quantity} · {row.posting_pending ? "Approved, awaiting stock posting" : row.outcome ?? "Waiting for independent review"}
       </li>)}</ul>
     </section>
   </div>;
@@ -112,9 +113,9 @@ function InventoryHistory({ data }: { data: SupplyWorkspace }) {
 const pageNumber = (value: string | string[] | undefined) => typeof value === "string" && /^[1-9][0-9]*$/.test(value)
   ? supplyActionQueuePage.safeParse(Number(value)).data ?? 1 : 1;
 
-export async function SupplyPage({ kind, branch, scope, queueSearch, queuePage, receiptPage }: {
+export async function SupplyPage({ kind, branch, scope, queueKind: requestedQueue, queueSearch, queuePage, receiptPage }: {
   kind: "inventory" | "procurement"; branch?: string; scope?: string | string[];
-  queueSearch?: string | string[]; queuePage?: string | string[]; receiptPage?: string | string[];
+  queueKind?: string | string[]; queueSearch?: string | string[]; queuePage?: string | string[]; receiptPage?: string | string[];
 }) {
   const root = kind === "inventory" ? "/modules/inventory" : "/modules/procurement";
   const name = kind === "inventory" ? "Inventory" : "Procurement";
@@ -132,9 +133,11 @@ export async function SupplyPage({ kind, branch, scope, queueSearch, queuePage, 
   const data = selected ? await getSupplyWorkspace(selected.id, kind) : null;
   const search = supplyActionQueueSearch.safeParse(queueSearch).data ?? "";
   const page = pageNumber(queuePage);
-  const queueKind = kind === "inventory" ? "stock-review" : "receiving";
-  const capability = kind === "inventory" ? "supply.approve" : "supply.purchase";
-  const queueOpen = queueSearch !== undefined || queuePage !== undefined;
+  const queueKind = kind === "inventory" ? "stock-review" :
+    requestedQueue === "purchase-approval" || requestedQueue === "purchase-correction" ? requestedQueue : "receiving";
+  const capability = queueKind === "stock-review" ? "supply.approve" :
+    queueKind === "purchase-approval" ? "supply.purchase.approve" : "supply.purchase";
+  const queueOpen = queueSearch !== undefined || queuePage !== undefined || queueKind.startsWith("purchase-");
   const historyPage = kind === "procurement" && receiptPage !== undefined ? pageNumber(receiptPage) : null;
   const [queue, history] = await Promise.all([
     queueOpen && data?.rights.includes(capability) ? getSupplyActionQueue(data.branch, queueKind, search, page) : null,
@@ -142,6 +145,7 @@ export async function SupplyPage({ kind, branch, scope, queueSearch, queuePage, 
   ]);
   const historyFilters = new URLSearchParams({
     branch: String(data?.branch ?? ""), ...(typeof scope === "string" ? { scope } : {}),
+    ...(queueKind.startsWith("purchase-") ? { queueKind } : {}),
     ...(queueOpen ? { queueSearch: search, queuePage: String(page) } : {}),
   });
   return <main className="space-y-4">
@@ -163,8 +167,8 @@ export async function SupplyPage({ kind, branch, scope, queueSearch, queuePage, 
           return <p key={domain} className="text-sm capitalize">{domain} · {policy ? policy.decision + " · " + policy.name : "Awaiting named owner acceptance"}</p>;
         })}
       </section>
-      <SupplyActions key={data.branch + ":" + queueOpen} workspace={kind} data={data} queueView={{
-        search, page, result: queue, open: queueOpen,
+      <SupplyActions key={data.branch + ":" + queueKind + ":" + queueOpen} workspace={kind} data={data} queueView={{
+        kind: queueKind, search, page, result: queue, open: queueOpen,
         scope: typeof scope === "string" ? scope : undefined,
         receiptPage: historyPage ?? undefined,
       }} />

@@ -165,7 +165,7 @@ it("stops a sibling scope and only offers submission for eligible Accounts draft
 
 it("links to T14 only for a submitter who can calculate in the selected branch", async () => {
   mock.auth.mockResolvedValue({ isAccountActive: true, profile: {}, roleAssignments: [
-    { roleCode: "test_accountant", ownerCompanyId: 9, branchId: 2, permissionCodes: ["hr.payroll.run.manage"] },
+    { roleId: 14, roleCode: "test_accountant", ownerCompanyId: 9, branchId: 2, permissionCodes: ["hr.payroll.run.manage"] },
   ] });
   mock.rpc.mockResolvedValueOnce({ data: [accountsScope], error: null }).mockResolvedValueOnce({ data: {
     ...empty, can_submit: true, can_approve: false,
@@ -175,6 +175,20 @@ it("links to T14 only for a submitter who can calculate in the selected branch",
   const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params }));
   expect(html).toContain("Open Payroll Runs");
   expect(html).toContain("/admin/hr/payroll/runs?company=9&amp;branch=2&amp;month=2026-11");
+});
+
+it.each([
+  { roleId: undefined, branchId: 2, label: "missing role ID" },
+  { roleId: 14, branchId: 3, label: "sibling branch" },
+])("keeps the T14 link hidden for a $label assignment", async ({ roleId, branchId }) => {
+  mock.auth.mockResolvedValue({ isAccountActive: true, profile: {}, roleAssignments: [
+    { roleId, roleCode: "test_accountant", ownerCompanyId: 9, branchId, permissionCodes: ["hr.payroll.run.manage"] },
+  ] });
+  mock.rpc.mockResolvedValueOnce({ data: [accountsScope], error: null })
+    .mockResolvedValueOnce({ data: { ...empty, can_submit: true, can_approve: false }, error: null });
+  const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params }));
+  expect(html).not.toContain("Open Payroll Runs");
+  expect(mock.rpc).not.toHaveBeenCalledWith("t14_payroll_scopes", {});
 });
 
 it("shows pinned review details and hides actions when the server withholds them", async () => {

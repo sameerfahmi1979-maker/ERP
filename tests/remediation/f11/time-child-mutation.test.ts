@@ -19,3 +19,16 @@ it('correction opening carries only original notes and blank required reason',as
 it('all retained create wrappers require the same original command',async()=>{for(const[k,fn]of[['attendance-punch',createEmployeeAttendancePunch],['shift-assignment',createEmployeeShiftAssignment],['leave-request',createLeaveRequest],['overtime',createOvertimeRecord]]as const){m.rpc.mockResolvedValue({error:null,data:receipt(k)});expect((await fn(7,timeValues[k],contract)).success).toBe(true);}for(const[k,fn]of[['attendance-summary',createOrUpdateAttendanceDailySummary],['leave-balance',createOrUpdateLeaveBalance]]as const){m.rpc.mockResolvedValue({error:null,data:receipt(k)});expect((await fn(7,timeValues[k],contract,null)).success).toBe(true);}});
 it('all original decision/edit/archive/recalculate wrappers fail closed without a pinned revision',async()=>{const c={operationId,revision:null};for(const fn of[approveAttendanceDailySummary,approveLeaveRequest,archiveLeaveRequest,archiveEmployeeShiftAssignment,approveOvertimeRecord,archiveOvertimeRecord])expect((await fn(51,c)).success).toBe(false);for(const fn of[queryAttendanceDailySummary,rejectLeaveRequest,cancelLeaveRequest,rejectOvertimeRecord])expect((await fn(51,'Reason',c)).success).toBe(false);for(const fn of[correctAttendanceDailySummary,updateEmployeeShiftAssignment,updateOvertimeRecord])expect((await fn(51,{},c)).success).toBe(false);expect((await recalculateEmployeeLeaveBalance(51,'a'.repeat(64),c)).success).toBe(false);expect(m.rpc).not.toHaveBeenCalled();});
 it.each([{'attendance_date':'2026-02-30'},{total_hours:8.001},{late_minutes:0.5}])('strict Time values reject invalid date or rounded numeric input %j',patch=>{expect(childMutationSchema.safeParse({...request('attendance-summary'),values:{...timeValues['attendance-summary'],...patch}}).success).toBe(false);});
+it.each([['leave-request','approve'],['leave-request','reject'],['attendance-summary','approve'],['attendance-summary','query'],['overtime','approve'],['overtime','reject']] as const)('checks independent %s %s authority before opening or reading evidence',async(kind,action)=>{
+ const values=kind==='leave-request'?{leave_type_id:21,start_date:'2026-01-01',end_date:'2026-01-03'}:timeValues[kind];
+ m.single.mockResolvedValueOnce({error:null,data:{id:7}}).mockResolvedValueOnce({error:null,data:{id:51,employee_id:7,workspace_revision:4,...values}});
+ m.rpc.mockResolvedValue({error:null,data:false});
+ expect(await readTimeChildOpening(kind,7,51,action)).toMatchObject({success:false,error:expect.stringContaining('independent reviewer')});
+ expect(m.rpc).toHaveBeenCalledExactlyOnceWith('global_hr_can_decide_time',{p_kind:kind,p_id:51,p_revision:4,p_action:action});
+});
+it('authorized leave reviewer still needs verified certificate choices',async()=>{
+ m.single.mockResolvedValueOnce({error:null,data:{id:7}}).mockResolvedValueOnce({error:null,data:{id:51,employee_id:7,workspace_revision:4,leave_type_id:21,start_date:'2026-01-01',end_date:'2026-01-03'}});
+ m.rpc.mockResolvedValueOnce({error:null,data:true}).mockResolvedValueOnce({error:null,data:{required:true,choices:[]}});
+ expect(await readTimeChildOpening('leave-request',7,51,'approve')).toMatchObject({success:true,certificate:{required:true,choices:[]}});
+ expect(m.rpc).toHaveBeenLastCalledWith('t01_leave_approval_opening',{p_employee:7,p_request:51});
+});

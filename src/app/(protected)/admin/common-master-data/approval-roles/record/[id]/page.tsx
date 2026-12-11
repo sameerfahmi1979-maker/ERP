@@ -1,4 +1,4 @@
-import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { redirect, notFound } from "next/navigation";
 import { getApprovalRoleById } from "@/server/actions/common-master-data/approval-roles";
 import { ApprovalRoleWorkspaceForm } from "@/features/common-master-data/approval-roles/approval-role-workspace-form";
@@ -10,7 +10,7 @@ export default async function ApprovalRoleRecordPage({ params, searchParams }: P
   const { id } = await params;
   const { mode: modeParam } = await searchParams;
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "common_md.view") && !hasPermission(ctx, "common_md.approval_roles.view")) redirect("/admin/common-master-data/approval-roles");
+  if (!hasGlobalPermission(ctx, "common_md.view") && !hasGlobalPermission(ctx, "common_md.approval_roles.view")) redirect("/admin/common-master-data/approval-roles");
   const numericId = parseInt(id);
   if (isNaN(numericId)) notFound();
   const result = await getApprovalRoleById(numericId);

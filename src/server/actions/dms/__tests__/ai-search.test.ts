@@ -6,7 +6,7 @@ import {searchDmsDocumentsByIntent} from "../ai-search";
 import type {DmsSearchIntent} from "@/lib/dms/ai/types";
 
 const state = vi.hoisted(() => ({
-  allowed: true, admin: true, lookupError: false, searchError: false, errorCode:"XX000", resolvedSubject:false,
+  lateRevocation: false, allowed: true, admin: true, lookupError: false, searchError: false, errorCode:"XX000", resolvedSubject:false,
   types: [] as Array<{id:number;name_en:string;type_code:string}>,
   categories: [] as Array<{id:number;name_en:string}>,
   requests: [] as URL[],
@@ -34,7 +34,7 @@ const intent = (patch:Partial<DmsSearchIntent> = {}):DmsSearchIntent => ({
 const documentRequest = () => state.requests.find(url => url.pathname.endsWith("/ai_mod02_search_documents"));
 
 beforeEach(() => {
-  Object.assign(state,{allowed:true,admin:true,lookupError:false,searchError:false,errorCode:"XX000",resolvedSubject:false,types:[],categories:[],requests:[]});
+  Object.assign(state,{lateRevocation:false,allowed:true,admin:true,lookupError:false,searchError:false,errorCode:"XX000",resolvedSubject:false,types:[],categories:[],requests:[]});
   diagnostic.mockClear();
   state.client = withDocumentReadPolicy(createSupabaseClient("http://127.0.0.1:1", "synthetic-not-a-key", {
     auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},
@@ -59,6 +59,9 @@ beforeEach(() => {
       }
       if(table==="ai_mod02_resolve_subject")return new Response(JSON.stringify(state.resolvedSubject?[{entity_type:"employee",entity_id:901,label:"Synthetic Person",code:"EMP-SYN-901"}]:[]),{headers:{"Content-Type":"application/json"}});
       if(table !== "ai_mod02_search_documents") throw new Error("Unexpected test request: "+table);
+      if (state.lateRevocation && state.requests.filter(r => r.pathname === url.pathname).length > 1) {
+        return new Response("[]", {headers: {"Content-Type":"application/json", "Content-Range":"*/0"}});
+      }
       // PostgREST's ordered function result must retain the ordering column in
       // its projection. This reproduces the owner's 42703(created_at) receipt.
       if(url.searchParams.get("order")?.includes("created_at") && !url.searchParams.get("select")?.split(",").includes("created_at")) {
@@ -281,4 +284,14 @@ it("carries verified origin into the natural search result without treating the 
  expect(common.data?.[0].matchSource).toBe("content");
  const scoped=await searchDmsDocumentsByIntent(intent({risk_hint:"high"}),undefined,{},undefined,true);
  expect(scoped.data?.[0].matchSource).toBe("both");
+});
+
+it("T26 withholds page, count and summary when document access changes without assignment drift", async () => {
+  state.lateRevocation = true;
+  const result = await searchDmsDocumentsByIntent(intent());
+  expect(result).toEqual({success:false,error:expect.stringContaining("changed")});
+  expect(JSON.stringify(result)).not.toMatch(/Synthetic|901|totalCount/);
+  const reads = state.requests.filter(r => r.pathname.endsWith("/ai_mod02_search_documents"));
+  expect(reads).toHaveLength(2);
+  expect(reads[0].href).toBe(reads[1].href);
 });

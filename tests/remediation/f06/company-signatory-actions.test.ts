@@ -11,7 +11,11 @@ const operationId = '4d1a10e4-3e68-49fd-9735-3bfc0578b9eb';
 const createContract = { operationId, revision: null };
 const input = { company_id: 7, user_id: null, full_name: 'Test Signatory', designation: null, signature_scope: null, is_primary: false, is_active: false, effective_from: null, effective_to: null, notes: null };
 const receipt = { id: 19, revision: '1', changed: true, replayed: false };
-const principal = (permissions: string[], global = true) => ({ profile: { id: 71 }, isAccountActive: true, permissionCodes: permissions, globalPermissionCodes: global ? permissions : [], roleCodes: [], roleAssignments: permissions.length ? [{ ownerCompanyId: global ? null : 7, branchId: null, roleCode: 'test', permissionCodes: permissions }] : [] });
+const principal = (permissions: string[], global = true, roleCode = 'test', branchId: number | null = null) => ({
+ profile: { id: 71, must_change_password: false }, isAccountActive: true, permissionCodes: permissions,
+ globalPermissionCodes: global ? permissions : [], roleCodes: permissions.length ? [roleCode] : [],
+ roleAssignments: permissions.length ? [{ roleId: 101, ownerCompanyId: global ? null : 7, branchId, roleCode, permissionCodes: permissions }] : [],
+});
 const create = (payload: unknown = input, contract: unknown = createContract) => Reflect.apply(actions.createCompanySignatory, null, [payload, contract]);
 
 beforeEach(() => {
@@ -66,16 +70,19 @@ it('rejects scoped-only authority honestly before issuing a mutation', async () 
  expect(mock.client).not.toHaveBeenCalled();
 });
 it('admits an assigned company administrator only for that company', async () => {
- const ctx=principal(['organizations.view','organizations.manage'],false);
- ctx.roleAssignments[0].roleCode='company_admin';mock.auth.mockResolvedValue(ctx);
+ mock.auth.mockResolvedValue(principal(['organizations.view','organizations.manage'],false,'company_admin'));
  expect(await create()).toMatchObject({success:true,data:receipt});
  expect(mock.rpc).toHaveBeenCalledOnce();mock.rpc.mockClear();
  expect(await create({...input,company_id:8})).toMatchObject({success:false});
  expect(mock.rpc).not.toHaveBeenCalled();
 });
 it('does not promote a branch administrator into company signatory authority',async()=>{
- const ctx=principal(['organizations.view','organizations.manage'],false);
- ctx.roleAssignments[0].roleCode='branch_admin';mock.auth.mockResolvedValue(ctx);
+ mock.auth.mockResolvedValue(principal(['organizations.view','organizations.manage'],false,'branch_admin',17));
+ expect(await create()).toMatchObject({success:false});expect(mock.rpc).not.toHaveBeenCalled();
+});
+it('does not promote a malformed company administrator assignment into signatory authority',async()=>{
+ const ctx=principal(['organizations.view','organizations.manage'],false,'company_admin');
+ ctx.roleAssignments[0].roleId=0;mock.auth.mockResolvedValue(ctx);
  expect(await create()).toMatchObject({success:false});expect(mock.rpc).not.toHaveBeenCalled();
 });
 it('requires the existing read admission as well as manage admission', async () => {

@@ -169,16 +169,18 @@ it('rejects a cross-branch preparation before opening privileged storage',async(
  expect(await asWorker(filingInput)).toMatchObject({success:false});
  expect(m.admin).not.toHaveBeenCalled();expect(m.rpc).toHaveBeenCalledOnce();
 });
-it.each(['fence','session','object','attestation','receipt','transport'])('keeps worker reservation on %s failure without officer fallback',async kind=>{
+it.each(['fence','session','reference','object','attestation','receipt','transport'])('keeps worker reservation on %s failure without officer fallback',async kind=>{
  const {reply}=workerTransport();
  const denied=reply(null,{code:'42501',message:'private failure'});
  if(kind==='fence')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(denied);
  if(kind==='session')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(reply({...plan,auth_session_id:object.id}));
+ if(kind==='reference')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(reply({...plan,reference_id:plan.reference_id+1}));
  if(kind==='object')m.info.mockResolvedValueOnce({data:object}).mockResolvedValueOnce({data:{...object,version:'changed'}});
  if(kind==='attestation')m.attest.mockReturnValueOnce(denied);
  if(kind==='receipt'||kind==='transport')m.rpc.mockReturnValueOnce(reply(plan)).mockReturnValueOnce(reply(plan)).mockReturnValueOnce(
   kind==='receipt'?reply({...receipt(),approve_run_id:99}):{retry:vi.fn().mockRejectedValue(Error('private failure'))});
  const result=await asWorker(filingRequest);
+ if(kind==='reference')expect(m.attest).not.toHaveBeenCalled();
  expect(result).toMatchObject({success:false,uncertain:true,retained:{documentId:plan.documentId,documentNo:plan.documentNo}});
  expect(JSON.stringify(result)).not.toContain('private failure');
  const names=m.rpc.mock.calls.map(([name])=>name);

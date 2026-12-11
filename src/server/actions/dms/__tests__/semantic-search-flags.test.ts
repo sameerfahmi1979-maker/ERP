@@ -106,7 +106,8 @@ describe("DMS semantic search settings visibility", () => {
     expect(result).toMatchObject({ success: true, data: [
       { documentId: 42, searchMode: "chunk", chunkSnippet: "Synthetic chunk" },
     ] });
-    expect(dependencies.userRpc).toHaveBeenCalledExactlyOnceWith(
+    expect(dependencies.userRpc).toHaveBeenCalledTimes(2);
+    expect(dependencies.userRpc).toHaveBeenLastCalledWith(
       "search_dms_document_chunks_by_embedding", expect.objectContaining({ p_is_admin: false }),
     );
     expect(dependencies.candidates).toHaveBeenCalledExactlyOnceWith({
@@ -122,7 +123,8 @@ describe("DMS semantic search settings visibility", () => {
     expect(result).toMatchObject({ success: true, data: [
       { documentId: 42, searchMode: "document", aiSummarySnippet: "Synthetic summary" },
     ] });
-    expect(dependencies.userRpc).toHaveBeenCalledExactlyOnceWith(
+    expect(dependencies.userRpc).toHaveBeenCalledTimes(2);
+    expect(dependencies.userRpc).toHaveBeenLastCalledWith(
       "search_dms_documents_by_embedding", expect.objectContaining({ p_is_admin: false }),
     );
   });
@@ -161,5 +163,54 @@ describe("DMS semantic search settings visibility", () => {
     expect(dependencies.userFrom).not.toHaveBeenCalled();
     expect(dependencies.adminFrom).not.toHaveBeenCalled();
     expect(dependencies.embed).not.toHaveBeenCalled();
+  });
+});
+
+describe("T26 restricted search at delivery", () => {
+  it.each(["revoked", "branch changed", "expired"])("withholds results after access is %s", async kind => {
+    const current = kind === "revoked" ? { ...viewer, permissionCodes: [], roleAssignments: [] }
+      : kind === "branch changed" ? { ...viewer, roleAssignments: [{ ...viewer.roleAssignments![0], branchId: 5 }] }
+      : { ...viewer, isAccountActive: false, profile: null };
+    dependencies.auth.mockResolvedValueOnce(viewer).mockResolvedValue(current);
+    const result = await semanticSearchDmsDocuments("synthetic search");
+    expect(result.success).toBe(false);
+    expect(result.data).toBeUndefined();
+    expect(JSON.stringify(result)).not.toMatch(/Synthetic chunk|documentId|result_count/);
+    expect(dependencies.embed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("refuses changed native matches after audit without re-embedding, chunks %s", async chunks => {
+    flags.set("DMS_SEMANTIC_SEARCH_CHUNKS", { enabled: chunks });
+    dependencies.userRpc.mockResolvedValueOnce({
+      data: [{ document_id: 42, snippet: "Private snippet", ai_summary: "Private summary", similarity: 0.95 }],
+      error: null,
+    }).mockResolvedValue({ data: [], error: null });
+    const result = await semanticSearchDmsDocuments("synthetic search");
+    expect(result).toEqual({ success: false, error: expect.stringContaining("changed") });
+    expect(dependencies.embed).toHaveBeenCalledTimes(1);
+    expect(dependencies.userRpc.mock.calls[0]).toEqual(dependencies.userRpc.mock.calls[1]);
+  });
+
+  it.each(["unchanged","removed","changed"])("rechecks similar-document source when %s", async kind => {
+    const source = { id: 7, confidentiality_level: "internal", summary_embedding: "[1]", summary_embedding_status: "complete" };
+    const single = vi.fn().mockResolvedValueOnce({ data: source, error: null })
+      .mockResolvedValue({ data: kind === "removed" ? null : kind === "changed" ? { ...source, summary_embedding: "[2]" } : source, error: null });
+    dependencies.userFrom.mockImplementation((table: string) => {
+      if (table === "erp_ai_usage_logs") return { insert: async () => ({ error: null }) };
+      if (table === "dms_documents") return { select: () => ({ eq: () => ({ is: () => ({ abortSignal: () => ({ single }) }) }) }) };
+      throw Error("Unexpected read");
+    });
+    const result = await findSimilarDmsDocuments(7);
+    expect(result.success).toBe(kind === "unchanged");
+    if (kind !== "unchanged") expect(result.data).toBeUndefined();
+    expect(single).toHaveBeenCalledTimes(2);
+    expect(dependencies.embed).not.toHaveBeenCalled();
+  });
+
+  it("does not echo a failed provider's sensitive diagnostics", async () => {
+    dependencies.embed.mockRejectedValue(new Error("private provider text"));
+    expect(await semanticSearchDmsDocuments("synthetic search")).toEqual({
+      success: false, error: "Failed to embed query.",
+    });
   });
 });

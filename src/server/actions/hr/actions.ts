@@ -11,7 +11,7 @@
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { z } from "zod";
-import{childSaveContract,clearanceCreateFields,type ChildSaveContract,type ChildSaveResult}from '@/lib/hr/child-save-contract';
+import{childReceiptSchema,childSaveContract,clearanceCreateFields,type ChildSaveContract,type ChildSaveResult}from '@/lib/hr/child-save-contract';
 import{canUseHrChild}from '@/lib/hr/child-authority';
 import{mutateHrChild,readProProcessOpening}from './child-mutation';
 
@@ -441,7 +441,7 @@ export async function listGlobalDisciplinaryRecords(params?: Record<string, unkn
 export async function createEmployeeDisciplinaryRecord(employeeId:number,input:unknown,contract?:ChildSaveContract):Promise<ChildSaveResult>{
  return mutateHrChild({kind:'disciplinary',employeeId,id:null,revision:null,action:'create',values:input},contract);
 }
-async function changeDisciplinary(id:number,action:'update'|'archive'|'acknowledge'|'close',values:unknown,contract?:ChildSaveContract):Promise<ChildSaveResult>{
+async function changeDisciplinary(id:number,action:'update'|'archive'|'deliver'|'close',values:unknown,contract?:ChildSaveContract):Promise<ChildSaveResult>{
  const checked=childSaveContract.safeParse(contract);if(!checked.success||checked.data.revision===null||!Number.isSafeInteger(id)||id<1)return{success:false,error:'The original opening contract is required.'};
  const ctx=await getAuthContext();if(!ctx.profile||!ctx.isAccountActive||ctx.profile.must_change_password||!['hr.actions.view','hr.actions.manage','hr.confidential.view','hr.confidential.manage'].every(code=>hasPermission(ctx,code)))return{success:false,error:'Current confidential access is unavailable.',accessDenied:true};
  const row=await(await createClient()).from('employee_disciplinary_records').select('employee_id').eq('id',id).is('deleted_at',null).maybeSingle();
@@ -450,7 +450,29 @@ async function changeDisciplinary(id:number,action:'update'|'archive'|'acknowled
 }
 export async function updateEmployeeDisciplinaryRecord(id:number,input:unknown,contract?:ChildSaveContract):Promise<ChildSaveResult>{return changeDisciplinary(id,'update',input,contract);}
 export async function archiveEmployeeDisciplinaryRecord(id:number,contract?:ChildSaveContract):Promise<ChildSaveResult>{return changeDisciplinary(id,'archive',{},contract);}
-export async function acknowledgeEmployeeDisciplinaryRecord(id:number,contract?:ChildSaveContract):Promise<ChildSaveResult>{return changeDisciplinary(id,'acknowledge',{},contract);}
+export async function recordDisciplinaryDelivery(id:number,contract?:ChildSaveContract):Promise<ChildSaveResult>{return changeDisciplinary(id,'deliver',{},contract);}
+
+// Self-service is a separate operation. Only the database can resolve the recipient.
+export async function acknowledgeEmployeeDisciplinaryRecord(id:number,contract?:ChildSaveContract):Promise<ChildSaveResult>{
+ const checked=childSaveContract.safeParse(contract);
+ if(!checked.success||!checked.data.revision||!Number.isSafeInteger(id)||id<1)return{success:false,error:'Reopen the delivered record before acknowledging receipt.'};
+ const ctx=await getAuthContext();
+ if(!ctx.profile||!ctx.isAccountActive||ctx.profile.must_change_password)return{success:false,error:'Sign in to your employee account.',accessDenied:true};
+ const {operationId,revision}=checked.data;
+ const uncertain={success:false,uncertain:true,error:'Acknowledgement unconfirmed. Retry this same operation to check its receipt.'};
+ try{
+  const {data,error}=await(await createClient()).rpc('global_acknowledge_disciplinary',{p_id:id,p_revision:revision,p_operation:operationId});
+  if(error){
+   if(error.code==='42501')return{success:false,accessDenied:true,error:'Only the linked employee can acknowledge this delivery.'};
+   if(['P0409','22023','23514'].includes(error.code))return{success:false,error:'The delivered record changed. Reopen it before acknowledging receipt.'};
+   return uncertain;
+  }
+  const receipt=childReceiptSchema.safeParse(data);
+  if(!receipt.success||receipt.data.kind!=='disciplinary'||receipt.data.id!==id||receipt.data.operation_id!==operationId||
+    BigInt(receipt.data.revision)!==BigInt(revision)+BigInt(1))return uncertain;
+  return{success:true,data:receipt.data};
+ }catch{return uncertain;}
+}
 export async function closeEmployeeDisciplinaryRecord(id:number,notes?:string,contract?:ChildSaveContract):Promise<ChildSaveResult>{return changeDisciplinary(id,'close',notes?{notes}:{},contract);}
 
 // =============================================================================

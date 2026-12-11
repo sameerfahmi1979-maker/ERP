@@ -392,10 +392,10 @@ function PerformanceSection({ employeeId, authContext, canManage, qc, onChildOpe
 function DisciplinarySection({ employeeId, authContext, canManage, qc, onChildOpen }: {
  employeeId:number;authContext:AuthContext;canManage:boolean;qc:ReturnType<typeof useQueryClient>;onChildOpen:(open:boolean)=>void;
 }) {
- const [opening,setOpening]=useState<{target:{id:number;action:'update'|'archive'|'acknowledge'|'correct-acknowledgement'|'close'}|null}|null>(null);
+ const [opening,setOpening]=useState<{target:{id:number;action:'update'|'archive'|'deliver'|'correct-acknowledgement'|'close'}|null}|null>(null);
  const {onDenied}=useContext(HrActionsReadIdentity);
  const uiRead1=useHrActionQuery("disciplinary",employeeId),{data:items=[]}=uiRead1;
- const openDialog=(selected?:{id:number},action:'update'|'archive'|'acknowledge'|'correct-acknowledgement'|'close'='update')=>{
+ const openDialog=(selected?:{id:number},action:'update'|'archive'|'deliver'|'correct-acknowledgement'|'close'='update')=>{
   if(!canManage||!uiRead1.canDispatch())return;
   setOpening({target:selected?{id:selected.id,action}:null});onChildOpen(true);
  };
@@ -414,16 +414,16 @@ function DisciplinarySection({ employeeId, authContext, canManage, qc, onChildOp
                   {statusBadge(item.status, "disc")}
                   <span className="text-xs text-muted-foreground capitalize">{item.disciplinary_type.replace(/_/g, " ")}</span>
                 </div>
-                <div className="text-xs text-muted-foreground mt-0.5">{item.record_date}{item.acknowledged_by_employee ? " · ✓ Acknowledged" : ""}</div>
+                <div className="text-xs text-muted-foreground mt-0.5">{item.record_date}{item.employee_ack_profile_id ? " · Acknowledged by employee" : item.acknowledged_by_employee ? " · Legacy entry (unverified)" : item.delivered_at ? " · Delivery recorded" : ""}</div>
                 <ActionWording recordId={item.id} load={uiRead1.loadDetail} fields={[{id: "description", label: "Description"}, {id: "action_taken", label: "Action taken"}]} />
               </div>
               {canManage && (
                 <div className="flex gap-1 ml-2 shrink-0">
-                  <HrIconButton aria-label="Edit record" size="icon" variant="ghost" className="h-7 w-7" onClick={() => openDialog(item)}><Edit2 className="h-3.5 w-3.5" /></HrIconButton>
-                  {!item.acknowledged_by_employee && (
-                    <HrIconButton aria-label="Mark acknowledged" size="icon" variant="ghost" className="h-7 w-7 text-blue-500 dark:text-blue-300" title="Mark acknowledged" onClick={() => openDialog(item,'acknowledge')}><CheckCircle className="h-3.5 w-3.5" /></HrIconButton>
+                  <HrIconButton aria-label="Edit record" disabled={!!item.delivered_at} size="icon" variant="ghost" className="h-7 w-7" onClick={() => openDialog(item)}><Edit2 className="h-3.5 w-3.5" /></HrIconButton>
+                  {!item.acknowledged_by_employee && !item.delivered_at && item.status !== "cancelled" && (
+                    <HrIconButton aria-label="Record delivery" size="icon" variant="ghost" className="h-7 w-7 text-blue-500 dark:text-blue-300" title="Record delivery" onClick={() => openDialog(item,'deliver')}><CheckCircle className="h-3.5 w-3.5" /></HrIconButton>
                   )}
-                  {item.acknowledged_by_employee&&<HrIconButton aria-label="Correct acknowledgement" size="icon" variant="ghost" className="h-7 w-7" onClick={()=>openDialog(item,'correct-acknowledgement')}><Edit2 className="h-3.5 w-3.5"/></HrIconButton>}
+                  {item.acknowledged_by_employee&&!item.employee_ack_profile_id&&<HrIconButton aria-label="Correct acknowledgement" size="icon" variant="ghost" className="h-7 w-7" onClick={()=>openDialog(item,'correct-acknowledgement')}><Edit2 className="h-3.5 w-3.5"/></HrIconButton>}
                   {['open','under_review'].includes(item.status)&&<HrIconButton aria-label="Close record" size="icon" variant="ghost" className="h-7 w-7" onClick={()=>openDialog(item,'close')}><CheckCircle className="h-3.5 w-3.5"/></HrIconButton>}
                   <HrIconButton aria-label="Archive record" size="icon" variant="ghost" className="h-7 w-7 text-red-500 dark:text-red-300" onClick={() => openDialog(item,'archive')}><Archive className="h-3.5 w-3.5" /></HrIconButton>
                 </div>
@@ -436,7 +436,7 @@ function DisciplinarySection({ employeeId, authContext, canManage, qc, onChildOp
 
     </div></QueryReadBoundary>
     {opening&&<HrRecordEditor kind="disciplinary" employeeId={employeeId} authContext={authContext} target={opening.target} canDispatch={()=>canManage&&uiRead1.canDispatch()} onDenied={onDenied} onClose={handleClose} onSaved={(_receipt,action)=>{
-     toast.success(action==='archive'?'Record archived':action==='acknowledge'?'Acknowledgement recorded':action==='correct-acknowledgement'?'Acknowledgement corrected':'Record saved');
+     toast.success(action==='archive'?'Record archived':action==='deliver'?'Delivery recorded':action==='correct-acknowledgement'?'Acknowledgement corrected':'Record saved');
      invalidateHrEmployeeDisciplinary(qc,employeeId);invalidateHrEmployeeActions(qc,employeeId);
     }}/>}
     </>

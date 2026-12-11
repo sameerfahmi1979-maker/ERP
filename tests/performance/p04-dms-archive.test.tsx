@@ -39,7 +39,7 @@ vi.mock("@/hooks/realtime/use-realtime-sync",()=>({useRealtimeSync:()=>{}}));
 vi.mock("@/server/actions/dms/documents",()=>({unarchiveDmsDocument:mocks.restore}));
 import {DmsArchiveTable} from "@/features/dms/archive/dms-archive-table";
 import type {ArchivedDocumentRow} from "@/server/actions/dms/documents";
-const first={id:889001,document_no:"PERF-ARCH00001",title:"Synthetic archived first",status:"archived",reason:"archived",updated_at:"2026-10-01T00:00:00Z",document_type:{name_en:"Synthetic type"}} as ArchivedDocumentRow;
+const first={id:889001,document_no:"PERF-ARCH00001",title:"Synthetic archived first",status:"archived",reason:"archived",updated_at:"2026-10-01T00:00:00.123456+00:00",document_type:{name_en:"Synthetic type"}} as ArchivedDocumentRow;
 const next={...first,id:889026,document_no:"PERF-ARCH00026",title:"Synthetic next page"};
 const pageRows=(base:ArchivedDocumentRow)=>Array.from({length:25},(_,i)=>i?{...base,id:base.id+i,document_no:base.document_no+"-"+i,title:base.title+" "+i}:base);
 function wrap(client:QueryClient,visible=true){
@@ -77,7 +77,7 @@ it.each([true,false])("confirmed restore invalidates sibling lists and summaries
  const cache=client(),keys=[["read","dms-documents","page2"],["dms","documents",first.id],["dms","dashboard"],["dms","expiry"]];
  for(const key of keys)cache.setQueryData(key,{synthetic:true});
  render(wrap(cache));fireEvent.click(screen.getAllByRole("button",{name:"Restore to All Documents"})[0]);
- await waitFor(()=>expect(mocks.restore).toHaveBeenCalledWith(first.id));
+ await waitFor(()=>expect(mocks.restore).toHaveBeenCalledExactlyOnceWith(first.id,first.updated_at));
  await waitFor(()=>expect(cache.getQueryState(keys[0])?.isInvalidated).toBe(success));
  for(const key of keys)expect(cache.getQueryState(key)?.isInvalidated).toBe(success);
  if(success)await waitFor(()=>expect(screen.getByText("No archived or renewed documents yet.")).toBeTruthy());else expect(fetcher).not.toHaveBeenCalled();

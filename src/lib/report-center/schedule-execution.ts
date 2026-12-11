@@ -54,7 +54,10 @@ export async function prepareScheduleMessage(q: DeliveryClaim, signal: AbortSign
     if (!q.source_entity_id || !q.report_schedule_run_id || !q.source_revision)
         throw new DeliveryPolicyError();
     const sched = await loadDeliverableSchedule(q.source_entity_id);
-    if (sched.created_by !== q.created_by)
+    if (sched.created_by !== q.created_by || sched.report.sensitive_profile !== "normal" ||
+        JSON.stringify(q.to_emails) !== JSON.stringify(sched.recipient_to) ||
+        JSON.stringify(q.cc_emails ?? []) !== JSON.stringify(sched.recipient_cc ?? []) ||
+        q.bcc_emails?.length || q.reply_to_email)
         throw new DeliveryPolicyError();
     const current = await createAdminClient().rpc("f09_schedule_is_current", { p_id: sched.id, p_revision: q.source_revision });
     if (current.error)
@@ -133,7 +136,11 @@ export async function prepareScheduleMessage(q: DeliveryClaim, signal: AbortSign
     if (grantSnapshot(latestActor) !== grantSnapshot(actor))
         throw new DeliveryPolicyError();
     const latest = await loadDeliverableSchedule(sched.id);
-    if (JSON.stringify(latest.report) !== JSON.stringify(sched.report))
+    const finalRevision = await createAdminClient().rpc("f09_schedule_is_current", {p_id:sched.id,p_revision:q.source_revision});
+    if (finalRevision.error || finalRevision.data !== true ||
+        JSON.stringify(latest.report) !== JSON.stringify(sched.report) ||
+        JSON.stringify(latest.recipient_to) !== JSON.stringify(q.to_emails) ||
+        JSON.stringify(latest.recipient_cc ?? []) !== JSON.stringify(q.cc_emails ?? []))
         throw new DeliveryPolicyError();
     signal.throwIfAborted();
     if (!runResult.runId || attachment.sizeBytes > 3000000)

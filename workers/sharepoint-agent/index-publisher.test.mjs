@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { publishAgentIndex } from './index-publisher.mjs';
+import { publishAgentIndex, verifyRestrictedAgentIndex } from './index-publisher.mjs';
 import { projectAgentIndex } from './index-projection.mjs';
 
 const scope = { connection_id: 'connection-1', company_id: 1, branch_id: 2 };
 const destination = { driveId: 'drive-1', indexFolderId: 'folder-1', fileId: 'index-1' };
 const binding = { ...destination, name: 'hr-document-index.json' };
+const accessPolicy = { siteId: 'site-1', readerId: 'reader-1', writerId: 'writer-1', administratorIds: ['admin-1'] };
+function verifiedAccess() {
+  return {
+    binding: { ...binding, siteId: accessPolicy.siteId, folderName: '_AgentIndex' },
+    observedAt: Date.now(), complete: true, inherited: false, sharingLinks: 0, principalId: accessPolicy.writerId,
+    writerScope: 'file', writerFileId: binding.fileId,
+    grants: [
+      { id: accessPolicy.readerId, kind: 'user', role: 'read' },
+      { id: accessPolicy.writerId, kind: 'application', role: 'write' },
+      { id: 'admin-1', kind: 'user', role: 'administrator' },
+    ],
+  };
+}
 const time = '2026-11-22T08:00:00Z';
 const source = {
   ...scope, source_item_id: 'item-a', source_version: 'c:version-1',
@@ -30,7 +43,7 @@ function argumentsFor(revision = 2) {
     projectionInput,
     destination,
     authorization: {
-      scope, destination, publicationApproved: true, exactReadersVerified: true,
+      scope, destination, publicationApproved: true, exactReadersVerified: true, accessPolicy,
       payloadSha256: createHash('sha256').update(plannedBody).digest('hex'),
     },
   };
@@ -44,6 +57,7 @@ function fakeTransport({
   const calls = [];
   const rejectedPreconditions = [];
   const transport = {
+    async inspectAccess() { return verifiedAccess(); },
     async read(target) {
       assert.deepEqual(target, destination);
       calls.push(['read']);
@@ -221,4 +235,67 @@ test('refuses weak or wildcard write preconditions and surfaces only a safe reas
   });
   await assert.rejects(publishAgentIndex({ ...argumentsFor(), transport }), { message: 'index_write_unconfirmed' });
   assert.deepEqual(calls.map(([name]) => name), ['read', 'write', 'read']);
+});
+
+test('T15 admits the exact reader and administrators and denies unrelated identities before any content read', async () => {
+  const request = argumentsFor();
+  const initial = projectAgentIndex(request.projectionInput);
+  for (const principalId of ['reader-1', 'admin-1', 'other-user']) {
+    const { transport, calls } = fakeTransport({ initial });
+    transport.inspectAccess = async () => ({ ...verifiedAccess(), principalId });
+    const read = verifyRestrictedAgentIndex({ ...request, transport });
+    if (principalId === 'other-user') {
+      await assert.rejects(read, /index_access_unverified/u);
+      assert.deepEqual(calls, []);
+    } else {
+      assert.deepEqual(await read, { state: 'verified', revision: 2 });
+      assert.deepEqual(calls, [['read']]);
+    }
+    await assert.rejects(publishAgentIndex({ ...request, transport }), /index_access_unverified/u);
+    assert.ok(!calls.some(([name]) => name === 'write'));
+  }
+});
+
+test('T15 rejects incomplete, changed or excessive grants before reading or writing', async () => {
+  for (const patch of [
+    { observedAt: 1 }, { observedAt: Number.MAX_SAFE_INTEGER }, { complete: false }, { inherited: true }, { sharingLinks: 1 }, { writerScope: 'folder' },
+    { writerFileId: 'sibling' }, { binding: { ...verifiedAccess().binding, siteId: 'foreign' } },
+    { grants: [...verifiedAccess().grants, { id: 'extra', kind: 'user', role: 'read' }] },
+    { grants: verifiedAccess().grants.map(g => ({ ...g, kind: 'group' })) },
+    { grants: verifiedAccess().grants.map(g => ({ ...g, role: 'write' })) },
+    { grants: verifiedAccess().grants.map(() => verifiedAccess().grants[0]) },
+  ]) {
+    const { transport, calls } = fakeTransport();
+    transport.inspectAccess = async () => ({ ...verifiedAccess(), ...patch });
+    await assert.rejects(publishAgentIndex({ ...argumentsFor(), transport }), /index_access_unverified/u);
+    assert.deepEqual(calls, []);
+  }
+  const { transport, calls } = fakeTransport();
+  let checks = 0;
+  transport.inspectAccess = async () => ({ ...verifiedAccess(), complete: ++checks === 1 });
+  await assert.rejects(publishAgentIndex({ ...argumentsFor(), transport }), /index_access_unverified/u);
+  assert.deepEqual(calls, [['read']]);
+});
+
+test('T15 rejects path segments, missing current ACL evidence and changed or unapproved bytes', async () => {
+  for (const fileId of ['.', '..', '../other', 'item%2Fother', 'item?']) {
+    const { transport, calls } = fakeTransport();
+    await assert.rejects(publishAgentIndex({ ...argumentsFor(), destination: { ...destination, fileId }, transport }), /index_invalid_destination/u);
+    assert.deepEqual(calls, []);
+  }
+  const request = argumentsFor();
+  const initial = { ...projectAgentIndex(request.projectionInput), extra: 'private content' };
+  const { transport, calls } = fakeTransport({ initial });
+  await assert.rejects(verifyRestrictedAgentIndex({ ...request, transport }), /index_read_unconfirmed/u);
+  delete transport.inspectAccess;
+  await assert.rejects(publishAgentIndex({ ...request, transport }), /index_access_unverified/u);
+  assert.deepEqual(calls, [['read']]);
+});
+
+test('T15 refuses a repeated revision key that could hide a newer version', async () => {
+  const old = JSON.stringify(projectAgentIndex(argumentsFor(1).projectionInput));
+  const initialBody = Buffer.from(old.replace('"revision":1', '"revision":9,"revision":1'));
+  const { transport, calls } = fakeTransport({ initialBody });
+  await assert.rejects(publishAgentIndex({ ...argumentsFor(), transport }), /index_invalid_predecessor/u);
+  assert.deepEqual(calls, [['read']]);
 });

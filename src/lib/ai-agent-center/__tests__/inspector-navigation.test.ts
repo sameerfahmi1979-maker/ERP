@@ -80,10 +80,10 @@ it("keeps the dashboard mounted during a first case read and switches both tabs 
   expect(host.textContent).toContain("Recent cases");
   await act(async () => {
     resolve({ data: { ...initial, selectedCase: { ...item, title: "Qatar permit.pdf" } } });
-    await new Promise(done => setTimeout(done, 15));
   });
   await click("Intake 1151");
-  expect(host.querySelector(".ac-case-detail a")?.getAttribute("href")).toBe("/dms/intake/SESSION_1151");
+  await waitFor(() => expect(host.querySelector(".ac-case-detail a")?.getAttribute("href"))
+    .toBe("/dms/intake/SESSION_1151"));
   expect(host.querySelector(".ac-map")).toBe(workflow);
   expect(readJson).toHaveBeenCalledTimes(1);
 });
@@ -94,11 +94,15 @@ it("withdraws the visible activity and timeline when the detail read denies the 
   await click("Intake 1151");
   await act(async () => {
     reject(new ReadError("Denied", 403));
-    await new Promise(done => setTimeout(done, 15));
   });
-  expect(host.textContent).toContain("Your access to this scope could not be verified.");
+  // Namespace revocation withdraws the cached records synchronously. React
+  // Query notifies its error observers separately, after that first render.
   expect(host.querySelector(".ac-map")).toBeNull();
   expect(host.querySelector(".ac-inspector")).toBeNull();
+  await waitFor(() => expect(host.textContent).toContain("Your access to this scope could not be verified."));
+  expect(host.textContent).not.toContain(item.title);
+  expect(host.textContent).not.toContain(previousReceipt.title);
+  expect(readJson).toHaveBeenCalledTimes(1);
 });
 
 it("withdraws the cached case reference when the scoped detail is no longer available", async () => {
@@ -108,8 +112,9 @@ it("withdraws the cached case reference when the scoped detail is no longer avai
   expect(host.querySelector(".ac-case-detail")?.textContent).toContain("Intake 1151");
   await act(async () => {
     resolve({ data: { ...initial, selectedCase: null, confirmedAt: new Date().toISOString() } });
-    await new Promise(done => setTimeout(done, 15));
   });
+  await waitFor(() => expect(host.querySelector(".ac-case-detail")?.textContent)
+    .toContain("Select a case to view its timeline."));
   const detail = host.querySelector(".ac-case-detail");
   expect(detail).not.toBeNull();
   expect(detail?.textContent).not.toContain("Intake 1151");
@@ -132,8 +137,8 @@ async function returnToActivityAfterCaseRead(snapshot: AgentCenterSnapshot) {
   await click("Intake 1151");
   await act(async () => {
     resolve({ data: snapshot });
-    await new Promise(done => setTimeout(done, 15));
   });
+  await waitFor(() => expect(host.querySelector('.ac-case-detail:not([aria-busy="true"])')).not.toBeNull());
   await click("Live activity");
 }
 

@@ -378,6 +378,7 @@ const navSections: NavSection[] = [
       {
         kind: "subsection", label: "Security & Access", icon: Shield,
         items: [
+          { label: "Global Approval Center", icon: CheckCircle2, path: "/admin/global-approvals" },
           { label: "Users",       icon: UsersRound,    path: "/admin/users" },
           { label: "Roles",       icon: Shield,        path: "/admin/roles" },
           { label: "New Role",    icon: Shield,        path: "/admin/roles/record/new" },

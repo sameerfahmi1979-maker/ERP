@@ -19,10 +19,13 @@ function load(path, mocks = {}) {
   }}, {filename: path});
   return compiledModule.exports;
 }
-const scope = load('src/lib/rbac/scope.ts');
+const scope = load('src/lib/rbac/scope.ts', {
+  './administrator-policy': load('src/lib/rbac/administrator-policy.ts'),
+});
 const filterContract = load('src/lib/report-center/filter-contract.ts');
 const employee = load('src/lib/rbac/employee-access.ts', {
   'server-only': {}, '@/lib/supabase/admin': {createAdminClient() {throw Error('No native I/O permitted');}},
+  './scope': scope,
   './check': {...scope, assertAccountActive(ctx) {assert.equal(scope.canUseApplication(ctx), true);}},
 });
 const all = ['reports.view', 'reports.run', 'hr.employees.view', 'reports.pdf.generate', 'reports.branding.override', 'reports.sign'];
@@ -125,8 +128,16 @@ for(const options of [{role: 'group_admin'}, {role: 'system_admin'}, {role: 'gro
     assert.equal((await catalog(context)).result.data[0].canGenerate, false);
   });
 }
-test('scoped admin code with ordinary explicit permission is only ordinary capability', async () => {
-  const context = ctx({role: 'group_admin', codes: all});
+test('malformed scoped global administrator grants no row access, even with stale display capabilities', () => {
+  const malformed = ctx({role: 'group_admin', codes: all});
+  assert.equal(scope.isGlobalAdmin(malformed), false);
+  assert.equal(scope.hasPermissionInScope(malformed, 'reports.run', 1), false);
+  assert.equal(scope.hasPermissionInScope(malformed, 'reports.run', 2), false);
+});
+test('a valid ordinary assignment remains scoped alongside a malformed admin assignment', async () => {
+  const context = ctx({codes: all});
+  context.roleAssignments.push({roleId: 11, roleCode: 'group_admin', ownerCompanyId: 2,
+    branchId: null, permissionCodes: all});
   assert.equal(scope.isGlobalAdmin(context), false); assert.ok((await route(context)).rendered);
   assert.equal((await catalog(context)).result.data[0].canGenerate, true);
   assert.equal(scope.hasPermissionInScope(context, 'reports.run', 1), true);
@@ -154,9 +165,18 @@ test('actual employee authority preserves company/branch and self record boundar
   assert.equal(employee.hasEmployeePermission(context, subject, null, 'reports.run'), true);
   assert.equal(employee.hasEmployeePermission(context, {...subject, owner_company_id: 2}, null, 'reports.run'), false);
   assert.equal(employee.hasEmployeePermission(context, {...subject, branch_id: 3}, null, 'reports.run'), false);
-  const self = ctx({branch: 2, codes: ['reports.run.self']});
+  const self = ctx({branch: 2, codes: ['reports.run.self', 'hr.employees.view.self']});
   assert.equal(employee.hasEmployeePermission(self, subject, 101, 'reports.run'), true);
   assert.equal(employee.hasEmployeePermission(self, {...subject, id: 102}, 101, 'reports.run'), false);
+});
+test('self reporting requires employee visibility and report access in a single assignment', () => {
+  const subject = {id: 101, owner_company_id: 1, branch_id: 2, reporting_manager_id: null};
+  const split = ctx({branch: 2, codes: ['reports.run.self']});
+  assert.equal(employee.hasEmployeePermission(split, subject, 101, 'reports.run'), false);
+  split.roleAssignments.push({roleId: 11, roleCode: 'viewer', ownerCompanyId: 1, branchId: 2,
+    permissionCodes: ['hr.employees.view.self']});
+  split.permissionCodes = ['reports.run.self', 'hr.employees.view.self'];
+  assert.equal(employee.hasEmployeePermission(split, subject, 101, 'reports.run'), false);
 });
 test('actual employee authority denies inactive/password and scoped admin role alone', () => {
   const subject = {id: 101, owner_company_id: 1, branch_id: 2, reporting_manager_id: null};

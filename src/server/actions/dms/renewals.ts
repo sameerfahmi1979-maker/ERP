@@ -258,18 +258,19 @@ export async function completeDmsRenewalRequest(id: number,input: CompleteRenewa
   let dispatched=false;
   try {
     const ctx=await getAuthContext();
-    if(!ctx.profile||!canManageRenewals(ctx))return {success:false,error:"Permission denied"};
+    if(!ctx.profile||!ctx.isAccountActive||ctx.profile.must_change_password||!canManageRenewals(ctx))return {success:false,error:"Permission denied"};
     const identity=dmsLifecycleId.safeParse(id),parsed=completeRenewalSchema.safeParse(input);
     if(!identity.success||!parsed.success)return {success:false,error:"Review the renewal, selected document, version and dates."};
     const client=await createClient();
     dispatched=true;
-    const response=await client.rpc("f07_complete_document_renewal",{
+    const response=await client.rpc("f07_complete_reviewed_renewal",{
       p_request:identity.data,p_replacement:parsed.data.replacement_document_id,
-      p_version:parsed.data.replacement_version_id??null,p_expiry:parsed.data.new_expiry_date||null,p_notes:parsed.data.notes??null,
+      p_original:parsed.data.original_document_id,p_original_version:parsed.data.original_version_id,
+      p_digest:parsed.data.review_digest,p_version:parsed.data.replacement_version_id,p_expiry:parsed.data.new_expiry_date,p_notes:parsed.data.notes??null,
     });
     if(response.error)return renewalCompletionFailure(response.error.code);
     const result=renewalCompletionReceiptSchema.safeParse(response.data);
-    if(!result.success||result.data.renewalId!==id||result.data.replacementDocumentId!==parsed.data.replacement_document_id)return renewalCompletionFailure();
+    if(!result.success||result.data.renewalId!==id||result.data.documentId!==parsed.data.original_document_id||result.data.replacementDocumentId!==parsed.data.replacement_document_id)return renewalCompletionFailure();
     // Audit/events/reminder intent are part of the confirmed DB transaction.
     // Cache failure must not turn completion into another business write.
     try {
@@ -294,7 +295,7 @@ export async function searchDmsDocumentsForRenewalReplacement(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!canManageRenewals(ctx)) return { success: false, error: "Permission denied" };
+    if (!ctx.isAccountActive || ctx.profile.must_change_password || !canManageRenewals(ctx)) return { success: false, error: "Permission denied" };
 
     const supabase = await createClient();
     const { data, error } = await supabase.rpc("fa08_renewal_replacement_page", {

@@ -9,6 +9,7 @@ const lists: [string, string][] = [
   ["/admin/ai/audit-explainer", "Audit explanations"], ["/admin/ai/compliance", "Compliance findings"],
   ["/admin/ai/dashboard", "AI daily dashboard"], ["/admin/ai/data-quality", "Data quality"],
   ["/admin/ai/duplicates", "Duplicate candidates"], ["/admin/ai/risk", "Risk scores"],
+  ["/admin/global-approvals", "Global Approval Center"],
   ["/admin/common-master-data", "Common master data"],
   ["/admin/dms/approval-workflows", "DMS approval workflows"], ["/admin/dms/intelligence", "Document intelligence"],
   ["/admin/dms/notification-settings", "DMS notification settings"],

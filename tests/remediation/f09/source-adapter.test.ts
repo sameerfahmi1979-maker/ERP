@@ -94,3 +94,13 @@ it("legacy report or unowned generic mail cannot bypass source authorization",as
  await expect(prepareQueueMessage({...base,source_module:"REPORTS"},new AbortController().signal)).rejects.toThrow();
  await expect(prepareQueueMessage({...base,source_module:"TEST",notification_id:null,source_entity_id:null},new AbortController().signal)).rejects.toThrow();
 });
+
+it("T26 queues only the fixed test for the confirmed operator mailbox",async()=>{
+ const {QUEUE_TEST}=await import("@/lib/email/test-message");
+ ctx.globalPermissionCodes=["notifications.email_queue.manage","notifications.email_queue.process"];
+ const test={...base,...QUEUE_TEST,created_by:7,source_module:"SYSTEM",source_entity_type:null,source_entity_id:null,notification_id:null};
+ const signal=new AbortController().signal;
+ expect(await prepareQueueMessage(test,signal)).toMatchObject({to:[email],subject:QUEUE_TEST.subject});
+ for(const patch of [{to_emails:["altered@example.invalid"]},{text_body:"Altered"},{html_body:"<p>Altered</p>"},{bcc_emails:["hidden@example.invalid"]}])
+   await expect(prepareQueueMessage({...test,...patch},signal)).rejects.toThrow();
+});

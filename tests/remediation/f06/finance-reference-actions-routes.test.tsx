@@ -9,7 +9,7 @@ vi.mock('@/lib/supabase/server',()=>({createClient:async()=>({from:m.from})}));
 vi.mock('next/navigation',()=>({redirect:m.redirect,notFound:m.notFound}));
 import * as actions from '@/features/master-data/finance-basics/actions';
 const contract={operationId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',revision:'4'};
-const auth={profile:{id:1},isAccountActive:true,roleAssignments:[{roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}],roleCodes:['system_admin'],permissionCodes:[],globalPermissionCodes:[]};
+const auth={profile:{id:1},isAccountActive:true,roleAssignments:[{roleId:21,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}],roleCodes:['system_admin'],permissionCodes:[],globalPermissionCodes:[]};
 beforeEach(()=>{vi.clearAllMocks();m.auth.mockResolvedValue(auth);m.save.mockResolvedValue({success:true,data:{id:71,revision:'5',changed:true,replayed:false}});m.maybe.mockResolvedValue({data:{id:71},error:null});m.from.mockImplementation(()=>{const q={select:()=>q,eq:()=>q,maybeSingle:m.maybe};return q;});});
 for(const [entity,name]of [['banks','Bank'],['payment_terms','PaymentTerm'],['tax_types','TaxType']] as const)describe(entity,()=>{
  const create=actions[`create${name}`],update=actions[`update${name}`],active=actions[`toggle${name}Status`],lock=actions[`toggle${name}Lock`],retire=actions[`delete${name}`];

@@ -117,7 +117,10 @@ function AssignRoleDialogFields({
     };
     try {
       const result = await assignRoleToUser(data);
-      if (result.success) {
+      if (result.pendingReview) {
+        toast.info("Role request submitted for independent review. Access has not changed.");
+        onOpenChange(false);
+      } else if (result.success) {
         const companyLabel = companyOptions.find(company => company.value === ownerCompanyId)?.label;
         const branchLabel = branchOptions.find(branch => branch.value === branchId)?.label;
         const scope = selectedScope === "global" ? "Global System" : [companyLabel, branchLabel].filter(Boolean).join(" / ");
@@ -155,7 +158,7 @@ function AssignRoleDialogFields({
       submitLabel="Assign Role"
     >
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">Assign Role saves this assignment immediately.</p>
+        <p className="text-sm text-muted-foreground">Routine assignments save immediately. Privileged grants and wider access require independent approval.</p>
         {selectedScope !== 'global' && <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={addAnotherScope} onChange={event => setAddAnotherScope(event.target.checked)} />
           Keep open to add another company or branch
@@ -165,8 +168,7 @@ function AssignRoleDialogFields({
           <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3 py-2.5 text-sm text-amber-800 dark:text-amber-300">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
             <span>
-              <strong>{selectedRole?.role_name}</strong> is a high-privilege role. Only assign to
-              trusted administrators. This action is audited.
+              <strong>{selectedRole?.role_name}</strong> requires another authorized administrator to approve this request.
             </span>
           </div>
         )}

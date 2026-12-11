@@ -17,7 +17,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { formatBytes } from "@/lib/email/attachment-utils";
 import { parseEmailList, validateEmail } from "@/lib/email/email-validation";
 import { cn } from "@/lib/utils";
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
@@ -94,7 +93,6 @@ function SendEmailSession({
   defaultBody,
   attachmentOptions,
   defaultAttachmentType = "pdf",
-  generatedBy,
   recordCount,
   exportMode,
   moduleCode,
@@ -220,39 +218,16 @@ function SendEmailSession({
       attachment,
     };
 
-    // Log prepared email (Phase 002E.3D - now actually sends)
-    console.log("[Phase 002E.3D] Sending email:", {
-      to: to.trim() ? parseEmailList(to).map((e) => e.email) : [],
-      cc: cc.trim() ? parseEmailList(cc).map((e) => e.email) : [],
-      bcc: bcc.trim() ? parseEmailList(bcc).map((e) => e.email) : [],
-      subject,
-      bodyLength: body.length,
-      attachmentType,
-      attachment: `${attachment.filename} (${formatBytes(attachment.sizeBytes)})`,
-      moduleCode,
-      generatedBy,
-      recordCount,
-      exportMode,
-    });
-
+    // Recipient addresses, BCC and message details must not enter console logs.
     setIsSending(true);
     
     try {
       // Call async callback (server action)
       const result = await onPreparedSend(preparedInput);
       
-      if (result.success) {
-        // Success - close dialog (parent will show toast)
-        console.log("[ERPSendEmailDialog] Email sent successfully");
-        onOpenChange(false);
-      } else {
-        // Error - keep dialog open (parent will show error toast)
-        console.error("[ERPSendEmailDialog] Email send failed:", result.error);
-        // User can retry after seeing error toast
-      }
-    } catch (error) {
-      console.error("[ERPSendEmailDialog] Unexpected error:", error);
-      // Parent will show error toast
+      if (result.success) onOpenChange(false);
+    } catch {
+      console.error("[ERPSendEmailDialog] The submission outcome could not be confirmed.");
     } finally {
       setIsSending(false);
     }
@@ -265,10 +240,6 @@ function SendEmailSession({
     subject,
     body,
     attachmentType,
-    moduleCode,
-    generatedBy,
-    recordCount,
-    exportMode,
     onPreparedSend,
     onOpenChange,
   ]);
@@ -292,7 +263,7 @@ function SendEmailSession({
       >
         <div className="flex items-start gap-3 px-6 py-4 border-b shrink-0">
           <div className="flex-1 min-w-0">
-            <DialogTitle className="text-base font-semibold leading-none">Send by Email</DialogTitle>
+            <DialogTitle className="text-base font-semibold leading-none">{moduleCode === "REPORTS" ? "Request report email approval" : "Send by Email"}</DialogTitle>
             <DialogDescription className="mt-1 space-y-0.5">
               <span className="block font-medium text-foreground text-sm">{title}</span>
               {subtitle && <span className="block text-xs text-muted-foreground">{subtitle}</span>}
@@ -463,7 +434,7 @@ function SendEmailSession({
             }
           >
             <Send className="h-4 w-4 mr-2" />
-            {isSending ? "Sending..." : "Send Email"}
+            {moduleCode === "REPORTS" ? (isSending ? "Submitting..." : "Submit for approval") : (isSending ? "Sending..." : "Send Email")}
           </Button>
         </div>
       </DialogContent>

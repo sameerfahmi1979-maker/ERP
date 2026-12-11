@@ -34,11 +34,11 @@ SELECT r.id,p.id FROM (VALUES
  ('t06_manager',ARRAY['fleet.assets.view','integrated.custody.transfer']),
  ('t06_workshop',ARRAY['fleet.assets.view','fleet.holds.workshop']),
  ('t06_hse',ARRAY['fleet.assets.view','fleet.holds.hse']),
- ('t06_policy',ARRAY['fleet.assets.view','fleet.availability.policy'])
+ ('t06_policy',ARRAY['fleet.assets.view','fleet.availability.policy','fleet.custody.approve'])
 ) grants(code,caps) JOIN public.roles r ON r.role_code=grants.code JOIN public.permissions p ON p.permission_code=ANY(grants.caps);
 INSERT INTO public.user_roles(user_profile_id,role_id,owner_company_id,branch_id,is_active)
 SELECT u.id,r.id,a.company,a.branch,true FROM (VALUES
- (1,'t06_custodian',920001,920011),(1,'t06_keeper',920002,920021),(1,'t06_policy',920001,NULL),
+ (1,'t06_custodian',920001,920011),(1,'t06_keeper',920002,920021),(1,'t06_policy',920001,NULL),(1,'t06_keeper',920001,920012),(3,'t06_custodian',920001,920011),
  (2,'t06_manager',920001,NULL),(2,'t06_manager',920002,NULL),
  (3,'t06_manager',920001,NULL),(3,'t06_manager',920002,920021),
  (4,'t06_workshop',920001,920011),(5,'t06_hse',920001,920011),
@@ -72,9 +72,11 @@ INSERT INTO public.employees(id,employee_code,full_name_en,gender,date_of_birth,
  OVERRIDING SYSTEM VALUE VALUES
  (980001,'T06-A1','Synthetic T06 Custodian A','male','1992-01-01','2024-01-01','2024-01-01',920001,920011,'active',920001),
  (980002,'T06-A2','Synthetic T06 Custodian B','male','1992-01-01','2024-01-01','2024-01-01',920001,920011,'active',920001),
+ (980004,'T06-A4','Synthetic sibling custodian','male','1992-01-01','2024-01-01','2024-01-01',920001,920012,'active',920001),
  (980003,'T06-B1','Synthetic T06 Receiving Employee','male','1992-01-01','2024-01-01','2024-01-01',920002,920021,'active',920001);
 INSERT INTO public.work_sites(id,site_code,site_name,site_type,owner_company_id,branch_id) OVERRIDING SYSTEM VALUE VALUES
  (980001,'T06-YARD-A','Synthetic custody yard A','yard',920001,920011),
+ (980004,'T06-YARD-SIBLING','Synthetic sibling yard','yard',920001,920012),
  (980002,'T06-YARD-B','Synthetic custody yard B','yard',920002,920021);
 INSERT INTO public.dms_document_categories(id,category_code,name_en) OVERRIDING SYSTEM VALUE VALUES(980101,'T06_EVIDENCE','Synthetic custody evidence');
 INSERT INTO public.dms_document_types(id,type_code,name_en,category_id) OVERRIDING SYSTEM VALUE VALUES
@@ -106,7 +108,7 @@ WITH sources AS (
   destination_company,destination_branch,reason,digest,proposed_by,applied_by,applied_at)
  SELECT e.id,e.workspace_revision,'confirm','2024-01-01',e.owner_company_id,e.branch_id,e.owner_company_id,e.branch_id,
   'Synthetic verified employment',repeat('f',64),'98000000-0000-4000-8000-000000000001','98000000-0000-4000-8000-000000000007',now()
-  FROM public.employees e WHERE e.id BETWEEN 980001 AND 980003 RETURNING *
+  FROM public.employees e WHERE e.id BETWEEN 980001 AND 980004 RETURNING *
 )
 INSERT INTO erp_private.t03_employment_periods(employee_id,company_id,branch_id,employee_category_id,work_period,
  contractual_start,actual_start,source_revision,change_id)
@@ -146,6 +148,73 @@ SELECT pg_temp.t06_actor(7) AS claims \gset
 SELECT public.t06_fleet_policy(pg_temp.t06_op(4),920001,'approve',jsonb_build_object('id',pg_temp.t06_var('policy'),'reason','Approved synthetic policy'));
 SELECT public.t06_fleet_policy(pg_temp.t06_op(5),920001,'approve',jsonb_build_object('id',pg_temp.t06_var('equipment_policy'),'reason','Approved synthetic policy'));
 SELECT pg_temp.t06_actor(1) AS claims \gset
+-- T20 runs inside the isolated T06 fixture, before other movements.
+SAVEPOINT fleet_t20;
+RESET ROLE;
+UPDATE public.dms_documents SET expiry_date=(now() AT TIME ZONE 'Asia/Dubai')::date-1 WHERE id=980101;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.t06_actor(1) AS claims \gset
+DO $$
+DECLARE movement jsonb; request_id bigint; previous_id bigint; approved jsonb; resulting_id bigint;
+BEGIN
+ movement:=pg_temp.t06_trip(980001,980001,pg_temp.t06_when(-30),pg_temp.t06_when(45));
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(201),980101,'dispatch',
+   movement||jsonb_build_object('snapshot',pg_temp.t06_signed()||'{"condition":"good"}'::jsonb));
+  RAISE EXCEPTION 'T20 accepted expired custody evidence';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+  IF SQLERRM NOT LIKE 'A current verified signed DMS original%' THEN RAISE; END IF;
+ END;
+ -- Explicit approval keeps this fixture valid even across local midnight.
+ request_id:=(public.t06_fleet_command(pg_temp.t06_op(202),980101,'request-loan',movement)->>'id')::bigint;
+ PERFORM pg_temp.t06_actor(7);
+ PERFORM public.t06_fleet_command(pg_temp.t06_op(203),980101,'approve-loan',jsonb_build_object('approval',request_id,'reason','Reviewed initial movement'));
+ PERFORM pg_temp.t06_actor(1);
+ previous_id:=(public.t06_fleet_command(pg_temp.t06_op(204),980101,'checkout',
+   jsonb_build_object('approval',request_id,'reason','Initial custody','snapshot',pg_temp.t06_facts()))->>'id')::bigint;
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(205),980101,'dispatch',
+    pg_temp.t06_trip(980002,980001,pg_temp.t06_when(-15),pg_temp.t06_when(30)));
+  RAISE EXCEPTION 'T20 dispatched a second employee on an occupied asset';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+  IF position('asset-committed' IN SQLERRM)=0 THEN RAISE; END IF;
+ END;
+ movement:=pg_temp.t06_trip(980004,980004,pg_temp.t06_when(-12),pg_temp.t06_when(30))
+   ||jsonb_build_object('commitment',previous_id,'revision',1);
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(206),980101,'transfer',movement||jsonb_build_object('handover',pg_temp.t06_facts()));
+  RAISE EXCEPTION 'T20 moved custody across sibling branches without approval';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+  IF SQLERRM NOT LIKE 'An approved overnight%' THEN RAISE; END IF;
+ END;
+ request_id:=(public.t06_fleet_command(pg_temp.t06_op(207),980101,'request-loan',movement)->>'id')::bigint;
+ approved:=jsonb_build_object('approval',request_id,'reason','Review both branches');
+ PERFORM pg_temp.t06_actor(3);
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(208),980101,'approve-loan',approved);
+  RAISE EXCEPTION 'T20 source-only reviewer approved a sibling branch transfer';
+ EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ PERFORM pg_temp.t06_actor(7);
+ PERFORM public.t06_fleet_command(pg_temp.t06_op(209),980101,'approve-loan',approved);
+ PERFORM pg_temp.t06_actor(1);
+ movement:=approved||jsonb_build_object('commitment',previous_id,'revision',1,'snapshot',pg_temp.t06_facts(),'handover',pg_temp.t06_facts());
+ resulting_id:=(public.t06_fleet_command(pg_temp.t06_op(210),980101,'transfer',movement)->>'id')::bigint;
+ IF public.t06_fleet_command(pg_temp.t06_op(210),980101,'transfer',movement)->>'replayed' IS DISTINCT FROM 'true'
+ THEN RAISE EXCEPTION 'T20 lost the transfer receipt'; END IF;
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(211),980101,'transfer',movement);
+  RAISE EXCEPTION 'T20 stale transfer took custody twice';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
+ RESET ROLE;
+ IF (SELECT count(*) FROM erp_private.fleet_commitments WHERE asset_id=980101 AND status='active')<>1
+   OR NOT EXISTS(SELECT 1 FROM erp_private.fleet_commitments WHERE id=resulting_id AND predecessor_id=previous_id
+     AND employee_id=980004 AND branch_id=920012 AND status='active')
+ THEN RAISE EXCEPTION 'T20 failed to retain exactly one current custodian'; END IF;
+END;
+$$;
+ROLLBACK TO SAVEPOINT fleet_t20;
+RELEASE SAVEPOINT fleet_t20;
+SELECT 'T20 Fleet sibling approval, expiry, conflicting dispatch, single custody and replay passed';
 DO $$
 DECLARE cart bigint:=980101; active_id bigint; payload jsonb; proof jsonb;
 BEGIN
@@ -190,7 +259,33 @@ BEGIN
   RAISE EXCEPTION 'Overnight checkout admitted without approval';
  EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  loan_id:=(public.t06_fleet_command(pg_temp.t06_op(13),980102,'request-loan',act)->>'id')::bigint;
+ BEGIN
+   PERFORM public.t06_fleet_command(pg_temp.t06_op(140),980102,'approve-loan',jsonb_build_object('approval',loan_id,'reason','Second role, same requester'));
+   RAISE EXCEPTION 'Same-company requester self-approved using a second role';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
+ IF EXISTS(SELECT 1 FROM jsonb_array_elements(public.t06_fleet_custody_workspace(980102)->'loans') item
+     WHERE (item->>'id')::bigint=loan_id AND (item->>'can_review')::boolean)
+ THEN RAISE EXCEPTION 'Self-approval shown in the loan picker'; END IF;
+ PERFORM pg_temp.t06_actor(7);
  PERFORM public.t06_fleet_command(pg_temp.t06_op(14),980102,'approve-loan',jsonb_build_object('approval',loan_id,'reason','Authorized overnight custodian'));
+ PERFORM pg_temp.t06_actor(1);
+ RESET ROLE;
+ UPDATE public.user_roles SET is_active=false WHERE owner_company_id=920001 AND user_profile_id=
+  (SELECT id FROM public.user_profiles WHERE auth_user_id='98000000-0000-4000-8000-000000000007');
+ SET LOCAL ROLE authenticated;
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(141),980102,'checkout',jsonb_build_object('approval',loan_id,'at',pg_temp.t06_when(-17),
+   'reason','Revoked reviewer','snapshot',pg_temp.t06_facts()));
+  RAISE EXCEPTION 'Loan retained a revoked reviewer';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
+ BEGIN
+  PERFORM public.t06_fleet_command(pg_temp.t06_op(142),980102,'dispatch',act||jsonb_build_object('approval',loan_id));
+  RAISE EXCEPTION 'Dispatch accepted a loan as unrelated authority';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+ RESET ROLE;
+ UPDATE public.user_roles SET is_active=true WHERE owner_company_id=920001 AND user_profile_id=
+  (SELECT id FROM public.user_profiles WHERE auth_user_id='98000000-0000-4000-8000-000000000007');
+ SET LOCAL ROLE authenticated;
  active_id:=(public.t06_fleet_command(pg_temp.t06_op(15),980102,'checkout',jsonb_build_object('approval',loan_id,'at',pg_temp.t06_when(-17),
    'reason','Actual approved overnight handover','snapshot',pg_temp.t06_facts()))->>'id')::bigint;
  IF (public.t06_fleet_custody_workspace(980102)->'commitments'->0->>'planned_return')::timestamptz<>ending
@@ -325,6 +420,12 @@ BEGIN
    'commitment',pg_temp.t06_var('local_open'),'revision',1,'approval',pg_temp.t06_var('cross'),'reason','Signed physical transfer',
    'snapshot',pg_temp.t06_facts(),'handover',pg_temp.t06_facts()));
  new_id:=(result->>'id')::bigint;
+ BEGIN
+   PERFORM public.t06_fleet_command(pg_temp.t06_op(143),980102,'transfer',jsonb_build_object(
+    'commitment',pg_temp.t06_var('local_open'),'revision',1,'approval',pg_temp.t06_var('cross'),'reason','Stale competing transfer',
+    'snapshot',pg_temp.t06_facts(),'handover',pg_temp.t06_facts()));
+   RAISE EXCEPTION 'A stale competing transfer obtained a second custody';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  IF public.t06_fleet_custody_at(pg_temp.t06_when(-8),980102)->>'custody_candidate'<>'980003'
    OR public.t06_fleet_custody_at(pg_temp.t06_when(-9),980102)->>'custody_candidate'<>'980002'
  THEN RAISE EXCEPTION 'Atomic transfer did not transition at its exact occurrence'; END IF;

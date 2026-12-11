@@ -5726,7 +5726,7 @@
       "code": "hr.payroll.wps.issue",
       "module": "hr",
       "scope": "held",
-      "reason": "Prepare and retrieve the exact approved payroll file and verify bank handoff.",
+      "reason": "Prepare the approved payroll file and record bank events. Release and download also require separate grants after treasury cutover.",
       "acceptance": "classification_reviewed_isolated_native_scope_verified",
       "migration": "20261120130000_hr_t16_foundation.sql",
       "boundary": "An ordinary role in the exact employing scope, current payroll view, and separate private evidence access for external events.",
@@ -5744,6 +5744,66 @@
       "boundary": "Ordinary Accounts role for the exact payer, scoped private evidence, and independent T13 approval and balance gates.",
       "reviewSources": [
         "tests/remediation/f12/t16-settlement.native.sql"
+      ]
+    },
+    {
+      "code": "hr.payroll.wps.download",
+      "module": "hr",
+      "scope": "held",
+      "reason": "Download the exact scoped WPS original after authorized handoff.",
+      "acceptance": "pending_full_native_scope_and_release_verification",
+      "migration": "20261211121900_global_payroll_release.sql",
+      "boundary": "Explicit ordinary-role authority at the exact employer and branch, in addition to the existing native workflow permissions.",
+      "reviewSources": [
+        "tests/remediation/f12/global-t19-treasury.native.sql"
+      ]
+    },
+    {
+      "code": "hr.payroll.payment.release",
+      "module": "hr",
+      "scope": "held",
+      "reason": "Release an approved WPS, cheque or zero payroll channel.",
+      "acceptance": "pending_full_native_scope_and_release_verification",
+      "migration": "20261211121900_global_payroll_release.sql",
+      "boundary": "Explicit ordinary-role authority at the exact employer and branch, in addition to the existing native workflow permissions.",
+      "reviewSources": [
+        "tests/remediation/f12/global-t19-treasury.native.sql"
+      ]
+    },
+    {
+      "code": "hr.payroll.payment.reverse",
+      "module": "hr",
+      "scope": "held",
+      "reason": "Reverse an exact payroll movement against separate evidence.",
+      "acceptance": "pending_full_native_scope_and_release_verification",
+      "migration": "20261211121900_global_payroll_release.sql",
+      "boundary": "Explicit ordinary-role authority at the exact employer and branch, in addition to the existing native workflow permissions.",
+      "reviewSources": [
+        "tests/remediation/f12/global-t19-treasury.native.sql"
+      ]
+    },
+    {
+      "code": "hr.exit.settlement.release",
+      "module": "hr",
+      "scope": "held",
+      "reason": "Release an independently approved and cleared exit calculation.",
+      "acceptance": "pending_full_native_scope_and_release_verification",
+      "migration": "20261211121900_global_payroll_release.sql",
+      "boundary": "Explicit ordinary-role authority at the exact employer and branch, in addition to the existing native workflow permissions.",
+      "reviewSources": [
+        "tests/remediation/f12/global-t19-treasury.native.sql"
+      ]
+    },
+    {
+      "code": "hr.exit.settlement.reverse",
+      "module": "hr",
+      "scope": "held",
+      "reason": "Reverse a verified final settlement movement with separate proof.",
+      "acceptance": "pending_full_native_scope_and_release_verification",
+      "migration": "20261211121900_global_payroll_release.sql",
+      "boundary": "Explicit ordinary-role authority at the exact employer and branch, in addition to the existing native workflow permissions.",
+      "reviewSources": [
+        "tests/remediation/f12/global-t19-treasury.native.sql"
       ]
     },
     {

@@ -82,15 +82,20 @@ describe.each(readers)('$name read boundary',reader=>{
  });
  it.each(['none','scoped','inactive','password','profile'] as const)('preserves denial for %s without issuing a query',async kind=>{
   const ctx=principal(kind==='none'?[]:[reader.grants[0]]);
-  if(kind==='scoped'){ctx.globalPermissionCodes=[];ctx.roleAssignments=[{roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:[reader.grants[0]]}];}
+  if(kind==='scoped'){ctx.globalPermissionCodes=[];ctx.roleAssignments=[{roleId:11,roleCode:'synthetic',ownerCompanyId:1,branchId:null,permissionCodes:[reader.grants[0]]}];}
   if(kind==='inactive')ctx.isAccountActive=false;
   if(kind==='password')ctx.profile!.must_change_password=true;
   if(kind==='profile')ctx.profile=null;
   m.auth.mockResolvedValue(ctx);expect(await reader.read()).toEqual({success:false,error:kind==='profile'&&reader.kind==='email'?'Not authenticated':denied});
   expect(m.from).not.toHaveBeenCalled();expect(m.execute).not.toHaveBeenCalled();expect(m.client).toHaveBeenCalledTimes(reader.kind==='email'?1:0);
  });
+ it.each([0,-1,Number.MAX_SAFE_INTEGER+1])('rejects malformed global role ID %s before reading provider data',async roleId=>{
+  const ctx=principal();ctx.roleCodes=['system_admin'];ctx.roleAssignments=[{roleId,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}];
+  m.auth.mockResolvedValue(ctx);expect(await reader.read()).toEqual({success:false,error:denied});
+  expect(m.from).not.toHaveBeenCalled();expect(m.execute).not.toHaveBeenCalled();
+ });
  it.each(['system_admin','group_admin'])('preserves global %s override without explicit grants',async roleCode=>{
-  const ctx=principal();ctx.roleAssignments=[{roleCode,ownerCompanyId:null,branchId:null,permissionCodes:[]}];m.auth.mockResolvedValue(ctx);
+  const ctx=principal();ctx.roleAssignments=[{roleId:roleCode==='system_admin'?21:22,roleCode,ownerCompanyId:null,branchId:null,permissionCodes:[]}];m.auth.mockResolvedValue(ctx);
   expect(await reader.read()).toEqual({success:true,data:[]});expect(m.from).toHaveBeenCalledExactlyOnceWith(reader.table);
  });
 });

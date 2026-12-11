@@ -1,4 +1,4 @@
-import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { redirect, notFound } from "next/navigation";
 import { getDmsRequiredDocumentRuleById } from "@/server/actions/common-master-data/dms-required-document-rules";
 import { DmsRequiredDocumentRuleForm } from "@/features/common-master-data/dms-required-document-rules/dms-required-document-rule-form";
@@ -10,7 +10,7 @@ export default async function DmsRuleRecordPage({ params, searchParams }: Props)
   const { id } = await params;
   const { mode: modeParam } = await searchParams;
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "common_md.view") && !hasPermission(ctx, "common_md.dms_required_documents.view")) redirect("/admin/common-master-data/dms-required-documents");
+  if (!hasGlobalPermission(ctx, "common_md.view") && !hasGlobalPermission(ctx, "common_md.dms_required_documents.view")) redirect("/admin/common-master-data/dms-required-documents");
   const numericId = parseInt(id);
   if (isNaN(numericId)) notFound();
   const result = await getDmsRequiredDocumentRuleById(numericId);

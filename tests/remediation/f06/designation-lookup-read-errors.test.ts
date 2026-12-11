@@ -16,9 +16,10 @@ const secret='PRIVATE_LOOKUP_CONNECTION_AND_QUERY_DETAIL';
 const designationFailure={success:false,kind:'failed',error:'Designations could not be loaded. Try again.'};
 const dashboardFailure={success:false,kind:'failed',error:'Master data statistics could not be loaded. Try again.'};
 const denied={success:false,kind:'forbidden',error:'Permission denied'};
-function context(codes:string[]):AuthContext{
-  return {profile:{id:41,must_change_password:false},isAccountActive:true,roleCodes:[],permissionCodes:codes,globalPermissionCodes:[],
-    roleAssignments:[{roleCode:'synthetic_reader',ownerCompanyId:7,branchId:8,permissionCodes:codes}]} as unknown as AuthContext;
+function context(codes:string[],globalCodes:string[]=[]):AuthContext{
+  return {profile:{id:41,must_change_password:false},isAccountActive:true,roleCodes:[],permissionCodes:[...codes,...globalCodes],globalPermissionCodes:globalCodes,
+    roleAssignments:[{roleId:1,roleCode:'synthetic_reader',ownerCompanyId:7,branchId:8,permissionCodes:codes},
+      ...(globalCodes.length ? [{roleId:2,roleCode:'synthetic_global',ownerCompanyId:null,branchId:null,permissionCodes:globalCodes}] : [])]} as unknown as AuthContext;
 }
 function designationRows(){
   return [true,false].map((active,i)=>({id:i+11,designation_code:`ROLE_${i}`,designation_name_en:`Retained ${i}`,designation_name_ar:null,
@@ -40,7 +41,7 @@ function builder(table:string){
 beforeEach(()=>{
   vi.resetAllMocks();port.calls=[];port.replyTo=null;
   port.replies=[{data:[],count:0,error:null},...Array.from({length:5},()=>({data:null,count:0,error:null})),{data:[],error:null}];
-  port.auth.mockResolvedValue(context(['common_md.view','master_data.dashboard.view']));
+  port.auth.mockResolvedValue(context(['master_data.dashboard.view'],['common_md.view']));
   port.client.mockResolvedValue({from:builder});
 });
 function safeFailure(result:unknown,expected:unknown){
@@ -54,15 +55,15 @@ describe('real action authority and setup outcomes',()=>{
     ['dashboard',getLookupDashboardStats,'master_data.dashboard.view',dashboardFailure],
   ] as const){
     it.each(['none','inactive','password','manager-only','unrelated-lookup'])(`${name}: %s denies before business client`,async mode=>{
-      const ctx=context(mode==='manager-only'?['common_md.manage','common_md.designations.manage']:mode==='unrelated-lookup'?['master_data.lookups.view']:[view]);
-      if(mode==='none')ctx.permissionCodes=[];
+      const codes=mode==='none'?[]:mode==='manager-only'?['common_md.manage','common_md.designations.manage']:mode==='unrelated-lookup'?['master_data.lookups.view']:[view];
+      const ctx=name==='designations'?context([],codes):context(codes);
       if(mode==='inactive')ctx.isAccountActive=false;
       if(mode==='password')ctx.profile={...ctx.profile!,must_change_password:true};
       port.auth.mockResolvedValue(ctx);
       expect(await read()).toEqual(denied);expect(port.client).not.toHaveBeenCalled();expect(port.calls).toEqual([]);
     });
-    it(`${name}: existing scoped aggregate read capability still admits`,async()=>{
-      port.auth.mockResolvedValue(context([view]));expect((await read()).success).toBe(true);expect(port.client).toHaveBeenCalledOnce();
+    it(`${name}: correctly scoped read capability admits`,async()=>{
+      port.auth.mockResolvedValue(name==='designations'?context([],[view]):context([view]));expect((await read()).success).toBe(true);expect(port.client).toHaveBeenCalledOnce();
     });
     it(`${name}: real helper admits global admin without fabricated permission codes`,async()=>{
       const ctx=context([]);ctx.roleCodes=['system_admin'];ctx.roleAssignments=[{roleId:1,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}];
@@ -79,8 +80,11 @@ describe('real action authority and setup outcomes',()=>{
 });
 
 describe('designation collection outcome',()=>{
+  it.each(['common_md.view','common_md.designations.view'])('branch-only %s cannot read the global designation catalog',async code=>{
+    port.auth.mockResolvedValue(context([code]));expect(await listDesignations()).toEqual(denied);expect(port.client).not.toHaveBeenCalled();
+  });
   it('retains its designation-specific view alternative',async()=>{
-    port.auth.mockResolvedValue(context(['common_md.designations.view']));expect(await listDesignations()).toEqual({success:true,data:[],totalCount:0});
+    port.auth.mockResolvedValue(context([],['common_md.designations.view']));expect(await listDesignations()).toEqual({success:true,data:[],totalCount:0});
   });
   it.each([null,undefined,{},'not an array'])('rejects malformed collection %j instead of inventing empty success',async data=>{
     port.replies=[{data,error:null}];safeFailure(await listDesignations(),designationFailure);

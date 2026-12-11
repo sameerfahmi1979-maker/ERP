@@ -139,7 +139,7 @@ BEGIN
  IF public.t11_purchase_command(pg_temp.t06_op(1202),920011,'receive',body) IS DISTINCT FROM response||'{"replayed":true}' THEN
   RAISE EXCEPTION 'Exact receipt retry returned a new reference'; END IF;
  PERFORM pg_temp.t06_actor(4);
- PERFORM pg_temp.t12_mat_purchase('quarantine',jsonb_build_object('receipt',hold_receipt,'outcome','rejected','uom',units,'quantity',1));
+ PERFORM pg_temp.t12_mat_purchase('quarantine',jsonb_build_object('inspection_ref','T12-REJECTED','receipt',hold_receipt,'outcome','rejected','uom',units,'quantity',1));
  SELECT pg_temp.t12_mat_id(l) INTO available_layer FROM jsonb_array_elements(public.t11_supply_workspace(920011,'inventory')->'layers') l
   WHERE l->>'kind'='available' AND (l->>'on_hand')::numeric=2;
  IF available_layer IS NULL OR (SELECT count(*) FROM jsonb_array_elements(public.t11_supply_workspace(920011,'inventory')->'layers') l
@@ -161,7 +161,7 @@ BEGIN
  IF projected#>>'{corrections,0,state}' IS DISTINCT FROM 'pending' OR (projected->>'returned')::numeric IS DISTINCT FROM 0 THEN
   RAISE EXCEPTION 'Pending return was booked or hidden'; END IF;
  PERFORM pg_temp.t06_actor(4);
- returned:=pg_temp.t12_mat_id(pg_temp.t12_mat_stock('decide',jsonb_build_object('review',correction,'outcome','approved')),'movement');
+ returned:=pg_temp.t12_mat_id(pg_temp.t12_mat_stock('decide',jsonb_build_object('review',correction,'outcome','approved','post',true)),'movement');
  PERFORM pg_temp.t06_actor(2);
  projected:=public.t12_material_workspace(job)->'demands'->0;
  IF (projected->>'source_revision')::integer IS DISTINCT FROM 3 OR (projected->>'reserved')::numeric IS DISTINCT FROM 0
@@ -208,7 +208,7 @@ BEGIN
  correction:=pg_temp.t12_mat_id(pg_temp.t12_mat_stock('correction',
   jsonb_build_object('movement',issue,'mode','reverse','uom',units,'quantity',1)));
  PERFORM pg_temp.t06_actor(4);
- reversal:=pg_temp.t12_mat_id(pg_temp.t12_mat_stock('decide',jsonb_build_object('review',correction,'outcome','approved')),'movement');
+ reversal:=pg_temp.t12_mat_id(pg_temp.t12_mat_stock('decide',jsonb_build_object('review',correction,'outcome','approved','post',true)),'movement');
  PERFORM pg_temp.t06_actor(1);
  projected:=public.t12_material_workspace(job)->'demands'->0;
  IF (projected->>'reversed')::numeric IS DISTINCT FROM 1 OR (projected->>'remaining')::numeric IS DISTINCT FROM 5

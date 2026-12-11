@@ -12,6 +12,19 @@ const snapshots = Object.fromEntries(readFileSync(snapshotsPath, 'utf8').trim().
   .map(({ step, projectionInput }) => [step, projectionInput]));
 const target = { driveId: 'synthetic-drive', indexFolderId: 'synthetic-parent', fileId: 'synthetic-file' };
 const binding = { ...target, name: 'hr-document-index.json' };
+const accessPolicy = { siteId: 'site-1', readerId: 'reader-1', writerId: 'writer-1', administratorIds: ['admin-1'] };
+function verifiedAccess() {
+  return {
+    binding: { ...binding, siteId: accessPolicy.siteId, folderName: '_AgentIndex' },
+    observedAt: Date.now(), complete: true, inherited: false, sharingLinks: 0, principalId: accessPolicy.writerId,
+    writerScope: 'file', writerFileId: binding.fileId,
+    grants: [
+      { id: accessPolicy.readerId, kind: 'user', role: 'read' },
+      { id: accessPolicy.writerId, kind: 'application', role: 'write' },
+      { id: 'admin-1', kind: 'user', role: 'administrator' },
+    ],
+  };
+}
 const sha256 = body => createHash('sha256').update(body).digest('hex');
 
 function request(step) {
@@ -21,7 +34,7 @@ function request(step) {
     projectionInput,
     destination: target,
     authorization: {
-      destination: target, scope: projectionInput.scope, publicationApproved: true, exactReadersVerified: true,
+      destination: target, scope: projectionInput.scope, publicationApproved: true, exactReadersVerified: true, accessPolicy,
       payloadSha256: sha256(JSON.stringify(manifest)),
     },
   };
@@ -36,6 +49,7 @@ function syntheticVersionedItem({ beforeCommit, loseWriteResponse = false } = {}
   return {
     get attempts() { return attempts; },
     get preconditionsLost() { return preconditionsLost; },
+    async inspectAccess() { return verifiedAccess(); },
     async read(destination) {
       assert.deepEqual(destination, target);
       return { binding, etag: currentEtag(), body: Buffer.from(storedBytes) };

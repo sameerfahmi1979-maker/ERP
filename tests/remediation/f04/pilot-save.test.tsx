@@ -98,22 +98,39 @@ import { DepartmentWorkspaceForm } from "@/features/common-master-data/departmen
 import { CandidateWorkspaceForm } from "@/features/hr/recruitment/candidate-workspace-form";
 import { EmployeeWorkspaceForm } from "@/features/hr/employees/employee-workspace-form";
 
-const auth = {profile:{id:1,auth_user_id:'f04-synthetic',must_change_password:false},accountStatus:'active',isAccountActive:true,permissionCodes:['hr.recruitment.manage'],roleCodes:[]} as AuthContext;
+const auth: AuthContext = {
+  profile: {
+    id: 1, auth_user_id: "f04-synthetic", status: "active", must_change_password: false,
+    owner_company_id: 1, branch_id: null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+    avatar_url: null, department: null, display_name: null, email_confirmed_by_admin_at: null,
+    email_confirmed_by_admin_id: null, employee_reference: null, full_name: null, job_title: null,
+    last_admin_updated_at: null, last_password_security_action: null, last_password_security_action_at: null,
+    last_password_security_action_by: null, manager_user_profile_id: null, must_change_password_reason: null,
+    notes: null, password_changed_at: null, password_reset_sent_at: null, password_set_by_admin_at: null,
+    phone: null, preferred_language: null, timezone: null, user_code: null,
+  },
+  email: null, accountStatus: "active", isAccountActive: true,
+  permissionCodes: ["hr.recruitment.manage"], roleCodes: [],
+};
 beforeEach(() => {
   vi.clearAllMocks();
   mock.store = createWorkspaceDraftStore();
   mock.active = "owner";
   mock.shell = null;
-  mock.create.mockResolvedValue({success:true,data:{id:7001,revision:"1",replayed:false,changed:true,owner_company_id:1,branch_id:null}});
+  // Discard an unconsumed one-shot delayed save if an earlier assertion failed.
+  mock.create.mockReset().mockResolvedValue({success:true,data:{id:7001,revision:"1",replayed:false,changed:true,owner_company_id:1,branch_id:null}});
   mock.update.mockImplementation(async(input)=>({success:true,data:{id:typeof input==='number'?input:input.id,revision:"1",replayed:false,changed:true,owner_company_id:1,branch_id:input.branch_id??null}}));
 });
 afterEach(cleanup);
 const save = async (close=false) => {await act(async()=>{await (close ? mock.shell?.onSaveAndClose?.() : mock.shell?.onSave?.());});};
 const department = {id:11,workspace_revision:1,owner_company_id:1,department_code:"TEST",department_name_en:"Saved",is_active:true,
   branch_id:7,parent_department_id:8,cost_center_id:9,department_head_user_id:10} as DepartmentRow;
-function mountDepartment(mode:"add"|"edit"|"view"="add") {
+function mountDepartment(mode:"add"|"edit"|"view"="add", assignmentCompanyId = 1) {
   mock.pathname = "/admin/common-master-data/departments/record/" + (mode==="add" ? "new" : "11");
-  const departmentAuth={...auth,profile:{id:1},isAccountActive:true,permissionCodes:['common_md.manage'],roleAssignments:[{roleCode:'test_manager',ownerCompanyId:1,branchId:null,permissionCodes:['common_md.manage']}]} as unknown as AuthContext;
+  const departmentAuth: AuthContext = {
+    ...auth, roleCodes: ["test_manager"], permissionCodes: ["common_md.manage"],
+    roleAssignments: [{roleId: 41, roleCode: "test_manager", ownerCompanyId: assignmentCompanyId, branchId: null, permissionCodes: ["common_md.manage"]}],
+  };
   return render(<DepartmentWorkspaceForm mode={mode} department={mode==="add"?null:department} authContext={departmentAuth} companies={[{id:1,legal_name_en:"Test",company_code:"TEST"}]}/>);
 }
 function fillDepartment() {
@@ -128,6 +145,13 @@ function delayed() {
   return resolve;
 }
 describe("Department pilot", () => {
+  it("withholds both save actions when the management grant belongs to another company", () => {
+    mountDepartment("edit", 2);
+    expect(mock.shell?.mode).toBe("view");
+    expect(mock.shell?.onSave).toBeUndefined();
+    expect(mock.shell?.onSaveAndClose).toBeUndefined();
+    expect(mock.update).not.toHaveBeenCalled();
+  });
   it("does not submit missing required data and selects its section", async()=>{
     mountDepartment();await save();
     expect(mock.create).not.toHaveBeenCalled();expect(mock.shell?.activeSection).toBe("basic");

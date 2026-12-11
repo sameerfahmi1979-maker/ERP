@@ -319,7 +319,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   async function readItem(id, signal, strictPermission = false, controlMetadata = false) {
     try {
-      const selection = 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (controlMetadata ? ',root,deleted' : '') +
+      const selection = 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' +
+        (controlMetadata ? ',root,deleted' : '') + (scopedDelta ? ',package' : '') +
         (scopedDelta ? ',sharepointIds' : '');
       const item = await get('delta_item', `${driveURL}/items/${id}?$select=${selection}`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
@@ -390,7 +391,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       let ancestors;
       try {
         item = entry.deleted ? null : await readItem(id, signal, includeAllFiles);
-        ancestors = item && !(includeAllFiles && item.remoteItem)
+        ancestors = item && !(includeAllFiles && (item.remoteItem || item.package || (item.file && item.folder)))
           ? await resolveAncestry(item, hrRoot ? new Map() : parents, signal, includeAllFiles, includeAllFiles) : null;
       } catch (error) {
         if (!includeAllFiles || !(error instanceof ConnectionError) || error.message !== 'delta_item_http_403') throw error;
@@ -407,6 +408,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       if (includeAllFiles) {
         if (item.folder) changes.push({ id, kind: 'folder' });
         else if (item.file) changes.push(reconciliationChange(item, ancestors));
+        else changes.push({ id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' });
         continue;
       }
       if (!supportedMime.has(item.file?.mimeType)) continue;
@@ -437,7 +439,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       visited.add(parent);
       if (!parents.has(parent)) parents.set(parent, await readItem(parent, signal, strictPermission, distinguishOutside));
       current = parents.get(parent);
-      if (!current?.folder || (rejectRemote && current.remoteItem)) return null;
+      if (!current?.folder || (rejectRemote && (current.remoteItem || current.package || current.file))) return null;
     }
     // A readable drive root proves an outside location. A missing parent does not.
     return distinguishOutside && current?.root && current.folder && current.parentReference?.driveId === config.driveId
@@ -547,7 +549,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   async function folderAncestry(folderId, signal, exact = false) {
     if (!itemId.test(folderId ?? '') || reserved.has(folderId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const folder = await readItem(folderId, signal, exact);
-    const ancestors = folder?.folder && !(exact && folder.remoteItem) &&
+    const ancestors = folder?.folder && !(exact && (folder.remoteItem || folder.package || folder.file)) &&
       (folderId === config.sourceId ? [] : await resolveAncestry(folder, new Map(), signal, exact, exact));
     if (!ancestors) throw new ConnectionError('reconciliation_folder_out_of_scope');
     return [folderId, ...ancestors];
@@ -588,7 +590,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       try {
         const item = await readItem(id, signal, true, true);
         if (item?.deleted) disposition = 'removed';
-        else if (item?.file && !item.folder && !item.remoteItem) {
+        else if (item?.file && !item.folder && !item.remoteItem && !item.package) {
           const ancestors = await resolveAncestry(item, new Map(), signal, true, true, true);
           if (ancestors === false) disposition = 'outside';
           else if (ancestors?.at(-1) === config.sourceId) current = reconciliationChange(item, ancestors);
@@ -623,22 +625,36 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     return file.version === version ? file : null;
   }
 
+  function isReconciliationCursor(folderId, value) {
+    if (typeof value !== 'string' || Buffer.byteLength(value) > 8192 || !itemId.test(folderId)) return false;
+    try {
+      const url = new URL(value);
+      const base = new URL(driveURL + '/items/' + folderId + '/children');
+      if (url.origin !== graphOrigin || url.pathname !== base.pathname || url.username || url.password ||
+          url.hash || !graphSkipToken(url)?.trim()) return false;
+      if (!scopedDelta) return true;
+      // A continuation must not inject a filter, a hidden expansion, or a
+      // second token. Filtered children cannot establish a complete census.
+      if (value.includes('#') || value.split('?', 1)[0] !== base.href) return false;
+      const keys = new Set();
+      for (const [name] of url.searchParams) {
+        const key = name.toLowerCase();
+        if (!['$select', '$top', '$skiptoken'].includes(key) || keys.has(key)) return false;
+        keys.add(key);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function readReconciliationPage(rootId, folderId, cursor, signal, { includeUnavailable = false } = {}) {
     const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
     if (!ancestors.includes(rootId) || (hrRoot && rootId !== config.sourceId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const base = new URL(`${driveURL}/items/${folderId}/children`);
     const selection = new URLSearchParams({ $top: '25', $select: childFields });
     function verifyCursor(value) {
-      let url;
-      try {
-        url = new URL(value);
-      } catch {
-        throw new ConnectionError('reconciliation_children_page_invalid');
-      }
-      if (url.origin !== graphOrigin || url.pathname !== base.pathname || url.username || url.password ||
-          url.hash || value.length > 8192 || !graphSkipToken(url)) {
-        throw new ConnectionError('reconciliation_children_page_invalid');
-      }
+      if (!isReconciliationCursor(folderId, value)) throw new ConnectionError('reconciliation_children_page_invalid');
     }
     if (cursor !== null) verifyCursor(cursor);
     const data = await get('reconciliation_children', cursor ?? `${base}?${selection}`, signal);
@@ -654,7 +670,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     if (hrRoot && folderId !== rootId) await verifyListingAncestry(ancestors, signal);
     const entries = [];
     for (const child of children) {
-      if (!(child.folder || child.file || child.remoteItem || child.package)) continue;
+      if (!(child.folder || child.file || child.remoteItem || child.package)) {
+        if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_metadata_unconfirmed' });
+        continue;
+      }
       if (child.remoteItem || child.package || (includeUnavailable && ancestors.length > 32)) {
         if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
         continue;
@@ -779,9 +798,11 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
     async function readBoundFile() {
       const item = await readItem(id, signal);
-      if (item?.file?.mimeType !== mime || item.folder || item.remoteItem || item.eTag !== etag || item.size !== size) return null;
+      if (item?.file?.mimeType !== mime || item.folder || item.remoteItem || item.package ||
+          item.eTag !== etag || item.size !== size) return null;
       const ancestors = await resolveAncestry(item, new Map(), signal, true);
-      if (!ancestors?.includes(folderId)) return null;
+      if (!ancestors?.includes(folderId) || (hrRoot && (ancestors.length !== record.ancestors.length ||
+          ancestors.some((id, index) => id !== record.ancestors[index])))) return null;
       const file = reconciliationFile(item, ancestors);
       return file.version === version ? file : null;
     }
@@ -805,6 +826,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     verifyFolders,
     verifySource,
     isDeltaCursor: validDeltaCursor,
+    isReconciliationCursor,
     readChangePage,
     inventoryWindowUnchanged,
     isRegisteredControlVersion: config.isRegisteredControlVersion,

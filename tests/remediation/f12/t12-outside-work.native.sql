@@ -173,13 +173,19 @@ BEGIN
  PERFORM pg_temp.t06_actor(4);
  PERFORM pg_temp.t12_outside_t10('submit-qc',qc);
  PERFORM pg_temp.t06_actor(5);
- PERFORM pg_temp.t12_outside_t10('release',base||jsonb_build_object('revision',4,'occurred',pg_temp.t06_when(-10),
+ BEGIN PERFORM pg_temp.t12_outside_t10('release',base||jsonb_build_object('revision',4,'occurred',pg_temp.t06_when(-10),
   'return_reference','WO-'||assessment||'/1','evidence',pg_temp.t12_outside_proof(997204)));
+  RAISE EXCEPTION 'Released an outside repair with an unapproved cost variance';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+  IF SQLERRM NOT LIKE '%outside cost variance%' THEN RAISE; END IF;
+ END;
  PERFORM pg_temp.t06_actor(7);
  BEGIN PERFORM pg_temp.t12_outside_call(job,'stage-finance',instructions);
   RAISE EXCEPTION 'Finance staged an unapproved cost variance'; EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  PERFORM pg_temp.t06_actor(5);
  PERFORM pg_temp.t12_outside_call(job,'approve-variance',instructions);
+ PERFORM pg_temp.t12_outside_t10('release',base||jsonb_build_object('revision',4,'occurred',pg_temp.t06_when(-10),
+  'return_reference','WO-'||assessment||'/1','evidence',pg_temp.t12_outside_proof(997204)));
  instructions:=instructions||'{"revision":7}';
  PERFORM pg_temp.t06_actor(7);
  instructions:=instructions||'{"reason":"Verified original and approved actual cost"}';

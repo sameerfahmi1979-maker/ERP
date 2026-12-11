@@ -50,16 +50,19 @@ export async function getSupplyReceiptHistory(branch: number, page: number) {
   }, supplyReceiptHistory);
   return result?.branch === branch && result.page === page && result.pageSize === supplyReceiptHistoryPageSize ? result : null;
 }
-export async function getSupplyActionQueue(branch: number, queue: "receiving" | "stock-review", query: string, page: number) {
+export async function getSupplyActionQueue(branch: number, queue: z.infer<typeof supplyActionQueueKinds>, query: string, page: number) {
   const search = supplyActionQueueSearch.safeParse(query);
   if (!fleetId.safeParse(branch).success || !supplyActionQueueKinds.safeParse(queue).success ||
       !search.success || !supplyActionQueuePage.safeParse(page).success) return null;
   const pageSize = 25;
-  const result = await read("fa03_supply_action_queue", {
+  const purchasing = queue === "purchase-approval" || queue === "purchase-correction";
+  const result = await read(purchasing ? "t11_purchase_review_queue" : "fa03_supply_action_queue", {
     p_branch: branch, p_queue: queue, p_search: search.data, p_page: page, p_page_size: pageSize,
   }, supplyActionQueue);
   if (!result || result.queue !== queue || result.page !== page || result.pageSize !== pageSize ||
       result.rows.length > pageSize) return null;
+  if (purchasing && (result.rows.length !== Math.min(pageSize, Math.max(0, result.totalCount - (page - 1) * pageSize))
+    || result.rows.some((row, i) => i > 0 && row.id <= result.rows[i - 1].id))) return null;
   return result;
 }
 export async function getSupplyMovement(movement: number) {
@@ -85,9 +88,14 @@ export async function saveSupplyAction(request: unknown): Promise<OperationsComm
       ...(family === "fuel" ? { p_asset: parent } : { p_branch: parent }) };
     const client = await createClient();
     dispatched = true;
-    const { data: raw, error } = await client.rpc(command[family], args);
+    const rpc = family === "purchase" && (action === "review" || action === "correct")
+      ? "t11_purchase_review" : command[family];
+    const { data: raw, error } = await client.rpc(rpc, args);
     if (error) {
       logger.warn("Supply action failed", { family, action, code: error.code });
+      if (family === "purchase" && error.code === "PT409" && error.message === "missing_material_fact") {
+        return { ok: false, uncertain: false, error: "This purchase is on hold. The approval policy requires information unavailable on a quantity-only line." };
+      }
       const expected = ["42501", "PT409", "P0409", "22023"].includes(error.code);
       const validation = ["23505", "23514", "23502", "22P02", "22003", "22007", "22008"].includes(error.code);
       return { ok: false, uncertain: !expected && !validation, error: expected ? error.message :

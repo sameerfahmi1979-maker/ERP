@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {zOptionalDateString} from './date-validators';
+
 
 export const dmsLifecycleId=z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 export const RENEWAL_REPLACEMENT_PAGE_SIZE = 25;
@@ -9,13 +9,17 @@ export const renewalReplacementSearchSchema = z.object({
   query: z.string().trim().max(RENEWAL_REPLACEMENT_SEARCH_LIMIT),
   before: dmsLifecycleId.nullable(),
 });
+export const renewalReviewDigest = z.string().regex(/^[0-9a-f]{64}$/);
 const renewalReplacementCandidateSchema = z.object({
   id: dmsLifecycleId,
   document_no: z.string(),
   title: z.string(),
   expiry_date: z.iso.date().nullable(),
   status: z.enum(["active", "approved"]),
-  current_version_id: dmsLifecycleId.optional(),
+  current_version_id: dmsLifecycleId,
+  original_document_id: dmsLifecycleId,
+  original_version_id: dmsLifecycleId,
+  review_digest: renewalReviewDigest,
 }).strict();
 export const renewalReplacementPageSchema = z.object({
   rows: z.array(renewalReplacementCandidateSchema).max(RENEWAL_REPLACEMENT_PAGE_SIZE),
@@ -23,9 +27,12 @@ export const renewalReplacementPageSchema = z.object({
 }).strict();
 export type RenewalReplacementPage = z.infer<typeof renewalReplacementPageSchema>;
 export const completeRenewalSchema=z.object({
-  new_expiry_date:zOptionalDateString,
+  new_expiry_date:z.iso.date().nullable(),
+  original_document_id:dmsLifecycleId,
+  original_version_id:dmsLifecycleId,
+  review_digest:renewalReviewDigest,
   replacement_document_id:dmsLifecycleId,
-  replacement_version_id:dmsLifecycleId.optional(),
+  replacement_version_id:dmsLifecycleId,
   notes:z.string().max(4000).optional(),
 }).strict();
 export const renewalCompletionReceiptSchema=z.object({

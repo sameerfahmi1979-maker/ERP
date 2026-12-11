@@ -118,7 +118,8 @@ describe.each([['email',email.testEmailProviderConnection],['ai',ai.testAiProvid
 it.each([true,false])('test-email simulated result ok=%s survives cache failure without resending',async ok=>{
  const message=ok?'Provider accepted; inbox delivery not confirmed.':'Submission unconfirmed; do not blindly resend.';
  m.send.mockResolvedValue({ok,status:ok?'sent':'failed',message,durationMs:0});
- const result=await email.sendTestEmail(41,{to_email:'recipient@example.invalid',subject:'Synthetic',message:'Synthetic only'});
+ providerRow.default_recipient_for_tests='recipient@example.invalid';
+ const result=await email.sendTestEmail(41,{to_email:'recipient@example.invalid',subject:'ALGT ERP Email Test',message:'This is a test email from ALGT ERP Email Settings.'});
  expect(result).toEqual({success:ok,data:{status:ok?'sent':'failed',message,durationMs:0},error:ok?undefined:message});
  expect(m.send).toHaveBeenCalledOnce();expect(m.log).toHaveBeenCalledOnce();expect(m.audit).toHaveBeenCalledOnce();expect(m.cache).toHaveBeenCalledExactlyOnceWith('/admin/settings/email');
 });
@@ -183,3 +184,12 @@ it.each(['40003','08007'])('W18 credential %s recovers only with a secret-free s
  expect(m.adminRpc.mock.calls).toEqual([['save_email_provider_secret',{...args,p_secret:secret}],['save_email_provider_secret',{...args,p_secret:null}],['save_email_provider_secret',{...args,p_secret:null}]]);
  expect(m.send).not.toHaveBeenCalled();expect(m.write).not.toHaveBeenCalled();expect(m.check).not.toHaveBeenCalled();expect(m.audit).not.toHaveBeenCalled();
 });
+
+it.each([{to_email:'other@example.invalid'},{subject:'Changed'},{message:'Changed'},
+  {attachment:{filename:'other.csv',base64Content:'eA=='}},{attachments:[]},{bcc:['hidden@example.invalid']}])(
+ 'T26 rejects modified test recipient, content or attachment %# before the provider',async patch=>{
+  providerRow.default_recipient_for_tests='recipient@example.invalid';
+  const result=await email.sendTestEmail(41,{to_email:'recipient@example.invalid',subject:'ALGT ERP Email Test',
+    message:'This is a test email from ALGT ERP Email Settings.',...patch});
+  expect(result.success).toBe(false);expect(m.send).not.toHaveBeenCalled();
+ });

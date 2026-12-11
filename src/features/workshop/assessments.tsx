@@ -59,7 +59,7 @@ function JobActions({ finding, job, asset, documents }: {
       <Times name="ends" label="Planned finish" initial={job.plan_end} />
       <Field label="Estimate (AED)"><Input required name="estimate" type="number" min={0} step="0.01" defaultValue={job.estimate ?? undefined} /></Field>
     </WorkshopForm>
-    {job.state === "planned" && <WorkshopForm asset={asset} action="start" button="Start work"
+    {job.state === "planned" && !job.repair_review && <WorkshopForm asset={asset} action="start" button="Start work"
       makeData={form => ({ ...identity, occurred: time(form, "occurred") })}>
       <Times name="occurred" label="Actual start" />
     </WorkshopForm>}
@@ -69,7 +69,7 @@ function JobActions({ finding, job, asset, documents }: {
       cost: number(form, "cost"), warranty: optionalText(form, "warranty"), warranty_until: optionalText(form, "warranty_until") })}>
     <Times name="occurred" label="Actual finish" />
     <Field label="Work completed"><Input name="actual_work" required maxLength={2000} defaultValue={job.actual_work ?? undefined} /></Field>
-    <Field label="Actual cost (AED)"><Input name="cost" required type="number" min={0} step="0.01" defaultValue={job.cost ?? undefined} /></Field>
+    <Field label="Total actual cost including outside work (AED)"><Input name="cost" required type="number" min={0} step="0.01" defaultValue={job.cost ?? undefined} /></Field>
     <Field label="Warranty reference"><Input name="warranty" maxLength={150} defaultValue={job.warranty ?? undefined} /></Field>
     <Field label="Warranty ends"><Input name="warranty_until" type="date" defaultValue={job.warranty_until ?? undefined} /></Field>
   </WorkshopForm>;
@@ -78,7 +78,7 @@ function JobActions({ finding, job, asset, documents }: {
     const returns = documents.filter(item => item.type === "FLEET_WORKSHOP_RETURN");
     return <div className="space-y-4">
       <WorkshopForm asset={asset} action="release" button="Pass QC and release Workshop hold" reasonLabel="QC and release notes"
-        disabled={!returns.length} makeData={form => ({ ...identity, occurred: time(form, "occurred"),
+        disabled={!returns.length || !!job.repair_review || job.outside_variance_pending} makeData={form => ({ ...identity, occurred: time(form, "occurred"),
           evidence: selectedEvidence(form, returns), return_reference: optionalText(form, "return_reference") })}>
         <Times name="occurred" label="Equipment handback" />
         <EvidenceSelect choices={returns} required />
@@ -120,6 +120,14 @@ function JobCard({ finding, job, asset, documents, current }: {
           <p className="text-muted-foreground">{entry.reason}</p>
         </li>)}</ul>
       </details>}
+      {current && job.repair_review && <div className="space-y-2 rounded-md border p-3">
+        <p>{job.repair_review === "estimate" ? "The revised estimate needs independent approval before work starts."
+          : "The actual cost exceeds the estimate. An independent manager must approve the overrun before release."}</p>
+        {job.can_authorize_repair && <WorkshopForm asset={asset} action="authorize-repair"
+          button={job.repair_review === "estimate" ? "Approve revised estimate" : "Approve actual repair cost"}
+          reasonLabel="Approval reason" makeData={() => ({ assessment: finding.id, job: job.id, revision: job.revision })} />}
+      </div>}
+      {current && job.outside_variance_pending && <p>Purchasing must approve the outside cost variance before release.</p>}
       {current && <JobActions finding={finding} job={job} documents={documents} asset={asset} />}
     </div>
   </details>;

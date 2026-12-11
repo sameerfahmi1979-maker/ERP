@@ -33,3 +33,19 @@ it('invalid history identity dispatches no database request',async()=>{expect((a
 it('receipt-only recovery sends no private fields or mutation',async()=>{m.auth.mockResolvedValue({profile:{id:1,must_change_password:false},isAccountActive:true});m.rpc.mockResolvedValue({error:null,data:{id:7,revision:'2',replayed:true}});expect(await reconcileEmployeeOperation(contract.operationId)).toEqual({success:true,data:{id:7,revision:'2',replayed:true}});expect(m.rpc).toHaveBeenCalledWith('f11_reconcile_employee',{p_operation:contract.operationId});expect(m.from).not.toHaveBeenCalled();});
 it.each([null,{}, {id:7,revision:'bad',replayed:true},{id:7,revision:'2',replayed:false}])('unverifiable recovery %j remains unresolved',async data=>{m.auth.mockResolvedValue({profile:{id:1},isAccountActive:true});m.rpc.mockResolvedValue({error:null,data});expect(await reconcileEmployeeOperation(contract.operationId)).toMatchObject({success:false,uncertain:true});});
 it('inactive recovery never queries the database',async()=>{m.auth.mockResolvedValue({profile:{id:1},isAccountActive:false});expect(await reconcileEmployeeOperation(contract.operationId)).toMatchObject({success:false,uncertain:true});expect(m.rpc).not.toHaveBeenCalled();});
+
+it('generic creation and status commands never initiate termination',async()=>{
+ expect((await createEmployee({...valid,employee_status:'terminated'},{...contract,revision:null})).success).toBe(false);
+ expect((await changeEmployeeStatus(7,'terminated','Departure','2026-12-11',contract)).success).toBe(false);
+ expect(m.save).not.toHaveBeenCalled();
+});
+it.each(['active','inactive',null])('a generic edit cannot terminate an employee with status %s',async employee_status=>{
+ m.from.mockReturnValue(query({data:employee_status?{employee_status}:null,error:null}));
+ expect((await updateEmployee(7,{employee_status:'terminated'},contract)).success).toBe(false);
+ expect(m.save).not.toHaveBeenCalled();
+});
+it('a profile edit can echo the unchanged terminal status',async()=>{
+ m.from.mockReturnValue(query({data:{employee_status:'terminated'},error:null}));
+ expect((await updateEmployee(7,{known_name:'Synthetic',employee_status:'terminated'},contract)).success).toBe(true);
+ expect(m.save).toHaveBeenCalledOnce();
+});

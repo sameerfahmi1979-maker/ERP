@@ -452,13 +452,14 @@ it("DMS item 2 populated archive replacement restore and cleanup",async()=>{
    {...scope,document_no:stamp+"-A",title:stamp+" archived approved",status:"active",is_archived:false,approval_status:"approved",confidentiality_level:"internal"},
    {...scope,document_no:stamp+"-R",title:stamp+" replacement",status:"active",is_archived:false,confidentiality_level:"internal"},
    {...scope,document_no:stamp+"-O",title:stamp+" old",status:"superseded",is_archived:true,confidentiality_level:"internal"}
-  ]).select("id,document_no").order("document_no");
+  ]).select("id,document_no,updated_at").order("document_no");
   expect(made.error,made.error?.message).toBeNull();expect(made.data).toHaveLength(3);
   register(made.data!.map(row=>row.id));
   const a=made.data!.find(row=>row.document_no.endsWith("-A"))!.id,o=made.data!.find(row=>row.document_no.endsWith("-O"))!.id,replacement=made.data!.find(row=>row.document_no.endsWith("-R"))!.id;
   expect((await state.admin.from("dms_documents").update({superseded_by_document_id:replacement}).eq("id",o)).error).toBeNull();
-  state.client=clients.get("none")!;expect((await archiveDmsDocument(a)).success).toBe(false);expect((await unarchiveDmsDocument(a)).success).toBe(false);
-  state.client=clients.get("admin")!;expect((await archiveDmsDocument(a)).success).toBe(true);
+  const initialRevision=made.data!.find(row=>row.id===a)!.updated_at;
+  state.client=clients.get("none")!;expect((await archiveDmsDocument(a,initialRevision)).success).toBe(false);expect((await unarchiveDmsDocument(a,initialRevision)).success).toBe(false);
+  state.client=clients.get("admin")!;expect((await archiveDmsDocument(a,initialRevision)).success).toBe(true);
   for(const actor of ["admin","company","branch"]){
    state.client=clients.get(actor)!;const page=await readDmsArchivePage({search:stamp});
    expect(page.success,actor).toBe(true);expect(page.data!.totalCount).toBe(2);expect(page.data!.rows.map(row=>row.id).sort()).toEqual([a,o].sort());
@@ -503,7 +504,9 @@ it("DMS item 2 populated archive replacement restore and cleanup",async()=>{
   // A replacement losing visibility must not leak its title through the old record.
   expect((await state.admin.from("dms_documents").update({confidentiality_level:"executive"}).eq("id",replacement)).error).toBeNull();
   state.client=clients.get("branch")!;const hidden=await readDmsArchivePage({search:stamp});expect(hidden.success).toBe(true);expect(hidden.data!.rows.find(row=>row.id===o)?.superseded_by).toBeNull();
-  state.client=clients.get("admin")!;expect((await unarchiveDmsDocument(a)).success).toBe(true);
+  state.client=clients.get("admin")!;
+  const archivedRevision=(await readDmsArchivePage({search:stamp})).data!.rows.find(row=>row.id===a)!.updated_at;
+  expect((await unarchiveDmsDocument(a,archivedRevision)).success).toBe(true);
   const restored=await state.admin.from("dms_documents").select("status,is_archived,approval_status").eq("id",a).single();
   expect(restored.error).toBeNull();expect(restored.data).toEqual({status:"approved",is_archived:false,approval_status:"approved"});
   expect((await readDmsArchivePage({search:stamp})).data!.rows.map(row=>row.id)).toEqual([o]);

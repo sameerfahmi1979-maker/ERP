@@ -22,7 +22,11 @@ function deferred<T>() {let resolve!: (value: T) => void; const promise = new Pr
 let permitted = true;
 function mount(loadEmailReport?: () => Promise<{data: {columns: string[]; rows: Record<string, unknown>[]}; runId?: number}>) {
   const exportAction = vi.fn();
-  const ui = () => <ReportExportToolbar registryEntry={registry} data={{columns: ["name"], rows: [{name: "SYNTHETIC_PRIVATE"}]}} onExport={exportAction} canUseData={() => permitted} rowCount={1} runId={91} loadEmailReport={loadEmailReport} />;
+  const fresh = async (format:"pdf"|"excel"|"csv") => {
+    const result = loadEmailReport ? await loadEmailReport() : {data:{columns:["name"],rows:[{name:"FRESH_SERVER_ROW"}]},runId:91};
+    return {...result,emailArtifact:{attachment:await m[format]({data:result.data.rows}),proof:"a".repeat(64)}};
+  };
+  const ui = () => <ReportExportToolbar registryEntry={registry} data={{columns: ["name"], rows: [{name: "SYNTHETIC_PRIVATE"}]}} onExport={exportAction} canUseData={() => permitted} rowCount={1} runId={91} loadEmailReport={fresh} />;
   const view = render(ui()); return {...view, exportAction, refresh: () => view.rerender(ui())};
 }
 function email() {fireEvent.click(screen.getByRole("button", {name: "Email"})); expect(m.dialog).not.toBeNull(); return m.dialog!;}
@@ -48,7 +52,7 @@ it("retired output cannot initiate CSV, print or email", () => {
 });
 it.each(["pdf", "excel", "csv"] as const)("current %s attachment keeps the existing generation contract", async format => {
   mount(); const props = email(); const prepared = await props.attachmentOptions.find(option => option.type === format)!.generateAttachment();
-  expect(prepared).toEqual(attachment); expect(m[format]).toHaveBeenCalledTimes(1); expect(m[format].mock.calls[0][0].data).toEqual([{name: "SYNTHETIC_PRIVATE"}]); expect(m.send).not.toHaveBeenCalled();
+  expect(prepared).toEqual(attachment); expect(m[format]).toHaveBeenCalledTimes(1); expect(m[format].mock.calls[0][0].data).toEqual([{name: "FRESH_SERVER_ROW"}]); expect(m.send).not.toHaveBeenCalled();
 });
 it.each(["pdf", "excel", "csv"] as const)("retained %s attachment callback cannot start after retirement", async format => {
   mount(); const props = email(); permitted = false;
@@ -61,7 +65,7 @@ it("an in-flight attachment is not returned after owner retirement", async () =>
   permitted = false; pending.resolve(attachment); await assertion; expect(m.send).not.toHaveBeenCalled();
 });
 it("current send preserves payload and its committed outcome", async () => {
-  mount(); const props = email(); await expect(props.onPreparedSend!(input)).resolves.toEqual({success: true});
+  mount(); const props = email(); await props.attachmentOptions.find(item=>item.type==="csv")!.generateAttachment(); await expect(props.onPreparedSend!(input)).resolves.toEqual({success: true});
   expect(m.send).toHaveBeenCalledWith(expect.objectContaining({to: ["controlled@example.invalid"], attachment, runId: 91, attachmentFormat: "csv", context: {moduleCode: "REPORTS", recordCount: 1}}));
   expect(m.success).toHaveBeenCalledTimes(1);
 });
@@ -91,9 +95,15 @@ it("unmount retires retained email handlers even with an unchanged parent predic
 });
 it("a dispatched send retains its truthful result without announcing success to a new owner", async () => {
   const pending = deferred<{success: boolean}>(); m.send.mockReturnValue(pending.promise); mount(); const props = email();
+  await props.attachmentOptions.find(item=>item.type==="csv")!.generateAttachment();
   const sending = props.onPreparedSend!(input); expect(m.send).toHaveBeenCalledTimes(1); permitted = false;
   await act(async () => {pending.resolve({success: true});}); await expect(sending).resolves.toEqual({success: true});
   expect(m.success).not.toHaveBeenCalled(); expect(m.error).not.toHaveBeenCalled(); expect(m.send).toHaveBeenCalledTimes(1);
+});
+it("T26 refuses attachment bytes without a fresh run and server proof", async()=>{
+  mount();const props=email();
+  await expect(props.onPreparedSend!(input)).resolves.toMatchObject({success:false});
+  expect(m.send).not.toHaveBeenCalled();
 });
 it("missing attachment remains a visible no-dispatch failure", async () => {
   mount(); const props = email(); await expect(props.onPreparedSend!({...input, attachment: null})).resolves.toEqual({success: false, error: "Attachment not ready."}); expect(m.send).not.toHaveBeenCalled();

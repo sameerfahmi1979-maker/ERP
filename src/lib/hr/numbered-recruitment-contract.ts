@@ -20,7 +20,7 @@ export const requisitionCreationSchema=z.object({
 export const candidateConversionInputSchema=z.object({
  owner_company_id:recruitmentId,branch_id:optionalId,department_id:optionalId,designation_id:optionalId,
  employment_type_id:optionalId,employee_category_id:optionalId,joining_date:date,
- employee_status:z.enum(['active','probation','suspended','inactive','terminated']).default('active'),
+ employee_status:z.literal('inactive').default('inactive'),
  reporting_manager_id:optionalId,primary_work_site_id:optionalId,conversion_notes:text,offer_id:recruitmentId,offer_revision:revision,offer_terms_version:revision,requisition_id:recruitmentId,
  emergency_contact_name:z.string().trim().min(1,'Emergency contact name is required'),
  emergency_contact_mobile:z.string().trim().min(1,'Emergency contact mobile is required'),

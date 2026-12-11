@@ -136,6 +136,10 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       checkpointRejected = true;
       current = readCheckpoint(checkpoint);
       if (graph.isDeltaCursor?.(current.deltaCursor) !== true) throw new ConnectionError('delta_cursor_invalid');
+      if (config.scopedDelta && current.folders.some(folder => folder.cursor !== null &&
+          graph.isReconciliationCursor?.(folder.id, folder.cursor) !== true)) {
+        throw new ConnectionError('reconciliation_children_page_invalid');
+      }
       checkpointRejected = false;
     }
     await ensureCurrent(fence);
@@ -148,7 +152,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     async function anchorInventory() {
       await ensureCurrent(fence);
       const initial = await graph.readChangePage(null, signal, { includeAllFiles: true });
-      if (initial.more !== false || initial.changes?.length !== 0) {
+      if (initial.more !== false || initial.changes?.length !== 0 || graph.isDeltaCursor?.(initial.cursor) !== true) {
         throw new ConnectionError('dms_intake_delta_anchor_invalid');
       }
       return startInventory(initial.cursor);
@@ -156,7 +160,11 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
 
     if (current === null) {
       current = await anchorInventory();
+      await ensureCurrent(fence);
       checkpointRejected = false;
+      // Commit the opening change token before a potentially expensive first
+      // listing. A lost reply can then resume the same generation after restart.
+      if (config.scopedDelta) return { checkpoint: current, changes: [], more: true };
     }
     if (current.mode === 'delta') {
       const dailyDue = !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs;
@@ -190,7 +198,8 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
           return { checkpoint: inventoryCheckpoint([...rest, { id: folder.id, cursor: null }]), changes: [], more: true };
         }
         if (folder.id === sourceId || !(error instanceof ConnectionError) || ![
-          'reconciliation_folder_out_of_scope', 'reconciliation_children_http_404', 'reconciliation_children_http_403',
+          'reconciliation_folder_out_of_scope', 'reconciliation_folder_changed',
+          'reconciliation_children_http_404', 'reconciliation_children_http_403',
           'delta_item_http_403',
         ].includes(error.message)) throw error;
         await ensureCurrent(fence);
@@ -214,7 +223,10 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       }
       const pending = page.next === null ? rest : [{ id: folder.id, cursor: page.next }, ...rest];
       await ensureCurrent(fence);
-      const next = inventoryCheckpoint(enqueueFolders(pending, children));
+      // Inaccessible, malformed or unclassified entries are not evidence
+      // that the prior contents of this subtree disappeared.
+      const next = inventoryCheckpoint(enqueueFolders(pending, children),
+        changes.some(change => change.kind === 'unavailable'));
       if (current.fullInventory && next.mode === 'delta' && !next.fullInventoryIncomplete) {
         try {
           // A concurrent move can shift a children page past an unchanged sibling.
@@ -239,7 +251,9 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       await ensureCurrent(fence);
       return { checkpoint: replacement, changes: [], more: true };
     }
-    if (!Array.isArray(page?.changes) || page.changes.length > 512 || typeof page.more !== 'boolean') {
+    if (!Array.isArray(page?.changes) || page.changes.length > 512 || typeof page.more !== 'boolean' ||
+        (config.scopedDelta && (graph.isDeltaCursor?.(page.cursor) !== true ||
+          (page.more && page.cursor === current.deltaCursor)))) {
       throw new ConnectionError('dms_intake_delta_page_invalid');
     }
     const folders = [];
@@ -484,7 +498,7 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
-      companyId, branchId, authUserId, pilot } });
+      companyId, branchId, authUserId, pilot, scopedDelta: graphConfig.scopedDelta === true } });
   function guarded(action) {
     if (!binding || typeof action !== 'function') return action;
     return async (...args) => {
@@ -504,15 +518,27 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
       driveId: graphConfig.driveId, rootItemId: graphConfig.sourceId,
       ...(graphConfig.intakeScope && { intakeScope: graphConfig.intakeScope }),
       ...(binding?.intakeScopeSha256 && { intakeScopeSha256: binding.intakeScopeSha256 }) }),
-    scan: guarded(({ job, assertCurrent }) => adapter.scan({
-      checkpoint: job.checkpoint, fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
-    })),
+    scan: guarded(({ job, assertCurrent }) => {
+      // Legacy signed-transfer recovery may still use an old configuration.
+      // It never authorizes walking the entire drive for an HR-root scan.
+      if (graphConfig.intakeScope === 'hr_root' && !graphConfig.scopedDelta) {
+        throw new ConnectionError('dms_intake_scoped_delta_required');
+      }
+      return adapter.scan({
+        checkpoint: job.checkpoint, fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
+      });
+    }),
     intake: guarded(({ job, assertCurrent, beginEffect, recoverIntake, admitIntake, ackIntake }) => {
       if (job.companyId !== companyId || job.branchId !== branchId || job.stage !== 'intake' ||
           job.sourceItem?.version !== job.sourceVersion) throw new ConnectionError('dms_intake_job_scope_mismatch');
+      const recoveryOnly = graphConfig.intakeScope === 'hr_root' && !graphConfig.scopedDelta &&
+        !pilot?.requiresProof(job.sourceItem);
+      if (recoveryOnly && job.reconcile !== true) {
+        throw new ConnectionError('dms_intake_scoped_delta_required');
+      }
       return adapter.intake({
         item: job.sourceItem, operationId: job.operationId, fence: fence(assertCurrent),
-        beginEffect: guarded(beginEffect), reconcile: job.reconcile === true, sourceAvailable: job.sourceAvailable !== false,
+        beginEffect: guarded(beginEffect), reconcile: job.reconcile === true, sourceAvailable: !recoveryOnly && job.sourceAvailable !== false,
         effectReceipt: job.effectReceipt, recoverIntake: guarded(recoverIntake),
         admitIntake: guarded(admitIntake), ackIntake: guarded(ackIntake),
       });

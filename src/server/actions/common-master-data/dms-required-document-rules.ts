@@ -4,7 +4,7 @@ import { readCataloguePage } from "@/lib/master-data/catalogue-page";
 import { literalContains } from "@/lib/reads/search";
 
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext } from "@/lib/rbac/check";
 import { hasGlobalPermission } from "@/lib/rbac/scope";
 import { saveCommonCatalogue } from "@/server/save-common-catalogue";
 import type { WorkspaceSaveContract } from "@/lib/workspace/save-contract";
@@ -66,7 +66,7 @@ type CreateInput = z.infer<typeof createSchema>;
 type UpdateInput = z.infer<typeof updateSchema>;
 
 function canView(ctx: Awaited<ReturnType<typeof getAuthContext>>) {
-  return hasPermission(ctx, "common_md.view") || hasPermission(ctx, "common_md.dms_required_documents.view");
+  return hasGlobalPermission(ctx, "common_md.view") || hasGlobalPermission(ctx, "common_md.dms_required_documents.view");
 }
 function canManage(ctx: Awaited<ReturnType<typeof getAuthContext>>) {
   return hasGlobalPermission(ctx, "common_md.manage") || hasGlobalPermission(ctx, "common_md.dms_required_documents.manage");

@@ -10,6 +10,7 @@ import { ALGT_DMS_PREVIEW_COMPANY, applyIntakeTrainingReview, trainingType, veri
 import { DMS_CONFIDENTIALITY_LEVELS } from "@/features/dms/documents/dms-document-constants";
 import { approvedProfileMissingRequiredFields, approvedProfilePreviewEnabled, applyIntakeApprovedProfile, mergeApprovedProfileFields, retainSpecialistProof, SPECIALIST_TRAINING_FIELDS, verifyApprovedProfile } from "@/server/dms-approved-profile-review";
 import { applyIntakeCicpaWording, CICPA_COMPANY_NUMBER_FIELD, cicpaWordingPreviewEnabled, isCicpaPassType } from "@/server/dms-cicpa-wording-review";
+import { screenIntakeFields } from "@/lib/dms/preparation/field-evidence";
 import {prepareIntakeOutput} from '@/lib/dms/preparation/intake';
 import {checkDocumentConfidentialityAccess} from '@/lib/dms/document-access';
 import {dmsTraceId, traceOperation, traceSpan} from '@/lib/performance/trace';
@@ -533,7 +534,7 @@ async function runAiIntake(
     // Missing coverage still permits a native manual review. Only a complete
     // source can carry a profile revision into the downstream worker queue.
     let workerEvidenceComplete = false;
-    let workerPdfCoverage: ExtractedContent["pdfTextCoverage"];
+    let verifiedPdfCoverage: ExtractedContent["pdfTextCoverage"];
     const workerOcrLimit = 48_000;
     let verifiedSource:Awaited<ReturnType<typeof verifyAndAttestIntakeSource>>|undefined;
 
@@ -563,40 +564,42 @@ async function runAiIntake(
           mimeType,
           fileName: originalFilename,
           featureFlags,
-          ...(worker && mimeType === "application/pdf" && { verifyPdfTextCoverage: true }),
+          ...(mimeType === "application/pdf" && { verifyPdfTextCoverage: true }),
           azureProvider,
           gptProvider: gptProvider.isConfigured() ? gptProvider : null,
         }));
 
         ocrText = routerResult.text;
+        if (mimeType === "application/pdf" && routerResult.warnings?.length === 0 &&
+            routerResult.sourceKind === "digital" && routerResult.method === "pdf-text-layer" &&
+            routerResult.providerCode === "pdf_text" && routerResult.fallbackUsed === false &&
+            completeDigitalPdfText(verifiedSource.proof.sha256, routerResult)) {
+          verifiedPdfCoverage = routerResult.pdfTextCoverage;
+        }
         if (worker) {
-          workerEvidenceComplete = routerResult.warnings?.length === 0 && (
-            mimeType === "application/pdf"
-              ? routerResult.sourceKind === "digital" && routerResult.method === "pdf-text-layer" &&
-                routerResult.providerCode === "pdf_text" && routerResult.fallbackUsed === false &&
-                completeDigitalPdfText(worker.sourceSha256, routerResult)
-              : ["image/jpeg", "image/png"].includes(mimeType) && routerResult.sourceKind === "image"
-          );
-          if (workerEvidenceComplete && mimeType === "application/pdf") workerPdfCoverage = routerResult.pdfTextCoverage;
+          workerEvidenceComplete = !!verifiedPdfCoverage || (routerResult.warnings?.length === 0 &&
+            ["image/jpeg", "image/png"].includes(mimeType) && routerResult.sourceKind === "image");
         }
         // imageFiles left empty — router already performed OCR and returned text.
         logger.info(`[ai-intake] OCR router: method=${routerResult.method} provider=${routerResult.providerCode} text=${ocrText.length} chars`);
       } else {
         // Legacy path: extractFileContent produces text and/or rendered images for GPT.
-        const extracted = worker && mimeType === "application/pdf"
+        const extracted = mimeType === "application/pdf"
           ? await extractFileContent(buffer, mimeType, originalFilename, { verifyPdfTextCoverage: true })
           : await extractFileContent(buffer, mimeType, originalFilename);
         logger.info(`[ai-intake] content extraction method: ${extracted.method} (text=${extracted.text.length} chars, images=${extracted.images.length})`);
 
         ocrText = extracted.text;
+        if (mimeType === "application/pdf" && extracted.hasContent && extracted.method === "pdf-text-layer" &&
+            !extracted.images.length && completeDigitalPdfText(verifiedSource.proof.sha256, extracted)) {
+          verifiedPdfCoverage = extracted.pdfTextCoverage;
+        }
         if (worker) {
           const pages = extracted.pageCount;
-          workerEvidenceComplete = extracted.hasContent && (mimeType === "application/pdf"
-            ? Number.isSafeInteger(pages) && (pages ?? 0) > 0 && (extracted.images.length
-              ? extracted.method === "pdf-rendered-images" && pages === extracted.images.length
-              : extracted.method === "pdf-text-layer" && completeDigitalPdfText(worker.sourceSha256, extracted))
-            : ["image/jpeg", "image/png"].includes(mimeType) && extracted.images.length === 1);
-          if (workerEvidenceComplete && extracted.method === "pdf-text-layer") workerPdfCoverage = extracted.pdfTextCoverage;
+          workerEvidenceComplete = !!verifiedPdfCoverage || (extracted.hasContent && (mimeType === "application/pdf"
+            ? Number.isSafeInteger(pages) && (pages ?? 0) > 0 && extracted.method === "pdf-rendered-images" &&
+              pages === extracted.images.length
+            : ["image/jpeg", "image/png"].includes(mimeType) && extracted.images.length === 1));
         }
         for (const img of extracted.images) {
           imageFiles.push({ fileName: img.fileName, base64: img.base64, mimeType: img.mimeType });
@@ -787,7 +790,7 @@ async function runAiIntake(
 
     // Keep the verified full digital text for both passes. A model transcription
     // may omit material and is only needed for other source methods.
-    const pass1Transcription = workerPdfCoverage ? ocrText : aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
+    const pass1Transcription = verifiedPdfCoverage ? ocrText : aiOutput.extraction.fullTextTranscription ?? ocrText ?? "";
 
     if (worker && (pass1Transcription.length > workerOcrLimit ||
         (imageFiles.length > 0 && !ocrText.trim() && !pass1Transcription.trim()))) {
@@ -830,7 +833,8 @@ async function runAiIntake(
     // A conflicting printed heading takes precedence over a model guess.
     // Only complete, hash-bound reader text may seed a new catalog proposal.
     // Never use the model's own transcription as independent source evidence.
-    const catalogProposal = worker && verifiedSource && workerPdfCoverage && workerEvidenceComplete &&
+    const catalogProposal = verifiedSource && verifiedPdfCoverage && ocrText.length <= workerOcrLimit &&
+        (!worker || workerEvidenceComplete) &&
         !(layout.state === "verified" && layout.code === CICPA_INTRODUCTION_STATEMENT_TYPE)
       ? buildCatalogProposal({
           intakeId: uploadSessionId, sourceSha256: verifiedSource.proof.sha256,
@@ -1132,6 +1136,29 @@ async function runAiIntake(
     aiOutput.extraction.fields = aiOutput.extraction.fields.filter(field =>
       !heldFieldCodes.has(field.fieldCode) && (!layoutFields || layoutFields.has(field.fieldCode)));
 
+    // Only registered, visible AI fields can enter ordinary intake. Specialist
+    // proof has its own reviewed field mapping and must never be rediscovered
+    // from a model transcription.
+    const screening = approvedReview || trainingReview || cicpaReview ? null : screenIntakeFields(
+      aiOutput, suggestedTypeCode, (selectedDefinitions ?? [])
+        .filter(def => def.is_ai_extractable && def.show_in_upload_review !== false)
+        .map(def => ({
+          code: def.field_code, type: def.field_type, required: def.is_required,
+          labels: [def.field_label_en, def.field_label_ar, ...(def.ai_possible_labels_en ?? []), ...(def.ai_possible_labels_ar ?? [])],
+        })), ocrText,
+    );
+    if (screening?.warnings.length) workerEvidenceComplete = false;
+    if (!suggestedTypeId) {
+      aiOutput.extraction.issueDateSuggestion = null;
+      aiOutput.extraction.expiryDateSuggestion = null;
+      aiOutput.extraction.additionalFields = [];
+      aiOutput.detectedEntities = [];
+      aiOutput.suggestedLinks = [];
+      if (aiOutput.preparation) aiOutput.preparation.tagNames = [];
+      aiOutput.classification.needsHumanReview = true;
+      aiOutput.classification.reviewReason ||= "Confirm the registered document type before reviewing metadata.";
+      workerEvidenceComplete = false;
+    }
     const introduction = suggestedTypeCode === CICPA_INTRODUCTION_STATEMENT_TYPE;
     if (introduction) {
       // Other dates and demographics on the declaration refer to supporting
@@ -1158,11 +1185,15 @@ async function runAiIntake(
     for (const field of aiOutput.extraction.fields) {
       extractedFieldsJson[field.fieldCode] = field.value;
       const proof = approvedEvidence?.[field.fieldCode] ?? trainingEvidence?.[field.fieldCode] ?? cicpaReview?.fields[field.fieldCode];
+      const reading = screening?.evidence?.get(field.fieldCode);
       fieldConfidenceJson[field.fieldCode] = {
         score: field.confidenceScore,
         label: field.confidenceLabel,
         source_snippet: field.sourceSnippet ?? null,
-        ...(proof && { source_page: proof.page, source_region: proof.region ?? null, source_bounds: proof.bounds ?? null, source_method: proof.method ?? null }),
+        ...(reading && { source_line: reading.line, source_raw: reading.raw, source_method: "reader_text",
+          ...(verifiedPdfCoverage?.originalPages === 1 && { source_page: 1 }) }),
+        ...(proof && { source_page: proof.page, source_region: proof.region ?? null, source_side: proof.side ?? null,
+          source_line: proof.line ?? null, source_bounds: proof.bounds ?? null, source_method: proof.method ?? null }),
         ...(field.fieldCode === H2S_OUTCOME_FIELD && h2sOutcomeFromImage && {
           source_page: 1, source_region: "printed completion statement", source_method: H2S_IMAGE_EVIDENCE_METHOD,
         }),
@@ -1273,10 +1304,10 @@ async function runAiIntake(
               ...(approvedMissing.length ? { missingRequiredFields: approvedMissing } : {}) }
             : approvedReview }),
           ...(trainingReview && { warnings: aiOutput.warnings, trainingProfile: { profileId: trainingReview.profileId, state: trainingReview.prepared ? "verified" : "held", reasons: trainingReview.reasons } }),
-          ...(employerWarning && { warnings: aiOutput.warnings }),
+          ...((employerWarning || screening?.warnings.length) && { warnings: aiOutput.warnings }),
           ...(worker && { dmsFourFill: {
             ...execution,
-            ...(workerEvidenceComplete && workerPdfCoverage && { pdfTextCoverage: workerPdfCoverage }),
+            ...(workerEvidenceComplete && verifiedPdfCoverage && { pdfTextCoverage: verifiedPdfCoverage }),
             profileRevision: workerEvidenceComplete && suggestedTypeId === workerProfileTypeId ? workerProfileRevision : null,
             firstInputDigest: workerFirstInputDigest, secondInputDigest: workerSecondInputDigest,
           } }),

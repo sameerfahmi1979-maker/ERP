@@ -1,8 +1,8 @@
 import {expect,it} from 'vitest';
 import type {AuthContext} from '@/lib/rbac/check';
 import {canAccessBrandingAssetUrl,canManageAppBranding} from '@/lib/branding/asset-permissions';
-const assignment=(company:number|null,branch:number|null,codes:string[])=>({roleCode:'synthetic_branding',ownerCompanyId:company,branchId:branch,permissionCodes:codes});
-const ctx=(assignments:ReturnType<typeof assignment>[])=>({isAccountActive:true,profile:{id:1,must_change_password:false},permissionCodes:[...new Set(assignments.flatMap(a=>a.permissionCodes))],globalPermissionCodes:assignments.filter(a=>a.ownerCompanyId===null&&a.branchId===null).flatMap(a=>a.permissionCodes),roleCodes:['synthetic_branding'],roleAssignments:assignments}) as unknown as AuthContext;
+const assignment=(company:number|null,branch:number|null,codes:string[],roleId=101)=>({roleId,roleCode:'synthetic_branding_'+roleId,ownerCompanyId:company,branchId:branch,permissionCodes:codes});
+const ctx=(assignments:ReturnType<typeof assignment>[])=>({isAccountActive:true,profile:{id:1,must_change_password:false},permissionCodes:[...new Set(assignments.flatMap(a=>a.permissionCodes))],globalPermissionCodes:assignments.filter(a=>a.ownerCompanyId===null&&a.branchId===null).flatMap(a=>a.permissionCodes),roleCodes:assignments.map(a=>a.roleCode),roleAssignments:assignments}) as unknown as AuthContext;
 const asset=(company:number|null,type:'report_logo'|'stamp'|'signature'='report_logo')=>({asset_scope:'report' as const,asset_type:type,owner_company_id:company});
 it('company A report authority cannot sign an asset belonging to company B',()=>{
  const actor=ctx([assignment(1,null,['reports.view','reports.sign'])]);expect(canAccessBrandingAssetUrl(actor,asset(2,'signature'))).toBe(false);
@@ -11,7 +11,10 @@ it('company A may preview its own non-sensitive branding',()=>{
  expect(canAccessBrandingAssetUrl(ctx([assignment(1,null,['reports.view'])]),asset(1))).toBe(true);
 });
 it('combined roles cannot borrow another company signing grant',()=>{
- expect(canAccessBrandingAssetUrl(ctx([assignment(1,null,['reports.view']),assignment(2,null,['reports.sign'])]),asset(1,'stamp'))).toBe(false);
+ expect(canAccessBrandingAssetUrl(ctx([assignment(1,null,['reports.view']),assignment(2,null,['reports.sign'],102)]),asset(1,'stamp'))).toBe(false);
+});
+it('rejects a malformed signing assignment even with a valid company report reader',()=>{
+ expect(canAccessBrandingAssetUrl(ctx([assignment(1,null,['reports.view']),assignment(1,null,['reports.sign'],0)]),asset(1,'stamp'))).toBe(false);
 });
 it('branch-only authority is not company-wide branding authority',()=>{
  expect(canAccessBrandingAssetUrl(ctx([assignment(1,1,['reports.view','reports.sign'])]),asset(1,'signature'))).toBe(false);

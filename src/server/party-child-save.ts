@@ -22,7 +22,8 @@ export async function verifyPartyBank(id:number,contract?:WorkspaceSaveContract)
   const {data,error}=await client.rpc('verify_party_bank_record',{p_operation:c.data.operationId,p_id:id,p_revision:c.data.revision});
   if(error){
    const rollback=(typeof error.code==='string'&&error.code.length===5&&(/^(?:22|23|42|P0|PT)[0-9A-Z]{3}$/.test(error.code)||['40000','40001','40002','40P01'].includes(error.code)));
-   return {success:false,uncertain:!rollback,error:error.code==='PT404'?'Bank details not found. Reopen the list.':
+   return {success:false,uncertain:!rollback,error:error.code==='PT403'?'An independent verifier is required. The creator and last editor cannot verify these bank details.':
+    error.code==='PT404'?'Bank details not found. Reopen the list.':
     error.code==='PT409'||error.code==='40001'?'These bank details changed after your review. Reopen and review them before verifying.':
     error.code==='42501'?'These bank details are unavailable or your verification permission has changed.':
     rollback?'Verification was rejected. No verification change was committed.':'Verification unconfirmed. Retry this same review to recover its result.'};

@@ -10,6 +10,7 @@ import{createWorkspaceDraftStore}from'@/lib/workspace/workspace-draft-store';
 import{PAYROLL_CHILD_COLUMNS,payrollOpeningValues,type PayrollChildKind}from'@/lib/hr/payroll-child-contract';
 import type{ChildMutation,ChildSaveContract}from'@/lib/hr/child-save-contract';
 import type {AuthContext} from "@/lib/rbac/check";
+import {hrReadIdentity} from "@/lib/reads/hr-read-identity";
 import {hrPayrollReadIdentity, type PayrollRecordKind} from "@/lib/reads/hr-payroll-records-schema";
 import {EmployeePayrollTab} from "@/features/hr/employees/tabs/employee-payroll-tab";
 import {ReadError} from "@/lib/reads/client";
@@ -39,10 +40,24 @@ function controller(fragment: string) {
 }
 beforeEach(() => embeddedAdapters.clear());
 
-const state = vi.hoisted(() => ({store:null as ReturnType<typeof createWorkspaceDraftStore>|null,transport: vi.fn(), page: vi.fn(), point: vi.fn(), choices: vi.fn(), inquiry: vi.fn(), success: vi.fn(), error: vi.fn(), mutations: Object.fromEntries(["archiveEmployeePayrollHold", "archiveEmployeeSalaryComponent", "createEmployeeSalaryComponent", "createEmployeeSalaryRevision", "createOrUpdateEmployeePayrollProfile", "createOrUpdateEmployeeWpsProfile", "placeEmployeePayrollHold", "releaseEmployeePayrollHold", "updateEmployeeSalaryComponent"].map(k => [k, vi.fn()]))}));
+const state = vi.hoisted(() => ({store:null as ReturnType<typeof createWorkspaceDraftStore>|null,reviews: vi.fn(), transport: vi.fn(), page: vi.fn(), point: vi.fn(), choices: vi.fn(), inquiry: vi.fn(), success: vi.fn(), error: vi.fn(), mutations: Object.fromEntries(["decideComponentReview", "archiveEmployeePayrollHold", "archiveEmployeeSalaryComponent", "createEmployeeSalaryComponent", "createEmployeeSalaryRevision", "createOrUpdateEmployeePayrollProfile", "createOrUpdateEmployeeWpsProfile", "placeEmployeePayrollHold", "releaseEmployeePayrollHold", "updateEmployeeSalaryComponent"].map(k => [k, vi.fn()]))}));
 vi.mock("sonner", () => ({toast: {success: state.success, error: state.error}}));
 vi.mock("next/navigation", () => ({usePathname: () => "/admin/hr/employees/record/880301"}));
 vi.mock("@/server/actions/hr/payroll", () => state.mutations);
+vi.mock("@/server/actions/hr/salary-component-review", () => ({
+  readComponentReviews: state.reviews,
+  decideComponentReview: state.mutations.decideComponentReview,
+}));
+const pendingComponent = {
+  id: "f421cae8-9bbf-4ad1-91cf-000000000081", component_id: 51, requested_by: 5,
+  action: "update", currency: "AED", original_type: "Housing", proposed_type: "Housing",
+  original_terms: {component_type_id: 100, amount: 300, effective_from: "2026-10-01", effective_to: null, is_active: true, notes: null},
+  terms: {component_type_id: 100, amount: 400, effective_from: "2026-11-01", effective_to: null, is_active: true, notes: null},
+  can_decide: true, current_source: true, requested_at: "2026-10-28T12:00:00Z",
+};
+function showProposal(overrides: Partial<typeof pendingComponent> = {}) {
+  state.reviews.mockResolvedValue({success: true, rows: [{...pendingComponent, ...overrides}], more: false});
+}
 vi.mock('@/components/workspace/workspace-draft-provider',()=>({useWorkspaceDraftStoreContext:()=>state.store}));
 vi.mock('@/hooks/lookups',()=>({useBanksQuery:()=>({isLoading:false,error:null})}));
 // Boundary spies below retain the original inquiry-consumer assertions. The
@@ -92,6 +107,7 @@ type PointInput = {kind: string; employeeId: number; recordId?: number};
 type ChoiceInput = {kind: string; employeeId: number; page: number; pageSize: number; search: string; selectedId: number | null};
 beforeEach(() => {
   state.store=createWorkspaceDraftStore();
+  state.reviews.mockResolvedValue({success: true, rows: [], more: false});
   for (const key of ["localStorage", "sessionStorage"] as const) {
     Object.defineProperty(globalThis, key, {configurable: true, writable: true, value: browserWindow[key]});
     browserWindow[key].clear();
@@ -135,7 +151,13 @@ it("hidden payroll sections pause background refresh without unmounting local dr
 });
 it.each(["salary-components", "salary-revisions", "holds"] as const)("%s actual payroll controls use a counted page and principal-owned key", async kind => {
   const view = mount(); await screen.findAllByText(token(kind)); expect(state.transport.mock.calls.filter(c => c[0] === "hr-payroll-records" && c[1].kind === kind)).toHaveLength(1);
-  expect(view.client.getQueryCache().getAll().filter(q => q.queryKey[0] === "hr").every(q => q.queryKey.at(-1) === hrPayrollReadIdentity(context))).toBe(true);
+  await waitFor(() => expect(state.reviews).toHaveBeenCalledWith(880301, 0));
+  const queries = view.client.getQueryCache().getAll().filter(q => q.queryKey[0] === "hr");
+  expect(queries.some(q => q.queryKey[1] === "h06-component-reviews")).toBe(true);
+  for (const {queryKey} of queries) {
+    if (queryKey[1] === "h06-component-reviews") expect(queryKey).toEqual(["hr", "h06-component-reviews", 880301, hrReadIdentity(context), 0]);
+    else expect(queryKey.at(-1)).toBe(hrPayrollReadIdentity(context));
+  }
   expect(state.transport.mock.calls.find(c => c[0] === "hr-payroll-records" && c[1].kind === kind)?.[1]).toMatchObject({employeeId: 880301, page: 1, pageSize: 25});
   expect(state.transport.mock.calls.some(c => c[0] === "hr-payroll-choices")).toBe(false);
 });
@@ -169,9 +191,26 @@ it("banking access remains independent; no-role/suspended users make no reads", 
   await screen.findAllByText(token("holds")); expect(state.point.mock.calls.some(c => c[0].kind === "wps")).toBe(false); expect(screen.getByText(/Separate banking access is required/)).toBeTruthy();
   state.transport.mockClear(); view.replace({...context, isAccountActive: false}); expect(screen.getByText("Payroll information is restricted.")).toBeTruthy(); expect(state.transport).not.toHaveBeenCalled();
 });
+it.each([false, true])("salary proposal decisions require current evidence and independent authority (eligible reviewer %s)", async eligible => {
+  showProposal({can_decide: eligible, current_source: !eligible});
+  mount();
+  await screen.findByText(/Component #51/);
+  const review = within(screen.getByRole("region", {name: "Salary component proposals"}));
+  if (eligible) {
+    expect(review.getByRole("button", {name: "Review and approve"})).toHaveProperty("disabled", true);
+    expect(review.getByRole("button", {name: "Review and reject"})).toHaveProperty("disabled", false);
+    expect(review.getByText(/Salary inputs changed/)).toBeTruthy();
+  } else {
+    expect(review.queryByRole("button", {name: "Review and approve"})).toBeNull();
+    expect(review.queryByRole("button", {name: "Review and reject"})).toBeNull();
+  }
+  expect(state.mutations.decideComponentReview).not.toHaveBeenCalled();
+});
 it("scoped admin role codes alone do not grant payroll editing", async () => {
   const codes = ["hr.payroll.view"], ctx = {...context, permissionCodes: codes, roleCodes: ["system_admin"], roleAssignments: context.roleAssignments!.map(a => ({...a, roleCode: "system_admin", permissionCodes: codes}))};
   mount(ctx); await screen.findAllByText(token("holds")); expect(screen.queryByRole("button", {name: "Add Component"})).toBeNull(); expect(screen.queryByRole("button", {name: "Place Hold"})).toBeNull();
+  expect(state.reviews).not.toHaveBeenCalled();
+  expect(screen.queryByRole("region", {name: "Salary component proposals"})).toBeNull();
 });
 it.each(["self", "team"])("existing %s payroll/banking capabilities reach authorized read controls without granting manage", async suffix => {
   const codes = [`hr.payroll.view.${suffix}`, `hr.banking.view.${suffix}`], ctx = {...context, permissionCodes: codes, roleAssignments: context.roleAssignments!.map(a => ({...a, permissionCodes: codes}))};
@@ -233,9 +272,9 @@ it("failed choice loading keeps the payroll draft and blocks saving until explic
   state.choices.mockRejectedValue(new ReadError("Choice failure", 400));
   fireEvent.click(within(dialog).getByRole("combobox", {name: "Component Type"}));
   fireEvent.change(await screen.findByPlaceholderText("Search..."), {target: {value: "test"}});
-  await screen.findByText(/Choices could not be loaded. Your entries are retained/); expect((within(dialog).getByRole("button", {name: /^Save /}) as HTMLButtonElement).disabled).toBe(true); expect((within(dialog).getByLabelText("Notes") as HTMLTextAreaElement).value).toBe("Unsaved synthetic payroll draft");
+  await screen.findByText(/Choices could not be loaded. Your entries are retained/); expect((within(dialog).getByRole("button", {name: "Submit for review"}) as HTMLButtonElement).disabled).toBe(true); expect((within(dialog).getByLabelText("Notes") as HTMLTextAreaElement).value).toBe("Unsaved synthetic payroll draft");
   state.choices.mockImplementation(async (input: ChoiceInput) => ({kind: input.kind, employeeId: input.employeeId, page: input.page, pageSize: input.pageSize, rows: [], selected: {id: 100, code: "SYNTH", name_en: "Selected synthetic legacy value", name_ar: null, is_active: false}, totalCount: 0}));
-  fireEvent.click(screen.getByRole("button", {name: "Retry component type choices"})); await waitFor(() => expect((within(dialog).getByRole("button", {name: /^Save /}) as HTMLButtonElement).disabled).toBe(false)); expect((within(dialog).getByLabelText("Notes") as HTMLTextAreaElement).value).toBe("Unsaved synthetic payroll draft");
+  fireEvent.click(screen.getByRole("button", {name: "Retry component type choices"})); await waitFor(() => expect((within(dialog).getByRole("button", {name: "Submit for review"}) as HTMLButtonElement).disabled).toBe(false)); expect((within(dialog).getByLabelText("Notes") as HTMLTextAreaElement).value).toBe("Unsaved synthetic payroll draft");
 });
 it("account change closes a private editor, cancels the old choice request and clears its cache", async () => {
   const view = mount(); await screen.findAllByText(token("salary-components")); fireEvent.click(section("salary-components").getByRole("button", {name: "Edit record"})); await screen.findByRole("dialog", {name: "Edit Salary Component"}); await screen.findByText("Selected synthetic legacy value");
@@ -243,10 +282,10 @@ it("account change closes a private editor, cancels the old choice request and c
   view.replace({...context, profile: {...context.profile!, id: 7, auth_user_id: "other-actor"}});
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull()); expect(view.onChildOpen).toHaveBeenLastCalledWith(false); expect(view.client.getQueryCache().getAll().some(q => q.queryKey.includes(hrPayrollReadIdentity(context)))).toBe(false); expect(screen.queryByDisplayValue("Private unsaved notes")).toBeNull();
 });
-it("double Save dispatches once and explicit uncertain retry preserves the original operation",async()=>{
+it("double proposal submission dispatches once and explicit uncertain retry preserves the original operation",async()=>{
  let reject!:(reason:unknown)=>void;state.mutations.updateEmployeeSalaryComponent.mockImplementation(()=>new Promise((_,no)=>{reject=no;}));
  mount();await screen.findAllByText(token("salary-components"));fireEvent.click(section("salary-components").getByRole("button",{name:"Edit record"}));const dialog=await screen.findByRole("dialog",{name:"Edit Salary Component"});await screen.findByText("Selected synthetic legacy value");
- const save=within(dialog).getByRole("button",{name:/^Save /});fireEvent.click(save);fireEvent.click(save);await waitFor(()=>expect(state.mutations.updateEmployeeSalaryComponent).toHaveBeenCalledOnce());
+ const save=within(dialog).getByRole("button",{name:"Submit for review"});fireEvent.click(save);fireEvent.click(save);await waitFor(()=>expect(state.mutations.updateEmployeeSalaryComponent).toHaveBeenCalledOnce());
  await act(async()=>reject(Error("Synthetic response lost after mock commit")));await screen.findByText(/The result is unconfirmed/);expect(state.success).not.toHaveBeenCalled();expect(state.mutations.updateEmployeeSalaryComponent).toHaveBeenCalledOnce();
  fireEvent.click(within(dialog).getByRole("button",{name:"Retry unchanged payroll change"}));await waitFor(()=>expect(state.mutations.updateEmployeeSalaryComponent).toHaveBeenCalledTimes(2));expect(state.mutations.updateEmployeeSalaryComponent.mock.calls[1]).toEqual(state.mutations.updateEmployeeSalaryComponent.mock.calls[0]);
 });
@@ -284,8 +323,9 @@ it("active hold KPI remains complete when no filtered rows match", async () => {
 type MutationJourney = {name: string; mutation: string; affected: Array<"salary" | "wps">; button: string; section?: PayrollRecordKind; dialog?: string; submit?: string; revisionHistoryOnly?: boolean};
 const mutationJourneys: MutationJourney[] = [
   {name: "payroll profile save", mutation: "createOrUpdateEmployeePayrollProfile", affected: ["salary", "wps"], button: "Edit Profile", dialog: "Edit Salary Profile"},
-  {name: "component save", mutation: "updateEmployeeSalaryComponent", affected: ["salary", "wps"], button: "Edit record", section: "salary-components", dialog: "Edit Salary Component"},
-  {name: "component archive", mutation: "archiveEmployeeSalaryComponent", affected: ["salary", "wps"], button: "Archive record", section: "salary-components", dialog:"Archive Salary Component",submit:"Archive salary component"},
+  {name: "component update proposal", mutation: "updateEmployeeSalaryComponent", affected: [], button: "Edit record", section: "salary-components", dialog: "Edit Salary Component", submit: "Submit for review"},
+  {name: "component archive proposal", mutation: "archiveEmployeeSalaryComponent", affected: [], button: "Archive record", section: "salary-components", dialog:"Archive Salary Component", submit: "Submit for review"},
+  {name: "independent component approval", mutation: "decideComponentReview", affected: ["salary", "wps"], button: "Review and approve", section: "salary-components", dialog: "Approve salary component", submit: "Approve and apply"},
   {name: "pending salary proposal (not an application)", mutation: "createEmployeeSalaryRevision", affected: [], button: "Record Revision", dialog: "Record Salary Revision", submit: "Save salary revision"},
   {name: "history-only salary revision", mutation: "createEmployeeSalaryRevision", affected: [], button: "Record Revision", dialog: "Record Salary Revision", submit: "Save salary revision", revisionHistoryOnly: true},
   {name: "WPS profile save", mutation: "createOrUpdateEmployeeWpsProfile", affected: ["wps"], button: "Edit WPS Profile", dialog: "Edit WPS / Bank Details"},
@@ -294,6 +334,7 @@ const mutationJourneys: MutationJourney[] = [
   {name: "hold archive", mutation: "archiveEmployeePayrollHold", affected: ["wps"], button: "Archive record", section: "holds",dialog:"Archive Payroll Hold",submit:"Archive payroll hold"},
 ];
 it.each(mutationJourneys.flatMap(journey => [true, false].map(success => ({...journey, success}))))("$name (confirmed success=$success) refreshes active inquiry consumers only after success", async journey => {
+  if (journey.mutation === "decideComponentReview") showProposal();
   // The real UI permits archiving a released hold, not an active hold.
   if (journey.mutation === "archiveEmployeePayrollHold") state.page.mockImplementation(async (input: PageInput) => ({rows: [{...payrollRecordFixture(input.kind), ...(input.kind === "holds" ? {is_active: false, release_date: "2026-01-02"} : {})}], totalCount: 1, ...(input.kind === "holds" ? {activeCount: 0} : {})}));
   const view = mount(); await screen.findAllByText(token("holds"));
@@ -310,9 +351,10 @@ it.each(mutationJourneys.flatMap(journey => [true, false].map(success => ({...jo
   view.client.setQueryData(unrelated, {text: "retain this draft"});
   state.mutations[journey.mutation].mockResolvedValue(journey.success ? {success: true} : {success: false, error: "Controlled mutation rejection"});
   try {
-    fireEvent.click((journey.section ? section(journey.section) : screen).getByRole("button", {name: journey.button}));
+    fireEvent.click(await (journey.section ? section(journey.section) : screen).findByRole("button", {name: journey.button}));
     if (journey.dialog) {
       const dialog = await screen.findByRole("dialog", {name: journey.dialog});
+      if (journey.mutation === "decideComponentReview") enterDecisionReason(dialog);
       if (journey.mutation === "createEmployeeSalaryRevision") {
         fireEvent.change(within(dialog).getByLabelText("New Basic (profile currency)"), {target: {value: "1400"}});
         if (journey.revisionHistoryOnly) fireEvent.click(within(dialog).getByRole("switch"));
@@ -323,9 +365,23 @@ it.each(mutationJourneys.flatMap(journey => [true, false].map(success => ({...jo
       fireEvent.click(save);
     }
     await waitFor(() => expect(state.mutations[journey.mutation]).toHaveBeenCalledTimes(1));
+    if (journey.mutation === "decideComponentReview") {
+      expect(state.mutations.decideComponentReview).toHaveBeenCalledWith({
+        employee: 880301, review: pendingComponent.id, operation: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        approve: true, reason: "Verified effective terms",
+      });
+      expect(state.mutations.updateEmployeeSalaryComponent).not.toHaveBeenCalled();
+    }
     if(journey.success)await waitFor(()=>expect(state.success).toHaveBeenCalled());
     else{await screen.findByText('Controlled mutation rejection');expect(state.success).not.toHaveBeenCalled();}
     await act(async () => {await new Promise(resolve => setTimeout(resolve, 0));});
+    if (journey.mutation === "updateEmployeeSalaryComponent" || journey.mutation === "archiveEmployeeSalaryComponent") {
+      expect(state.mutations.decideComponentReview).not.toHaveBeenCalled();
+      if (journey.success) {
+        expect(state.success).toHaveBeenCalledWith("Salary component submitted for independent review");
+        await waitFor(() => expect(state.reviews.mock.calls.length).toBeGreaterThan(1));
+      }
+    }
     for (const consumer of observed) {
       const refreshed = journey.success && journey.affected.includes(consumer.kind);
       expect(consumer.read).toHaveBeenCalledTimes(refreshed ? 1 : 0);
@@ -353,15 +409,24 @@ async function readyInquiries() {
   await screen.findAllByText(token("salary-components"));
   for (const kind of ["salary", "wps"] as const) await inquiryView(kind).findByText("1 matching permitted employees");
 }
+function enterDecisionReason(dialog: HTMLElement) {
+  const approve = within(dialog).getByRole("button", {name: "Approve and apply"});
+  expect(approve).toHaveProperty("disabled", true);
+  expect(within(dialog).getByText(/AED 300\.00/)).toBeTruthy();
+  expect(within(dialog).getByText(/AED 400\.00/)).toBeTruthy();
+  fireEvent.change(within(dialog).getByLabelText("Decision reason"), {target: {value: "Verified effective terms"}});
+}
 async function openPayrollSave(journey: MutationJourney) {
-  fireEvent.click((journey.section ? section(journey.section) : screen).getByRole("button", {name: journey.button}));
-  const dialog = await screen.findByRole("dialog", {name: journey.dialog!}), save = within(dialog).getByRole("button", {name: /^Save /});
+  fireEvent.click(await (journey.section ? section(journey.section) : screen).findByRole("button", {name: journey.button}));
+  const dialog = await screen.findByRole("dialog", {name: journey.dialog!}), save = within(dialog).getByRole("button", {name: journey.submit ?? /^Save /});
+  if (journey.mutation === "decideComponentReview") enterDecisionReason(dialog);
   await waitFor(() => expect((save as HTMLButtonElement).disabled).toBe(false));
   return {dialog, save};
 }
 type InquiryPending = {input: PayrollInquiryCriteria; signal: AbortSignal; finish: (page: ReturnType<typeof payrollInquiryPage>) => void};
-const inquirySaveJourneys = mutationJourneys.filter(j => ["updateEmployeeSalaryComponent", "createOrUpdateEmployeePayrollProfile", "createOrUpdateEmployeeWpsProfile"].includes(j.mutation));
+const inquirySaveJourneys = mutationJourneys.filter(j => ["decideComponentReview", "createOrUpdateEmployeePayrollProfile", "createOrUpdateEmployeeWpsProfile"].includes(j.mutation));
 it.each(inquirySaveJourneys)("$name reaches the actual inquiry A→B→A debounce race without replaying its confirmed write", async journey => {
+  if (journey.mutation === "decideComponentReview") showProposal();
   let finishWrite!: (result: {success: boolean}) => void;
   state.mutations[journey.mutation].mockImplementation(() => new Promise(resolve => {finishWrite = resolve;}));
   const view = mountWithInquiries(); await readyInquiries();
@@ -389,7 +454,8 @@ it.each(inquirySaveJourneys)("$name reaches the actual inquiry A→B→A debounc
     // modal. Its sibling controls stay inaccessible until confirmed save closes it.
     fireEvent.click((journey.section ? section(journey.section) : screen).getByRole("button", {name: journey.button}));
     await act(async () => {await vi.advanceTimersByTimeAsync(5);});
-    const dialog = screen.getByRole("dialog", {name: journey.dialog!}), save = within(dialog).getByRole("button", {name: /^Save /});
+    const dialog = screen.getByRole("dialog", {name: journey.dialog!}), save = within(dialog).getByRole("button", {name: journey.submit ?? /^Save /});
+    if (journey.mutation === "decideComponentReview") enterDecisionReason(dialog);
     // Component detail opens the dialog asynchronously; allow the subsequently
     // mounted choice reader's notification before using its enabled Save control.
     await act(async () => {await vi.advanceTimersByTimeAsync(5);});
@@ -429,9 +495,10 @@ it.each(inquirySaveJourneys)("$name reaches the actual inquiry A→B→A debounc
   } finally {view.unmount(); view.client.clear(); vi.useRealTimers();}
 });
 it.each((["salary", "wps"] as const).flatMap(kind => ([403, 503, "malformed"] as const).map(failure => ({kind, failure}))))(
-  "confirmed component save plus $kind $failure read failure never becomes a failed/uncertain business write",
+  "confirmed component approval plus $kind $failure read failure never becomes a failed/uncertain business write",
   async ({kind, failure}) => {
-    const journey = inquirySaveJourneys.find(j => j.mutation === "updateEmployeeSalaryComponent")!;
+    showProposal();
+    const journey = inquirySaveJourneys.find(j => j.mutation === "decideComponentReview")!;
     const view = mountWithInquiries(); await readyInquiries(); const {save} = await openPayrollSave(journey);
     state.inquiry.mockImplementation(async (input: PayrollInquiryCriteria) => {
       const page = payrollInquiryPage(input, {first: 51, count: 1});
@@ -466,7 +533,7 @@ it.each((["salary", "wps"] as const).flatMap(kind => ([403, 503, "malformed"] as
   },
 );
 it.each(["rejected", "unknown"] as const)("%s component write retains its draft and never notifies actual inquiry consumers", async outcome => {
-  const journey = inquirySaveJourneys.find(j => j.mutation === "updateEmployeeSalaryComponent")!;
+  const journey = mutationJourneys.find(j => j.mutation === "updateEmployeeSalaryComponent")!;
   const view = mountWithInquiries(); await readyInquiries(); const {dialog, save} = await openPayrollSave(journey);
   fireEvent.change(within(dialog).getByLabelText("Notes"), {target: {value: "Unsaved inquiry isolation draft"}});
   const original = (["salary", "wps"] as const).map(kind => ({kind, query: view.client.getQueryCache().find({queryKey: [...payrollInquiryPrefix(kind), payrollInquiryIdentity(context)], exact: false})!}));

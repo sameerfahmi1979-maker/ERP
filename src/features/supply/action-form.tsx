@@ -43,6 +43,14 @@ export function SupplyForm({ parent, family, action, title, fields, constants, t
     void command.submit({ parent, family, action, nonce: crypto.randomUUID(), data: transform ? transform(data) : data }, form);
   }
 
+  const receipt = command.receipt;
+  const confirmation = receipt && (family === "stock" && receipt.decision
+    ? receipt.posted ? `Posted adjustment #${receipt.id}` : receipt.decision === "rejected"
+      ? `Rejected adjustment #${receipt.id}` : `Approved adjustment #${receipt.id}. Stock posting is pending.`
+    : family === "fuel" && receipt.verified
+      ? `Verified voucher #${receipt.id}. No stock or cost was posted.`
+      : `Saved reference #${receipt.id}`);
+
   return <form onSubmit={submit} className="space-y-3">
     <fieldset disabled={command.blocked} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {fields.map(field => <label key={field.key} className="grid content-start gap-1.5 text-sm font-medium">
@@ -63,6 +71,6 @@ export function SupplyForm({ parent, family, action, title, fields, constants, t
         </Button>
       </div>
     </fieldset>
-    <OperationsCommandStatus command={command} saved={command.receipt ? `Saved reference #${command.receipt.id}` : undefined} />
+    <OperationsCommandStatus command={command} saved={confirmation} />
   </form>;
 }

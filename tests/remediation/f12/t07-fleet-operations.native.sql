@@ -289,6 +289,15 @@ BEGIN
   RAISE EXCEPTION 'Superseded paper authorized dispatch';
  EXCEPTION WHEN SQLSTATE 'PT409' THEN NULL; END;
  step:=step||jsonb_build_object('issue',current_paper);
+ BEGIN
+  RESET ROLE;
+  UPDATE public.dms_documents SET expiry_date=(now() AT TIME ZONE 'Asia/Dubai')::date-1 WHERE id=990102;
+  SET LOCAL ROLE authenticated;
+  PERFORM pg_temp.t07_command(job,'start',step);
+  RAISE EXCEPTION 'T20 dispatched after the pre-trip original expired';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+  IF SQLERRM NOT LIKE 'Issue the current assignment order%' THEN RAISE; END IF;
+ END;
  PERFORM pg_temp.t06_actor(4);
  hold_id:=(public.t06_fleet_command(pg_temp.t06_op(91),980101,'place-hold','{"kind":"workshop","reason":"Synthetic safety hold"}')->>'id')::bigint;
  PERFORM pg_temp.t06_actor(1);
@@ -375,6 +384,20 @@ BEGIN
  PERFORM pg_temp.t06_actor(7);
  PERFORM pg_temp.t07_command(o,'approve-handover',jsonb_build_object('assignment',a));
  PERFORM pg_temp.t06_actor(1);
+ RESET ROLE;
+ UPDATE public.user_roles SET is_active=false WHERE owner_company_id=920001
+   AND user_profile_id=(SELECT id FROM public.user_profiles WHERE auth_user_id='98000000-0000-4000-8000-000000000007');
+ SET LOCAL ROLE authenticated;
+ BEGIN
+   PERFORM pg_temp.t07_command(o,'start',packet);
+   RAISE EXCEPTION 'T20 handover reused a revoked reviewer';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+   IF SQLERRM NOT LIKE 'Review current independent%' THEN RAISE; END IF;
+ END;
+ RESET ROLE;
+ UPDATE public.user_roles SET is_active=true WHERE owner_company_id=920001
+   AND user_profile_id=(SELECT id FROM public.user_profiles WHERE auth_user_id='98000000-0000-4000-8000-000000000007');
+ SET LOCAL ROLE authenticated;
  PERFORM pg_temp.t07_command(o,'start',packet);
  PERFORM pg_temp.t07_command(o,'record-sheet',jsonb_build_object('assignment',a,'evidence',pg_temp.t07_packet(990203,'SHEET-01'),
    'lines',jsonb_build_array(
@@ -397,14 +420,6 @@ BEGIN
  result:=public.t07_fleet_operation_detail(o);
  IF result->'assignments'->0->>'state'<>'active' OR (result->'rental_events') @> '[{"kind":"supplier-stop"}]'
  THEN RAISE EXCEPTION 'Off-hire or customer clock stopped supplier or physical custody'; END IF;
- PERFORM pg_temp.t06_actor(7);
- PERFORM pg_temp.t07_command(o,'extend-rental',jsonb_build_object('assignment',a,'until',rental_end+interval '1 hour',
-    'evidence',pg_temp.t07_packet(990208,'EXTENSION-01')));
- result:=public.t07_fleet_operation_detail(o)->'assignments'->0;
- IF (result->>'until')::timestamptz<>rental_end OR (result->>'planned_return')::timestamptz<>rental_end+interval '1 hour'
- THEN RAISE EXCEPTION 'Extension overwrote the original assignment window'; END IF;
- PERFORM pg_temp.t06_actor(1);
-
  RESET ROLE;
  SELECT id INTO grant_id FROM public.currencies WHERE currency_code='AED';
  SET LOCAL ROLE authenticated;
@@ -413,7 +428,27 @@ BEGIN
    'rate',1000,'ceiling',40,'unit','hour','from','2026-01-01','until','2027-01-01'))->>'event_id')::bigint;
  PERFORM pg_temp.t06_actor(7);
  PERFORM public.t07_review_rental(gen_random_uuid(),o,'approve-terms',jsonb_build_object('id',reviewed,'reason','Independent review'));
+ BEGIN
+   PERFORM pg_temp.t07_command(o,'extend-rental',jsonb_build_object('assignment',a,'terms',reviewed,'until',rental_end+interval '1 hour',
+     'evidence',pg_temp.t07_packet(990208,'EXTENSION-01')));
+   RAISE EXCEPTION 'Extension exceeded the reviewed hourly LPO ceiling';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+   IF SQLERRM NOT LIKE 'Review the extension against%' THEN RAISE; END IF;
+ END;
+ BEGIN
+   PERFORM pg_temp.t07_command(o,'extend-rental',jsonb_build_object('assignment',a,'until',rental_end+interval '1 minute',
+     'evidence',pg_temp.t07_packet(990208,'EXTENSION-01')));
+   RAISE EXCEPTION 'Extension accepted unspecified rental terms';
+ EXCEPTION WHEN SQLSTATE 'PT409' THEN
+   IF SQLERRM NOT LIKE 'Review current approved terms%' THEN RAISE; END IF;
+ END;
+ PERFORM pg_temp.t07_command(o,'extend-rental',jsonb_build_object('assignment',a,'terms',reviewed,'until',rental_end+interval '1 minute',
+    'evidence',pg_temp.t07_packet(990208,'EXTENSION-01')));
+ result:=public.t07_fleet_operation_detail(o)->'assignments'->0;
+ IF (result->>'until')::timestamptz<>rental_end OR (result->>'planned_return')::timestamptz<>rental_end+interval '1 minute'
+ THEN RAISE EXCEPTION 'Extension overwrote the original assignment window'; END IF;
  PERFORM pg_temp.t06_actor(1);
+
  s1:=(public.t07_review_rental(gen_random_uuid(),o,'prepare-statement',jsonb_build_object('terms',reviewed,'quantity',0.02,
     'usage',jsonb_build_array(usage_a),'reason','Verified billable hours'))->>'event_id')::bigint;
  RESET ROLE;

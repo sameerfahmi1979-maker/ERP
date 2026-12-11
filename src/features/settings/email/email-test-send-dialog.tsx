@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ERPChildDialogForm } from "@/components/erp/erp-child-dialog-form";
+import { PROVIDER_TEST } from "@/lib/email/test-message";
 import { sendTestEmail } from "@/server/actions/settings/email-settings";
 
 interface EmailTestSendDialogProps {
@@ -33,9 +34,8 @@ function EmailTestSendSession({
   onSuccess,
 }: EmailTestSendDialogProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [toEmail, setToEmail] = useState(defaultRecipient ?? "");
-  const [subject, setSubject] = useState("ALGT ERP Email Test");
-  const [message, setMessage] = useState("This is a test email from ALGT ERP Email Settings.");
+  const toEmail = defaultRecipient ?? "";
+  const {subject, message} = PROVIDER_TEST;
   const [result, setResult] = useState<{ ok: boolean; message: string; durationMs?: number } | null>(null);
   const [uncertain, setUncertain] = useState(false);
   const flight = useRef(false);
@@ -46,14 +46,8 @@ function EmailTestSendSession({
   const router = useRouter();
   const display = (effect: () => void) => { try { effect(); } catch { if (alive.current) setDisplayError(true); } };
 
-  const reset = () => {
-    setToEmail(defaultRecipient ?? "");
-    setSubject("ALGT ERP Email Test");
-    setMessage("This is a test email from ALGT ERP Email Settings.");
-  };
-
   const handleClose = (v: boolean) => {
-    if (!isSubmitting) { if (!v) reset(); display(() => onOpenChange(v)); }
+    if (!isSubmitting) display(() => onOpenChange(v));
   };
 
   const handleSubmit = async () => {
@@ -99,7 +93,7 @@ function EmailTestSendSession({
       mode="add"
       size="md"
       isSubmitting={isSubmitting}
-      submitDisabled={uncertain || result?.ok === true}
+      submitDisabled={!toEmail || uncertain || result?.ok === true}
       isDirty={result ? false : undefined}
       onSubmit={handleSubmit}
       submitLabel="Send Test Email"
@@ -131,8 +125,8 @@ function EmailTestSendSession({
             id="to-email"
             type="email"
             value={toEmail}
-            onChange={(e) => setToEmail(e.target.value)}
-            placeholder="recipient@company.com"
+            readOnly
+            placeholder="Configure the provider’s test recipient first"
           />
         </div>
 
@@ -141,7 +135,7 @@ function EmailTestSendSession({
           <Input
             id="test-subject"
             value={subject}
-            onChange={(e) => setSubject(e.target.value)}
+            readOnly
             maxLength={500}
           />
         </div>
@@ -151,7 +145,7 @@ function EmailTestSendSession({
           <Textarea
             id="test-message"
             value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            readOnly
             rows={3}
             maxLength={4000}
           />

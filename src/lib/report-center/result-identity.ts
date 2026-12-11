@@ -7,6 +7,6 @@ export function collectedCompanyIds(data: ReportDataResult): number[] {
  return [...new Set(ids as number[])].sort((a,b)=>a-b);
 }
 export function reportAuthorityIdentity(ctx:AuthContext):string{
- return JSON.stringify([ctx.profile?.id,ctx.isAccountActive,ctx.profile?.owner_company_id,ctx.profile?.branch_id,
-  [...ctx.permissionCodes].sort(),[...(ctx.roleAssignments??[])].map(a=>[a.roleCode,a.ownerCompanyId,a.branchId,[...a.permissionCodes].sort()]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))]);
+ return JSON.stringify([ctx.profile?.id,ctx.profile?.auth_user_id,ctx.isAccountActive,ctx.profile?.must_change_password,ctx.profile?.owner_company_id,ctx.profile?.branch_id,
+  [...ctx.permissionCodes].sort(),[...(ctx.globalPermissionCodes??[])].sort(),[...(ctx.roleAssignments??[])].map(a=>[a.roleId,a.roleCode,a.ownerCompanyId,a.branchId,[...a.permissionCodes].sort()]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))]);
 }

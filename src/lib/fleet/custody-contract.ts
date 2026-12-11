@@ -64,7 +64,7 @@ export const custodyWorkspace = z.object({
   loans: z.array(z.object({
     id: fleetId, commitment: fleetId.nullable(), revision: fleetId.nullable(),
     employee_name: z.string(), site_name: z.string(), start: time, until: time,
-    status: z.enum(["pending", "approved"]),
+    status: z.enum(["pending", "approved"]), can_review: z.boolean().default(false),
   })).max(30),
   holds: z.array(z.object({
     id: fleetId, kind, placed_at: time, released_at: time.nullable(), reason: z.string().nullable(),

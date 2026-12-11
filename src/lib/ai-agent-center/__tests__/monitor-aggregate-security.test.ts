@@ -88,7 +88,7 @@ describe("Agent Center aggregate monitor authorization", () => {
     const result = await readAgentCenterSnapshot(scope);
 
     expect(rpc).toHaveBeenNthCalledWith(2, "dms_agent_center_monitor", {
-      p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false,
+      p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false, p_activity: true,
     });
     expect(result).toMatchObject({
       success: true,
@@ -134,8 +134,18 @@ describe("Agent Center aggregate monitor authorization", () => {
     readResult(snapshot);
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
 
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: true, data: snapshot });
-    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc).toHaveBeenCalledTimes(3);
+  });
+
+  it("falls back to the older scoped monitor without inventing worker completions", async () => {
+    readResult(workflowSnapshot());
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
+    readResult(telemetry());
+    const result = await readAgentCenterSnapshot(scope);
+    expect(rpc.mock.calls[2][1]).not.toHaveProperty("p_activity");
+    expect(result.success && result.data.monitor?.runtimes[0].lastWorkAt).toBeUndefined();
   });
 
   it("never exposes aggregate telemetry as authority to control any worker", async () => {

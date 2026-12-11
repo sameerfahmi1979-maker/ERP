@@ -199,7 +199,7 @@ export function DmsArchiveTable({
 
   function handleUnarchive(doc: ArchivedDocumentRow) {
     startTransition(async () => {
-      const result = await unarchiveDmsDocument(doc.id);
+      const result = await unarchiveDmsDocument(doc.id, doc.updated_at);
       if (result.success) {
         invalidateDmsDocuments(queryClient);
         invalidateDmsDashboard(queryClient);

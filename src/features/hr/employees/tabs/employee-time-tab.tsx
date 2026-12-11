@@ -472,9 +472,15 @@ function OvertimeSection({employeeId,authContext,canManage,onChildOpen,onSubject
                         </HrIconButton>
                       </>
                     )}
-                    <HrIconButton aria-label="Archive record" size="sm" variant="ghost" className="h-7 px-2 text-destructive" onClick={() => handleArchive(row.id)} disabled={isPending || !admission.ready}>
-                      <Archive className="h-3.5 w-3.5" />
-                    </HrIconButton>
+                    {row.approval_status === "approved" ? (
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={!admission.ready} onClick={() => void openRecord(row.id)}>
+                        Correct hours
+                      </Button>
+                    ) : (
+                      <HrIconButton aria-label="Archive record" size="sm" variant="ghost" className="h-7 px-2 text-destructive" onClick={() => handleArchive(row.id)} disabled={isPending || !admission.ready}>
+                        <Archive className="h-3.5 w-3.5" />
+                      </HrIconButton>
+                    )}
                   </div>
                 )}
               </div>

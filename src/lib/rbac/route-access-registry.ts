@@ -163,6 +163,7 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
   "/admin/master-data/uom/conversions":           { requiredAnyPermissions: ["master_data.uom.view", "master_data.uom.manage"] },
 
   // â”€â”€ Administration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  "/admin/global-approvals": { requiredAnyPermissions: ["dms.approvals.view", "dms.approvals.act", "dms.approvals.admin", "dms.documents.approve", "dms.admin", "hr.actions.view", "hr.leave.manage", "hr.attendance.manage", "fleet.allowance.approve", "workshop.jobs.release", "hr.recovery.review", "hr.recovery.accounts", "hr.payroll.run.approve", "hr.exit.settlement.approve"] },
   "/admin/users":                                 { requiredPermission: "users.view" },
   "/admin/organizations":                         { requiredPermission: "organizations.view" },
   "/admin/branches":                              { requiredPermission: "branches.view" },

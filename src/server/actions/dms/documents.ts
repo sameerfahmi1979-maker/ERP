@@ -583,15 +583,16 @@ export async function updateDmsDocument(
 
 // ── archiveDmsDocument ────────────────────────────────────────────────────────
 
-export async function archiveDmsDocument(id: number): Promise<ActionResult> {
+export async function archiveDmsDocument(id: number, reviewedAt: string): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.archive") && !hasPermission(ctx, "dms.admin")) {
+    if (!ctx.profile || !ctx.isAccountActive || ctx.profile.must_change_password ||
+        (!hasPermission(ctx, "dms.documents.archive") && !hasPermission(ctx, "dms.admin"))) {
       return { success: false, error: "Permission denied" };
     }
 
     const supabase = await createClient();
-    const result=await changeDocumentArchive(supabase,id,true);
+    const result=await changeDocumentArchive(supabase,id,true,reviewedAt);
     if(result.success){try{revalidateDmsDocuments(id);}catch{/* A cache failure cannot undo the confirmed transaction. */}}
     return result;
   } catch (err) {
@@ -602,15 +603,16 @@ export async function archiveDmsDocument(id: number): Promise<ActionResult> {
 
 // ── unarchiveDmsDocument ──────────────────────────────────────────────────────
 
-export async function unarchiveDmsDocument(id: number): Promise<ActionResult> {
+export async function unarchiveDmsDocument(id: number, reviewedAt: string): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.archive") && !hasPermission(ctx, "dms.admin")) {
+    if (!ctx.profile || !ctx.isAccountActive || ctx.profile.must_change_password ||
+        (!hasPermission(ctx, "dms.documents.archive") && !hasPermission(ctx, "dms.admin"))) {
       return { success: false, error: "Permission denied" };
     }
 
     const supabase = await createClient();
-    const result=await changeDocumentArchive(supabase,id,false);
+    const result=await changeDocumentArchive(supabase,id,false,reviewedAt);
     if(result.success){try{revalidateDmsDocuments(id);}catch{/* Confirmed receipt wins. */}}
     return result;
   } catch (err) {

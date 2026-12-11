@@ -37,7 +37,7 @@ vi.mock("@/lib/auth/security-email", () => ({ sendSecurityTemplate: vi.fn() }));
 vi.mock("next/cache", () => ({ revalidatePath: m.revalidate }));
 vi.mock("@/lib/logger", () => ({ logger: { error: vi.fn(), warn: vi.fn() } }));
 
-import { adminUpdateUserProfile, assignRoleToUser, removeRoleFromUser } from "@/server/actions/users";
+import { adminUpdateUserProfile, assignRoleToUser, removeRoleFromUser, decideAdminAccess } from "@/server/actions/users";
 
 const currentVersion = "2026-11-22T12:00:00+00:00";
 const earlierVersion = "2026-11-22T11:00:00+00:00";
@@ -212,4 +212,64 @@ it("requires a confirmed removal and preserves last-administrator failure", asyn
     action: "LAST_ADMIN_GUARD_TRIGGERED", entity_id: 49,
   }));
   expect(m.revalidate).not.toHaveBeenCalled();
+});
+
+const reviewId = "fd31a428-7f45-4f43-becb-8598674b7c6a";
+
+it("rejects self-grants and orphan branches before dispatch", async () => {
+  expect((await assignRoleToUser({ ...assignment, user_profile_id: 5 })).success).toBe(false);
+  expect((await assignRoleToUser({ ...assignment, owner_company_id: null })).success).toBe(false);
+  expect(m.rpc).not.toHaveBeenCalled();
+});
+
+it("reports a pending independent request separately from an assignment receipt", async () => {
+  m.rpc.mockResolvedValueOnce({ data: null, error: { code: "PT428" } })
+    .mockResolvedValueOnce({ data: reviewId, error: null });
+  expect(await assignRoleToUser(assignment)).toMatchObject({ success: false, pendingReview: reviewId });
+  expect(m.rpc).toHaveBeenLastCalledWith("erp_request_admin_access", {
+    p_target: 13, p_role: 5, p_company: 7, p_branch: 9, p_version: null,
+  });
+  expect(m.revalidate).not.toHaveBeenCalled();
+});
+
+it("cannot erase a branch with only branch authority or combine companies", async () => {
+  m.getAuthContext.mockResolvedValue({
+    profile: { id: 5 }, isAccountActive: true, permissionCodes: ["users.update"],
+    roleAssignments: [
+      { roleId: 1, roleCode: "editor", ownerCompanyId: 7, branchId: 9, permissionCodes: ["users.update"] },
+      { roleId: 2, roleCode: "reader", ownerCompanyId: 8, branchId: null, permissionCodes: ["users.view"] },
+    ],
+  });
+  const base = { id: 13, expected_updated_at: currentVersion, branch_id: null };
+  expect((await adminUpdateUserProfile(base)).success).toBe(false);
+  expect((await adminUpdateUserProfile({ ...base, owner_company_id: 8 })).success).toBe(false);
+  expect(m.rpc.mock.calls.map(([name]) => name)).toEqual(["administrator_can_manage_identity", "administrator_can_manage_identity"]);
+  expect(m.update).not.toHaveBeenCalled();
+});
+
+it("requests a transfer bound to the current revision without changing the profile", async () => {
+  m.getAuthContext.mockResolvedValue({
+    profile: { id: 5 }, isAccountActive: true, permissionCodes: ["users.update"],
+    roleAssignments: [{ roleId: 1, roleCode: "editor", ownerCompanyId: 7, branchId: null, permissionCodes: ["users.update"] }],
+  });
+  m.rpc.mockResolvedValueOnce({ data: true, error: null }).mockResolvedValueOnce({ data: reviewId, error: null });
+  const result = await adminUpdateUserProfile({ id: 13, expected_updated_at: currentVersion, branch_id: null });
+  expect(result).toMatchObject({ success: false, pendingReview: reviewId });
+  expect(m.rpc).toHaveBeenLastCalledWith("erp_request_admin_access", {
+    p_target: 13, p_role: null, p_company: 7, p_branch: null, p_version: currentVersion,
+  });
+  expect(m.update).not.toHaveBeenCalled();
+});
+
+it("requires a reason and a matching decision receipt", async () => {
+  m.getAuthContext.mockResolvedValue({
+    profile: { id: 5 }, isAccountActive: true, permissionCodes: ["users.view", "users.roles.assign"],
+  });
+  expect((await decideAdminAccess(reviewId, true, "   ")).success).toBe(false);
+  expect(m.rpc).not.toHaveBeenCalled();
+  m.rpc.mockResolvedValueOnce({ data: "rejected", error: null }).mockResolvedValueOnce({ data: "approved", error: null });
+  expect((await decideAdminAccess(reviewId, true, "Checked scope")).success).toBe(false);
+  expect(m.revalidate).not.toHaveBeenCalled();
+  expect((await decideAdminAccess(reviewId, true, "Checked scope")).success).toBe(true);
+  expect(m.revalidate).toHaveBeenCalledOnce();
 });

@@ -29,7 +29,7 @@ export const disciplinarySummaryFetcher: ReportFetcher = {
       .from("employee_disciplinary_records")
       .select(
         `id, employee_id, disciplinary_type, incident_date, record_date, severity, subject, status,
-         acknowledged_by_employee, creates_operational_block,
+         acknowledged_by_employee, employee_ack_profile_id, delivered_at, creates_operational_block,
          employee:employees(
            employee_code, full_name_en, owner_company_id,
            department:departments(department_name_en),
@@ -60,7 +60,8 @@ export const disciplinarySummaryFetcher: ReportFetcher = {
         incident_date: r.incident_date ?? "",
         record_date: r.record_date,
         status: r.status,
-        acknowledged: r.acknowledged_by_employee ? "Yes" : "No",
+        delivery_recorded: r.delivered_at ? "Yes" : "No",
+        acknowledged: r.employee_ack_profile_id ? "Yes" : r.acknowledged_by_employee ? "Legacy entry (unverified)" : "No",
         creates_block: r.creates_operational_block ? "Yes" : "No",
         owner_company_id: emp?.owner_company_id ?? 0,
       };
@@ -72,7 +73,7 @@ export const disciplinarySummaryFetcher: ReportFetcher = {
       columns: [
         "employee_code", "employee_name", "company", "department",
         "disciplinary_type", "severity", "subject",
-        "incident_date", "record_date", "status", "acknowledged", "creates_block",
+        "incident_date", "record_date", "status", "delivery_recorded", "acknowledged", "creates_block",
       ],
       rows,
       meta: { total: rows.length, ownerCompanyIds },

@@ -15,6 +15,7 @@
  *  - createAdminClient() is NEVER used for user-facing searches.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
@@ -221,11 +222,12 @@ export async function extractDmsSearchIntent(
       },
     });
 
+    await verifySearchDelivery(ctx);
     return { success: true, data: validated.data as DmsSearchIntent };
-  } catch (err) {
+  } catch {
     return {
       success: false,
-      error: err instanceof Error ? err.message : "AI intent extraction failed.",
+      error: "AI intent extraction failed.",
     };
   }
 }
@@ -262,6 +264,15 @@ export async function searchDmsDocumentsByIntent(
     return { success: false, error: "Permission denied." };
   }
 
+  return readIntentResults(ctx, intent, paging, scope, subjectInput, withOrigins);
+}
+
+// Keep audit I/O inside the delivery boundary. The optional callback is
+// server-local and cannot be supplied by callers of either Server Action.
+async function readIntentResults(
+  ctx: Awaited<ReturnType<typeof getAuthContext>>, intent: DmsSearchIntent, paging: unknown,
+  scope: unknown, subjectInput: unknown, withOrigins: boolean, audit?: (count: number) => Promise<void>,
+): Promise<ActionResult<DmsAiSearchResult[]>> {
   const parsedIntent = SearchIntentSchema.safeParse(intent);
   if (!parsedIntent.success) return {success: false, error: "Invalid search filters."};
   const parsedPage=z.strictObject({page:z.number().int().min(1).max(100000).default(1),pageSize:z.number().int().min(1).max(100).default(MAX_RESULTS)}).safeParse(paging);
@@ -361,7 +372,9 @@ export async function searchDmsDocumentsByIntent(
       !intent.date_from &&
       !intent.date_to
     ) {
-      return { success: true, data: [] };
+      await audit?.(0);
+      await verifySearchDelivery(ctx);
+      return { success: true, data: [], totalCount: 0 };
     }
 
     const { data, error, count } = await query;
@@ -424,12 +437,19 @@ export async function searchDmsDocumentsByIntent(
       if(origins.error||!checked.success||checked.data.length!==ids.length||checked.data.some((hit,i)=>hit.id!==ids[i]))throw Error("Search source changed");
       results.forEach((hit,i)=>{hit.matchSource=checked.data[i].matchSource;});
     }
+    await audit?.(results.length);
     await verifySearchDelivery(ctx);
+    // Subject membership, classification and source content can change
+    // without any change to the caller's assignment graph.
+    const current = await query.abortSignal(AbortSignal.timeout(15_000));
+    if (current.error || current.count !== count || !isDeepStrictEqual(current.data, data)) {
+      return { success: false, error: "Search access or results changed. Please retry." };
+    }
     return { success: true, data: results,totalCount:count };
   } catch (err) {
     return {
       success: false,
-      error: err instanceof SearchClarification?err.message:err instanceof Error ? err.message : "Search failed.",
+      error: err instanceof SearchClarification ? err.message : "Search could not be verified. Please retry.",
     };
   }
 }
@@ -463,22 +483,17 @@ export async function askDmsDocumentsQuestion(question: string,scope:unknown={},
   }
 
   const intent = intentResult.data;
-  const searchResult = await searchDmsDocumentsByIntent(intent,paging,scope,subject,withOrigins);
+  const searchResult = await readIntentResults(ctx, intent, paging ?? { page: 1, pageSize: MAX_RESULTS },
+    scope, subject, withOrigins, async (count) => {
+      await logAudit({
+        module_code: "DMS", action: "dms_ai_search_used", entity_name: "dms_documents",
+        entity_id: null, entity_reference: "",
+        new_values: { result_count: count, question_char_count: question.length },
+      });
+    });
   if (!searchResult.success) {
     return { success: false, error: searchResult.error ?? "Search failed." };
   }
-
-  await logAudit({
-    module_code: "DMS",
-    action: "dms_ai_search_used",
-    entity_name: "dms_documents",
-    entity_id: null,
-    entity_reference: "",
-    new_values: {
-      result_count: searchResult.data?.length ?? 0,
-      question_char_count: question.length,
-    },
-  });
 
   return {
     success: true,

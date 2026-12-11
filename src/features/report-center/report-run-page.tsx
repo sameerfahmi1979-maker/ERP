@@ -306,26 +306,37 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
     }
   }, [cleanFilters, isCurrent, outputSequence, ownerDenied, registryEntry.report_code, runResult, selectedTemplateId, setViewField]);
 
-  const loadFreshOutput = async (format: "pdf" | "excel" | "csv" | "print" | "email") => {
+  const loadFreshOutput = async (format: "pdf" | "excel" | "csv" | "print" | "email", emailAttachmentFormat?: "pdf" | "excel" | "csv") => {
     if (!canUseOutput()) throw Error("Run the report again before exporting.");
+    const retire = (message: string): never => {
+      if (canUseOutput()) {
+        runSequence.current++;
+        acceptedFilterRevision.current = null;
+        setViewField("runResult", null);
+        setViewField("resolvedBranding", undefined);
+        setViewField("error", message);
+      }
+      throw Error(message);
+    };
     const fresh = await runReportAction({
       reportCode: registryEntry.report_code,
       outputFormat: format,
+      ...(emailAttachmentFormat ? {emailAttachmentFormat} : {}),
       filters: cleanFilters,
       templateId: runResult?.resolvedTemplateId ?? selectedTemplateId,
-    });
+    }).catch(() => retire("Report access could not be verified. Run the report again."));
     if (!canUseOutput()) throw Error("Run the report again before exporting.");
-    if (!fresh.success || !fresh.data?.data) throw Error(fresh.error ?? "Current report export authority could not be verified.");
+    if (!fresh.success || !fresh.data?.data) return retire(fresh.error ?? "Current report export authority could not be verified.");
     if (fresh.data.resolvedTemplateId !== runResult?.resolvedTemplateId ||
         fresh.data.analyticalBrandingVersion !== runResult?.analyticalBrandingVersion) {
-      throw Error("Report branding changed. Run the report again.");
+      return retire("Report branding changed. Run the report again.");
     }
     if (fresh.data.analyticalBrandingCanSign !== true && resolvedBranding &&
         (resolvedBranding.showStamp || resolvedBranding.showSignatory || resolvedBranding.stampUrl ||
           resolvedBranding.signatureUrl || resolvedBranding.signatoryName || resolvedBranding.signatoryTitleEn)) {
-      throw Error("Report signing access changed. Run the report again.");
+      return retire("Report signing access changed. Run the report again.");
     }
-    return {data: fresh.data.data, runId: fresh.data.runId};
+    return {data: fresh.data.data, runId: fresh.data.runId, emailArtifact: fresh.data.emailArtifact};
   };
 
   const handleExport = async (format: "pdf" | "excel" | "csv" | "print") => {
@@ -353,13 +364,9 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
 
     setViewField("isExporting", true);
     try {
-      let data = runResult.data;
-      if (analytical) {
-        const fresh = await loadFreshOutput(format);
-        if (!canUseOutput()) return;
-        data = fresh.data;
-      }
-      const { columns, rows } = data;
+      const fresh = await loadFreshOutput(format);
+      if (!canUseOutput()) return;
+      const { columns, rows } = fresh.data;
 
       const activeColumns = visibleColumns
         ? columns.filter((col) => visibleColumns.includes(col))
@@ -662,7 +669,7 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
             isExporting={isExporting}
             runId={runResult.runId}
             resolvedBranding={resolvedBranding}
-            loadEmailReport={analytical ? () => loadFreshOutput("email") : undefined}
+            loadEmailReport={format => loadFreshOutput("email", format)}
           />
           {runResult.redactionSummary?.wasRedacted && (
             <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 flex items-center gap-2">

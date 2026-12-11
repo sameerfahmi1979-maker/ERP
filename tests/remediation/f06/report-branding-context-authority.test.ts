@@ -20,7 +20,7 @@ import { brandingPermission } from '@/lib/branding/asset-permissions';
 const actor = (company: number | null = 1, permissions = ['reports.view'], branch: number | null = null) => ({
   isAccountActive: true, profile: { id: 11, must_change_password: false }, roleCodes: ['synthetic'],
   permissionCodes: [...permissions], globalPermissionCodes: company === null && branch === null ? [...permissions] : [],
-  roleAssignments: [{ roleCode: 'synthetic', ownerCompanyId: company, branchId: branch, permissionCodes: [...permissions] }],
+  roleAssignments: [{ roleId: 101, roleCode: 'synthetic', ownerCompanyId: company, branchId: branch, permissionCodes: [...permissions] }],
 }) as unknown as AuthContext;
 const registry = (strategy = 'auto_by_owner_company', template: number | null = null) => ({
   branding_strategy: strategy, default_template_id: template,
@@ -153,7 +153,8 @@ it('transport and storage exceptions are not returned as private error details',
 });
 it('same-company signing returns governed URLs while a foreign signing role cannot be borrowed', async () => {
   const ctx = actor();
-  ctx.roleAssignments!.push({ ...ctx.roleAssignments![0], ownerCompanyId: 2, permissionCodes: ['reports.sign'] });
+  ctx.roleAssignments!.push({ ...ctx.roleAssignments![0], roleId: 102, roleCode: 'synthetic_signer', ownerCompanyId: 2, permissionCodes: ['reports.sign'] });
+  ctx.roleCodes.push('synthetic_signer');
   ctx.permissionCodes.push('reports.sign');
   expect((await resolveReportBranding(input({ templateId: 21 }), ctx)).resolvedBrandingProfile?.signature_url).toBeNull();
   const signed = await resolveReportBranding(input({ templateId: 21 }), actor(1, ['reports.view', 'reports.sign']));

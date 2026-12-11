@@ -13,7 +13,7 @@ import RecordPage from '@/app/(protected)/admin/common-master-data/work-calendar
 import {LoadError} from '@/components/erp/load-error';
 const page=(id='8',mode='view')=>RecordPage({params:Promise.resolve({id}),searchParams:Promise.resolve({mode})});
 beforeEach(()=>{
- vi.clearAllMocks();const codes=['common_md.view','common_md.manage'];mock.ctx={profile:{id:1},isAccountActive:true,permissionCodes:codes,globalPermissionCodes:codes,roleCodes:[],roleAssignments:[{roleCode:'test',ownerCompanyId:null,branchId:null,permissionCodes:codes}]} as unknown as AuthContext;
+ vi.clearAllMocks();const codes=['common_md.view','common_md.manage'];mock.ctx={profile:{id:1},isAccountActive:true,permissionCodes:codes,globalPermissionCodes:codes,roleCodes:[],roleAssignments:[{roleId:1,roleCode:'test',ownerCompanyId:null,branchId:null,permissionCodes:codes}]} as unknown as AuthContext;
  mock.read.mockResolvedValue({success:true,data:{id:8,owner_company_id:1,workspace_revision:1}});mock.companies={data:[],error:null};
  mock.list.mockResolvedValue({success:true,data:[]});
  const query={select:()=>query,eq:()=>query,order:async()=>mock.companies};mock.client.mockResolvedValue({from:()=>query});
@@ -23,7 +23,7 @@ it('failed detail read is retryable and not a false 404',async()=>{mock.read.moc
 it('known missing detail returns not-found',async()=>{mock.read.mockResolvedValue({success:false,kind:'not_found'});await expect(page()).rejects.toThrow('NOT_FOUND');});
 it('denied detail renders access-denied rather than a missing record',async()=>{mock.read.mockResolvedValue({success:false,kind:'forbidden'});await expect(page()).rejects.toThrow('REDIRECT');expect(mock.redirect).toHaveBeenCalledWith('/access-denied');});
 it('company-scoped authority does not turn a global calendar editable',async()=>{
- mock.ctx={...mock.ctx,globalPermissionCodes:['common_md.view'],roleAssignments:[{roleCode:'test',ownerCompanyId:1,branchId:null,permissionCodes:['common_md.manage']}]};
+ mock.ctx={...mock.ctx,globalPermissionCodes:['common_md.view'],roleAssignments:[{roleId:1,roleCode:'test',ownerCompanyId:1,branchId:null,permissionCodes:['common_md.manage']}]};
  mock.read.mockResolvedValue({success:true,data:{id:8,owner_company_id:null}});expect((await page('8','edit')).props.mode).toBe('view');
 });
 it.each(['create','edit'])('%s organization lookup failure is not silently an empty form',async mode=>{

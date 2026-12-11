@@ -48,7 +48,14 @@ export const controlRequestSchema = z.union([
     dailyTime: timeOfDay.optional(),
     windowStart: timeOfDay.optional(),
     windowEnd: timeOfDay.optional(),
-  }),
+  }).refine(({ dailyTime, windowStart, windowEnd }) => {
+    if (!windowStart || !windowEnd) return !windowStart && !windowEnd;
+    if (windowStart === windowEnd) return false;
+    if (!dailyTime) return true;
+    return windowStart < windowEnd
+      ? dailyTime >= windowStart && dailyTime < windowEnd
+      : dailyTime >= windowStart || dailyTime < windowEnd;
+  }, { message: "Choose a valid working window containing the daily run." }),
 ]);
 
 export const controlStateSchema = z.strictObject({

@@ -84,7 +84,12 @@ BEGIN
     WHERE r.id=p_result AND r.suggested_document_type_id=p_type AND s.id=(pos->>'intakeId')::bigint
       AND s.owning_company_id=p_company AND s.owning_branch_id=p_branch AND j.created_by=a.actor_id
       AND NOT (a.actor_id=ANY(actors) OR v.actor_id=ANY(actors) OR s.uploaded_by=ANY(actors))
-      AND j.provider='openai' AND j.prompt_version='v3.8-source-dates' AND r.raw_response_json#>>'{dmsFourFill,promptVersion}'=j.prompt_version
+      -- Review revisions bind different extraction contracts. Never reinterpret
+      -- a retained /2 job or relabel its publication as current /3 evidence.
+      AND j.provider='openai' AND j.prompt_version=CASE v.receipt->>'revision'
+        WHEN 'dms-intake-review/2' THEN 'v3.8-source-dates'
+        WHEN 'dms-intake-review/3' THEN 'v3.9-evidence-roles' END
+      AND r.raw_response_json#>>'{dmsFourFill,promptVersion}'=j.prompt_version
       AND r.raw_response_json#>>'{dmsFourFill,profileRevision}'=profile
       -- The first dispatch and independently computed digest are joined above.
       -- Retain the second-input proof if the provider needed another pass.
@@ -130,7 +135,7 @@ CREATE FUNCTION erp_private.ai_mod05_native_pair(
 DECLARE
   positive jsonb; negative jsonb; tag text; family text; layout text; scope text;
   type_id bigint; company_id bigint; branch_id bigint; fill_id bigint; review_id bigint;
-  witness jsonb; profile jsonb; typed_code text; expected_reference text; sealed_profile text;
+  witness jsonb; profile jsonb; typed_code text; expected_reference text; sealed_profile text; review_revision text;
 BEGIN
   IF (d.state='approved' AND d.actor<>d.reviewer AND d.reviewed_at IS NOT NULL
     AND d.sha256=encode(sha256(convert_to(d.definition::text,'UTF8')),'hex')
@@ -164,20 +169,30 @@ BEGIN
       PERFORM erp_private.f07_intake_source(split_part(tag,'/',2)::bigint);
     END LOOP;
   END IF;
+  -- The candidate may evaluate the preparation baseline or the actual fill
+  -- prompt. Select the contract from the locked native review, never the form.
+  SELECT v.receipt->>'revision' INTO STRICT review_revision
+    FROM erp_private.dms_intake_agent_reviews v
+    WHERE v.id=review_id AND v.result_id=fill_id
+      AND v.company_id=split_part(scope,'/',2)::bigint AND v.branch_id=split_part(scope,'/',3)::bigint FOR SHARE;
   profile:=erp_private.ai_mod04_profile(type_id,true);
   IF (profile->>'status'='active'
       AND candidate->>'schemaHash'=erp_private.ai_mod04_type_schema_hash(type_id)
       AND candidate->>'profileRulesHash'=encode(sha256(convert_to(
         (profile-ARRAY['status','revision','approvedBy','approvedAt','evaluationReference'])::text,'UTF8')),'hex')
-      AND candidate->>'promptVersion' IN (profile->>'promptVersion','v3.8-source-dates')) IS NOT TRUE THEN RETURN NULL; END IF;
-  witness:=erp_private.dms_catalog_reference_execution(d.id,company_id,branch_id,type_id,family,layout,
-    positive->>'caseId',negative->>'caseId',fill_id,review_id,authors);
-  IF witness IS NULL AND typed_code='EMIRATES_ID' AND EXISTS(
-    SELECT FROM erp_private.dms_intake_agent_reviews v WHERE v.id=review_id AND v.result_id=fill_id
-      AND v.receipt->>'revision'='dms-intake-review/3' FOR SHARE
-  ) THEN
+      AND (candidate->>'promptVersion'=profile->>'promptVersion'
+        OR candidate->>'promptVersion'=CASE review_revision
+          WHEN 'dms-intake-review/2' THEN 'v3.8-source-dates'
+          WHEN 'dms-intake-review/3' THEN 'v3.9-evidence-roles' END)) IS NOT TRUE THEN RETURN NULL; END IF;
+  IF review_revision='dms-intake-review/2' THEN
+    witness:=erp_private.dms_catalog_reference_execution(d.id,company_id,branch_id,type_id,family,layout,
+      positive->>'caseId',negative->>'caseId',fill_id,review_id,authors);
+  ELSIF review_revision='dms-intake-review/3' AND typed_code='EMIRATES_ID'
+      AND profile->>'promptVersion'='dms-preparation/1' THEN
     witness:=erp_private.ai_mod05_baseline_execution(d.id,company_id,branch_id,type_id,family,layout,
       positive->>'caseId',negative->>'caseId',fill_id,review_id,authors,erp_private.dms_four_fill_profile_revision(type_id));
+  ELSE
+    RETURN NULL;
   END IF;
   IF witness IS NULL AND previous_evaluation IS NOT NULL
       AND profile->>'evaluationReference' ~ '^AI-EV-[0-9]{1,16}$'

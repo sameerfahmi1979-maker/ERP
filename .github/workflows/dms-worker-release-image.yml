@@ -37,7 +37,8 @@ jobs:
           set -euo pipefail
           umask 077
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          package="erp-dms-worker-$GITHUB_REPOSITORY_ID"
+          # Keep the anonymous legacy marker outside the worker release namespace.
+          package="erp-dms-worker-private-$GITHUB_REPOSITORY_ID"
           path="$owner/$package"
           api="$GITHUB_API_URL/users/$owner/packages/container/$package"
           v2="https://ghcr.io/v2/$path"
@@ -51,7 +52,10 @@ jobs:
             [[ "$status" == 200 ]] || { echo "::error::Exact package lookup returned $status"; exit 1; }
             jq -e --arg name "$package" --arg id "$GITHUB_REPOSITORY_ID" '
               .name == $name and .package_type == "container" and .visibility == "private" and
-              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null
+              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
+              echo "::error::Private package visibility or repository association could not be verified."
+              return 1
+            }
           }
           deny_anonymous() {
             local status token
@@ -62,7 +66,10 @@ jobs:
               echo "::add-mask::$token"
               status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
             fi
-            [[ "$status" == 401 || "$status" == 403 ]]
+            [[ "$status" == 401 || "$status" == 403 ]] || {
+              echo "::error::Anonymous registry access was not denied (HTTP $status). No worker may be published."
+              return 1
+            }
           }
           deny_anonymous
           bearer=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" -G https://ghcr.io/token \
@@ -315,7 +322,8 @@ jobs:
           umask 077
           repo="repos/$GITHUB_REPOSITORY"
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          package="erp-dms-worker-$GITHUB_REPOSITORY_ID"
+          # Keep the anonymous legacy marker outside the worker release namespace.
+          package="erp-dms-worker-private-$GITHUB_REPOSITORY_ID"
           path="$owner/$package"
           image="ghcr.io/$path"
           tag="sha-$GITHUB_SHA"
@@ -347,7 +355,10 @@ jobs:
             [[ "$status" == 200 ]] || { echo "::error::Exact package lookup returned $status"; exit 1; }
             jq -e --arg name "$package" --arg id "$GITHUB_REPOSITORY_ID" '
               .name == $name and .package_type == "container" and .visibility == "private" and
-              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null
+              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
+              echo "::error::Private package visibility or repository association could not be verified."
+              return 1
+            }
           }
           deny_anonymous() {
             local status token
@@ -358,7 +369,10 @@ jobs:
               echo "::add-mask::$token"
               status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
             fi
-            [[ "$status" == 401 || "$status" == 403 ]]
+            [[ "$status" == 401 || "$status" == 403 ]] || {
+              echo "::error::Anonymous registry access was not denied (HTTP $status). No worker may be published."
+              return 1
+            }
           }
           registry_token() {
             bearer=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" -G https://ghcr.io/token \
@@ -409,6 +423,7 @@ jobs:
               sleep "$wait"
             done
           elif [[ "$state" != 200 ]]; then
+            echo "::error::Package metadata lookup returned HTTP $state"
             exit 1
           fi
 

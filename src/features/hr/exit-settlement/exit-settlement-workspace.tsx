@@ -1,3 +1,4 @@
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -244,7 +245,7 @@ export async function ExitSettlementWorkspace({ params }: { params: ExitSearchPa
     <ERPPageHeader title="Final settlement" />
     {scopes && scopes.length > 0 && <ScopeSelector scopes={scopes} scope={scope} />}
     {!scopes && <p role="alert" className={section + " text-sm"}>Payroll scopes could not be loaded. Reload the page to try again.</p>}
-    {scopes?.length === 0 && <p className={quiet}>You have no exit settlement access for any employer and branch.</p>}
+    {scopes?.length === 0 && <OperationalScopeHelp area="exit" />}
     {scopes && scopes.length > 0 && !scope && <p className={quiet}>Choose an employer and branch from your available scopes.</p>}
     {explicitCase && !eos && <p role="alert" className="text-sm text-destructive">Choose a valid exit case.</p>}
     {invalidPage && <p role="alert" className="text-sm text-destructive">Choose a valid page of exit cases.</p>}

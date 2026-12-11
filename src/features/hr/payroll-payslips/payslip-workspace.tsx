@@ -1,3 +1,4 @@
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -240,7 +241,7 @@ export async function PayslipWorkspace({ params }: { params: Params }) {
     <ERPPageHeader title="Payslips" description="Find an employee’s original payslip by employer and payroll month." />
     {scopes && scopes.length > 0 && <ScopeForm scopes={scopes} scope={scope} month={month} staffCode={staffCode.slice(0, 100)} />}
     {!scopeResult.ok && <p role="alert" className="rounded-md border border-destructive/30 p-3 text-sm">Payslip scopes could not be loaded. Reload the page to try again.</p>}
-    {scopes?.length === 0 && <p className="rounded-md border bg-card p-3 text-sm">You have no payslip access for any employer and branch.</p>}
+    {scopes?.length === 0 && <OperationalScopeHelp area="payslips" />}
     {scopes && scopes.length > 0 && !scope && <p className="text-sm text-muted-foreground">Choose an employer and branch from your available scopes.</p>}
     {invalidMonth && <p role="alert" className="text-sm text-destructive">Enter a valid payroll month.</p>}
     {invalidEmployee && <p role="alert" className="text-sm text-destructive">Enter one employee code or ID.</p>}

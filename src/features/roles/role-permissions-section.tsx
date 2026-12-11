@@ -18,6 +18,7 @@ import { parsePermissionDraft, type PermissionDraft } from "./permission-draft";
 import { permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { permissionEditReason } from "@/features/permissions/permission-access";
+import { needsBusinessRole } from "@/features/permissions/operational-scope";
 
 type Props = {
   roleCode?: string;
@@ -136,7 +137,7 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
             checked={p.inherited || (change?.assigned ?? p.assigned)}
             disabled={!!p.lock || toggling !== null || !!saveError}
             onCheckedChange={() => handleToggle(p.id, p.assigned)} />
-          {p.inherited && <Badge variant="outline">Inherited</Badge>}
+          {p.inherited && <Badge variant="outline">{needsBusinessRole(p.permission_code) ? "Business role required" : "Inherited"}</Badge>}
           {change && <Badge variant="outline">Unsaved</Badge>}
         </div>;
       },

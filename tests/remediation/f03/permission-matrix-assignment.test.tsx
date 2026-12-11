@@ -42,6 +42,7 @@ vi.mock("@/components/erp/table/erp-data-table", () => ({
 }));
 
 import { PermissionCommandCenter } from "@/features/permissions/permission-command-center";
+import { needsBusinessRole, OperationalScopeHelp } from "@/features/permissions/operational-scope";
 
 const permission = {
   id: 51, permission_code: "fleet.assets.manage", permission_name: "Maintain Fleet assets",
@@ -144,6 +145,34 @@ it.each([
   expect(toggle.hasAttribute("data-disabled")).toBe(true);
   fireEvent.click(toggle);
   expect(screen.queryByText("Pending Grant")).toBeNull();
+});
+
+it.each(["hr.payroll.run.manage", "hr.payroll.run.approve", "hr.payroll.wps.issue", "hr.payroll.payslip.view", "hr.exit.settlement.view", "hr.recovery.review"])("explains the separate operational role for %s without changing grants", code => {
+  render(<PermissionCommandCenter permissions={[{ ...permission, permission_code: code }]}
+    roles={[{ ...role, role_code: "system_admin", role_name: "Global administrator" }, { ...role, id: 7 }]}
+    rolePermissions={[]} canManage isGlobalAdmin heldRoleIds={[]} />);
+  fireEvent.click(screen.getByText("Select permission"));
+  expect(screen.getByText("Business role required")).toBeDefined();
+  expect(screen.getByText(/company or branch role/i)).toBeDefined();
+  const [admin, ordinary] = screen.getAllByRole("switch");
+  expect(admin.hasAttribute("data-disabled")).toBe(true);
+  expect(ordinary.hasAttribute("data-disabled")).toBe(false);
+  expect(screen.queryByText("Pending Grant")).toBeNull();
+});
+
+it("explains exact payroll alternatives without turning common view permissions into operations", () => {
+  const { rerender } = render(<OperationalScopeHelp area="runs" />);
+  expect(screen.getByText("hr.payroll.run.policy")).toBeDefined();
+  expect(screen.getByText("hr.payroll.run.manage")).toBeDefined();
+  expect(screen.getAllByText("hr.payroll.view")).toHaveLength(1);
+  rerender(<OperationalScopeHelp area="exit" />);
+  expect(screen.getAllByText("hr.exit.settlement.view")).toHaveLength(2);
+  expect(screen.getByText("hr.eos.view")).toBeDefined();
+  expect(screen.getByText("hr.actions.view")).toBeDefined();
+  expect(needsBusinessRole("hr.payroll.view")).toBe(false);
+  expect(needsBusinessRole("hr.eos.view")).toBe(false);
+  expect(needsBusinessRole("hr.payroll.run.approve")).toBe(true);
+  expect(needsBusinessRole("users.view")).toBe(false);
 });
 
 it("allows revocation of an inactive permission from an ordinary role", () => {

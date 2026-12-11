@@ -1,0 +1,20 @@
+// Synthetic evidence only. Never use as a release.
+export const policy = {
+  schemaVersion: "dms-service/1",
+  action: "compare_and_file",
+  subjectLinkMode: "deferred",
+  authorization: "qualified_cohort",
+  companyId: 41, branchId: 51, typeId: 91,
+  workerId: 63, workerService: "review-unit", noticeOfficerId: 64,
+  expiresAt: "2099-01-01T00:00:00Z",
+  scopeBindingSha256: "a".repeat(64), sourceRootSha256: "b".repeat(64),
+  layout: "emirates-id/L3-scan-unlinked",
+  pipelineRevision: "pipeline/1", profileRevision: "c".repeat(64),
+  datasetId: 101, datasetRevision: 2, datasetSha256: "d".repeat(64), evaluationId: 102,
+  rulesHash: "e".repeat(64), schemaHash: "f".repeat(64), rulesVersion: "rules/1",
+  preparationPromptVersion: "dms-preparation/1", promptVersion: "fill/1",
+  reviewVersion: "dms-intake-review/3", providerModel: "test-model",
+  fillProviderId: 103, reviewProviderId: 104,
+  fillProviderRevision: "2026-01-01T00:00:00.123456+00:00",
+  reviewProviderRevision: "2026-01-02T04:00:00+04:00",
+};

@@ -58,6 +58,20 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it('preserves separators while typing and saves distinct evidence references per case', async () => {
+  actions.save.mockResolvedValue({success: true, data: {id: 47, replayed: false}});
+  render(<AiQualityPanel/>);
+  const form = await fillDraft();
+  const field = form.getAllByLabelText(/Expected evidence references/)[0] as HTMLInputElement;
+  for (const char of ', REF-B, , REF-C,') change(field, field.value + char);
+  expect(field.value).toBe('REF-A, REF-B, , REF-C,');
+  submit();
+  await waitFor(() => expect(actions.save).toHaveBeenCalledTimes(1));
+  const saved: QualityDataset = actions.save.mock.calls[0][0];
+  expect(saved.cases.map(row => row.evidence)).toEqual([['REF-A', 'REF-B', 'REF-C'], []]);
+  expect(saved.cases[0]).not.toHaveProperty('evidenceText');
+});
+
 it('closes on the confirmed receipt and starts the next revision with a single blank case', async () => {
   actions.save.mockImplementation(async (definition: QualityDataset) => {
     actions.snapshot.mockResolvedValue({success: true, data: {...snapshot, datasets: [{

@@ -7,7 +7,10 @@ import {Textarea} from '@/components/ui/textarea';
 import {ERPChildDialogForm} from '@/components/erp/erp-child-dialog-form';
 import type {QualityDataset,QualityDatasetRow,QualityEvaluationRow,QualityFeedback,QualityCandidate,QualityObservations,RetainedProviderExecution} from '@/lib/ai/quality/contracts';
 type Props={datasets:QualityDatasetRow[];evaluations:QualityEvaluationRow[];feedback:QualityFeedback[];busy:boolean;saveDataset:(v:QualityDataset,onConfirmed:()=>void)=>Promise<boolean>;datasetMessage?:string;run:(v:{datasetId:number;baselineId:number|null;candidate:QualityCandidate;observations:QualityObservations;requestId:string},onConfirmed:()=>void)=>Promise<boolean>;editorRecovery?:ReactNode;approve:(kind:'dataset'|'run',id:number,evidenceDigest?:string)=>Promise<boolean>};
-const emptyCase=()=>({caseId:'',language:'en'as const,category:'incorrect_value'as const,expected:'',evidence:[]as string[],critical:true});
+type DraftCase = Omit<QualityDataset['cases'][number], 'evidence'> & {evidenceText: string};
+const emptyCase = (): DraftCase => ({
+  caseId: '', language: 'en', category: 'incorrect_value', expected: '', evidenceText: '', critical: true,
+});
 export function AiEvaluationEditor({datasets,evaluations,feedback,busy,saveDataset,datasetMessage,run,editorRecovery,approve}:Props){
  const [open,setOpen]=useState(false);
  const [selected,setSelected]=useState<QualityDatasetRow|null>(null);
@@ -61,14 +64,17 @@ function DatasetDraftDialog({feedback, busy, saveDataset, datasetMessage, editor
  const [code, setCode] = useState('');
  const [title, setTitle] = useState('');
  const [revision, setRevision] = useState(1);
- const [cases, setCases] = useState<QualityDataset['cases']>(() => [emptyCase()]);
+ const [cases, setCases] = useState<DraftCase[]>(() => [emptyCase()]);
  const [curated, setCurated] = useState<number[]>([]);
  const [rejected, setRejected] = useState(false);
  const dirty = Boolean(code || title || revision !== 1 || curated.length || cases.length !== 1 ||
-   cases.some(row => row.caseId || row.expected || row.evidence.length || row.language !== 'en' || row.category !== 'incorrect_value' || !row.critical));
+   cases.some(row => row.caseId || row.expected || row.evidenceText.length || row.language !== 'en' || row.category !== 'incorrect_value' || !row.critical));
  const save = async () => {
    setRejected(false);
-   const saved = await saveDataset({code, revision, title, cases, feedbackIds: curated, minimized: true}, close);
+   const submittedCases = cases.map(({evidenceText, ...row}) => ({
+     ...row, evidence: evidenceText.split(',').map(value => value.trim()).filter(Boolean),
+   }));
+   const saved = await saveDataset({code, revision, title, cases: submittedCases, feedbackIds: curated, minimized: true}, close);
    if (!saved) setRejected(true);
  };
  return <ERPChildDialogForm open onOpenChange={next => {if (!next) close();}} title="Minimized evaluation dataset" mode="add" size="workbench"
@@ -76,7 +82,10 @@ function DatasetDraftDialog({feedback, busy, saveDataset, datasetMessage, editor
    submitLabel="Retain dataset revision" recoveryActions={editorRecovery}>
  {rejected && !busy && datasetMessage && <p role="alert" className="text-sm text-destructive">{datasetMessage}</p>}
  <fieldset disabled={busy} className="space-y-3"><p className="text-sm">Use synthetic aliases or independently reviewed minimized examples. Keep personal details, credentials and full business documents out of the dataset. A different authorised person approves each revision.</p><div className="grid gap-3 sm:grid-cols-3"><label className="text-sm">Dataset code<Input required pattern="[A-Z][A-Z0-9_-]{2,59}" value={code} onChange={e=>setCode(e.target.value)}/></label><label className="text-sm">Title<Input required maxLength={200} value={title} onChange={e=>setTitle(e.target.value)}/></label><label className="text-sm">Revision<Input required type="number" min={1} value={revision} onChange={e=>setRevision(Number(e.target.value))}/></label></div>
- {cases.map((c,index)=><fieldset key={index} className="grid gap-2 rounded border p-3 sm:grid-cols-2"><legend className="text-sm">Reference case {index+1}</legend><label className="text-sm">Case reference<Input required maxLength={200} value={c.caseId} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,caseId:e.target.value}:r))}/></label><label className="text-sm">Language<select className="block w-full rounded border bg-background text-foreground p-2" value={c.language} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,language:e.target.value as typeof c.language}:r))}><option value="en">English</option><option value="ar">Arabic</option><option value="bilingual">Bilingual</option></select></label><label className="text-sm">Expected fact or outcome<Input required maxLength={200} value={c.expected} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,expected:e.target.value}:r))}/></label><label className="text-sm">Expected evidence references (comma separated)<Input maxLength={1000} value={c.evidence.join(', ')} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,evidence:e.target.value.split(',').map(x=>x.trim()).filter(Boolean)}:r))}/></label><label className="text-sm">Issue family<select className="block w-full rounded border bg-background text-foreground p-2" value={c.category} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,category:e.target.value as typeof c.category}:r))}>{['wrong_person','wrong_document','incorrect_value','unsupported_answer','missing_result'].map(x=><option key={x}>{x}</option>)}</select></label><label className="flex gap-2 text-sm"><input type="checkbox" checked={c.critical} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,critical:e.target.checked}:r))}/>Critical case</label><Button type="button" variant="ghost" size="sm" disabled={cases.length===1} onClick={()=>setCases(v=>v.filter((_,i)=>i!==index))}>Remove case</Button></fieldset>)}
+ {cases.map((c,index)=><fieldset key={index} className="grid gap-2 rounded border p-3 sm:grid-cols-2"><legend className="text-sm">Reference case {index+1}</legend><label className="text-sm">Case reference<Input required maxLength={200} value={c.caseId} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,caseId:e.target.value}:r))}/></label><label className="text-sm">Language<select className="block w-full rounded border bg-background text-foreground p-2" value={c.language} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,language:e.target.value as typeof c.language}:r))}><option value="en">English</option><option value="ar">Arabic</option><option value="bilingual">Bilingual</option></select></label><label className="text-sm">Expected fact or outcome<Input required maxLength={200} value={c.expected} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,expected:e.target.value}:r))}/></label><label className="text-sm">Expected evidence references (comma separated)<Input maxLength={1000} value={c.evidenceText} onChange={event => {
+   const evidenceText = event.target.value;
+   setCases(rows => rows.map((row, i) => i === index ? {...row, evidenceText} : row));
+ }}/></label><label className="text-sm">Issue family<select className="block w-full rounded border bg-background text-foreground p-2" value={c.category} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,category:e.target.value as typeof c.category}:r))}>{['wrong_person','wrong_document','incorrect_value','unsupported_answer','missing_result'].map(x=><option key={x}>{x}</option>)}</select></label><label className="flex gap-2 text-sm"><input type="checkbox" checked={c.critical} onChange={e=>setCases(v=>v.map((r,i)=>i===index?{...r,critical:e.target.checked}:r))}/>Critical case</label><Button type="button" variant="ghost" size="sm" disabled={cases.length===1} onClick={()=>setCases(v=>v.filter((_,i)=>i!==index))}>Remove case</Button></fieldset>)}
  <Button type="button" variant="outline" size="sm" disabled={cases.length>=100} onClick={()=>setCases(v=>[...v,emptyCase()])}>Add reference case</Button>
  <fieldset><legend className="text-sm font-medium">Accepted feedback used for curation</legend>{feedback.filter(f=>f.state==='accepted').map(f=><label className="flex gap-2 text-sm" key={f.id}><input type="checkbox" checked={curated.includes(f.id)} onChange={e=>setCurated(v=>e.target.checked?[...v,f.id]:v.filter(i=>i!==f.id))}/>{f.reference} — {f.category.replaceAll('_',' ')}</label>)}</fieldset>
  </fieldset></ERPChildDialogForm>;

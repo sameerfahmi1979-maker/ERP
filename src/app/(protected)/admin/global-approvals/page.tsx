@@ -4,6 +4,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { canUseApplication } from "@/lib/rbac/scope";
 import { getRenderAuthContext } from "@/server/reads/render-auth-context";
 import ApprovalInbox, { canViewApprovalInbox } from "@/features/global-approvals/approval-inbox";
+import DmsRecurringAuthorization from "@/features/global-approvals/dms-recurring-authorization";
 import ApprovalBindings from "@/features/global-approvals/bindings";
 import PolicyEditor from "@/features/global-approvals/policy-editor";
 import { ApprovalSimulator } from "@/features/global-approvals/simulator";
@@ -27,6 +28,7 @@ export default async function GlobalApprovalsPage() {
         <TabsList>
           <TabsTrigger value="inbox">My approvals</TabsTrigger>
           <TabsTrigger value="policies">Policies ({current} published)</TabsTrigger>
+          <TabsTrigger value="dms-filing">DMS filing</TabsTrigger>
           <TabsTrigger value="bindings">Reviewer assignments</TabsTrigger>
           <TabsTrigger value="simulate">Simulator</TabsTrigger>
           <TabsTrigger value="history">History</TabsTrigger>
@@ -39,6 +41,9 @@ export default async function GlobalApprovalsPage() {
           companyOptions={settings.companyOptions} branchOptions={settings.branchOptions}
           policyOwners={settings.policyOwners} ownDraftKeys={settings.ownDraftKeys}
           actionOptions={approvalActions.map(a => a.action)} canManage />
+      </TabsContent>
+      <TabsContent value="dms-filing">
+        <DmsRecurringAuthorization companies={settings.companyOptions} branches={settings.branchOptions} />
       </TabsContent>
       <TabsContent value="bindings"><ApprovalBindings /></TabsContent>
       <TabsContent value="simulate"><ApprovalSimulator policies={settings.policies} /></TabsContent>

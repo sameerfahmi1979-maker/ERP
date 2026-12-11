@@ -1,3 +1,4 @@
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -360,7 +361,7 @@ export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
       { label: "Payroll & WPS", href: "/admin/hr/payroll" }, { label: "Payroll approvals" },
     ]} actions={draftLink ? <Link className={linkClass + " text-sm"} href={draftLink}>Open Payroll Runs</Link> : undefined} />
     {scopes === null && <p role="alert" className="rounded-lg border p-4 text-sm">Payroll approval access could not be loaded. Refresh or sign in again.</p>}
-    {scopes?.length === 0 && <p className="rounded-lg border p-4 text-sm">Payroll approvals require an assigned employer and branch.</p>}
+    {scopes?.length === 0 && <OperationalScopeHelp area="approvals" />}
     {scopes && scopes.length > 0 && <Selector scopes={scopes} scope={scope} month={month} />}
     {requested && scopes && scopes.length > 0 && !scope && <p role="alert" className="rounded-lg border p-4 text-sm">
       Choose an employer and branch from the available list.

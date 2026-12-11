@@ -1,6 +1,7 @@
 "use client";
 
 import { administratorScope } from "@/lib/rbac/administrator-policy";
+import { needsBusinessRole } from "./operational-scope";
 import { matrixAssigned, permissionEditReason, type PermissionEditor } from "./permission-access";
 
 import {
@@ -282,7 +283,9 @@ function RoleAssignmentPanel({
 
 
 return (<>
-                      <StatusBadge status={status} />
+                      {status === "assigned" && administratorScope(role.role_code) && needsBusinessRole(selectedPermission.permission_code)
+                        ? <Badge variant="outline">Business role required</Badge>
+                        : <StatusBadge status={status} />}
                     </>);}},{id:"actions",header:"Assignment",enableSorting:false,enableHiding:false,cell:({row})=>{const role=row.original;                 const key = `${selectedPermission.id}:${role.id}`;
                 const originalAssigned = originalPermissions.get(key) ?? false;
                 const status = getStatus(originalAssigned, draftChanges, selectedPermission.id, role.id);
@@ -319,6 +322,11 @@ return (<>
     <div className="flex flex-col h-full">
       {/* Selected permission summary */}
       <PermissionSummaryCard permission={selectedPermission} />
+      {needsBusinessRole(selectedPermission.permission_code) && (
+        <p className="border-b bg-muted/40 px-4 py-3 text-sm">
+          This action requires a company or branch role outside the administrator roles. Check the role here and its assignment in Users.
+        </p>
+      )}
 
       {/* Role filter bar */}
       <div className="px-4 py-3 border-b space-y-2.5">

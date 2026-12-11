@@ -1,3 +1,4 @@
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { ERPPageHeader } from "@/components/erp/page-header";
@@ -411,7 +412,7 @@ export async function PayrollRunWorkspace({ params }: { params: Params }) {
       { label: "Payroll & WPS", href: "/admin/hr/payroll" }, { label: "Payroll runs" },
     ]} />
     {scopes === null && <p role="alert" className="rounded-lg border p-4 text-sm">Payroll access could not be loaded. Refresh the page or sign in again.</p>}
-    {scopes?.length === 0 && <p className="rounded-lg border p-4 text-sm">Payroll runs require an assigned employer and branch.</p>}
+    {scopes?.length === 0 && <OperationalScopeHelp area="runs" />}
     {scopes && scopes.length > 0 && <ScopeSelector choices={scopes} scope={scope} month={month} />}
     {scopes && scopes.length > 0 && selectionRequested && !scope && <p role="alert" className="rounded-lg border p-4 text-sm">
       Choose an employer and branch from the available list.

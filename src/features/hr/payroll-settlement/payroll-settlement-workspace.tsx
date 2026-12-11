@@ -1,3 +1,4 @@
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -361,7 +362,7 @@ export async function PayrollSettlementWorkspace({ params }: { params: Params })
       { label: "Payroll & WPS", href: "/admin/hr/payroll" }, { label: "WPS and payment reconciliation" },
     ]} />
     {scopes && scopes.length > 0 && <ScopeSelector scopes={scopes} scope={scope} month={month} />}
-    {scopes?.length === 0 && <p className="rounded-lg border bg-card p-4 text-sm">You do not have payroll settlement access for any employer and branch.</p>}
+    {scopes?.length === 0 && <OperationalScopeHelp area="settlement" />}
     {loadIssue && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-4 text-sm">
       Payroll settlement could not be loaded. Check your access or reload the workspace.
     </p>}

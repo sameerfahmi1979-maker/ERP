@@ -1,4 +1,5 @@
 
+import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -238,7 +239,7 @@ export async function RecoveryWorkspace({ query }: {
     <ERPPageHeader title="Fines and recovery" description={selected && selected.company + " · " + selected.branch}
       breadcrumbs={[{ label: "Human Resources" }, { label: "Fines and recovery" }]} />
     {!scopes ? <p role="alert">Recovery branches could not be loaded.</p> :
-      scopes.length === 0 ? <p>No recovery branches are assigned.</p> :
+      scopes.length === 0 ? <OperationalScopeHelp area="recoveries" /> :
       <nav aria-label="Recovery branch" className="flex flex-wrap gap-2">{scopes.map(scope => <Link key={scope.id}
         className="rounded-md border px-3 py-2 text-sm aria-[current=page]:bg-muted"
         aria-current={scope.id === selected?.id ? "page" : undefined} href={href(scope.id)}>{scope.company} · {scope.branch}</Link>)}</nav>}

@@ -63,6 +63,7 @@ CREATE FUNCTION erp_private.t05_scope(text,bigint,bigint) RETURNS boolean LANGUA
 \ir ../../supabase/migrations/20261119230800_supply_t11_workspaces.sql
 \ir ../../supabase/migrations/20261123020008_supply_procurement_receipt_history.sql
 \ir ../../supabase/migrations/20261211120100_global_approval_policies.sql
+\ir ../../supabase/migrations/20261123020010_erp_current_auth_graph.sql
 \ir ../../supabase/migrations/20261211120300_global_assignment_scope.sql
 \ir ../../supabase/migrations/20261211120400_global_approval_policy.sql
 \ir ../../supabase/migrations/20261211122200_global_stock_fuel_receipts.sql

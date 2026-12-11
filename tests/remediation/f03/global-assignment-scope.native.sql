@@ -34,6 +34,13 @@ RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path='' AS $$
     WHEN 'branch_admin' THEN company IS NOT NULL AND branch IS NOT NULL ELSE true END;
 $$;
 \ir ../../../supabase/migrations/20261123020010_erp_current_auth_graph.sql
+-- A deployed profile can contain fields added after the initial graph.
+DO $projection$
+BEGIN
+ EXECUTE replace(pg_get_functiondef('public.erp_current_auth_graph(uuid)'::regprocedure),
+   $a$'profile', to_jsonb(p),$a$,
+   $b$'profile', to_jsonb(p) || jsonb_build_object('employee_link_generation','fixture-v2'),$b$);
+END $projection$;
 \ir ../../../supabase/migrations/20261211120300_global_assignment_scope.sql
 
 INSERT INTO public.owner_companies VALUES (1,'active'), (2,'active'), (3,'inactive');
@@ -74,6 +81,7 @@ SET ROLE service_role;
 DO $$
 DECLARE graph jsonb := public.erp_current_auth_graph('00000000-0000-0000-0000-000000000001');
 BEGIN
+  ASSERT graph#>>'{profile,employee_link_generation}'='fixture-v2';
   ASSERT jsonb_array_length(graph->'assignments') = 4;
   ASSERT jsonb_array_length(graph->'roles') = 3;
 END $$;

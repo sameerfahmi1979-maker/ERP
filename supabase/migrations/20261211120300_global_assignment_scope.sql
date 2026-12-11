@@ -57,21 +57,16 @@ REVOKE ALL ON FUNCTION erp_private.approval_assignment_current(bigint)
   FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION erp_private.approval_assignment_current(bigint) TO service_role;
 
--- Keep the established service-only JSON contract, including the Assistant
--- publication digest. Ignore stale assignments to closed or reassigned tenants.
-CREATE OR REPLACE FUNCTION public.erp_current_auth_graph(p_auth_user_id uuid)
-RETURNS jsonb
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
-AS $$
-  WITH profile AS (
-    SELECT p.*
-    FROM public.user_profiles p
-    WHERE p.auth_user_id = p_auth_user_id
-  ), assignments AS (
-    SELECT ur.role_id, ur.owner_company_id, ur.branch_id
-    FROM profile p
-    JOIN public.user_roles ur ON ur.user_profile_id = p.id
-    JOIN public.roles r ON r.id = ur.role_id AND r.is_active
+-- Keep the deployed profile projection intact, including any employee-link
+-- generation used to invalidate cached authority. Only replace the assignment
+-- filter in the existing service-only SQL function. Reject unexpected inputs.
+DO $graph$
+DECLARE
+  f regprocedure := 'public.erp_current_auth_graph(uuid)'::regprocedure;
+  previous text;
+  revised text;
+  needle constant text := $before$    WHERE p.status = 'active' AND p.must_change_password IS NOT TRUE AND ur.is_active$before$;
+  replacement constant text := $after$    JOIN public.roles r ON r.id = ur.role_id AND r.is_active
     WHERE p.status = 'active' AND p.must_change_password IS FALSE AND ur.is_active
       AND erp_private.approval_assignment_current(ur.id)
       AND (r.role_code NOT IN ('system_admin','group_admin','company_admin','branch_admin') OR r.is_system_role)
@@ -84,29 +79,22 @@ AS $$
       AND (ur.owner_company_id IS NULL OR EXISTS (
         SELECT FROM public.owner_companies c WHERE c.id = ur.owner_company_id AND c.status = 'active'))
       AND (ur.branch_id IS NULL OR EXISTS (
-        SELECT FROM public.branches b WHERE b.id = ur.branch_id AND b.owner_company_id = ur.owner_company_id AND b.status = 'active'))
-  ), active_roles AS (
-    SELECT r.id, r.role_code
-    FROM public.roles r
-    WHERE r.is_active AND EXISTS (SELECT FROM assignments a WHERE a.role_id = r.id)
-  ), links AS (
-    SELECT rp.role_id, rp.permission_id
-    FROM active_roles r
-    JOIN public.role_permissions rp ON rp.role_id = r.id
-  ), active_permissions AS (
-    SELECT p.id, p.permission_code
-    FROM public.permissions p
-    WHERE p.is_active AND EXISTS (SELECT FROM links l WHERE l.permission_id = p.id)
-  )
-  SELECT jsonb_build_object(
-    'profile', to_jsonb(p),
-    'assignments', COALESCE((SELECT jsonb_agg(a ORDER BY a.role_id, a.owner_company_id, a.branch_id) FROM assignments a), '[]'::jsonb),
-    'roles', COALESCE((SELECT jsonb_agg(r ORDER BY r.id) FROM active_roles r), '[]'::jsonb),
-    'links', COALESCE((SELECT jsonb_agg(l ORDER BY l.role_id, l.permission_id) FROM links l), '[]'::jsonb),
-    'permissions', COALESCE((SELECT jsonb_agg(ap ORDER BY ap.id) FROM active_permissions ap), '[]'::jsonb)
-  )
-  FROM profile p;
-$$;
+        SELECT FROM public.branches b WHERE b.id = ur.branch_id AND b.owner_company_id = ur.owner_company_id AND b.status = 'active'))$after$;
+BEGIN
+  SELECT p.prosrc INTO STRICT previous FROM pg_proc p
+    WHERE p.oid=f AND NOT p.prosecdef AND p.provolatile='s' AND p.prorettype='jsonb'::regtype
+      AND p.prolang=(SELECT oid FROM pg_language WHERE lanname='sql');
+  IF cardinality(string_to_array(previous,needle)) <> 2
+     OR position('JOIN public.user_roles ur ON ur.user_profile_id = p.id' in previous)=0 THEN
+    RAISE EXCEPTION 'Unexpected principal graph. Reconcile the assignment query before applying.';
+  END IF;
+  revised := replace(previous,needle,replacement);
+  EXECUTE format('CREATE OR REPLACE FUNCTION public.erp_current_auth_graph(p_auth_user_id uuid)
+    RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = %L AS %L', '', revised);
+  IF (SELECT prosrc FROM pg_proc WHERE oid=f) IS DISTINCT FROM revised THEN
+    RAISE EXCEPTION 'Changed principal graph projection';
+  END IF;
+END $graph$;
 
 REVOKE ALL ON FUNCTION public.erp_current_auth_graph(uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.erp_current_auth_graph(uuid) TO service_role;

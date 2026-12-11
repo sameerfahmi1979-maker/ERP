@@ -40,6 +40,7 @@ ALTER TABLE public.user_roles ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY;
 ALTER TABLE public.branches ADD COLUMN operating_status text DEFAULT 'active';
 CREATE TABLE erp_private.t02_role_validity(assignment_id bigint,valid_until timestamptz);
 
+\ir ../migrations/20261123020010_erp_current_auth_graph.sql
 \ir ../migrations/20261211120300_global_assignment_scope.sql
 \ir ../migrations/20261211120400_global_approval_policy.sql
 \ir ../migrations/20261211120500_global_approval_decisions.sql

@@ -126,8 +126,18 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     }
   }
 
+  // The queue can offer an upload even after a scan fails. Keep it blocked
+  // until this adapter sees a compatible checkpoint or obtains a fresh anchor.
+  let checkpointRejected = false;
+
   async function scan({ checkpoint, fence, reconcile = false }) {
-    let current = checkpoint == null ? null : readCheckpoint(checkpoint);
+    let current = null;
+    if (checkpoint != null) {
+      checkpointRejected = true;
+      current = readCheckpoint(checkpoint);
+      if (graph.isDeltaCursor?.(current.deltaCursor) !== true) throw new ConnectionError('delta_cursor_invalid');
+      checkpointRejected = false;
+    }
     await ensureCurrent(fence);
     await graph.verifySource(signal);
 
@@ -144,7 +154,10 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       return startInventory(initial.cursor);
     }
 
-    if (current === null) current = await anchorInventory();
+    if (current === null) {
+      current = await anchorInventory();
+      checkpointRejected = false;
+    }
     if (current.mode === 'delta') {
       const dailyDue = !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs;
       if (reconcile || (dailyDue && !current.fullInventoryIncomplete)) current = startInventory(current.deltaCursor);
@@ -254,6 +267,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
   async function intake({ item, operationId, fence, beginEffect, reconcile, effectReceipt, recoverIntake,
     admitIntake, ackIntake, sourceAvailable = true,
   }) {
+    if (checkpointRejected) throw new ConnectionError('delta_cursor_invalid');
     const file = readDiscoveryFile(item, sourceId);
     const registered = graph.isRegisteredControlVersion?.(file.id, file.version) === true;
     if (inReservedFolder(file)) sourceAvailable = false;

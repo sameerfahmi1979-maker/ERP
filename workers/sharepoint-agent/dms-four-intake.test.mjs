@@ -126,6 +126,7 @@ test('explicit pilot scope still runs without any HR release or source-key pins'
 function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot } = {}) {
   const calls = [];
   const graph = {
+    isDeltaCursor: () => true,
     verifySource: async () => { calls.push('verify'); },
     inventoryWindowUnchanged: async () => true,
     readChangePage: async (cursor, _signal, options) => {
@@ -205,6 +206,67 @@ test('anchors delta before inventory and returns discoveries and continuation to
   const continued = await again.adapter.scan({ checkpoint: page.checkpoint, fence: async () => true });
   assert.deepEqual(again.calls, ['verify', ['inventory', 'root', 'folder-other', null]]);
   assert.deepEqual(continued.checkpoint.folders, [{ id: 'root', cursor: 'child-next' }]);
+});
+
+test('a saved cursor from another scope stops inventory, delta and queued uploads before dispatch', async () => {
+  const drive = 'https://graph.microsoft.com/v1.0/drives/fixture-drive';
+  for (const pilot of [false, true]) {
+    const env = { ...censusSettings({ pilot }), DMS_FOUR_WORKER_SCOPED_DELTA: String(!pilot) };
+    const graphConfig = readConnectionConfig(env, { intakeOnly: true });
+    const calls = [];
+    const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, fetch: async () => {
+      calls.push('fetch');
+      assert.fail('a rejected checkpoint must not reach Graph');
+    } });
+    const adapter = createDmsFourIntakeAdapter({ graph, config, client: {}, now: () => scanTime });
+    const fence = async () => { calls.push('fence'); return true; };
+    const deltaCursor = drive + (pilot ? '/items/root/delta?token=hr' : '/root/delta?token=pilot');
+    for (const saved of [
+      { ...checkpoint, deltaCursor },
+      { ...checkpoint, deltaCursor, lastReconciledAt: 0 },
+      ...[false, true].map(fullInventory => ({ ...checkpoint, mode: 'inventory', deltaCursor, fullInventory,
+        folders: [{ id: 'folder-1', cursor: null }] })),
+    ]) {
+      const before = structuredClone(saved);
+      await assert.rejects(adapter.scan({ checkpoint: saved, fence }), { message: 'delta_cursor_invalid' });
+      await assert.rejects(adapter.intake({ item, operationId, fence }), { message: 'delta_cursor_invalid' });
+      assert.deepEqual(saved, before);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test('a malformed checkpoint or a missing cursor validator cannot dispatch a scan or upload', async () => {
+  for (const [saved, error] of [
+    [{ ...checkpoint, deltaCursor: '' }, 'dms_intake_checkpoint_invalid'],
+    [checkpoint, 'delta_cursor_invalid'],
+  ]) {
+    const f = fixture({ graph: { isDeltaCursor: undefined } });
+    await assert.rejects(f.adapter.scan({ checkpoint: saved, fence: f.intakeArgs.fence }), { message: error });
+    await assert.rejects(f.adapter.intake(f.intakeArgs), /delta_cursor_invalid/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('only a compatible checkpoint or a successful fresh anchor clears a cursor rejection', async () => {
+  for (const resume of [checkpoint, null]) {
+    let offline = true;
+    const f = fixture({ graph: {
+      isDeltaCursor: cursor => cursor === checkpoint.deltaCursor,
+      readChangePage: async () => {
+        if (offline) throw new ConnectionError('delta_page_http_503');
+        return { cursor: checkpoint.deltaCursor, changes: [], more: false };
+      },
+    } });
+    const scan = saved => f.adapter.scan({ checkpoint: saved, fence: f.intakeArgs.fence });
+    await assert.rejects(scan({ ...checkpoint, deltaCursor: 'foreign' }), /delta_cursor_invalid/);
+    await assert.rejects(scan(null), /delta_page_http_503/);
+    await assert.rejects(f.adapter.intake(f.intakeArgs), /delta_cursor_invalid/);
+    assert.deepEqual(f.calls, ['verify']);
+    offline = false;
+    await scan(resume);
+    assert.equal((await f.adapter.intake(f.intakeArgs)).outcome, 'uploaded');
+  }
 });
 
 test('resumes a rejected delta with a fresh anchor and preserves the old checkpoint on a failed page', async () => {
@@ -397,6 +459,7 @@ test('an overdue incomplete walk drains delta and moved folders before opening a
 
 test('reserved queue entries, discovery metadata and stale Intake jobs never reach an upload', async () => {
   const graph = {
+    isDeltaCursor: cursor => cursor === checkpoint.deltaCursor,
     verifySource: async () => {},
     readReconciliationFile: async () => assert.fail('reserved bytes must not be requested'),
   };

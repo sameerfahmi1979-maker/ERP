@@ -147,7 +147,10 @@ export function validateRailwayPins(input, nowMs = Date.now()) {
       DMS_FOUR_WORKER_IMAGE: workerImage,
       DMS_FOUR_WORKER_BUILD_REVISION: role === 'intake' ? 'intake-' + intakeArtifactSha256 : sourceCommit,
       DMS_FOUR_WORKER_RELEASE_MANIFEST: JSON.stringify(pins),
-      ...(role === 'intake' ? { DMS_FOUR_INTAKE_SCOPE: intakeScope } : {}),
+      ...(role === 'intake' ? {
+        DMS_FOUR_INTAKE_SCOPE: intakeScope,
+        ...(root ? { DMS_FOUR_WORKER_SCOPED_DELTA: 'true' } : {}),
+      } : {}),
     } };
   }
   return result;
@@ -177,4 +180,45 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(error.message?.startsWith('Railway evidence rejected: ') ? error.message : 'Railway evidence rejected');
     process.exitCode = 1;
   }
+}
+
+// Build records from Railway's authenticated build stream, never application stdout.
+// This extracts image pins only. It supplies neither an approved release nor boot evidence.
+// Keep full logs outside the packet. Pass only these four build messages and their scope.
+export function railwayBuildIdentity(expected, receipt) {
+  const identifiers = ['environmentId', 'serviceId', 'deploymentId'];
+  shape(expected, [...identifiers, 'registryHost']);
+  shape(receipt, [...identifiers, 'messages']);
+  for (const key of identifiers) {
+    check(typeof expected[key] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(expected[key]) &&
+      receipt[key] === expected[key], 'build identity');
+  }
+  check(new Set(identifiers.map(key => expected[key])).size === 3, 'reused build identity');
+  const { registryHost, serviceId, deploymentId } = expected;
+  check(typeof registryHost === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.railway-registry\.com$/.test(registryHost),
+    'private registry host');
+  const { messages } = receipt;
+  check(Array.isArray(messages) && messages.length === 4 &&
+    messages.every(m => typeof m === 'string' && m.length < 4096 && !/[\r\n]/.test(m)), 'build records');
+  function value(prefix) {
+    const records = messages.filter(line => line.startsWith(prefix + ': '));
+    check(records.length === 1, 'missing or repeated build record');
+    return records[0].slice(prefix.length + 2);
+  }
+  const image = registryHost + '/' + serviceId;
+  check(value('image.name') === image + ':' + deploymentId, 'build image target');
+  const manifestDigest = value('containerimage.digest');
+  const configDigest = value('containerimage.config.digest');
+  check(digest(manifestDigest) && digest(configDigest) && manifestDigest !== configDigest, 'build image digest');
+  const encoded = value('containerimage.descriptor');
+  const bytes = Buffer.from(encoded, 'base64');
+  check(bytes.toString('base64') === encoded, 'build descriptor encoding');
+  let descriptor;
+  try { descriptor = JSON.parse(bytes.toString('utf8')); }
+  catch { throw new Error('Railway evidence rejected: malformed build descriptor'); }
+  check(JSON.stringify(descriptor) === bytes.toString('utf8') &&
+    descriptor?.mediaType === 'application/vnd.oci.image.manifest.v1+json' &&
+    descriptor.digest === manifestDigest && Number.isSafeInteger(descriptor.size) && descriptor.size > 0 &&
+    descriptor.platform?.architecture === 'amd64' && descriptor.platform.os === 'linux', 'build descriptor');
+  return { workerImage: image + '@' + manifestDigest, manifestDigest, configDigest };
 }

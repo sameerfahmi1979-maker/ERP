@@ -86,9 +86,13 @@ test('HR root needs a separate scope pin and never emits folder IDs or credentia
   input.hrRootScopeSha256 = hash('other scope');
   assert.throws(() => validateRailwayPins(input, now));
   input.hrRootScopeSha256 = input.review.intakeScopeSha256;
-  const { intake, review } = validateRailwayPins(input, now);
+  const { intake, ...otherWorkers } = validateRailwayPins(input, now);
   assert.equal(intake.env.DMS_FOUR_INTAKE_SCOPE, 'hr_root');
-  assert.equal(review.env.DMS_FOUR_INTAKE_SCOPE, undefined);
+  assert.equal(intake.env.DMS_FOUR_WORKER_SCOPED_DELTA, 'true');
+  for (const { env } of Object.values(otherWorkers)) {
+    assert.equal(Object.hasOwn(env, 'DMS_FOUR_INTAKE_SCOPE'), false);
+    assert.equal(Object.hasOwn(env, 'DMS_FOUR_WORKER_SCOPED_DELTA'), false);
+  }
   assert.equal(intake.env.DMS_FOUR_INTAKE_SOURCE_KEY, undefined);
   assert.equal(JSON.parse(intake.env.DMS_FOUR_WORKER_RELEASE_MANIFEST).intakeScopeSha256, input.hrRootScopeSha256);
 });
@@ -166,3 +170,33 @@ for (const [name, mutate] of [
     assert.throws(() => validateRailwayPins(pin(input), now), /Railway evidence rejected/);
   });
 }
+
+test('extract build pins independently of the running worker, keeping boot evidence separate', async () => {
+  const { railwayBuildIdentity } = await import('./dms-railway-pins.mjs');
+  const scope = { serviceId: id(1), environmentId: id(2), deploymentId: id(3) };
+  const registryHost = 'private.railway-registry.com';
+  const expected = { ...scope, registryHost };
+  const image = registryHost + '/' + scope.serviceId;
+  const digest = 'sha256:' + hash('manifest');
+  const config = 'sha256:' + hash('config');
+  const descriptor = { mediaType: 'application/vnd.oci.image.manifest.v1+json', digest,
+    size: 2048, platform: { os: 'linux', architecture: 'amd64' } };
+  const line = d => 'containerimage.descriptor: ' + Buffer.from(JSON.stringify(d)).toString('base64');
+  const messages = [line(descriptor), 'image.name: ' + image + ':' + scope.deploymentId,
+    'containerimage.digest: ' + digest, 'containerimage.config.digest: ' + config];
+  const receipt = { ...scope, messages };
+  const extract = data => railwayBuildIdentity(expected, data);
+  assert.deepEqual(extract(receipt), { workerImage: image + '@' + digest, manifestDigest: digest, configDigest: config });
+  for (const field of Object.keys(scope)) {
+    assert.throws(() => extract({ ...receipt, [field]: id(4) }), /build identity/);
+  }
+  for (const invalid of [
+    messages.slice(1), [...messages, messages[1]], [...messages.slice(0, 3), messages[2]],
+    [line({ ...descriptor, digest: config }), ...messages.slice(1)],
+    [line({ ...descriptor, platform: { os: 'linux', architecture: 'arm64' } }), ...messages.slice(1)],
+    [messages[0] + '!', ...messages.slice(1)],
+    messages.map(m => m.replace(registryHost, 'evil.example')),
+    messages.map(m => m.replace(scope.deploymentId, id(8))),
+    messages.map(m => m.replace(config, digest)),
+  ]) assert.throws(() => extract({ ...scope, messages: invalid }), /Railway evidence rejected/);
+});

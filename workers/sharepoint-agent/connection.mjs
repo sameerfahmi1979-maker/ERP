@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 const microsoftGraphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -443,13 +444,84 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       ? false : null;
   }
 
-  async function readChildren(folderId, signal, pageBudget) {
-    if (hrRoot) await folderAncestry(folderId, signal, true);
+  const childFields = 'id,name,folder,file,remoteItem,package,deleted,parentReference,eTag,cTag,size' +
+    (config.siteId ? ',sharepointIds' : '');
+
+  function verifyChild(child, folderId, ancestors) {
+    if (config.siteId) assertScopedIdentity(child, config);
+    if (typeof child?.id !== 'string' || !itemId.test(child.id) || child.parentReference?.id !== folderId ||
+        child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
+      throw new ConnectionError('reconciliation_child_out_of_scope');
+    }
+  }
+
+  // Validate every occurrence before grouping. Keep this state local to the
+  // listing so retrying a persisted page cannot suppress a newer revision.
+  function collectChild(groups, child, folderId, ancestors) {
+    verifyChild(child, folderId, ancestors);
+    if (reserved.has(child.id)) return;
+    if (child.deleted || (child.file && child.folder)) throw new ConnectionError('reconciliation_child_conflict');
+    const copies = groups.get(child.id);
+    if (!copies) groups.set(child.id, [child]);
+    else if (!isDeepStrictEqual(copies[0], child)) copies.push(child);
+  }
+
+  async function resolveChildren(groups, folderId, signal) {
+    const children = [];
+    for (const [id, copies] of groups) {
+      // A folder's child count or tag may change while pages are in flight.
+      // Only its verified ID, parent and name are used for traversal.
+      if (copies.length === 1 || copies.every(child => child.folder && !child.remoteItem && !child.package &&
+          child.name === copies[0].name)) {
+        children.push(copies[0]);
+        continue;
+      }
+      // Unlike delta, /children has no last-occurrence ordering. Contradictory
+      // evidence for one revision is invalid. Resolve distinct tags by ID.
+      const versions = new Map();
+      const sizes = new Map();
+      function checkRevision(item) {
+        if (!item.file || item.folder || item.remoteItem || item.package || item.deleted) {
+          throw new ConnectionError('reconciliation_child_conflict');
+        }
+        const file = reconciliationFile(item, []);
+        if ((versions.has(file.etag) && !isDeepStrictEqual(versions.get(file.etag), file)) ||
+            (sizes.has(file.version) && sizes.get(file.version) !== file.size)) {
+          throw new ConnectionError('reconciliation_child_conflict');
+        }
+        versions.set(file.etag, file);
+        sizes.set(file.version, file.size);
+      }
+      for (const copy of copies) checkRevision(copy);
+      if (versions.size === 1) {
+        children.push(copies[0]);
+        continue;
+      }
+      // A failed per-file read must never look like a missing parent folder.
+      const current = await get('reconciliation_child', `${driveURL}/items/${id}?$select=${childFields}`, signal);
+      if (current?.id !== id) throw new ConnectionError('reconciliation_child_conflict');
+      verifyChild(current, folderId, [folderId]);
+      checkRevision(current);
+      children.push(current);
+    }
+    return children;
+  }
+
+  async function verifyListingAncestry(ancestors, signal) {
+    const current = await folderAncestry(ancestors[0], signal, true);
+    if (current.length !== ancestors.length || current.some((id, i) => id !== ancestors[i])) {
+      throw new ConnectionError('reconciliation_folder_changed');
+    }
+  }
+
+  async function readChildren(ancestors, signal, pageBudget) {
+    const [folderId] = ancestors;
+    if (hrRoot) await verifyListingAncestry(ancestors, signal);
     const url = `${driveURL}/items/${folderId}/children`;
-    const selection = new URLSearchParams({ $top: '100', $select: 'id,name,folder,file,parentReference,eTag,cTag,size' });
+    const selection = new URLSearchParams({ $top: '100', $select: childFields });
     let next = `${url}?${selection}`;
     const seen = new Set();
-    const children = [];
+    const groups = new Map();
     while (next) {
       const parsed = new URL(next);
       if (parsed.origin !== graphOrigin || parsed.pathname !== new URL(url).pathname ||
@@ -460,16 +532,16 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       const page = await get('reconciliation_children', next, signal);
       if (!Array.isArray(page?.value) || page.value.length > 512) throw new ConnectionError('reconciliation_children_invalid');
       for (const child of page.value) {
-        if (!itemId.test(child?.id ?? '') || typeof child.name !== 'string' || !child.name ||
-            child.parentReference?.id !== folderId || child.parentReference.driveId !== config.driveId) {
+        if (typeof child?.name !== 'string' || !child.name) {
           throw new ConnectionError('reconciliation_child_out_of_scope');
         }
-        if (!reserved.has(child.id)) children.push(child);
+        collectChild(groups, child, folderId, ancestors);
       }
       next = page['@odata.nextLink'] ?? null;
     }
-    if (hrRoot) await folderAncestry(folderId, signal, true);
-    return children;
+    const children = await resolveChildren(groups, folderId, signal);
+    if (hrRoot) await verifyListingAncestry(ancestors, signal);
+    return children.filter(child => !child.remoteItem && !child.package);
   }
 
   async function folderAncestry(folderId, signal, exact = false) {
@@ -555,8 +627,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
     if (!ancestors.includes(rootId) || (hrRoot && rootId !== config.sourceId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const base = new URL(`${driveURL}/items/${folderId}/children`);
-    const selection = new URLSearchParams({ $top: '25',
-      $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (scopedDelta ? ',sharepointIds' : '') });
+    const selection = new URLSearchParams({ $top: '25', $select: childFields });
     function verifyCursor(value) {
       let url;
       try {
@@ -576,22 +647,15 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     if (next !== null && next === cursor || !Array.isArray(data?.value) || data.value.length > 100) {
       throw new ConnectionError('reconciliation_children_invalid');
     }
-    // A queued folder can move into a reserved subtree while Graph lists its children.
-    if (hrRoot && folderId !== rootId) {
-      const current = await folderAncestry(folderId, signal, true);
-      if (current.length !== ancestors.length || current.some((id, i) => id !== ancestors[i])) {
-        throw new ConnectionError('reconciliation_folder_changed');
-      }
-    }
+    const groups = new Map();
+    for (const child of data.value) collectChild(groups, child, folderId, ancestors);
+    const children = await resolveChildren(groups, folderId, signal);
+    // A queued folder can move during listing or duplicate resolution.
+    if (hrRoot && folderId !== rootId) await verifyListingAncestry(ancestors, signal);
     const entries = [];
-    for (const child of data.value) {
-      if (scopedDelta) assertScopedIdentity(child, config);
-      if (!itemId.test(child?.id ?? '') || child.parentReference?.id !== folderId ||
-          child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
-        throw new ConnectionError('reconciliation_child_out_of_scope');
-      }
-      if (reserved.has(child.id) || !(child.folder || child.file || child.remoteItem)) continue;
-      if (child.remoteItem || (includeUnavailable && ancestors.length > 32)) {
+    for (const child of children) {
+      if (!(child.folder || child.file || child.remoteItem || child.package)) continue;
+      if (child.remoteItem || child.package || (includeUnavailable && ancestors.length > 32)) {
         if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
         continue;
       }
@@ -612,7 +676,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const visited = new Set([folderId]);
     const records = [];
     for (const ancestors of queue) {
-      for (const child of await readChildren(ancestors[0], signal, pageBudget)) {
+      for (const child of await readChildren(ancestors, signal, pageBudget)) {
         if (visited.has(child.id) || visited.size > maxItems || ancestors.length > 32) {
           throw new ConnectionError('reconciliation_inventory_bound_or_repeated_item');
         }
@@ -740,6 +804,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   return {
     verifyFolders,
     verifySource,
+    isDeltaCursor: validDeltaCursor,
     readChangePage,
     inventoryWindowUnchanged,
     isRegisteredControlVersion: config.isRegisteredControlVersion,
@@ -750,8 +815,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     readReconciliationFile,
     readReconciliationPdf: (record, folderId, signal) => readApprovedPdf(record.id, record.etag, signal, record.version, folderId),
     async reconciliationSubfolders(folderId, signal) {
-      await folderAncestry(folderId, signal);
-      return (await readChildren(folderId, signal, { remaining: 20 }))
+      const ancestors = await folderAncestry(folderId, signal);
+      return (await readChildren(ancestors, signal, { remaining: 20 }))
         .filter(child => child.folder).map(({ id, name }) => ({ id, name }));
     },
     readApprovedPdf,

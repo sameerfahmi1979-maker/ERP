@@ -82,6 +82,7 @@ export default defineRailway(({ projectName }) => {
           GRAPH_DRIVE_ID: preserve(),
           GRAPH_SOURCE_FOLDER_ID: preserve(),
           ...(intakeScope === 'hr_root' ? {
+            DMS_FOUR_WORKER_SCOPED_DELTA: 'true',
             DMS_FOUR_INTAKE_SOURCE_KEY: preserve(),
             GRAPH_HR_ROOT_FOLDER_ID: preserve(),
             GRAPH_INDEX_FOLDER_ID: preserve(),

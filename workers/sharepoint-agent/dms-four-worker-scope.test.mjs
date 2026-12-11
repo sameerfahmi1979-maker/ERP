@@ -280,7 +280,8 @@ function releaseFixture(intakeScope = 'pilot') {
 
 test('Railway binds only Intake to its reviewed artifact and scopes the preserved Graph references', () => {
   for (const scope of ['pilot', 'hr_root']) {
-    const release = releaseFixture(scope);
+    // A stale shell value must not enable the pilot or disable the reviewed HR root.
+    const release = { ...releaseFixture(scope), DMS_FOUR_WORKER_SCOPED_DELTA: scope === 'pilot' ? 'true' : 'false' };
     const workers = renderWorkerPlan(release);
     assert.deepEqual(Array.from(workers, worker => worker.env.AGENT_MODE),
       ['dms_intake', 'dms_ai_fill', 'dms_review', 'dms_lifecycle']);
@@ -294,6 +295,9 @@ test('Railway binds only Intake to its reviewed artifact and scopes the preserve
       assert.equal(runtime.DMS_FOUR_WORKER_TOKEN, preserved);
       assert.equal(runtime.DMS_FOUR_WORKER_PASSWORD, preserved);
       assert.equal(runtime.DMS_FOUR_INTAKE_SCOPE, intake ? scope : undefined);
+      const rootIntake = intake && scope === 'hr_root';
+      assert.equal(Object.hasOwn(runtime, 'DMS_FOUR_WORKER_SCOPED_DELTA'), rootIntake);
+      if (rootIntake) assert.equal(runtime.DMS_FOUR_WORKER_SCOPED_DELTA, 'true');
       assert.equal(runtime.DMS_FOUR_RELEASE_SOURCE_COMMIT, release.DMS_FOUR_WORKER_BUILD_REVISION);
       assert.equal(runtime.DMS_FOUR_WORKER_IMAGE, release.DMS_FOUR_WORKER_IMAGE);
       assert.equal(runtime.DMS_FOUR_WORKER_RELEASE_MANIFEST, release.DMS_FOUR_INTAKE_RELEASE_MANIFEST);

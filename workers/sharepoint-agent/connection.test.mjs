@@ -462,6 +462,7 @@ function hrFixture(settings = hrEnv) {
     const [, , , , , id, action] = url.pathname.split('/');
     if (action === 'children') {
       f.listings.push(id);
+      if (f.list) return f.list(id, url);
       const result = Response.json({ value: rows.filter(row => row.parentReference.id === id) });
       f.afterList?.();
       return result;
@@ -471,9 +472,13 @@ function hrFixture(settings = hrEnv) {
       f.afterRead?.();
       return new Response(pngBytes);
     }
+    if (f.lookup) {
+      const response = f.lookup(id);
+      if (response) return response;
+    }
     return items.has(id) ? Response.json(items.get(id)) : new Response(null, { status: 404 });
   } });
-  f.page = folderId => f.graph.readReconciliationPage(sourceId, folderId, null, undefined, { includeUnavailable: true });
+  f.page = (folderId, link = null) => f.graph.readReconciliationPage(sourceId, folderId, link, undefined, { includeUnavailable: true });
   f.move = owner => { items.get('nested').parentReference = parent(owner); };
   f.read = () => f.graph.readReconciliationFile({ id: 'leaf', version: 'e:v1', etag: 'v1', mime: 'image/png',
     size: pngBytes.length, ancestors: ['nested', sourceId] }, sourceId);
@@ -511,6 +516,132 @@ test('folder delta requires explicit Intake opt-in, a pinned source and register
     { fourWorkerIntake: true }), /source_exclusion_registry_required/);
   assert.throws(() => createSharePointConnection({ ...scoped, intakeScope: undefined, pinnedRootId: undefined },
     { fourWorkerIntake: true, loopbackOrigin: 'http://localhost:10000' }), /dms_intake_scope_invalid/);
+});
+
+test('saved delta validation is synchronous, scope-specific and makes no requests', () => {
+  for (const [settings, scoped] of [[hrEnv, false], [{ ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: 'false' }, false],
+    [scopedSettings(), true]]) {
+    const f = hrFixture(settings);
+    assert.equal(f.graph.isDeltaCursor(cursor), !scoped);
+    assert.equal(f.graph.isDeltaCursor(folderDelta + '?token=valid'), scoped);
+    assert.equal(f.graph.isDeltaCursor(folderDelta + '?$skipToken=next'), scoped);
+    assert.equal(f.graph.isDeltaCursor(folderDelta.replace('source-folder', 'sibling') + '?token=invalid'), false);
+    assert.equal(f.graph.isDeltaCursor(null), false);
+    assert.deepEqual(f.requests, []);
+  }
+});
+
+test('child pages coalesce identical IDs, preserving separate siblings, controls and newer continuations', async () => {
+  const f = hrFixture(scopedSettings());
+  const next = root + '/items/' + f.sourceId + '/children?$skiptoken=second';
+  const nested = f.items.get('nested');
+  const sibling = f.items.get('sibling');
+  const reserved = f.items.get(f.reserved[0]);
+  const file = f.items.get('visible');
+  const revision = { ...file, eTag: 'v2' };
+  f.list = (_id, url) => Response.json(url.href === next ? { value: [revision, revision] }
+    : { value: [nested, file, reserved, sibling, file, nested, reserved], '@odata.nextLink': next });
+  const page = await f.page(f.sourceId);
+  assert.equal(page.next, next);
+  assert.deepEqual(page.entries.map(entry => entry.folder ?? entry.file.version), ['nested', 'e:v1', 'sibling']);
+  const resumed = await f.page(f.sourceId, page.next);
+  assert.deepEqual(resumed.entries.map(entry => entry.file.version), ['e:v2']);
+  assert.deepEqual(await f.page(f.sourceId, page.next), resumed);
+  assert.equal(f.requests.filter(link => link.includes('/items/visible?')).length, 0);
+});
+
+test('recursive folder walks collapse repeated IDs across child pages and keep the current version', async () => {
+  const f = hrFixture(scopedSettings());
+  const next = root + '/items/' + f.sourceId + '/children?$skiptoken=second';
+  const folder = f.items.get('nested');
+  const current = { ...f.items.get('visible'), eTag: 'v2' };
+  f.items.set(current.id, current);
+  const old = { ...current, eTag: 'v1' };
+  const updatedFolder = { ...folder, folder: { childCount: 1 }, eTag: 'new-folder-tag' };
+  f.list = (id, url) => Response.json(id === 'nested' ? { value: [f.items.get('leaf')] }
+    : url.href === next ? { value: [updatedFolder, old, current] } : { value: [current, folder], '@odata.nextLink': next });
+  const records = await f.graph.readReconciliationFolder(f.sourceId, { maxItems: 3 });
+  assert.deepEqual(records.map(file => [file.id, file.version]), [['visible', 'e:v2'], ['leaf', 'e:v1']]);
+  assert.deepEqual(f.listings, [f.sourceId, f.sourceId, 'nested']);
+  assert.equal(f.requests.filter(link => link.includes('/items/visible?')).length, 1);
+  assert.equal(f.downloads, 0);
+});
+
+test('a children listing has no version order, so recheck changed files once before publishing', async () => {
+  for (const reverse of [false, true]) {
+    const f = hrFixture(scopedSettings());
+    const old = f.items.get('leaf');
+    const current = { ...old, eTag: 'newer', cTag: 'new-bytes', size: old.size + 1 };
+    f.items.set(current.id, current);
+    const rows = [old, current, old];
+    f.list = () => Response.json({ value: reverse ? [current, old] : rows });
+    const page = await f.page('nested');
+    assert.deepEqual(page.entries.map(entry => [entry.file.version, entry.file.etag, entry.file.size]),
+      [['c:new-bytes', 'newer', current.size]]);
+    assert.equal(f.requests.filter(link => link.includes('/items/leaf?')).length, 1);
+    assert.equal(f.downloads, 0);
+  }
+});
+
+test('duplicates cannot hide contradictory types, scope or same-version metadata in either order', async () => {
+  for (const change of [{ folder: {}, file: undefined }, { remoteItem: {} }, { deleted: {} }, { package: {} },
+    { size: 1234 }, { name: 'other.png' }, { file: { mimeType: 'application/pdf' } },
+    { parentReference: { id: 'other', driveId: env.GRAPH_DRIVE_ID } }, { sharepointIds: { webId: 'other' } }]) {
+    const f = hrFixture(scopedSettings());
+    const file = f.items.get('leaf');
+    const conflict = { ...file, ...change };
+    for (const value of [[file, conflict], [conflict, file]]) {
+      f.list = () => Response.json({ value });
+      await assert.rejects(f.page('nested'), /reconciliation_child_(conflict|out_of_scope)|delta_item_mismatch/);
+    }
+    assert.equal(f.requests.filter(link => link.includes('/items/leaf?')).length, 0);
+    assert.equal(f.downloads, 0);
+  }
+});
+
+test('duplicate resolution rejects missing, moved, remote, contradictory and newly reserved evidence', async () => {
+  for (const change of ['missing', 'moved', 'remote', 'conflict', 'ancestor']) {
+    const f = hrFixture(scopedSettings());
+    const old = f.items.get('leaf');
+    const newer = { ...old, eTag: 'newer' };
+    f.list = () => Response.json({ value: [old, newer] });
+    if (change === 'missing') f.items.delete('leaf');
+    if (change === 'moved') f.items.set('leaf', { ...newer, parentReference: f.parent(f.reserved[0]) });
+    if (change === 'remote') f.items.set('leaf', { ...newer, remoteItem: {} });
+    if (change === 'conflict') f.items.set('leaf', { ...newer, size: newer.size + 1 });
+    if (change === 'ancestor') f.lookup = id => {
+      if (id === 'leaf') f.move(f.reserved[1]);
+    };
+    await assert.rejects(f.page('nested'), /reconciliation_(child_(conflict|http_404|out_of_scope)|folder_out_of_scope)/);
+    assert.equal(f.downloads, 0);
+  }
+});
+
+test('a denied revision check never retires the parent folder or advances the Intake checkpoint', async () => {
+  const f = hrFixture(scopedSettings());
+  const old = f.items.get('leaf');
+  f.list = () => Response.json({ value: [old, { ...old, eTag: 'changed' }] });
+  f.lookup = id => id === 'leaf' && new Response(null, { status: 403 });
+  const adapter = createDmsFourIntakeAdapter({ graph: f.graph, config: {
+    ...f.config, authUserId: env.GRAPH_TENANT_ID, companyId: 1, branchId: 2,
+  } });
+  const checkpoint = { mode: 'inventory', deltaCursor: folderDelta + '?token=first', fullInventory: true,
+    folders: [{ id: 'nested', cursor: null }] };
+  await assert.rejects(adapter.scan({ checkpoint, fence: async () => true }), /reconciliation_child_http_403/);
+  assert.equal(f.downloads, 0);
+});
+
+test('a recursive walk rejects a repeated ancestor and a folder that moves to another authorized parent', async () => {
+  for (const failure of ['ancestor', 'move']) {
+    const f = hrFixture(scopedSettings());
+    f.list = () => {
+      if (failure === 'move') f.move('sibling');
+      const ancestor = { ...f.items.get(f.sourceId), parentReference: f.parent('nested') };
+      return Response.json({ value: failure === 'ancestor' ? [ancestor, ancestor] : [f.items.get('leaf')] });
+    };
+    await assert.rejects(f.graph.readReconciliationFolder('nested'), /reconciliation_(child_out_of_scope|folder_changed)/);
+    assert.deepEqual(f.listings, ['nested']);
+  }
 });
 
 test('folder delta probe verifies the pilot alone, and cannot switch to the drive or a foreign source', async () => {

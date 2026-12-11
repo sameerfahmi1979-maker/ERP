@@ -112,6 +112,18 @@ export function EmployeePayrollTab({ employeeId, authContext, onChildOpen }: Pro
 function PayrollSession({employeeId, authContext, onChildOpen, identity}: Props & {identity: string}) {
   const [denied, setDenied] = useState(false), qc = useQueryClient();
   const onDenied = useCallback(() => setDenied(true), []);
+  const [bankingDenied, setBankingDenied] = useState(false);
+  const onWpsForbidden = useCallback(() => {
+    // A WPS 403 can also mean payroll access was revoked. Remount the other
+    // sections without cached data so each must pass its own subject check.
+    const filters = {queryKey: ["hr"], predicate: (query: {queryKey: readonly unknown[]}) =>
+      (query.queryKey[1] === "payroll" || query.queryKey.includes("payroll-picker")) &&
+      query.queryKey.includes(identity) && query.queryKey.includes(employeeId)};
+    void qc.cancelQueries(filters);
+    qc.removeQueries(filters);
+    onChildOpen?.(false);
+    setBankingDenied(true);
+  }, [employeeId, identity, qc, onChildOpen]);
   useEffect(() => () => onChildOpen?.(false), [onChildOpen]);
   useEffect(() => {
     if (denied) {
@@ -133,12 +145,12 @@ function PayrollSession({employeeId, authContext, onChildOpen, identity}: Props 
   }
 
   return (
-    <PayrollReadScope identity={identity} onDenied={onDenied}><div className="space-y-6 p-6">
+    <PayrollReadScope key={bankingDenied ? "payroll-only" : "payroll"} identity={identity} onDenied={onDenied}><div className="space-y-6 p-6">
       <HrChildRecoveryPanel authContext={authContext}/>
       <SalaryProfileSection employeeId={employeeId} authContext={authContext} canManage={canManage} onChildOpen={onChildOpen} />
       <SalaryComponentsSection employeeId={employeeId} authContext={authContext} canManage={canManage} onChildOpen={onChildOpen} />
       <SalaryRevisionSection employeeId={employeeId} authContext={authContext} canManage={canManage} onChildOpen={onChildOpen} />
-      {hasPayrollReadCapability(authContext, "hr.banking.view") ? <WpsSection employeeId={employeeId} authContext={authContext} canManage={canManage && checkPerm(authContext, "hr.banking.manage")} onChildOpen={onChildOpen} /> : <p role="status">WPS and banking details are restricted. Separate banking access is required.</p>}
+      {!bankingDenied && hasPayrollReadCapability(authContext, "hr.banking.view") ? <WpsSection employeeId={employeeId} authContext={authContext} canManage={canManage && checkPerm(authContext, "hr.banking.manage")} onChildOpen={onChildOpen} onWpsForbidden={onWpsForbidden} /> : <p role="status">WPS and banking details are restricted. Separate banking access is required.</p>}
       <PayrollHoldsSection employeeId={employeeId} authContext={authContext} canManage={canManage} onChildOpen={onChildOpen} />
     </div></PayrollReadScope>
   );
@@ -315,10 +327,10 @@ function SalaryRevisionSection({employeeId,authContext,canManage,onChildOpen}:{e
 
 // ── 4. WPS / Bank Details Section ─────────────────────────────────────────────
 
-function WpsSection({employeeId,authContext,canManage,onChildOpen}:{employeeId:number;authContext:AuthContext;canManage:boolean;onChildOpen?:(open:boolean)=>void}){
+function WpsSection({employeeId,authContext,canManage,onChildOpen,onWpsForbidden}:Props & {canManage:boolean;onWpsForbidden:()=>void}){
  const qc=useQueryClient(),scope=usePayrollReadScope(),owner=useReadLifetime(`f11-wps-profile:${employeeId}:${hrReadIdentity(authContext)}`);
  const[dialogOpen,setDialogOpenRaw]=useState(false),[target,setTarget]=useState<{id:number|null;action:'create'|'update'|'archive'|'release'}>({id:null,action:'create'});
- const uiRead1=usePayrollPoint('wps',employeeId),{data:wpsRes,isLoading}=uiRead1,wps=wpsRes?.data?.profile??null,readiness=wpsRes?.data?.readiness??null;
+ const uiRead1=usePayrollPoint('wps',employeeId,true,onWpsForbidden),{data:wpsRes,isLoading}=uiRead1,wps=wpsRes?.data?.profile??null,readiness=wpsRes?.data?.readiness??null;
  const setDialogOpen=(open:boolean)=>{if(!owner.active)return;setDialogOpenRaw(open);onChildOpen?.(open);};
  const openTarget=(id:number|null,action:'create'|'update'|'archive'|'release')=>{if(!owner.active||!canManage||!uiRead1.canDispatch()||dialogOpen)return;setTarget({id,action});setDialogOpen(true);};
  const openEdit=()=>openTarget(wps?.id??null,wps?'update':'create');

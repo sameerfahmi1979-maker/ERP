@@ -9,17 +9,13 @@ import { useQuery } from "@tanstack/react-query";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Lock, Shield, AlertTriangle } from "lucide-react";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasPermission } from "@/lib/rbac/scope";
+import { hrReadIdentity } from "@/lib/reads/hr-read-identity";
 import { getUserEffectiveAccess, type EffectivePermissionRow } from "@/server/actions/users/effective-access";
 import { permissionModuleGroup, permissionModuleLabel, permissionScopeLabel } from "@/lib/rbac/permission-taxonomy";
 
 function canViewEffectiveAccess(ctx: AuthContext): boolean {
-  return (
-    ctx.roleCodes.includes("system_admin") ||
-    ctx.roleCodes.includes("group_admin") ||
-    ctx.permissionCodes.includes("users.view") ||
-    ctx.permissionCodes.includes("permissions.view") ||
-    ctx.permissionCodes.includes("audit.view")
-  );
+  return ["users.view", "permissions.view", "audit.view"].some(code => hasPermission(ctx, code));
 }
 
 type Props = {
@@ -32,11 +28,11 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
 
   const allowed = canViewEffectiveAccess(authContext);
   const { data, isPending: loading, error: queryError } = useQuery({
-    queryKey: ["user-effective-access", authContext.profile?.id, userProfileId],
+    queryKey: ["user-effective-access", hrReadIdentity(authContext), userProfileId],
     enabled: allowed,
     queryFn: async () => {
       const result = await getUserEffectiveAccess(userProfileId);
-      if (!result.success || !result.data) throw new Error(result.error ?? "Failed to load effective access");
+      if (!result.success || !result.data || result.subject?.id !== userProfileId) throw new Error(result.error ?? "Failed to load effective access");
       return result;
     },
     gcTime: 0,
@@ -74,7 +70,7 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
 
   return (
     <div className="space-y-4">
-      {data?.subject && (!data.subject.active || data.subject.requiredChange) && <p role="status" className="text-sm text-warning">This account is restricted. Its assigned roles do not currently authorize application access.</p>}
+      {data?.subject && !data.subject.active && <p role="status" className="text-sm text-warning">This account is restricted. Its assigned roles do not currently authorize application access.</p>}
       {/* Global admin banner */}
       {isGlobalAdmin && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3 py-2.5 text-sm text-amber-800 dark:text-amber-300">

@@ -48,7 +48,7 @@ vi.mock('@/components/workspace/erp-record-workspace-form', async original => {
 });
 vi.mock('sonner', () => ({toast: {error: state.error, success: state.success, warning: state.warning}}));
 vi.mock('@/server/actions/hr/recruitment', () => ({
-  createCandidate: state.mutate, updateCandidate: state.mutate, getRecruitmentSalaryAccess: state.salary, listJobRequisitions: state.requisitions,
+  createCandidate: state.mutate, updateCandidate: state.mutate, getRecruitmentSalaryAccess: state.salary, listCandidateRequisitionChoices: state.requisitions,
   listCandidateDocuments: state.docs, archiveCandidateDocument: state.mutate, linkCandidateDmsDocument: state.mutate, verifyCandidateDocument: state.mutate,
   listCandidateInterviews: state.interviews, archiveInterview: state.mutate, createInterview: state.mutate, updateInterview: state.mutate,
   listCandidateOffers: state.offers, archiveOffer: state.mutate, changeOfferStatus: state.mutate, createOffer: state.mutate, updateOffer: state.mutate,
@@ -425,6 +425,15 @@ it('a live completion preserves edits made during save, and a later unchanged sa
  state.mutate.mockResolvedValueOnce({success:true,data:{id:880100,revision:'19',replayed:false}});fireEvent.click(screen.getByRole('button',{name:'Save & Close'}));
  await waitFor(()=>expect(state.closeTab).toHaveBeenCalledExactlyOnceWith('candidate-review-owner',{force:true}));expect(state.mutate.mock.calls[1][2].revision).toBe('18');
  expect(state.store!.hasDraft(draftKey)).toBe(false);view.unmount();
+});
+it('requisition choices are partitioned by the current read identity and retire on denial', async () => {
+ const view=mount();await ready();section('Profile');
+ const key=['hr','recruitment','requisitions',candidateRecordIdentity(context),'candidate-choices','',880109];
+ await waitFor(()=>expect(view.client.getQueryData(key)).toMatchObject({success:true}));
+ expect(view.client.getQueryData(['hr','recruitment','requisitions'])).toBeUndefined();
+ await deny(view.client);
+ await waitFor(()=>expect(view.client.getQueryData(key)).toBeUndefined());
+ view.unmount();
 });
 it('a retained parent Save uses committed draft-B authority, not the earlier A salary grant',async()=>{
  state.requisitions.mockResolvedValue({success:true,data:{rows:[{id:880109,requisition_code:'SYNTHETIC-REQ',requisition_title:'Synthetic job'},

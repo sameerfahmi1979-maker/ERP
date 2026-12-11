@@ -30,6 +30,7 @@ import { exportToPDF } from "@/lib/export/pdf";
 import { exportToPrint } from "@/lib/export/print";
 import { FIRST_REPORT_SCREEN_PAGE, type ReportRegistryEntry, type ReportRunResult, type ReportScreenPageQuery } from "@/lib/report-center/types";
 import type {AuthContext} from "@/lib/rbac/check";
+import { hasPermission } from "@/lib/rbac/scope";
 import {useReportCriteria} from "@/hooks/use-report-criteria";
 import { runReportAction } from "@/server/actions/reports/runner";
 import {
@@ -89,6 +90,7 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
   const cleanFilters = useMemo(() => Object.fromEntries(Object.entries(filters)
     .filter(([, value]) => value !== "" && value !== null && value !== undefined)), [filters]);
   const analytical = usesFreshAnalyticalExport(registryEntry.report_code);
+  const canExport = hasPermission(authContext, "reports.export");
   useEffect(() => {
     if (priorFilters.current.principal !== principal) {
       priorFilters.current.setFilters({}); setFilters({}); setFilterPrincipal(principal); setInitialFiltersRetired(true);
@@ -614,7 +616,7 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
       {showResults && runResult?.data && (
         <>
           {/* Large export warning */}
-          {rowCount > LARGE_EXPORT_PDF_THRESHOLD && (
+          {canExport && rowCount > LARGE_EXPORT_PDF_THRESHOLD && (
             <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 flex items-center gap-2">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {rowCount.toLocaleString()} rows returned. PDF and Print may be slow or truncated. Prefer Excel or CSV for large exports.
@@ -661,6 +663,7 @@ export function ReportRunPage({ authContext, registryEntry, initialFilters = {} 
           )}
 
           <ReportExportToolbar
+            canExport={canExport}
             registryEntry={registryEntry}
             data={runResult.data}
             onExport={handleExport}

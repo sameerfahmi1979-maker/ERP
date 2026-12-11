@@ -2,6 +2,8 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 const m = vi.hoisted(() => ({
   getAuthContext: vi.fn(),
+  createAdminClient: vi.fn(),
+  selectProfile: vi.fn(),
   readProfile: vi.fn(),
   rpc: vi.fn(),
   update: vi.fn(),
@@ -16,14 +18,15 @@ vi.mock("@/lib/rbac/check", async () => ({
   getAuthContext: m.getAuthContext,
   assertAccountActive: vi.fn(),
 }));
-vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: vi.fn() }));
+vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: m.createAdminClient }));
 vi.mock("@/lib/supabase/server", () => ({
   createClient: async () => ({
     rpc: m.rpc,
     from: () => {
       const write = { eq: m.filter, select: () => write, maybeSingle: m.updatedRow };
       m.filter.mockReturnValue(write);
-      const read = { select: () => read, eq: () => read, single: m.readProfile };
+      const read = { select: m.selectProfile, eq: () => read, single: m.readProfile };
+      m.selectProfile.mockReturnValue(read);
       return { ...read, update: m.update.mockReturnValue(write) };
     },
   }),
@@ -49,6 +52,9 @@ beforeEach(() => {
     isAccountActive: true,
     roleCodes: [],
     permissionCodes: ["users.update", "users.roles.assign"],
+    roleAssignments: [
+      { roleId: 1, roleCode: "editor", ownerCompanyId: 7, branchId: 9, permissionCodes: ["users.update", "users.roles.assign"] },
+    ],
   });
   m.readProfile.mockResolvedValue({
     data: {
@@ -68,6 +74,82 @@ beforeEach(() => {
   m.rpc.mockResolvedValue({ data: true, error: null });
   m.updatedRow.mockResolvedValue({ data: { id: 13 }, error: null });
   m.audit.mockResolvedValue({ success: true });
+});
+
+it("reads only editable fields and audit metadata even for a global system administrator", async () => {
+  m.getAuthContext.mockResolvedValue({
+    profile: { id: 5 }, isAccountActive: true, permissionCodes: [],
+    roleAssignments: [{ roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+  });
+  const result = await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" });
+
+  expect(result).toEqual({ success: true, data: { changed: true } });
+  expect(m.selectProfile).toHaveBeenCalledOnce();
+  expect(m.selectProfile.mock.calls[0][0].split(",").map((name: string) => name.trim()).sort()).toEqual([
+    "id", "user_code", "updated_at", "last_admin_updated_at", "status", "full_name", "display_name",
+    "phone", "job_title", "department", "owner_company_id", "branch_id", "notes", "employee_reference",
+  ].sort());
+  expect(m.rpc).toHaveBeenCalledExactlyOnceWith("administrator_can_manage_identity", {
+    target_profile: 13, capability: "users.update",
+  });
+});
+
+it.each([{ ownerCompanyId: 7, branchId: 10 }, { ownerCompanyId: 8, branchId: null }])(
+  "does not combine view access to the source with an update grant elsewhere in %j",
+  async scope => {
+    m.getAuthContext.mockResolvedValue({
+      profile: { id: 5 }, isAccountActive: true, permissionCodes: ["users.update", "users.view"],
+      roleAssignments: [
+        { roleId: 1, roleCode: "editor", ...scope, permissionCodes: ["users.update"] },
+        { roleId: 2, roleCode: "reader", ownerCompanyId: 7, branchId: 9, permissionCodes: ["users.view"] },
+      ],
+    });
+    const result = await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" });
+    expect(result.success).toBe(false);
+    expect(m.update).not.toHaveBeenCalled();
+    expect(m.revalidate).not.toHaveBeenCalled();
+  },
+);
+
+it("fails closed if identity authorization errors even with an affirmative response", async () => {
+  m.rpc.mockResolvedValue({ data: true, error: { code: "42501" } });
+  const result = await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" });
+  expect(result.success).toBe(false);
+  expect(m.readProfile).not.toHaveBeenCalled();
+  expect(m.update).not.toHaveBeenCalled();
+});
+
+it.each([
+  { isAccountActive: false, must_change_password: false },
+  { isAccountActive: true, must_change_password: true },
+])("blocks an unusable session before loading the target %j", async ({ isAccountActive, must_change_password }) => {
+  m.getAuthContext.mockResolvedValue({
+    profile: { id: 5, must_change_password }, isAccountActive, permissionCodes: ["users.update"],
+    roleAssignments: [{ roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+  });
+  expect((await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" })).success).toBe(false);
+  expect(m.rpc).not.toHaveBeenCalled();
+  expect(m.readProfile).not.toHaveBeenCalled();
+  expect(m.update).not.toHaveBeenCalled();
+});
+
+it("does not mistake a denied profile read for a missing account or retry with elevated privileges", async () => {
+  m.readProfile.mockResolvedValue({ data: null, error: { code: "42501" } });
+  const result = await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" });
+  expect(result).toMatchObject({ success: false, error: expect.stringMatching(/unavailable/i) });
+  expect(m.readProfile).toHaveBeenCalledOnce();
+  expect(m.createAdminClient).not.toHaveBeenCalled();
+  expect(m.update).not.toHaveBeenCalled();
+  expect(m.revalidate).not.toHaveBeenCalled();
+});
+
+it("keeps a denied database write separate from a confirmed save and hides database details", async () => {
+  m.updatedRow.mockResolvedValue({ data: null, error: { code: "42501", message: "permission denied for table user_profiles" } });
+  const result = await adminUpdateUserProfile({ id: 13, job_title: "Supervisor" });
+  expect(result.success).toBe(false);
+  expect(result.error).not.toContain("user_profiles");
+  expect(m.audit).not.toHaveBeenCalled();
+  expect(m.revalidate).not.toHaveBeenCalled();
 });
 
 it("returns unchanged for equivalent supplied profile fields after checking identity authority", async () => {

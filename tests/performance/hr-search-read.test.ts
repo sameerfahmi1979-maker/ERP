@@ -15,7 +15,7 @@ type Call = [string, ...unknown[]];
 type Entry = {table: string; calls: Call[]};
 const calls: Entry[] = [];
 const tables: Record<string, Record<string, unknown>[]> = {};
-const codes = ["hr.employees.view", "hr.recruitment.view", "hr.compliance.view", "hr.medical.view", "hr.confidential.view", "hr.leave.view", "hr.payroll.view", "hr.assignments.view", "hr.actions.view"];
+const codes = ["hr.employees.view", "hr.recruitment.view", "hr.compliance.view", "hr.medical.view", "hr.confidential.view", "hr.leave.view", "hr.payroll.view", "hr.banking.view", "hr.assignments.view", "hr.actions.view"];
 const auth = (permissions = codes): AuthContext => ({profile: {
   id: 8, auth_user_id: "synthetic", must_change_password: false, avatar_url: null, branch_id: null, created_at: "2026-10-05T00:00:00Z",
   department: null, display_name: null, email_confirmed_by_admin_at: null, email_confirmed_by_admin_id: null, employee_reference: null,
@@ -124,6 +124,21 @@ it("hidden optional labels are masked rather than dropping lawful rows or replac
 it("medical reads require the separate capability and no denied source is counted", async () => {
   expect(await readHrSearch(full({categories: ["compliance"]}), auth(["hr.compliance.view"]))).toMatchObject({success: true});
   expect(calls.map(e => e.table)).toEqual(["employee_identity_documents", "employee_access_cards", "employee_training_certificates"]);
+});
+it("payroll-only searches keep holds without counting or loading WPS profiles", async () => {
+  tables.employee_wps_profiles = [row()];
+  tables.employee_payroll_holds = [row()];
+  const result = await readHrSearch(full({categories: ["payroll"]}), auth(["hr.payroll.view"]));
+  expect(result).toMatchObject({success: true, data: {totalCount: 1, groupCounts: {payroll: 1}, results: [{id: "pay-hold-1"}]}});
+  expect(calls.map(e => e.table)).toEqual(["employee_payroll_holds"]);
+});
+it.each(["self", "team"])("banking %s keeps WPS counts and rows subject to native employee scope", async suffix => {
+  tables.employee_wps_profiles = [row()];
+  const result = await readHrSearch(full({categories: ["payroll"], branchId: 2}), auth(["hr.payroll.view", `hr.banking.view.${suffix}`]));
+  expect(result).toMatchObject({success: true, data: {totalCount: 1, results: [{id: "pay-wps-1"}]}});
+  const wpsCalls = calls.filter(e => e.table === "employee_wps_profiles");
+  expect(wpsCalls).toHaveLength(2);
+  for (const e of wpsCalls) expect(e.calls).toContainEqual(["eq", "employee.branch_id", 2]);
 });
 it("payroll/operations active conditions and existing category-specific employee statuses remain in the native predicate", async () => {
   await readHrSearch(full({categories: ["payroll", "operations"]}));

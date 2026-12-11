@@ -233,6 +233,7 @@ const navSections: NavSection[] = [
       { label: "Review Queue",      icon: ListChecks,      path: "/dms/review-queue" },
       { label: "Approval Queue",    icon: ClipboardCheck,  path: "/dms/approvals" },
       { label: "Expiry & Renewals", icon: RefreshCcw,      path: "/dms/expiring" },
+      { label: "Renewal Requests", icon: ClipboardList,   path: "/dms/renewals" },
       { label: "Document Browser",  icon: FolderSearch,    path: "/admin/dms/browser" },
       { label: "Archive",           icon: Archive,         path: "/dms/archive" },
       { label: "Notifications",     icon: Bell,            path: "/dms/notifications" },

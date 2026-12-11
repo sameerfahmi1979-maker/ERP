@@ -140,10 +140,14 @@ function setupIntakeFixture(lines = fixtureLines, catalog = types, metadata = de
   };
   let stored: Record<string, unknown> | undefined;
   let pendingJob: Record<string, unknown> | undefined;
+  const partySelect = vi.fn();
   const from = vi.fn((table: string) => {
     let write: Record<string, unknown> | undefined;
     const filters = new Map<string, unknown>();
     const execute = async () => {
+      if (table === "parties") {
+        return { data: [{ id: 92, party_code: "PT-0092", display_name: "Synthetic Contact" }], error: null };
+      }
       if (table === "dms_upload_sessions") {
         if (!write) return { data: { ...session }, error: null };
         expect(filters.get("intake_status")).toBe(session.intake_status);
@@ -172,7 +176,9 @@ function setupIntakeFixture(lines = fixtureLines, catalog = types, metadata = de
       throw new Error(`Unexpected fixture table: ${table}`);
     };
     const query = {
-      select: () => query,
+      select: (columns: string) => { if (table === "parties") partySelect(columns); return query; },
+      or: () => query,
+      limit: () => query,
       is: () => query,
       in: () => query,
       order: () => query,
@@ -239,8 +245,26 @@ function setupIntakeFixture(lines = fixtureLines, catalog = types, metadata = de
     reset: vi.fn(),
     publish: vi.fn<DmsFourFillAuthority["publish"]>().mockResolvedValue(false),
   } satisfies DmsFourFillAuthority;
-  return { from, result: () => stored, job: () => pendingJob, fillAuthority };
+  return { from, partySelect, result: () => stored, job: () => pendingJob, fillAuthority };
 }
+
+it("uses the registered party code in an ordinary intake match for review", async () => {
+  vi.clearAllMocks();
+  const fixture = setupIntakeFixture([
+    "Delivery Note", "Reference: ITEM-123", "Customer: Synthetic Contact",
+    "This delivery note confirms receipt of the synthetic goods by the customer.",
+  ], [{ id: 44, type_code: "DELIVERY_NOTE", name_en: "Delivery Note" }], []);
+  const model = modelOutput("DELIVERY_NOTE", passportExpiry);
+  model.suggestedLinks = [];
+  model.extraction.fields = [];
+  mocks.analyze.mockImplementation(async () => structuredClone(model));
+  const outcome = await startAiIntakeFromUploadSession({ uploadSessionId: 17, onlyIfUploaded: true });
+  expect(outcome.data?.status, outcome.error).toBe("review_pending");
+  expect(fixture.partySelect).toHaveBeenCalledExactlyOnceWith("id, party_code, display_name, legal_name_en, trade_name_en");
+  expect(fixture.result()?.suggested_links_json).toEqual([
+    expect.objectContaining({ entityType: "party", entityId: 92, reason: expect.stringContaining("PT-0092") }),
+  ]);
+}, 30_000);
 
 describe("CICPA Introduction Statement native intake", () => {
   it.each([

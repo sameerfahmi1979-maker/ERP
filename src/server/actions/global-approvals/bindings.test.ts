@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { bindingChoices, checkBinding, type BindingCommand, type BindingDirectory, type BindingItem } from "@/lib/global-approvals/bindings";
 import { getApprovalBindingDirectory, manageApprovalBinding } from "./bindings";
+import { getGlobalApprovalSettings } from "./policies";
 
 const { auth, rpc, allowed } = vi.hoisted(() => ({ auth: vi.fn(), rpc: vi.fn(), allowed: vi.fn() }));
 vi.mock("@/lib/rbac/check", () => ({ getAuthContext: auth }));
@@ -39,6 +40,25 @@ beforeEach(() => {
   auth.mockReset().mockResolvedValue({ roleAssignments: [admin] });
   allowed.mockReset().mockReturnValue(true);
   rpc.mockReset();
+});
+
+it("contains failed admin reads and prevents assignment writes if the directory is unavailable", async () => {
+  rpc.mockRejectedValue(new Error("rpc transport disconnected"));
+  await expect(getGlobalApprovalSettings()).resolves.toBeNull();
+  await expect(getApprovalBindingDirectory()).resolves.toBeNull();
+  await expect(manageApprovalBinding(propose)).resolves.toMatchObject({ ok: false });
+  expect(rpc.mock.calls.map(call => call[0])).toEqual([
+    "global_approval_settings", "global_approval_binding_options", "global_approval_binding_options",
+  ]);
+});
+
+it("loads valid policy settings for a global system assignment and fails closed for scoped assignments", async () => {
+  const data = { policies: [], policyOwners: {}, ownDraftKeys: [], roleOptions: [], companyOptions: [], branchOptions: [], history: [] };
+  rpc.mockResolvedValueOnce({ data });
+  await expect(getGlobalApprovalSettings()).resolves.toEqual(data);
+  auth.mockResolvedValueOnce({ roleAssignments: [{ ...admin, ownerCompanyId: 1 }] });
+  await expect(getGlobalApprovalSettings()).resolves.toBeNull();
+  expect(rpc).toHaveBeenCalledExactlyOnceWith("global_approval_settings");
 });
 
 it("restricts options to one real assignment, one company and its branch", () => {

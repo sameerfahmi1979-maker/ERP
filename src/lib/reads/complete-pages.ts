@@ -1,14 +1,21 @@
 type Page<T> = { data: T[] | null; count: number | null; error: unknown };
-type Options<T> = { batchSize?: number; signal?: AbortSignal; identity?: (row: T) => string | number; maxRows?: number };
+export type CompletePageOptions<T> = {
+  batchSize?: number;
+  signal?: AbortSignal;
+  identity?: (row: T) => string | number;
+  maxRows?: number;
+  allowShortPages?: boolean;
+};
 
 /** Complete, count-checked paging. A partial or changing result is never an empty/success result. */
-export async function collectCompletePages<T>(fetchPage: (from: number, to: number) => PromiseLike<Page<T>>, options: Options<T> = {}): Promise<T[]> {
+export async function collectCompletePages<T>(fetchPage: (from: number, to: number) => PromiseLike<Page<T>>, options: CompletePageOptions<T> = {}): Promise<T[]> {
   const batchSize = options.batchSize ?? 500;
   if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 500) throw Error("Invalid read batch size");
   if (options.maxRows !== undefined && (!Number.isSafeInteger(options.maxRows) || options.maxRows < 0)) throw Error("Invalid read row limit");
   const rows: T[] = [], identities = new Set<string | number>();
   let expected: number | undefined;
-  for (let from = 0; ; from += batchSize) {
+  for (;;) {
+    const from = rows.length;
     options.signal?.throwIfAborted();
     const page = await fetchPage(from, from + batchSize - 1);
     options.signal?.throwIfAborted();
@@ -27,6 +34,9 @@ export async function collectCompletePages<T>(fetchPage: (from: number, to: numb
       rows.push(row);
     }
     if (rows.length === expected) return rows;
-    if (rows.length > expected || !page.data?.length || page.data.length < Math.min(batchSize, expected - from)) throw Error("A partial result was rejected. Please retry.");
+    if (rows.length > expected || !page.data?.length ||
+      (!options.allowShortPages && page.data.length < Math.min(batchSize, expected - from))) {
+      throw Error("A partial result was rejected. Please retry.");
+    }
   }
 }

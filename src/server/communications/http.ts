@@ -33,6 +33,11 @@ export function communicationJson(data: unknown) {
   return Response.json({ success: true, data }, { headers: privateHeaders });
 }
 export function rpcFailure(error: { code?: string; message?: string }): never {
+  // Only translate the current actor's terms check. Keep blocks and other denials private.
+  if (error.code === "42501" && error.message === "Current terms required") {
+    throw new CommunicationHttpError("permission_denied",
+      "Review and accept the current communication terms in your Messages privacy settings, then try again.");
+  }
   const bySql: Record<string, CommunicationErrorCode> = {
     "22023":"invalid_request","22P02":"invalid_request","22007":"invalid_request","23514":"invalid_request","PT400":"invalid_request",
     "28000":"unauthenticated","PGRST301":"unauthenticated","PGRST303":"unauthenticated","PT401":"unauthenticated",

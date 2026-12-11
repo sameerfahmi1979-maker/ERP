@@ -1,3 +1,4 @@
+import type {AuthContext} from "@/lib/rbac/check";
 import {afterEach, expect, it, vi} from "vitest";
 const state = vi.hoisted(() => ({permissions: ["hr.recruitment.view"], active: true, password: false, authReads: 0, calls: [] as unknown[][], result: {} as unknown, queue: [] as unknown[]}));
 vi.mock("@/lib/rbac/check", async () => ({...await import("@/lib/rbac/scope"), getAuthContext: async () => {
@@ -43,6 +44,23 @@ it.each(["interviews", "offers", "onboarding"] as const)("%s related search/filt
   expect(state.calls.filter(c => c[0] === "from")).toHaveLength(1);
   expect(state.calls).toContainEqual(["ilike", "candidate.candidate_code", "%PERF\\_\\%%"]);
   expect(state.calls.some(c => c[0] === "or" && (c[2] as {referencedTable?: string})?.referencedTable === "search_candidate" && String(c[1]).includes("full_name_ar"))).toBe(true);
+});
+it.each(["permitted", "global admin", "sibling branch", "other company", "no payroll", "no management", "split grants", "missing scope"])("offer salary is protected before serialization for %s", async mode => {
+  const permissionCodes = ["hr.recruitment.view", ...(mode === "no payroll" ? [] : ["hr.payroll.view"]), ...(mode === "no management" ? [] : ["hr.recruitment.manage"])];
+  const admin = mode === "global admin";
+  const roleCode = admin ? "system_admin" : "scoped";
+  const ctx = {profile: {id: 6, must_change_password: false}, isAccountActive: true, permissionCodes: admin ? [] : permissionCodes, roleCodes: [roleCode],
+    roleAssignments: [{roleId: 1, roleCode, ownerCompanyId: admin ? null : 10, branchId: admin ? null : 11, permissionCodes: admin ? [] : permissionCodes}]} as unknown as AuthContext;
+  if (mode === "split grants") ctx.roleAssignments = [
+    {roleId: 1, roleCode, ownerCompanyId: 10, branchId: 11, permissionCodes: ["hr.recruitment.manage"]},
+    {roleId: 2, roleCode: "payroll", ownerCompanyId: 10, branchId: 11, permissionCodes: ["hr.payroll.view"]},
+  ];
+  const scope = mode === "missing scope" ? {} : {owner_company_id: mode === "other company" ? 20 : 10, branch_id: mode === "sibling branch" ? 12 : 11};
+  state.result = {data: [{...fixture("offers"), ...scope, basic_salary: 7301}], count: 1, error: null};
+  const result = await readRecruitmentInquiry({kind: "offers"}, ctx);
+  expect(result.data?.rows[0]).toMatchObject({basic_salary: mode === "permitted" || admin ? 7301 : null});
+  expect(result.data?.rows[0]).not.toHaveProperty("owner_company_id");
+  expect(String(state.calls.find(c => c[0] === "select")?.[1])).toContain("owner_company_id,branch_id");
 });
 it("timestamp and calendar-date filters retain their separate UTC-day semantics", async () => {
   state.result = {data: [], count: 0, error: null};

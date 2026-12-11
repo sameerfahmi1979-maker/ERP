@@ -21,7 +21,7 @@ export default async function WorkshopPage({ searchParams }: {
   const actor = await getAuthContext();
   const search = await searchParams;
   const canOperate = workshopPermissions.some(code => actor.permissionCodes.includes(code));
-  const admission = operationsOverviewAdmission(actor, canOperate, search.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, search.scope, root);
   if (admission === "overview") return <OperationsAdminOverview route={root} requestedScope={search.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const asset = parseId(search.asset);

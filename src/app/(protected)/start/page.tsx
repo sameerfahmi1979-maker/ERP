@@ -12,9 +12,9 @@ import { getFirstPermittedRoute } from "@/lib/rbac/route-access-registry";
 export default async function StartPage() {
   const ctx = await getAuthContext();
 
-  if (!ctx.profile || !ctx.isAccountActive) {
-    redirect("/login");
-  }
+  if (!ctx.profile) redirect("/login?error=erp_session");
+  if (!ctx.isAccountActive) redirect("/account-disabled");
+  if (ctx.profile.must_change_password) redirect("/change-password-required");
 
   const firstRoute = getFirstPermittedRoute(ctx.permissionCodes, isGlobalAdmin(ctx), ctx.globalPermissionCodes);
   redirect(firstRoute);

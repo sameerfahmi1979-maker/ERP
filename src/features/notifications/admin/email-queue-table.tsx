@@ -10,8 +10,8 @@ import {queueDeliveryDetails} from "@/lib/email/queue/ui-details";
 import {EmailAttemptHistory} from "./email-attempt-history";
 import type {EmailQueueReadRow} from "@/lib/reads/email-queue-schema";
 import {retryEmailQueueItem, cancelEmailQueueItem, processEmailQueueItem} from "@/server/actions/notifications/email-queue";
-type Props = {identity: string; items: EmailQueueReadRow[]; onRefresh: () => void; serverRead: ERPTableServerRead<EmailQueueReadRow>; canManage: boolean; canProcess: boolean; disabled: boolean; canAct: () => boolean};
-export function EmailQueueTable({identity, items, onRefresh, serverRead, canManage, canProcess, disabled, canAct}: Props) {
+type Props = {identity: string; items: EmailQueueReadRow[]; onRefresh: () => void; serverRead: ERPTableServerRead<EmailQueueReadRow>; canManage: boolean; canProcess: boolean; loading: boolean; disabled: boolean; canAct: () => boolean};
+export function EmailQueueTable({identity, items, onRefresh, serverRead, canManage, canProcess, loading, disabled, canAct}: Props) {
   const [actingId, setActingId] = useState<number | null>(null), [pending, startTransition] = useTransition();
   const [historyId, setHistoryId] = useState<number | null>(null);
   const owner = useRef(false), flight = useRef(false), current = useRef(canAct);
@@ -45,6 +45,6 @@ export function EmailQueueTable({identity, items, onRefresh, serverRead, canMana
       </div>;
     }},
   ];
-  return <><ERPDataTable presentation="worklist" tableId="notifications.email-queue" data={items} columns={columns} serverRead={serverRead} isLoading={disabled} enableRowSelection={false} searchPlaceholder="Search queue…" emptyMessage="No queue entries match this view."/>
+  return <><ERPDataTable presentation="worklist" tableId="notifications.email-queue" data={items} columns={columns} serverRead={serverRead} isLoading={loading} enableRowSelection={false} searchPlaceholder="Search queue…" emptyMessage="No queue entries match this view."/>
     {historyId !== null && !disabled && canAct() && <EmailAttemptHistory ownerIdentity={identity} id={historyId} canReview={canManage&&canProcess&&items.some(row=>row.id===historyId&&row.status==='delivery_unknown')} onClose={() => setHistoryId(null)}/>}</>;
 }

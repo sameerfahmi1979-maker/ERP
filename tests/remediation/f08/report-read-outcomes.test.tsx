@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
 vi.mock("@/lib/rbac/check", () => ({
   getAuthContext: async () => ({ profile: { id: 7 }, permissionCodes: state.permissions }),
   hasPermission: (_ctx: unknown, key: string) => state.permissions.includes(key),
+  hasGlobalPermission: (_ctx: unknown, key: string) => state.permissions.includes(key),
   assertAccountActive: vi.fn(),
 }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => ({ from: state.from }) }));

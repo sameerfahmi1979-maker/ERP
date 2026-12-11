@@ -23,7 +23,7 @@ import {filterSearchCandidateIds} from "@/server/actions/ai/search-candidates";
 import { z } from "zod";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
-import { canUseApplication, getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { canUseApplication, getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { getDmsEmbeddingProvider } from "@/lib/dms/ai/factory";
 import { revalidatePath } from "next/cache";
@@ -441,7 +441,7 @@ export async function bulkGenerateMissingDmsEmbeddings(
 
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!canUseApplication(ctx) || !isAdminUser(ctx)) return { success: false, error: "Permission denied — requires dms.admin" };
+    if (!hasGlobalPermission(ctx, "dms.admin")) return { success: false, error: "Permission denied — requires dms.admin" };
 
     if (!(await isSemanticFlagEnabled("DMS_SEMANTIC_SEARCH"))) {
       return { success: false, error: "DMS Semantic Search feature is not enabled." };

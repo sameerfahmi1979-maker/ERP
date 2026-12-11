@@ -23,6 +23,11 @@ const scope = load('src/lib/rbac/scope.ts', {
   './administrator-policy': load('src/lib/rbac/administrator-policy.ts'),
 });
 const filterContract = load('src/lib/report-center/filter-contract.ts');
+const payrollContract = load('src/lib/report-center/payroll-finance-contract.ts', {zod: {z}});
+const screenAccess = load('src/server/report-screen-access.ts', {
+  'server-only': {}, '@/lib/rbac/check': scope,
+  '@/lib/report-center/payroll-finance-contract': payrollContract,
+});
 const employee = load('src/lib/rbac/employee-access.ts', {
   'server-only': {}, '@/lib/supabase/admin': {createAdminClient() {throw Error('No native I/O permitted');}},
   './scope': scope,
@@ -39,6 +44,15 @@ function ctx({role = 'manager', company = 1, branch = null, codes = [], active =
     roleAssignments: active && !password && role && assigned ? [{roleId: 10, roleCode: role, ownerCompanyId: company, branchId: branch, permissionCodes: codes}] : [],
   };
 }
+// Registry SELECT requires a null/null reports.view grant. Only the registry
+// reader is global here. Report execution and employee access remain scoped.
+function withRegistryRead(context) {
+  const reader = {roleId: 12, roleCode: 'registry_reader', ownerCompanyId: null, branchId: null, permissionCodes: ['reports.view']};
+  return {...context, roleCodes: [...context.roleCodes, reader.roleCode],
+    roleAssignments: [...context.roleAssignments, reader],
+    permissionCodes: [...new Set([...context.permissionCodes, ...reader.permissionCodes])],
+    globalPermissionCodes: [...new Set([...context.globalPermissionCodes, ...reader.permissionCodes])]};
+}
 function db(result, calls) {return {from(table) {
   calls.push(['from', table]);
   assert.ok(['erp_report_registry', 'erp_output_class_policies'].includes(table));
@@ -51,11 +65,11 @@ function db(result, calls) {return {from(table) {
 }};}
 const registry = required => ({report_code: 'HR_SOURCE_ONLY', report_name_en: 'Synthetic source probe', description_en: null,
   report_category: 'HR', document_class: 'A', required_permissions: required, sensitive_profile: 'normal'});
-async function route(context, required = ['hr.employees.view']) {
+async function route(context, required = ['hr.employees.view'], code = 'HR_SOURCE_ONLY') {
   const calls = [];
   const registryReader = load('src/server/reads/report-registry-entry.ts', {
     'server-only': {},
-    '@/lib/supabase/admin': {createAdminClient: () => db(registry(required), calls)},
+    '@/lib/supabase/admin': {createAdminClient: () => db({...registry(required), report_code: code}, calls)},
   });
   const mod = load('src/app/(protected)/admin/reports/run/[reportCode]/page.tsx', {
     '@/lib/rbac/check': {getAuthContext: async () => context, hasPermission: scope.hasPermission},
@@ -63,11 +77,12 @@ async function route(context, required = ['hr.employees.view']) {
     '@/components/erp/load-error': {LoadError: 'LoadError'},
     '@/features/report-center/report-run-page': {ReportRunPage: 'ReportRunPage'},
     '@/features/report-center/payroll-finance-report': {PayrollFinanceReport: 'PayrollFinanceReport'},
-    '@/lib/report-center/payroll-finance-contract': load('src/lib/report-center/payroll-finance-contract.ts', {zod: {z}}),
+    '@/lib/report-center/payroll-finance-contract': payrollContract,
+    '@/server/report-screen-access': screenAccess,
     '@/server/reads/report-registry-entry': registryReader,
     'react/jsx-runtime': {jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})},
   });
-  try {return {rendered: await mod.default({params: Promise.resolve({reportCode: 'hr_source_only'}), searchParams: Promise.resolve({employee_id: '101'})}), calls};}
+  try {return {rendered: await mod.default({params: Promise.resolve({reportCode: code.toLowerCase()}), searchParams: Promise.resolve({employee_id: '101'})}), calls};}
   catch(e) {if(e.redirect) return {redirect: e.redirect, calls}; throw e;}
 }
 async function catalog(context, required = ['hr.employees.view', 'reports.pdf.generate']) {
@@ -108,17 +123,37 @@ for(const role of ['group_admin', 'system_admin']) {
   });
 }
 test('ordinary explicit permissions still render and catalog all required grants', async () => {
-  const context = ctx({codes: all});
+  const context = withRegistryRead(ctx({codes: all}));
   const out = await route(context); assert.ok(out.rendered); assert.equal(out.redirect, undefined);
   assert.equal(out.rendered.props.children.props.initialFilters.employee_id, '101');
   const item = (await catalog(context)).result.data[0];
   assert.equal(item.canGenerate, true); assert.equal(item.missingPermissions.length, 0);
   assert.equal(item.canBrandingOverride, true); assert.equal(item.userCanSign, true);
 });
-test('route preserves existing any-required semantics; catalog requires all', async () => {
-  const context = ctx({codes: ['reports.view', 'hr.employees.view']});
-  assert.ok((await route(context, ['hr.employees.view', 'reports.pdf.generate'])).rendered);
+test('route and catalog reject a missing requirement even with registry and run access', async () => {
+  const context = withRegistryRead(ctx({codes: ['reports.run', 'hr.employees.view']}));
+  assert.equal((await route(context, ['hr.employees.view', 'reports.pdf.generate'])).redirect, '/admin/reports');
   assert.equal((await catalog(context)).result.data[0].canGenerate, false);
+});
+test('view and run are both required before registry lookup, even with empty report requirements', async () => {
+  for (const context of [withRegistryRead(ctx()), ctx({codes: ['reports.run']})]) {
+    const out = await route(context, []);
+    assert.equal(out.redirect, '/admin/reports');
+    assert.equal(out.calls.length, 0);
+  }
+});
+test('a scoped report viewer cannot open the ordinary global registry screen', async () => {
+  for (const branch of [null, 2]) {
+    const context = ctx({branch, codes: all});
+    assert.equal((await route(context)).redirect, '/admin/reports');
+    assert.ok((await route(withRegistryRead(context))).rendered);
+  }
+});
+test('payroll reconciliation keeps its dedicated scoped access and requires the reconciliation grant', async () => {
+  const code = payrollContract.PAYROLL_FINANCE_REPORT;
+  const required = ['reports.view', 'reports.run', 'hr.payroll.finance.reconcile'];
+  assert.equal((await route(ctx({codes: required.slice(0, 2)}), required, code)).redirect, '/admin/reports');
+  assert.equal((await route(ctx({codes: required}), required, code)).rendered.type, 'PayrollFinanceReport');
 });
 for(const options of [{role: 'group_admin'}, {role: 'system_admin'}, {role: 'group_admin', branch: 2}, {role: null}, {role: 'group_admin', company: null, assigned: false}]) {
   test('no privilege bypass from scoped/revoked/absent role ' + JSON.stringify(options), async () => {
@@ -135,7 +170,7 @@ test('malformed scoped global administrator grants no row access, even with stal
   assert.equal(scope.hasPermissionInScope(malformed, 'reports.run', 2), false);
 });
 test('a valid ordinary assignment remains scoped alongside a malformed admin assignment', async () => {
-  const context = ctx({codes: all});
+  const context = withRegistryRead(ctx({codes: all}));
   context.roleAssignments.push({roleId: 11, roleCode: 'group_admin', ownerCompanyId: 2,
     branchId: null, permissionCodes: all});
   assert.equal(scope.isGlobalAdmin(context), false); assert.ok((await route(context)).rendered);

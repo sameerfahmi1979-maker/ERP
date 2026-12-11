@@ -23,7 +23,7 @@ export async function fetchPayrollPoint<K extends PayrollPointKind>(kind: K, emp
   if (safe.data && "employee_id" in safe.data && safe.data.employee_id !== employeeId || safe.data && "profile" in safe.data && safe.data.profile && safe.data.profile.employee_id !== employeeId) throw Error("Payroll subject could not be verified");
   return safe.data as PayrollPointMap[K];
 }
-export function usePayrollPoint<K extends PayrollPointKind>(kind: K, employeeId: number, enabled = true) {
+export function usePayrollPoint<K extends PayrollPointKind>(kind: K, employeeId: number, enabled = true, onWpsForbidden?: () => void) {
   const sectionActive = useRecordReadActive();
   const {identity, onDenied} = usePayrollReadScope();
   const owner = useReadLifetime(JSON.stringify([identity, employeeId, kind, enabled]));
@@ -31,7 +31,9 @@ export function usePayrollPoint<K extends PayrollPointKind>(kind: K, employeeId:
   const query = useQuery({queryKey: ["hr", "payroll", pointPrefix[kind], employeeId, "authorized-point", identity], enabled: sectionActive && enabled, staleTime: 30000, retry: retryAuthorizedRead,
     queryFn: ({signal}) => fetchPayrollPoint(kind, employeeId, signal)});
   const denied = query.error instanceof ReadError && [401, 403].includes(query.error.status);
-  useEffect(() => {if (denied) onDenied();}, [denied, onDenied]);
+  const onRefusal = kind === "wps" && query.error instanceof ReadError && query.error.status === 403 && onWpsForbidden
+    ? onWpsForbidden : onDenied;
+  useEffect(() => {if (denied) onRefusal();}, [denied, onRefusal]);
   const ready = enabled && !query.isError && !query.isFetching && query.data !== undefined;
   useLayoutEffect(() => {readiness.current = ready;});
   const canDispatch = () => owner.active && readiness.current;

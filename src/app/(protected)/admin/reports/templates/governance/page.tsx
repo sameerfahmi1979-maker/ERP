@@ -16,6 +16,10 @@ export const metadata = { title: "Template Governance" };
 
 export default async function TemplateGovernancePage({searchParams}:{searchParams?:Promise<{template_id?:string;f10_open?:string}>}) {
   const ctx = await getAuthContext();
+  // Both catalogues require read or management access, including for approvers.
+  if (!hasPermission(ctx, "reports.view") && !hasPermission(ctx, "reports.manage")) {
+    redirect("/access-denied");
+  }
   const opening=await searchParams??{};
   let openedTemplate:number|null=null;
   let openedStatus:string|null=null;
@@ -26,14 +30,6 @@ export default async function TemplateGovernancePage({searchParams}:{searchParam
       catch{/* Missing/unauthorized target must not acknowledge a read. */}
     }
   }
-  if (
-    !hasPermission(ctx, "reports.view") &&
-    !hasPermission(ctx, "reports.manage") &&
-    !hasPermission(ctx, "reports.template.approve")
-  ) {
-    redirect("/admin/reports/templates");
-  }
-
   const [summary,profiles] = await Promise.all([getGovernanceSummary(),listBrandingProfiles()]);
   if (!summary.success||!profiles.success) return <LoadError title="Template governance" retryHref="/admin/reports/templates/governance" />;
 

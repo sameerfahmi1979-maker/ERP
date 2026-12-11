@@ -1,6 +1,7 @@
 import { redirect, notFound } from "next/navigation";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { getDmsDocumentRecordData, getDmsNewDocumentDefaults } from "@/server/actions/dms/documents";
+import { DmsLoadError } from "@/features/dms/documents/dms-load-error";
 import { DmsDocumentRecordForm } from "@/features/dms/documents/dms-document-record-form";
 import Link from "next/link";
 import {NotificationArrival} from '@/features/notifications/notification-open';
@@ -24,7 +25,7 @@ export default async function DmsDocumentRecordPage({ params, searchParams }: Pr
   const authContext = await getAuthContext();
 
   if (!hasPermission(authContext, "dms.documents.view") && !hasPermission(authContext, "dms.admin")) {
-    redirect("/dashboard");
+    redirect("/access-denied");
   }
   const destination = notice === undefined ? undefined : await readDmsEmailDestination(authContext, id, notice);
   if (destination === null) notFound();
@@ -37,8 +38,7 @@ export default async function DmsDocumentRecordPage({ params, searchParams }: Pr
   if (!docResult.success || !docResult.data) {
     return (
       <div className="flex flex-col items-center justify-center h-full gap-4 text-muted-foreground">
-        <p className="text-lg font-medium">Document not found</p>
-        <p className="text-sm">The document with ID {idStr} does not exist or you do not have access.</p>
+        <DmsLoadError subject="this document" />
         <Link href="/dms/documents" className="text-sm underline text-primary">
           Back to All Documents
         </Link>
@@ -52,8 +52,10 @@ export default async function DmsDocumentRecordPage({ params, searchParams }: Pr
     resolvedMode = "edit";
   }
 
-  const documentTypes = defaultsResult.data?.documentTypes ?? [];
-  const categories = defaultsResult.data?.categories ?? [];
+  if (!defaultsResult.success || !defaultsResult.data) {
+    return <DmsLoadError subject="document types and categories" />;
+  }
+  const { documentTypes, categories } = defaultsResult.data;
 
   return (
     <div className="h-full">

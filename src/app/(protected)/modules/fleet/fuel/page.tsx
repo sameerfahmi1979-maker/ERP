@@ -16,7 +16,7 @@ export default async function FuelPage({ searchParams }: { searchParams: Promise
   const actor = await getAuthContext();
   const params = await searchParams;
   const canOperate = ROUTE_ACCESS_REGISTRY[root].requiredAnyPermissions?.some(code => actor.permissionCodes.includes(code)) ?? false;
-  const admission = operationsOverviewAdmission(actor, canOperate, params.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, params.scope, root);
   if (admission === "overview") return <OperationsAdminOverview route={root} requestedScope={params.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
   const asset = fleetId.safeParse(Number(params.asset)).data;

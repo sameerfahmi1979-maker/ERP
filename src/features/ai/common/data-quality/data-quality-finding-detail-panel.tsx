@@ -36,14 +36,22 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 export function DataQualityFindingDetailPanel({ finding, events, canReview, onClose, onStatusChange }: Props) {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function handleAction(
     action: (id: number, note?: string) => Promise<{ success: boolean; error: string | null }>
   ) {
     setLoading(true);
-    await action(finding.id);
-    setLoading(false);
-    onStatusChange?.();
+    setError(null);
+    try {
+      const result = await action(finding.id);
+      if (result.success) onStatusChange?.();
+      else setError('The update was not confirmed. Refresh the finding and check your access.');
+    } catch {
+      setError('The update could not be confirmed. Refresh the finding before trying again.');
+    } finally {
+      setLoading(false);
+    }
   }
 
   const isOpen = finding.status === 'open';
@@ -162,6 +170,7 @@ export function DataQualityFindingDetailPanel({ finding, events, canReview, onCl
       </div>
 
       {/* Footer Actions */}
+      {error && <p role="alert" className="px-3 py-2 text-sm text-destructive">{error}</p>}
       {canReview && (
         <div className="border-t p-3 flex flex-wrap gap-2">
           {canActOn && (

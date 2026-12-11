@@ -390,6 +390,7 @@ function CandidateWorkspaceFormInstance({ candidate: openingCandidate, mode, aut
       <form id={FORM_ID} onSubmit={event => { event.preventDefault(); void handleSave(); }}>
       <ERPRecordSectionPanel id="profile" activeId={activeSection}>
         <CandidateProfileTab
+          readIdentity={read.identity}
           form={candidate?{...form,candidate_status:candidate.candidate_status,pipeline_stage:candidate.pipeline_stage}:form}
           setForm={setForm}
           mode={mode}

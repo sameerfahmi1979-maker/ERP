@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
 import {canReadFinanceReferences} from '@/lib/master-data/finance-reference-contract';
 import { getTaxTypes } from "@/features/master-data/finance-basics/actions";
+import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { TaxTypesTable } from "@/features/master-data/finance-basics/components/tax-types-table";
 
@@ -16,12 +17,7 @@ async function TaxTypesContent({ authContext }: { authContext: AuthContext }) {
   const result = await getTaxTypes();
 
   if (!result.success || !result.data) {
-    return (
-      <div className="text-center py-12">
-        <p className="text-muted-foreground">Failed to load tax types</p>
-        <p className="text-sm text-destructive mt-2">{result.error}</p>
-      </div>
-    );
+    return <LoadError title="Tax types" retryHref="/admin/master-data/finance-basics/tax-types" />;
   }
 
   return <TaxTypesTable taxTypes={result.data} authContext={authContext} readGeneration={randomUUID()} />;
@@ -49,8 +45,9 @@ export default async function TaxTypesPage() {
 
       <Suspense
         fallback={
-          <div className="flex items-center justify-center py-12">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+          <div role="status" className="flex items-center justify-center py-12">
+            <span className="sr-only">Loading tax types</span>
+            <div aria-hidden="true" className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
           </div>
         }
       >

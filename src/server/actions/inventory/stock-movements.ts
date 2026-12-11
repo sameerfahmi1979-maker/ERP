@@ -40,7 +40,8 @@ export async function getSupplyWorkspace(branch: number, workspace: "inventory" 
     const data = await read("t11_procurement_workspace", { p_branch: branch }, supplyWorkspace);
     return data?.branch === branch && data.receipt_choices ? data : null;
   }
-  return read("t11_supply_workspace", { p_branch: branch, p_workspace: workspace }, supplyWorkspace);
+  const data = await read("t11_supply_workspace", { p_branch: branch, p_workspace: workspace }, supplyWorkspace);
+  return data?.branch === branch ? data : null;
 }
 
 export async function getSupplyReceiptHistory(branch: number, page: number) {

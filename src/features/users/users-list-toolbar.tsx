@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { EditFilters } from "@/components/erp/table/list-controls";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import type { Branch, OwnerCompany, Role } from "@/types/domain";
+import type { UserRoleOption } from "@/server/queries/users";
+import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
 import { ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useTransition } from "react";
@@ -42,8 +43,8 @@ const QUICK_FILTERS: QuickFilter[] = [
     activeWhen: (p) => p.get("mcp") === "1",
   },
   {
-    label: "No Role",
-    params: { no_role: "1", status: null, mcp: null, page: "1" },
+    label: "No visible roles",
+    params: { no_role: "1", role: null, status: null, mcp: null, page: "1" },
     activeWhen: (p) => p.get("no_role") === "1",
   },
 ];
@@ -59,9 +60,9 @@ type UsersListToolbarProps = {
   roleId: string;
   mcpFilter: string;
   noRoleFilter: boolean;
-  roles: Role[];
-  companies: OwnerCompany[];
-  branches: Branch[];
+  roles: UserRoleOption[];
+  companies: UserCompanyOption[];
+  branches: UserBranchOption[];
 };
 
 export function UsersListToolbar({
@@ -87,7 +88,7 @@ export function UsersListToolbar({
         variant={filter.activeWhen(searchParams) ? "default" : "outline"}
         aria-pressed={filter.activeWhen(searchParams)} disabled={isPending}
         onClick={() => updateParams(filter.params)}>
-        {filter.label === "No Role" ? "No role (this page)" : filter.label}
+        {filter.label}
       </Button>)}
     </div>
     <form key={search} action={data => updateParams({ q: String(data.get("q") ?? "").trim(), page:"1" })}
@@ -100,7 +101,7 @@ export function UsersListToolbar({
       </Button>
     </form>
     <div className="flex flex-wrap gap-2">
-      <EditFilters scopeLabel="Status, company, branch, role and password filters apply on the server. The No role shortcut applies to this page only."
+      <EditFilters scopeLabel="Filters apply to users and assignments you can view."
         definitions={[
           {id:"status",label:"Status",type:"select",options:["active","inactive","suspended"].map(value=>({value,label:value}))},
           {id:"company",label:"Company",type:"select",options:companies.map(c=>({value:String(c.id),label:c.legal_name_en}))},
@@ -112,7 +113,7 @@ export function UsersListToolbar({
         onApply={values => {
           const selectedBranch = branches.find(b=>String(b.id)===values.branch);
           const branch = !values.company || String(selectedBranch?.owner_company_id)===values.company ? values.branch : "";
-          updateParams({status:values.status || null,company:values.company || null,branch:branch || null,role:values.role || null,mcp:values.mcp || null,page:"1"});
+          updateParams({status:values.status || null,company:values.company || null,branch:branch || null,role:values.role || null,no_role:values.role ? null : noRoleFilter ? "1" : null,mcp:values.mcp || null,page:"1"});
         }} />
       {(search || status || companyId || branchId || roleId || mcpFilter || noRoleFilter) &&
         <Button variant="ghost" onClick={()=>startTransition(()=>router.push(pathname))}>Clear search and filters</Button>}

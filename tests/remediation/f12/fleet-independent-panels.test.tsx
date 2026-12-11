@@ -215,3 +215,23 @@ it("keeps the 26-row lookahead and checks availability for the visible 25", asyn
   expect(mock.assets).toHaveBeenCalledWith("test", 0);
   expect(mock.board).toHaveBeenCalledWith(rows.slice(0, 25).map(row => row.id));
 });
+
+it("keeps the administrator on a read-only overview when a work queue links to a restricted asset", async () => {
+  mock.auth.mockResolvedValue({
+    profile: { id: 1 }, isAccountActive: true, roleCodes: ["system_admin"], permissionCodes: [],
+    roleAssignments: [{ roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }],
+  });
+  const page = await FleetAssetPage({ params: Promise.resolve({ id: "17" }), searchParams: Promise.resolve({}) });
+  expect(page.props).toMatchObject({ route: "/modules/fleet", canOperate: false });
+  expect(mock.asset).not.toHaveBeenCalled();
+  expect(mock.custody).not.toHaveBeenCalled();
+});
+
+it("distinguishes a failed asset read from a denied record", async () => {
+  mock.asset.mockRejectedValue(new Error("Unavailable"));
+  mock.custody.mockResolvedValue(null);
+  const page = await FleetAssetPage({ params: Promise.resolve({ id: "17" }), searchParams: Promise.resolve({}) });
+  const markup = await new Response(await renderToReadableStream(page)).text();
+  expect(markup).toContain("The asset could not be loaded");
+  expect(mock.choices).not.toHaveBeenCalled();
+});

@@ -23,14 +23,19 @@ const settings = z.object({
 });
 
 export async function getGlobalApprovalSettings() {
-  const ctx = await getAuthContext();
-  if (!canUseApplication(ctx) || !ctx.roleAssignments?.some(a => a.roleCode === "system_admin" &&
-    a.ownerCompanyId === null && a.branchId === null)) return null;
-  const client = await createClient();
-  const { data, error } = await client.rpc("global_approval_settings");
-  if (error) return null;
-  const parsed = settings.safeParse(data);
-  return parsed.success ? parsed.data : null;
+  try {
+    const ctx = await getAuthContext();
+    if (!canUseApplication(ctx) || !ctx.roleAssignments?.some(a => a.roleCode === "system_admin" &&
+      a.ownerCompanyId === null && a.branchId === null)) return null;
+    const client = await createClient();
+    const { data, error } = await client.rpc("global_approval_settings");
+    if (error) return null;
+    const parsed = settings.safeParse(data);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    // Keep the independently authorized inbox available if settings cannot load.
+    return null;
+  }
 }
 
 export async function saveGlobalApprovalPolicy(

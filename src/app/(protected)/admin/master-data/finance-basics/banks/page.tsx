@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
 import {canReadFinanceReferences} from '@/lib/master-data/finance-reference-contract';
 import { getBanks } from "@/features/master-data/finance-basics/actions";
+import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { BanksTable } from "@/features/master-data/finance-basics/components/banks-table";
 
@@ -16,12 +17,7 @@ async function BanksContent({ authContext }: { authContext: AuthContext }) {
   const result = await getBanks();
 
   if (!result.success || !result.data) {
-    return (
-      <div className="text-center py-12">
-        <p className="text-muted-foreground">Failed to load banks</p>
-        <p className="text-sm text-destructive mt-2">{result.error}</p>
-      </div>
-    );
+    return <LoadError title="Banks" retryHref="/admin/master-data/finance-basics/banks" />;
   }
 
   return <BanksTable banks={result.data} authContext={authContext} readGeneration={randomUUID()} />;
@@ -49,8 +45,9 @@ export default async function BanksPage() {
 
       <Suspense
         fallback={
-          <div className="flex items-center justify-center py-12">
-            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+          <div role="status" className="flex items-center justify-center py-12">
+            <span className="sr-only">Loading banks</span>
+            <div aria-hidden="true" className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
           </div>
         }
       >

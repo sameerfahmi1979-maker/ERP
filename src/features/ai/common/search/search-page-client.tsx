@@ -20,6 +20,7 @@ import type {
 } from "@/lib/ai/common/search/types";
 
 interface SearchPageClientProps {
+  canClearRecent?: boolean;
   initialRecentOwnerAuthId?:string;
   initialRecent: ErpRecentSearch[];
   aiSearchEnabled: boolean;
@@ -30,6 +31,7 @@ export function SearchPageClient(props:SearchPageClientProps){
   const owner=useReadCacheOwner();return <SearchPageSession key={JSON.stringify([owner?.identity,owner?.generation,owner?.isLive()])} {...props}/>;
 }
 function SearchPageSession({
+  canClearRecent = false,
   initialRecent,
   initialRecentOwnerAuthId,
   aiSearchEnabled,
@@ -160,6 +162,7 @@ function SearchPageSession({
       {/* Recent searches */}
       {!isPending && showRecent && (
         <SearchRecentPanel
+          canClear={canClearRecent}
           recent={recent}
           onSelect={handleRecentSelect}
           onClear={handleRecentClear}

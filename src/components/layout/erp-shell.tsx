@@ -9,28 +9,8 @@ import { WorkspaceProvider } from "@/components/workspace/workspace-provider";
 import { WorkspaceDraftProvider } from "@/components/workspace/workspace-draft-provider";
 import { WorkspaceUiMemoryProvider } from "@/hooks/use-persistent-ui-state";
 import { RealtimeProvider } from "@/components/layout/realtime-provider";
-import { canAccessRoute } from "@/lib/rbac/route-access-registry";
+import { canAccessRoute, getFirstPermittedRoute } from "@/lib/rbac/route-access-registry";
 import type { RuntimeAppBranding } from "@/lib/branding/runtime-types";
-
-// ERP USERS.4 — Priority-ordered fallback routes for the workspace home tab
-const HOME_ROUTE_PRIORITY = [
-  "/dashboard",
-  "/admin/hr/dashboard",
-  "/dms",
-  "/admin/reports",
-  "/admin/users",
-  "/admin/roles",
-  "/admin/roles/record/new",
-  "/admin/master-data/parties",
-  "/notifications",
-];
-
-function getDefaultRoute(permissionCodes: string[], isGlobalAdmin: boolean, globalPermissionCodes: string[]): string {
-  for (const route of HOME_ROUTE_PRIORITY) {
-    if (canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes)) return route;
-  }
-  return "/no-access";
-}
 
 type ErpShellProps = {
   principalId: string;
@@ -61,7 +41,7 @@ export function ErpShell({
 
   // Compute the workspace home tab route based on the user's permissions.
   // This is client-side but uses the permissionCodes passed from the server (layout.tsx).
-  const defaultRoute = getDefaultRoute(permissionCodes, isGlobalAdmin, globalPermissionCodes);
+  const defaultRoute = getFirstPermittedRoute(permissionCodes, isGlobalAdmin, globalPermissionCodes);
 
   return (
     // WorkspaceDraftProvider must wrap WorkspaceProvider so it can consume the draft

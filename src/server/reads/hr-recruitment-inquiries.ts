@@ -1,7 +1,7 @@
 import "server-only";
 import {z} from "zod";
 import {readSortPriority} from "@/lib/reads/read-sorting";
-import {getAuthContext, hasPermission, type AuthContext} from "@/lib/rbac/check";
+import {getAuthContext, hasPermission, hasPermissionsInScope, hasGlobalPermission, isGlobalAdmin, type AuthContext} from "@/lib/rbac/check";
 import {createClient} from "@/lib/supabase/server";
 import {literalContains, literalLike} from "@/lib/reads/search";
 import {operationsRealDate, type HrOperationsField} from "@/lib/reads/hr-operations-schema";
@@ -22,9 +22,29 @@ const permitted = (ctx: AuthContext) => hasPermission(ctx, "hr.recruitment.view"
 function projection(kind: RecruitmentInquiryKind, inner: boolean, includeCandidate = true) {
   const relations = joins[kind].map(join => inner && join.startsWith("candidate:") ? join.replace("!candidate_id(", "!candidate_id!inner(") : join);
   const relationKeys = new Set(relations.map(join => join.split(":")[0]));
+  const scopeColumns = kind === "offers" ? ["owner_company_id", "branch_id"] : [];
   const selectedRelations=relations.filter(join=>includeCandidate&&join.startsWith("candidate:"));
   const foreignKeys=relationSpecs[kind].filter(spec=>!includeCandidate||spec.key!=="candidate").map(spec=>spec.foreignKey);
-  return [...new Set([...Object.keys(recruitmentInquiryRowSchemas[kind].shape).filter(key => !relationKeys.has(key)),...foreignKeys]), ...selectedRelations].join(",");
+  return [...new Set([...Object.keys(recruitmentInquiryRowSchemas[kind].shape).filter(key => !relationKeys.has(key)),...foreignKeys, ...scopeColumns]), ...selectedRelations].join(",");
+}
+
+// The list displays pay only to recruitment managers. Enforce the same rule
+// before serialization, using the offer scope and the native masked projection.
+const offerScope = z.object({
+  owner_company_id: z.int().positive().nullable(),
+  branch_id: z.int().positive().nullable(),
+}).refine(row => row.owner_company_id !== null || row.branch_id === null);
+function maskOfferSalary(row: Record<string, unknown>, ctx: AuthContext) {
+  const scope = offerScope.safeParse(row);
+  if (!scope.success) return {...row, basic_salary: null};
+  const {owner_company_id: company, branch_id: branch} = scope.data;
+  const required = ["hr.recruitment.manage", "hr.payroll.view"];
+  const allowed = isGlobalAdmin(ctx) || (company === null
+    ? required.every(code => hasGlobalPermission(ctx, code)) && ctx.roleAssignments?.some(assignment =>
+        assignment.ownerCompanyId === null && assignment.branchId === null &&
+        required.every(code => assignment.permissionCodes.includes(code)))
+    : hasPermissionsInScope(ctx, required, company, branch));
+  return allowed ? row : {...row, basic_salary: null};
 }
 
 type RelationSpec={key:string;table:string;foreignKey:string;columns:string};
@@ -105,7 +125,8 @@ export async function readRecruitmentInquiry(input: unknown, context?: AuthConte
       rows = []; count = counted.count; error = null;
     }
     if(error)throw Error("Incomplete result");
-    rows=await hydrateLabels(db,p.kind,rows,candidateJoin);
+    const hydrated = await hydrateLabels(db, p.kind, rows, candidateJoin);
+    rows = p.kind === "offers" ? hydrated.map(row => maskOfferSalary(row, ctx)) : hydrated;
     const safe = recruitmentInquiryPageSchema.safeParse({kind: p.kind, page: p.page, pageSize: p.pageSize, totalCount: count, rows});
     if (error || !safe.success) throw Error("Incomplete result");
     return {success: true, data: safe.data, updatedAt: Date.now()};

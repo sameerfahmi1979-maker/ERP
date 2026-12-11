@@ -26,7 +26,7 @@ function mount(loadEmailReport?: () => Promise<{data: {columns: string[]; rows: 
     const result = loadEmailReport ? await loadEmailReport() : {data:{columns:["name"],rows:[{name:"FRESH_SERVER_ROW"}]},runId:91};
     return {...result,emailArtifact:{attachment:await m[format]({data:result.data.rows}),proof:"a".repeat(64)}};
   };
-  const ui = () => <ReportExportToolbar registryEntry={registry} data={{columns: ["name"], rows: [{name: "SYNTHETIC_PRIVATE"}]}} onExport={exportAction} canUseData={() => permitted} rowCount={1} runId={91} loadEmailReport={fresh} />;
+  const ui = () => <ReportExportToolbar canExport registryEntry={registry} data={{columns: ["name"], rows: [{name: "SYNTHETIC_PRIVATE"}]}} onExport={exportAction} canUseData={() => permitted} rowCount={1} runId={91} loadEmailReport={fresh} />;
   const view = render(ui()); return {...view, exportAction, refresh: () => view.rerender(ui())};
 }
 function email() {fireEvent.click(screen.getByRole("button", {name: "Email"})); expect(m.dialog).not.toBeNull(); return m.dialog!;}

@@ -12,7 +12,7 @@
  */
 
 import type { AuthContext } from "@/lib/rbac/check";
-import { hasPermission } from "@/lib/rbac/check";
+import { hasGlobalPermission, hasPermission } from "@/lib/rbac/scope";
 
 /**
  * True if the current user is authorized to review AI metadata suggestions
@@ -27,9 +27,7 @@ import { hasPermission } from "@/lib/rbac/check";
 export function canApproveAiMetadataSuggestions(ctx: AuthContext): boolean {
   return (
     hasPermission(ctx, "dms.metadata.ai_suggestions.approve") ||
-    hasPermission(ctx, "dms.documents.manage_types") ||
-    hasPermission(ctx, "dms.admin") ||
-    (ctx.roleCodes?.includes("system_admin") ?? false) ||
-    (ctx.roleCodes?.includes("group_admin") ?? false)
+    hasGlobalPermission(ctx, "dms.documents.manage_types") ||
+    hasGlobalPermission(ctx, "dms.admin")
   );
 }

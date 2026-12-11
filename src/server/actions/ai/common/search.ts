@@ -22,7 +22,9 @@ import {
   runErpSearch,
   saveRecentSearch,
 } from "@/lib/ai/common/search";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
+import { canSearch, canSearchDocuments, canUseAiSearch } from "@/lib/ai/common/search/access";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
@@ -33,37 +35,19 @@ export type ActionResult<T = undefined> = T extends undefined
 
 // ── Feature flag helpers ────────────────────────────────────────────────────────
 
-async function isErpFeatureEnabled(featureCode: string): Promise<boolean> {
+async function isErpFeatureEnabled(ctx: AuthContext, featureCode: "AI_SEARCH" | "DMS_SEMANTIC_SEARCH"): Promise<boolean> {
+  if (featureCode === "AI_SEARCH" ? !canUseAiSearch(ctx) : !canSearchDocuments(ctx)) return false;
   try {
-    const supabase = await createClient();
-    const { data } = await supabase
+    // Provider settings RLS is for administrators. Read only this permitted runtime switch.
+    const { data, error } = await createAdminClient()
       .from("erp_ai_feature_flags")
       .select("is_enabled")
       .eq("feature_code", featureCode)
       .single();
-    return (data as { is_enabled?: boolean } | null)?.is_enabled ?? false;
+    return !error && data?.is_enabled === true;
   } catch {
     return false;
   }
-}
-
-// ── Permission helpers ─────────────────────────────────────────────────────────
-
-function canSearch(ctx: Awaited<ReturnType<typeof getAuthContext>>): boolean {
-  return (
-    hasPermission(ctx, "ai.search.use") ||
-    hasPermission(ctx, "ai.search.view") ||
-    hasPermission(ctx, "ai.common.admin") ||
-    ctx.roleCodes.includes("system_admin")
-  );
-}
-
-function canUseAiSearch(ctx: Awaited<ReturnType<typeof getAuthContext>>): boolean {
-  return (
-    hasPermission(ctx, "ai.search.use") ||
-    hasPermission(ctx, "ai.common.admin") ||
-    ctx.roleCodes.includes("system_admin")
-  );
 }
 
 // ── Input schemas ──────────────────────────────────────────────────────────────
@@ -127,8 +111,10 @@ export async function searchAcrossErp(
     if (!canSearch(ctx)) return { success: false, error: "Permission denied.", code: "PERMISSION_DENIED" };
 
     const input = parsed.data;
-    const aiSearchEnabled = await isErpFeatureEnabled("AI_SEARCH");
-    const semanticEnabled = await isErpFeatureEnabled("DMS_SEMANTIC_SEARCH");
+    const [aiSearchEnabled, semanticEnabled] = await Promise.all([
+      (input.mode === "ai_intent" || input.mode === "hybrid") && isErpFeatureEnabled(ctx, "AI_SEARCH"),
+      (input.mode === "semantic_documents" || input.mode === "hybrid") && isErpFeatureEnabled(ctx, "DMS_SEMANTIC_SEARCH"),
+    ]);
 
     const filters: ErpSearchFilters = {
       query: input.query,
@@ -146,7 +132,7 @@ export async function searchAcrossErp(
     });
 
     // Save recent search (non-blocking — safe metadata only)
-    void saveRecentSearch(ctx.profile.id as number, {
+    if (canUseAiSearch(ctx)) void saveRecentSearch(ctx.profile.id as number, {
       searchText: input.query,
       entityTypes: input.entityTypes as ErpSearchEntityType[] | undefined,
       searchMode: input.mode as ErpSearchMode,
@@ -193,7 +179,7 @@ export async function extractErpSearchIntentAction(
     if (!ctx.profile) return { success: false, error: "Not authenticated." };
     if (!canUseAiSearch(ctx)) return { success: false, error: "Permission denied." };
 
-    const aiSearchEnabled = await isErpFeatureEnabled("AI_SEARCH");
+    const aiSearchEnabled = await isErpFeatureEnabled(ctx, "AI_SEARCH");
     if (!aiSearchEnabled) {
       return { success: false, error: "AI Search feature is currently disabled.", code: "FEATURE_DISABLED" };
     }
@@ -267,8 +253,8 @@ export async function getRecentSearches(): Promise<ActionResult<ErpRecentSearch[
 
     const results = await loadRecentSearches(ctx.profile.id as number);
     return { success: true, data: results };
-  } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : "Failed to load recent searches." };
+  } catch {
+    return { success: false, error: "Failed to load recent searches." };
   }
 }
 
@@ -292,10 +278,10 @@ export async function saveRecentSearchAction(
       resultCount: parsed.data.resultCount,
     };
 
-    await saveRecentSearch(ctx.profile.id as number, input);
-    return { success: true };
-  } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : "Failed to save." };
+    const saved = await saveRecentSearch(ctx.profile.id as number, input);
+    return saved ? { success: true } : { success: false, error: "Failed to save recent search." };
+  } catch {
+    return { success: false, error: "Failed to save recent search." };
   }
 }
 
@@ -309,8 +295,8 @@ export async function clearRecentSearchesAction(): Promise<ActionResult> {
 
     await clearRecentSearches(ctx.profile.id as number);
     return { success: true };
-  } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : "Failed to clear." };
+  } catch {
+    return { success: false, error: "Failed to clear." };
   }
 }
 
@@ -318,9 +304,11 @@ export async function clearRecentSearchesAction(): Promise<ActionResult> {
 
 export async function isAiSearchEnabled(): Promise<ActionResult<{ enabled: boolean; semanticEnabled: boolean }>> {
   try {
+    const ctx = await getAuthContext();
+    if (!canSearch(ctx)) return { success: false, error: "Permission denied." };
     const [aiSearch, semantic] = await Promise.all([
-      isErpFeatureEnabled("AI_SEARCH"),
-      isErpFeatureEnabled("DMS_SEMANTIC_SEARCH"),
+      isErpFeatureEnabled(ctx, "AI_SEARCH"),
+      isErpFeatureEnabled(ctx, "DMS_SEMANTIC_SEARCH"),
     ]);
     return { success: true, data: { enabled: aiSearch, semanticEnabled: semantic } };
   } catch {

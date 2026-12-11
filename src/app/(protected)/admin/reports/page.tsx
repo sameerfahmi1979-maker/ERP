@@ -11,18 +11,23 @@ import { ERPPageHeader } from "@/components/erp/page-header";
 import { ReportRegistryTable } from "@/features/report-center/report-registry-table";
 import { Settings } from "lucide-react";
 import { LoadError } from "@/components/erp/load-error";
+import { canOpenReport } from "@/server/report-screen-access";
 
 export default async function ReportCenterPage() {
   const ctx = await getAuthContext();
+  const canManage = hasPermission(ctx, "reports.manage");
   if (!hasPermission(ctx, "reports.view")) {
+    if (canManage) redirect("/admin/reports/templates");
     redirect("/access-denied");
   }
 
   const result = await listReportRegistry();
   if (!result.success) return <LoadError title="Report catalogue" retryHref="/admin/reports" />;
-  const entries = result.data ?? [];
-
-  const canManage = hasPermission(ctx, "reports.manage");
+  const canOpenEmployees = ["hr.employees.view", "hr.employee_profile.view", "hr.employees.view.self", "hr.employees.view.team"]
+    .some(code => hasPermission(ctx, code));
+  const entries = (result.data ?? []).map(entry => ({
+    ...entry, canRun: canOpenReport(ctx, entry), canOpenEmployees,
+  }));
 
   return (
     <div className="p-6 space-y-4">

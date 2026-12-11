@@ -1,5 +1,5 @@
 import "server-only";
-import {getAuthContext, hasPermission, type AuthContext} from "@/lib/rbac/check";
+import {getAuthContext, hasGlobalPermission, type AuthContext} from "@/lib/rbac/check";
 import {createClient} from "@/lib/supabase/server";
 import {literalContains} from "@/lib/reads/search";
 import {reportDeliveriesCriteriaSchema, reportDeliveriesPageSchema} from "@/lib/reads/report-deliveries-schema";
@@ -9,7 +9,9 @@ export async function readReportDeliveries(input: unknown, context?: AuthContext
   if (!parsed.success) return {success: false as const, error: "Invalid report delivery criteria"};
   try {
     signal?.throwIfAborted(); const ctx = context ?? await getAuthContext(); signal?.throwIfAborted();
-    if (!hasPermission(ctx, "reports.history.view")) return {success: false as const, error: "Permission denied"};
+    // Delivery rows have no collected company/branch snapshot. Their SELECT
+    // policy requires global history access even for the owner of a report run.
+    if (!hasGlobalPermission(ctx, "reports.history.view")) return {success: false as const, error: "Permission denied"};
     const p = parsed.data, db = await createClient(); signal?.throwIfAborted();
     const base = (head = false) => {
       const q = db.from("erp_report_delivery_logs").select(columns, {count: "exact", head});

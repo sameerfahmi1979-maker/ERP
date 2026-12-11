@@ -1,5 +1,5 @@
 import { LoadError } from "@/components/erp/load-error";
-import { getAuthContext, hasGlobalPermission, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { redirect, notFound } from "next/navigation";
 import { RoleWorkspaceForm } from "@/features/roles/role-workspace-form";
 import { getRoleById } from "@/server/queries/roles";
@@ -14,12 +14,12 @@ export default async function RoleRecordPage({ params, searchParams }: Props) {
   const { mode: modeParam } = await searchParams;
   const authContext = await getAuthContext();
 
-  if (!hasPermission(authContext, "roles.view")) {
+  if (!hasGlobalPermission(authContext, "roles.view")) {
     redirect("/admin/roles");
   }
 
-  const numericId = parseInt(id);
-  if (isNaN(numericId)) notFound();
+  const numericId = Number(id);
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(numericId) || numericId <= 0) notFound();
 
   const mode = modeParam === "edit" && hasGlobalPermission(authContext, "roles.manage") ? "edit" : "view";
   const retryHref = `/admin/roles/record/${numericId}${mode === "edit" ? "?mode=edit" : ""}`;

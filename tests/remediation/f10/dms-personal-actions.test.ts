@@ -19,6 +19,23 @@ it('view-only DMS users retain the recipient filter even when the legacy list re
  expect(await getDmsNotifications({myOnly:false})).toEqual({success:true,data:[]});
  expect(s.calls).toContainEqual(['eq','recipient_user_id',7]);
 });
+it('reads only profile names and preserves the queued email without fabricating a hidden profile',async()=>{
+ s.auth.mockResolvedValue(syntheticAuthContext(['dms.notifications.view'],{id:7}));
+ s.result={data:[
+  {id:1,recipient_email:'queue@example.test',recipient:{full_name:'Recipient'}},
+  {id:2,recipient_email:null,recipient:{full_name:null}},
+  {id:3,recipient_email:'other@example.test',recipient:null},
+ ],error:null};
+ const result=await getDmsNotifications();
+ const projection=String(s.calls.find(call=>call[0]==='select')?.[1]).replace(/\s/g,'');
+ expect(projection).toContain('recipient:user_profiles!recipient_user_id(full_name)');
+ expect(projection.split(',')).toContain('recipient_email');
+ expect(result).toEqual({success:true,data:[
+  {id:1,recipient_email:'queue@example.test',recipient:{full_name:'Recipient',email:'queue@example.test'}},
+  {id:2,recipient_email:null,recipient:{full_name:null,email:null}},
+  {id:3,recipient_email:'other@example.test',recipient:null},
+ ]});
+});
 it('true zero is confirmed from the same own due in-app global deliveries as the bell',async()=>{
  expect(await getUnreadDmsNotificationsCount()).toEqual({success:true,data:0});expect(s.calls).toContainEqual(['from','erp_notifications']);expect(s.calls).toContainEqual(['eq','recipient_user_id',7]);expect(s.calls).toContainEqual(['eq','source_module','DMS']);expect(s.calls).toContainEqual(['eq','channel_in_app',true]);expect(s.calls).toContainEqual(['is','deleted_at',null]);expect(s.calls.some(c=>c[0]==='lte'&&c[1]==='scheduled_for')).toBe(true);
 });

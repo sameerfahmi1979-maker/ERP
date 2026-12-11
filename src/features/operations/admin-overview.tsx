@@ -2,19 +2,25 @@ import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import {
-  operationsOverviewRoutes, operationsOverviewScope, operationsOverviewScopeValue,
+  operationsOverviewAdmission, operationsOverviewRoutes, operationsOverviewScope, operationsOverviewScopeValue,
   type OperationsOverviewRoute,
 } from "@/lib/operations/admin-overview";
+import { getAuthContext } from "@/lib/rbac/check";
 import { readOperationsAdminSummary } from "@/server/reads/operations-admin-overview";
 import { readWorkQueueScopes } from "@/server/reads/work-queues";
 
-export async function OperationsAdminOverview({ route, requestedScope, canOperate }: {
+export async function OperationsAdminOverview({ route, requestedScope, canOperate, description }: {
   route: OperationsOverviewRoute;
   requestedScope: string | string[] | undefined;
   canOperate: boolean;
+  description?: string;
 }) {
   const overview = operationsOverviewRoutes[route];
-  const loaded = await readWorkQueueScopes();
+  const [loaded, showWorkflow] = await Promise.all([
+    readWorkQueueScopes(),
+    canOperate && requestedScope !== undefined && getAuthContext().then(actor =>
+      operationsOverviewAdmission(actor, true, undefined, route) === "operation"),
+  ]);
   const choices = loaded.status === "ok"
     ? loaded.data.filter(scope => (scope.branch === null) === overview.companyOnly)
     : [];
@@ -24,9 +30,9 @@ export async function OperationsAdminOverview({ route, requestedScope, canOperat
     : null;
 
   return <main className="space-y-5">
-    <ERPPageHeader title={overview.title} description="Read-only administration overview."
+    <ERPPageHeader title={overview.title} description={description ?? "Read-only administration overview."}
       breadcrumbs={[{ label: "Administration overview" }, { label: overview.title }]} />
-    {canOperate && <Link className="text-sm text-primary underline" href={route}>Open your assigned workflow</Link>}
+    {showWorkflow && <Link className="text-sm text-primary underline" href={route}>Open your assigned workflow</Link>}
     {loaded.status !== "ok" ? <p role="alert">Scope choices could not be loaded.</p> :
       choices.length === 0 ? <p>No active {overview.companyOnly ? "companies" : "operating branches"} are available.</p> :
       <form action={route} className="flex flex-wrap items-end gap-2">

@@ -30,6 +30,12 @@ function seededClient(result:React.ReactElement<{children:React.ReactNode}>){
 }
 afterEach(()=>{state.auth.mockReset();state.read.mockReset();});
 for(const [name,Page]of pages){
+ it(name+' admits an active Global System Administrator without explicit notification grants',async()=>{
+  const global={...syntheticAuthContext(),roleCodes:['system_admin'],roleAssignments:[{roleId:1,roleCode:'system_admin',ownerCompanyId:null,branchId:null,permissionCodes:[]}]};
+  state.auth.mockResolvedValue(global);state.read.mockResolvedValue({success:false,error:'unavailable'});
+  expect(await Page()).toBeTruthy();
+  expect(state.read).toHaveBeenCalledWith(name==='admin'?{audience:'admin'}:{},global);
+ });
  it(name+' seeds the verified reader timestamp rather than a new render timestamp',async()=>{
   const data={page:1,pageSize:25,totalCount:0,rows:[]};state.auth.mockResolvedValue(ctx);state.read.mockResolvedValue({success:true,data,updatedAt:123});
   const result=await Page();expect(result).not.toBeNull();const child=seededClient(result!);

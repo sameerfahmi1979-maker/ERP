@@ -19,6 +19,7 @@ import { HR_AI_FEATURE_FLAGS } from "@/lib/hr/ai/types";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { logHrAiUsage } from "@/lib/hr/ai/usage-log";
 import { createClient } from "@/lib/supabase/server";
+import { identityDocumentTypeLabel } from "@/lib/hr/ai/identity-document-type";
 import { verifiedAggregate } from "@/server/reads/verified-aggregate";
 import { getEmployeeAccess } from "@/lib/rbac/employee-access";
 
@@ -56,7 +57,7 @@ export async function detectEmployeeDuplicates(
     // Load identity documents for deterministic checks
     const { data: identityDocs } = await verifiedAggregate((from,to) => db
       .from("employee_identity_documents")
-      .select("id,document_type,document_number",{count:"exact"})
+      .select("id,document_type_id,document_number,document_type:hr_identity_document_types!employee_identity_documents_document_type_id_fkey(name_en,code)",{count:"exact"})
       .eq("employee_id", employeeId)
       .is("deleted_at", null)
       .order("id").range(from,to));
@@ -128,12 +129,14 @@ export async function detectEmployeeDuplicates(
     const numbers = [...new Set((identityDocs ?? []).map(d => d.document_number).filter((v): v is string => typeof v === "string" && !!v))];
     if (numbers.length > 200) throw Error("Identity comparison budget exceeded");
     const identityMatches = numbers.length ? (await verifiedAggregate((from,to) => db.from("employee_identity_documents")
-      .select("id,employee_id,document_type,document_number,employees!inner(id,employee_code,full_name_en)",{count:"exact"})
+      .select("id,employee_id,document_type_id,document_number,employees!inner(id,employee_code,full_name_en)",{count:"exact"})
       .in("document_number",numbers).neq("employee_id",employeeId).is("deleted_at",null).is("employees.deleted_at",null).order("id").range(from,to))).data : [];
     for (const doc of identityDocs ?? []) {
       if (!doc.document_number) continue;
-      checksPerformed.push(`Same ${doc.document_type}`);
-      const docDups = identityMatches.filter(r => r.document_type === doc.document_type && r.document_number === doc.document_number);
+      if (!Number.isSafeInteger(doc.document_type_id) || doc.document_type_id <= 0) throw Error("Invalid identity type");
+      const typeLabel = identityDocumentTypeLabel(doc.document_type);
+      checksPerformed.push(`Same ${typeLabel}`);
+      const docDups = identityMatches.filter(r => r.document_type_id === doc.document_type_id && r.document_number === doc.document_number);
 
       for (const dupDoc of docDups ?? []) {
         const dupEmp = dupDoc.employees as unknown as { id: number; employee_code: string; full_name_en: string } | null;
@@ -147,9 +150,9 @@ export async function detectEmployeeDuplicates(
             recordBType: "employee",
             recordBId: dupEmp.id,
             recordBLabel: `${dupEmp.full_name_en ?? "?"} (${dupEmp.employee_code ?? "?"})`,
-            matchedFields: [doc.document_type],
+            matchedFields: [typeLabel],
             confidence: 0.98,
-            reason: `Same ${doc.document_type} number on two employee records`,
+            reason: `Same ${typeLabel} number on two employee records`,
             recommendedAction: "Critical: same identity document number — investigate immediately",
           });
         }

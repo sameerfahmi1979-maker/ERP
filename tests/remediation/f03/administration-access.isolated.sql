@@ -10,6 +10,7 @@ DO $$ BEGIN
 END $$;
 create schema auth;
 create schema erp_private;
+create table auth.users(id uuid primary key,deleted_at timestamptz,banned_until timestamptz);
 create role authenticated;
 create role anon;
 create role service_role;
@@ -17,7 +18,6 @@ create table erp_private.global_approval_requests(request_id uuid,operation_id u
 create table erp_private.global_approval_decision_events(request_id uuid,actor bigint,kind text);
 create table erp_private.expired(assignment_id bigint);
 create function erp_private.approval_assignment_current(bigint) returns boolean language sql as $$select not exists(select from erp_private.expired where assignment_id=$1)$$;
-create function erp_private.approval_assignment_permits(bigint,bigint,bigint,bigint,text[]) returns boolean language sql as $$select false$$;
 create function erp_private.global_approval_policy(text,bigint,bigint,text,jsonb) returns jsonb language sql as $$select null::jsonb$$;
 create function auth.role() returns text language sql as $$select 'authenticated'::text$$;
 create function public.current_user_profile_id() returns bigint language sql as $$select current_setting('fixture.actor')::bigint$$;
@@ -37,14 +37,92 @@ create table public.owner_companies(id bigint primary key,status text default 'a
 create table public.branches(id bigint primary key,owner_company_id bigint,status text default 'active',workspace_revision bigint default 1);
 create table public.audit_logs(actor_user_profile_id bigint,owner_company_id bigint,branch_id bigint,module_code text,entity_name text,entity_id bigint,action text,new_values jsonb);
 create function public.erp_assign_user_role(bigint,bigint,bigint,bigint,boolean) returns bigint language sql as $$insert into public.user_roles(user_profile_id,role_id,owner_company_id,branch_id,is_active,assigned_by) values($1,$2,$3,$4,$5,public.current_user_profile_id()) returning id$$;
-insert into public.roles(id,role_code) values(1,'system_admin'),(2,'custom'),(3,'branch_admin');
-insert into public.user_profiles(id,owner_company_id,branch_id) values(1,null,null),(2,null,null),(3,10,11),(4,10,11);
+-- Model real per-assignment permissions and expiry while keeping the legacy
+-- checks permissive for 1 and 2, including when their global grant expires.
+create function erp_private.approval_assignment_permits(bigint,bigint,bigint,bigint,text[])
+returns boolean language sql stable as $$
+  select exists (
+    select from public.user_roles x join public.roles role on role.id=x.role_id
+    where x.user_profile_id=$1 and x.is_active and role.is_active and ($2 is null or $2=role.id)
+      and x.owner_company_id=$3 and (x.branch_id is null or x.branch_id=$4)
+      and erp_private.approval_assignment_current(x.id)
+      and not exists(select from unnest($5) requested(code) where not exists (
+        select from public.role_permissions rp join public.permissions p on p.id=rp.permission_id
+        where rp.role_id=role.id and p.permission_code=requested.code and p.is_active))
+  )
+$$;
+insert into public.roles(id,role_code) values(1,'system_admin'),(2,'custom'),(3,'branch_admin'),(4,'scoped_editor'),(5,'company_admin'),(6,'viewer');
+insert into public.user_profiles(id,owner_company_id,branch_id) values(1,null,null),(2,null,null),(3,10,11),(4,10,11),(5,10,11),(6,10,11);
+update public.user_profiles set auth_user_id=gen_random_uuid();
+insert into auth.users(id) select auth_user_id from public.user_profiles;
 insert into public.owner_companies(id) values(10),(20);
 insert into public.branches(id,owner_company_id) values(11,10),(12,10),(21,20);
 insert into public.user_roles(user_profile_id,role_id) values(1,1),(2,1);
-insert into public.permissions(id,permission_code,administrator_scope) values(1,'users.roles.assign','branch');
+insert into public.permissions(id,permission_code,administrator_scope) values
+  (1,'users.roles.assign','branch'),(2,'users.view','branch'),(3,'users.update','branch');
+insert into public.role_permissions(role_id,permission_id) values(4,1),(4,2),(4,3),(6,2);
+insert into public.user_roles(user_profile_id,role_id,owner_company_id,branch_id)
+  values(1,4,20,21),(2,4,20,21),(1,4,10,11),(2,4,10,11),(5,2,10,12);
+insert into public.user_roles(user_profile_id,role_id,owner_company_id,is_active) values(6,5,10,false);
 
 \ir ../../../supabase/migrations/20261211122400_global_administration_access.sql
+\ir ../../../supabase/migrations/20261211130100_admin_access_current_authority.sql
+begin;
+set local fixture.actor='1';
+do $$
+declare v uuid; rev timestamptz;
+begin
+  select updated_at into rev from public.user_profiles where id=5;
+  -- Neither caller may rely on a stale global grant for the sibling branch.
+  insert into erp_private.expired select id from public.user_roles where user_profile_id=1 and role_id=1;
+  assert erp_private.admin_access_current(1,null,20,21);
+  begin perform public.erp_request_admin_access(5,null,20,21,rev);
+    raise exception 'missing sibling authority allowed'; exception when insufficient_privilege then null; end;
+  begin perform public.erp_request_admin_access(4,3,10,11,null);
+    raise exception 'expired global appointed a branch admin'; exception when insufficient_privilege then null; end;
+  begin perform public.erp_request_admin_access(4,5,10,null,null);
+    raise exception 'expired global appointed a company admin'; exception when insufficient_privilege then null; end;
+  delete from erp_private.expired;
+  begin perform public.erp_request_admin_access(6,5,10,null,null);
+    raise exception 'inactive assignment reactivated'; exception when insufficient_privilege then null; end;
+  update auth.users set banned_until=now()+interval '1 day' where id=(select auth_user_id from public.user_profiles where id=1);
+  begin perform public.erp_request_admin_access(5,null,20,21,rev);
+    raise exception 'banned requester submitted'; exception when insufficient_privilege then null; end;
+  update auth.users set banned_until=null;
+  v:=public.erp_request_admin_access(5,null,20,21,rev);
+  perform set_config('fixture.actor','2',true);
+  insert into erp_private.expired select id from public.user_roles where user_profile_id=2 and role_id=1;
+  assert jsonb_array_length(public.erp_pending_admin_access())=0;
+  begin perform public.erp_decide_admin_access(v,true,'expired global reviewer');
+    raise exception 'expired global reviewer allowed'; exception when insufficient_privilege then null; end;
+  delete from erp_private.expired;
+  update auth.users set banned_until=now()+interval '1 day' where id=(select auth_user_id from public.user_profiles where id=2);
+  begin perform public.erp_decide_admin_access(v,true,'banned reviewer');
+    raise exception 'banned reviewer allowed'; exception when insufficient_privilege then null; end;
+  update auth.users set banned_until=null;
+  update auth.users set deleted_at=now() where id=(select auth_user_id from public.user_profiles where id=1);
+  assert jsonb_array_length(public.erp_pending_admin_access())=0;
+  begin perform public.erp_decide_admin_access(v,true,'deleted requester');
+    raise exception 'deleted requester allowed'; exception when sqlstate 'PT409' then null; end;
+  update auth.users set deleted_at=null;
+  update auth.users set banned_until=now()+interval '1 day' where id=(select auth_user_id from public.user_profiles where id=1);
+  begin perform public.erp_decide_admin_access(v,true,'banned requester');
+    raise exception 'banned requester allowed'; exception when sqlstate 'PT409' then null; end;
+  update auth.users set banned_until=null;
+  insert into erp_private.expired select id from public.user_roles where user_profile_id=1 and role_id=1;
+  begin perform public.erp_decide_admin_access(v,true,'lost sibling access');
+    raise exception 'requester lost sibling access'; exception when sqlstate 'PT409' then null; end;
+  assert (select owner_company_id=10 from public.user_profiles where id=5);
+  -- A genuine scoped transfer still works across separately held grants.
+  perform set_config('fixture.actor','1',true);
+  select updated_at into rev from public.user_profiles where id=4;
+  v:=public.erp_request_admin_access(4,null,20,21,rev);
+  perform set_config('fixture.actor','2',true);
+  insert into erp_private.expired select id from public.user_roles where user_profile_id=2 and role_id=1;
+  assert public.erp_decide_admin_access(v,true,'valid separate scopes')='approved';
+  assert exists(select from public.user_profiles where id=4 and owner_company_id=20 and branch_id=21);
+end $$;
+rollback;
 begin;
 set local fixture.actor='1';
 do $$

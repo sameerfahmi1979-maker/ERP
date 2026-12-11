@@ -3,6 +3,7 @@
  */
 
 import {applySearchTerms} from "@/lib/ai/search/matching";
+import { literalContains } from "@/lib/reads/search";
 import { DMS_ENTITY_TYPES,getDmsEntityTypeLabel } from "@/lib/dms/dms-entity-types";
 import { logger } from "@/lib/logger";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -13,13 +14,6 @@ export type DmsLinkEntityOption = {
   code: string | null;
   description: string | null;
 };
-
-const EMPLOYEE_ID_ENTITY_TYPES = new Set([
-  "employee",
-  "employee_compliance",
-  "employee_contract",
-  "employee_leave_request",
-]);
 
 const DEFAULT_LIMIT = 50;
 
@@ -258,7 +252,8 @@ async function searchPartyLicenses(
 ): Promise<DmsLinkEntityOption[]> {
   let query = supabase
     .from("party_licenses")
-    .select("id, license_number, license_code, party:parties(display_name, party_code)")
+    .select("id, license_number, license_code, party:parties!party_licenses_party_id_fkey(display_name)")
+    .is("archived_at", null)
     .order("license_number", { ascending: true })
     .order("id", { ascending: true }).limit(limit);
 
@@ -268,7 +263,7 @@ async function searchPartyLicenses(
 
   const { data, error } = await query;
   if (error) {
-    logSearchError("employees", error);
+    logSearchError("party_licenses", error);
     throw new Error("Linked entity search is unavailable");
   }
   return (data ?? []).map((row) => {
@@ -292,17 +287,18 @@ async function searchPartyTaxRegistrations(
 ): Promise<DmsLinkEntityOption[]> {
   let query = supabase
     .from("party_tax_registrations")
-    .select("id, trn, party:parties(display_name, party_code)")
-    .order("trn", { ascending: true })
+    .select("id, tax_registration_number, party:parties(display_name)")
+    .is("archived_at", null)
+    .order("tax_registration_number", { ascending: true })
     .order("id", { ascending: true }).limit(limit);
 
   if (search) {
-    query = applySearchTerms(query,["trn"],search);
+    query = applySearchTerms(query, ["tax_registration_number"], search);
   }
 
   const { data, error } = await query;
   if (error) {
-    logSearchError("employees", error);
+    logSearchError("party_tax_registrations", error);
     throw new Error("Linked entity search is unavailable");
   }
   return (data ?? []).map((row) => {
@@ -310,10 +306,10 @@ async function searchPartyTaxRegistrations(
     const partyName = party?.display_name as string | undefined;
     return toOption(
       row.id as number,
-      row.trn
-        ? `TRN ${row.trn as string}${partyName ? ` · ${partyName}` : ""}`
+      row.tax_registration_number
+        ? `TRN ${row.tax_registration_number as string}${partyName ? ` · ${partyName}` : ""}`
         : `Tax registration #${row.id}`,
-      row.trn as string | null,
+      row.tax_registration_number as string | null,
       partyName ?? null
     );
   });
@@ -387,6 +383,52 @@ async function searchEmployeeIdentityDocuments(
   });
 }
 
+const complianceTargets = {
+  employee_medical_insurance: { table: "employee_medical_insurances", number: "policy_number" },
+  employee_access_card: { table: "employee_access_cards", number: "card_number" },
+  employee_medical_record: { table: "employee_medical_records", number: "report_number" },
+} as const;
+
+async function searchComplianceRecords(
+  supabase: SupabaseClient,
+  entityType: keyof typeof complianceTargets,
+  search: string | null,
+  limit: number,
+): Promise<DmsLinkEntityOption[]> {
+  // A compliance link stores the child ID. Its employee is only a search/display relation.
+  const { table, number } = complianceTargets[entityType];
+  let query = supabase.from(table)
+    .select(`id, reference:${number}, employee:employees(full_name_en, employee_code)${search ? ", search_employee:employees()" : ""}`)
+    .is("deleted_at", null)
+    .order(number, { ascending: true })
+    .order("id", { ascending: true }).limit(limit);
+  if (search) {
+    const terms = search.split(/\s+/);
+    if (terms.length > 40) throw Error("Invalid search text or fields");
+    for (const term of terms) {
+      const pattern = literalContains(term);
+      query = query.or(
+        ["employee_code", "full_name_en", "full_name_ar", "known_name"].map(field => `${field}.ilike.${pattern}`).join(","),
+        { referencedTable: "search_employee" },
+      );
+    }
+    const byNumber = terms.map(term => `${number}.ilike.${literalContains(term)}`).join(",");
+    query = query.or(`and(${byNumber}),search_employee.not.is.null`);
+  }
+  const { data, error } = await query;
+  if (error) {
+    logSearchError(table, error);
+    throw new Error("Linked entity search is unavailable");
+  }
+  type Employee = { employee_code: string | null; full_name_en: string | null };
+  type RecordRow = { id: number; reference: string | null; employee: Employee | Employee[] | null };
+  return ((data ?? []) as unknown as RecordRow[]).map(row => {
+    const employee = Array.isArray(row.employee) ? row.employee[0] : row.employee;
+    return toOption(row.id, row.reference || `${getDmsEntityTypeLabel(entityType)} #${row.id}`,
+      employee?.employee_code, employee?.full_name_en);
+  });
+}
+
 export async function searchDmsLinkEntityOptionsForType(
   supabase: SupabaseClient,
   entityType: string,
@@ -396,20 +438,6 @@ export async function searchDmsLinkEntityOptionsForType(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error("Invalid entity search limit");
   if (!(Object.values(DMS_ENTITY_TYPES) as string[]).includes(entityType)) throw new Error("Unsupported linked entity type");
   const q = sanitizeSearch(search);
-
-  if (EMPLOYEE_ID_ENTITY_TYPES.has(entityType) || entityType.startsWith("employee")) {
-    if (
-      entityType === "employee_dependent" ||
-      entityType === "employee_identity_document" ||
-      entityType === "employee_medical_insurance" ||
-      entityType === "employee_access_card" ||
-      entityType === "employee_medical_record"
-    ) {
-      // fall through to specific handlers below
-    } else {
-      return searchEmployees(supabase, q, limit);
-    }
-  }
 
   switch (entityType) {
     case "party":
@@ -435,6 +463,10 @@ export async function searchDmsLinkEntityOptionsForType(
       return searchEmployeeDependents(supabase, q, limit);
     case "employee_identity_document":
       return searchEmployeeIdentityDocuments(supabase, q, limit);
+    case "employee_medical_insurance":
+    case "employee_access_card":
+    case "employee_medical_record":
+      return searchComplianceRecords(supabase, entityType, q, limit);
     default:
       if (entityType.startsWith("employee")) {
         return searchEmployees(supabase, q, limit);

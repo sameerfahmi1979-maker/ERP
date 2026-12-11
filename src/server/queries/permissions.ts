@@ -1,8 +1,25 @@
 import { createClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
-import { getAuthContext, hasPermission, type AuthContext } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, type AuthContext } from "@/lib/rbac/check";
 import { readAllPages } from "@/server/reads/all-pages";
-import type { Permission } from "@/types/domain";
+import type { Permission, Role } from "@/types/domain";
+
+/** The permission matrix has its own global read policy. Do not widen the
+ * generic roles selector or require separate access to the Roles workspace. */
+export async function listPermissionRoles(ctx: AuthContext): Promise<Role[] | null> {
+  if (!hasGlobalPermission(ctx, "permissions.view")) return null;
+  try {
+    const client = await createClient();
+    return await readAllPages<Role>(
+      async (from, to) => client.from("roles").select("*", { count: "exact" })
+        .order("role_name").order("id").range(from, to),
+      { batchSize: 250, identity: row => row.id },
+    );
+  } catch (error) {
+    logger.error("listPermissionRoles error", error);
+    return null;
+  }
+}
 
 /**
  * List all permissions
@@ -10,13 +27,13 @@ import type { Permission } from "@/types/domain";
  */
 export async function listPermissions(context?: AuthContext): Promise<Permission[] | null> {
   const ctx = context ?? await getAuthContext();
-  if (!hasPermission(ctx, "permissions.view")) {
+  if (!hasGlobalPermission(ctx, "permissions.view")) {
     logger.warn("listPermissions: access denied without permissions.view");
     return null;
   }
 
-  const supabase = await createClient();
   try {
+    const supabase = await createClient();
     return await readAllPages<Permission>(
       async (from, to) => supabase
         .from("permissions")
@@ -57,13 +74,13 @@ export async function getRolePermissions(roleId: number): Promise<number[]> {
  */
 export async function getAllRolePermissions(context?: AuthContext): Promise<Array<{ role_id: number; permission_id: number }> | null> {
   const ctx = context ?? await getAuthContext();
-  if (!hasPermission(ctx, "permissions.view")) {
+  if (!hasGlobalPermission(ctx, "permissions.view")) {
     logger.warn("getAllRolePermissions: access denied without permissions.view");
     return null;
   }
 
-  const supabase = await createClient();
   try {
+    const supabase = await createClient();
     const rows = await readAllPages<{ id: number; role_id: number; permission_id: number }>(
       async (from, to) => supabase
         .from("role_permissions")

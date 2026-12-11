@@ -38,20 +38,16 @@ function rowToRecent(row: RawRow): ErpRecentSearch {
 export async function loadRecentSearches(
   userProfileId: number
 ): Promise<ErpRecentSearch[]> {
-  try {
-    const supabase = await createClient();
-    const { data } = await supabase
-      .from("erp_ai_recent_searches")
-      .select("id, search_text, entity_types, search_mode, result_count, created_at")
-      .eq("user_id", userProfileId)
-      .is("deleted_at", null)
-      .order("created_at", { ascending: false })
-      .limit(MAX_RECENT);
-
-    return (data ?? []).map((r) => rowToRecent(r as RawRow));
-  } catch {
-    return [];
-  }
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("erp_ai_recent_searches")
+    .select("id, search_text, entity_types, search_mode, result_count, created_at")
+    .eq("user_id", userProfileId)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: false })
+    .limit(MAX_RECENT);
+  if (error || !Array.isArray(data)) throw new Error("Recent searches unavailable.");
+  return data.map((r) => rowToRecent(r as RawRow));
 }
 
 // ── Save recent search ────────────────────────────────────────────────────────
@@ -59,10 +55,10 @@ export async function loadRecentSearches(
 export async function saveRecentSearch(
   userProfileId: number,
   input: SaveRecentSearchInput
-): Promise<void> {
+): Promise<boolean> {
   try {
     const supabase = await createClient();
-    await supabase.from("erp_ai_recent_searches").insert({
+    const { error } = await supabase.from("erp_ai_recent_searches").insert({
       user_id: userProfileId,
       search_text: input.searchText.substring(0, 500),
       entity_types: input.entityTypes ?? [],
@@ -70,25 +66,24 @@ export async function saveRecentSearch(
       result_count: input.resultCount ?? 0,
     });
 
+    if (error) return false;
     await trimRecentSearches(userProfileId, MAX_RECENT);
+    return true;
   } catch {
-    // Silent — recent searches are non-critical
+    return false;
   }
 }
 
 // ── Clear recent searches ─────────────────────────────────────────────────────
 
 export async function clearRecentSearches(userProfileId: number): Promise<void> {
-  try {
-    const supabase = await createClient();
-    await supabase
-      .from("erp_ai_recent_searches")
-      .update({ deleted_at: new Date().toISOString() })
-      .eq("user_id", userProfileId)
-      .is("deleted_at", null);
-  } catch {
-    // Silent
-  }
+  const supabase = await createClient();
+  const { error } = await supabase
+    .from("erp_ai_recent_searches")
+    .update({ deleted_at: new Date().toISOString() })
+    .eq("user_id", userProfileId)
+    .is("deleted_at", null);
+  if (error) throw new Error("Recent searches could not be cleared.");
 }
 
 // ── Trim to max ───────────────────────────────────────────────────────────────

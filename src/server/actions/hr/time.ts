@@ -197,19 +197,6 @@ function canViewLeave(ctx: Awaited<ReturnType<typeof getAuthContext>>): boolean 
   );
 }
 
-/** Employee IDs visible to the current user via employees RLS; null = unrestricted (global admin). */
-async function getAccessibleEmployeeIdsForLeave(
-  ctx: Awaited<ReturnType<typeof getAuthContext>>
-): Promise<number[] | null> {
-  if (isGlobalAdmin(ctx) || hasPermission(ctx, "hr.admin")) return null;
-  const supabase = await createClient();
-  const { data, error } = await supabase.from("employees").select("id").is("deleted_at", null);
-  if (error) return [];
-  return (data ?? []).map((row) => row.id as number);
-}
-
-
-
 // ── Attendance Punches ─────────────────────────────────────────────────────────
 
 export async function listEmployeeAttendancePunches(
@@ -430,25 +417,25 @@ export async function listLeaveRequests(params?: {
   const from = (page - 1) * page_size;
   const to = from + page_size - 1;
 
+  // Keep the employee RLS and soft-delete intersection in the counted
+  // request. A separate list of employee IDs silently loses later pages.
+  const requireVisibleEmployee = !!employee_id || (!isGlobalAdmin(ctx) && !hasPermission(ctx, "hr.admin"));
+  const projection = requireVisibleEmployee
+    ? LEAVE_REQUEST_LIST_SELECT.replace("employee_leave_requests_employee_id_fkey(", "employee_leave_requests_employee_id_fkey!inner(")
+    : LEAVE_REQUEST_LIST_SELECT;
   let q = admin
     .from("employee_leave_requests")
-    .select(LEAVE_REQUEST_LIST_SELECT, { count: "exact" })
+    .select(projection, { count: "exact" })
     .is("deleted_at", null)
     .order("start_date", { ascending: false })
+    .order("id")
     .range(from, to);
+  if (requireVisibleEmployee) q = q.is("employee.deleted_at", null);
 
   if (employee_id) {
     const emp = await getEmployeeCtxRls(employee_id);
     if (!emp) return { success: false, error: "Employee not found or access denied" };
     q = q.eq("employee_id", employee_id);
-  } else {
-    const accessibleIds = await getAccessibleEmployeeIdsForLeave(ctx);
-    if (accessibleIds !== null) {
-      if (accessibleIds.length === 0) {
-        return { success: true, data: { data: [], count: 0 } };
-      }
-      q = q.in("employee_id", accessibleIds);
-    }
   }
 
   if (approval_status) q = q.eq("approval_status", approval_status);

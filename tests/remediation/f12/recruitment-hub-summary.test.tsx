@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RecruitmentHubPage from "@/app/(protected)/admin/hr/recruitment/page";
 import type { AuthContext } from "@/lib/rbac/check";
-import { getRecruitmentSummary } from "@/server/actions/hr/recruitment";
+import NewCandidatePage from "@/app/(protected)/admin/hr/recruitment/candidates/record/new/page";
+import { archiveCandidate, getRecruitmentSummary, listCandidateRequisitionChoices, listJobRequisitions } from "@/server/actions/hr/recruitment";
 import { readRecruitmentSummary } from "@/server/reads/hr-recruitment-summary";
 
 const state = vi.hoisted(() => ({ auth: vi.fn(), client: vi.fn() }));
@@ -12,6 +13,7 @@ vi.mock("@/lib/rbac/check", async (original) => ({
   getAuthContext: state.auth,
 }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: state.client }));
+vi.mock("@/features/hr/recruitment/candidate-workspace-form", () => ({ CandidateWorkspaceForm: () => null }));
 vi.mock("@/components/erp/hr-reports-menu", () => ({ HrReportsMenu: () => null }));
 vi.mock("next/link", () => ({
   default: (props: AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...props} />,
@@ -159,6 +161,49 @@ describe("Recruitment Hub metrics", () => {
     expect(html).toContain('href="/admin/hr/recruitment/interviews"');
     expect(html).not.toContain("synthetic private provider detail");
     expect(html).not.toContain("Conversions (Month)");
+  });
+
+  it("admits a verified Global System Administrator and resolves hub authority once", async () => {
+    const admin = { ...actor, permissionCodes: [], roleCodes: ["system_admin"],
+      roleAssignments: [{ roleId: 10, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }] };
+    state.auth.mockResolvedValue(admin);
+    state.client.mockResolvedValue({ from: database() });
+    expect(renderToStaticMarkup(await RecruitmentHubPage())).toContain("Conversions (Month)");
+    expect(state.auth).toHaveBeenCalledTimes(1);
+    expect((await NewCandidatePage()).props.authContext).toBe(admin);
+  });
+
+  it.each(["role label only", "malformed scope", "suspended", "forced password"])("denies %s before recruitment reads and writes", async mode => {
+    state.auth.mockResolvedValue({ ...actor, permissionCodes: [], roleCodes: ["system_admin"],
+      isAccountActive: mode !== "suspended", profile: { ...actor.profile, must_change_password: mode === "forced password" },
+      roleAssignments: mode === "role label only" ? [] : [{ roleId: 10, roleCode: "system_admin",
+        ownerCompanyId: mode === "malformed scope" ? 1 : null, branchId: null, permissionCodes: [] }] });
+    await expect(NewCandidatePage()).rejects.toThrow("/access-denied");
+    await expect(listCandidateRequisitionChoices("", null)).resolves.toMatchObject({ success: false, error: "Permission denied" });
+    await expect(listJobRequisitions()).resolves.toMatchObject({ success: false, error: "Permission denied" });
+    await expect(archiveCandidate(19)).resolves.toMatchObject({ success: false, error: "Permission denied" });
+    expect(state.client).not.toHaveBeenCalled();
+  });
+
+  it("searches only protected requisition labels and preserves a permitted selection outside the first page", async () => {
+    const selected = { id: 1, requisition_code: "REQ-1", requisition_title: "Earlier opening" };
+    const recent = { id: 2, requisition_code: "REQ-2", requisition_title: "Recent opening" };
+    const query = {
+      select: vi.fn().mockReturnThis(), is: vi.fn().mockReturnThis(), or: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue({ data: [{ ...recent, notes: "private" }], error: null }),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { ...selected, budgeted_salary_min: 9000 }, error: null }),
+    };
+    state.client.mockResolvedValue({ from: vi.fn().mockReturnValue(query) });
+    await expect(listCandidateRequisitionChoices("Recent", 1)).resolves.toEqual({ success: true, data: { rows: [selected, recent] } });
+    expect(query.select).toHaveBeenCalledWith("id,requisition_code,requisition_title");
+    expect(query.or).toHaveBeenCalledWith('requisition_code.ilike."%Recent%",requisition_title.ilike."%Recent%"');
+    expect(query.eq).toHaveBeenCalledWith("id", 1);
+    expect(query.limit).toHaveBeenCalledWith(200);
+    query.maybeSingle.mockResolvedValue({ data: null, error: null });
+    await expect(listCandidateRequisitionChoices("", 1)).resolves.toEqual({ success: true, data: { rows: [recent] } });
+    query.limit.mockResolvedValue({ data: null, error: {message: "private"} });
+    await expect(listCandidateRequisitionChoices("", 1)).resolves.toEqual({ success: false, error: "Requisition choices could not be loaded. Please retry." });
   });
 
   it("renders verified zero counts with ordinary navigation and no failure notice", async () => {

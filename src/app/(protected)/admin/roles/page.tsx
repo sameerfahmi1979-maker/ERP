@@ -2,14 +2,14 @@ import { LoadError } from "@/components/erp/load-error";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { RolesTable } from "@/features/roles/roles-table";
 import { AddRoleButton } from "@/features/roles/add-role-button";
-import { getAuthContext, hasGlobalPermission, hasPermission, isGlobalAdmin } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission, isGlobalAdmin } from "@/lib/rbac/check";
 import { listRoles } from "@/server/queries/roles";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 export default async function AdminRolesPage() {
   const ctx = await getAuthContext();
 
-  if (!hasPermission(ctx, "roles.view")) {
+  if (!hasGlobalPermission(ctx, "roles.view")) {
     return (
       <div className="p-6 space-y-4">
         <ERPPageHeader
@@ -24,7 +24,7 @@ export default async function AdminRolesPage() {
         <Card>
           <CardHeader>
             <CardTitle>Access denied</CardTitle>
-            <CardDescription>You need the roles.view permission.</CardDescription>
+            <CardDescription>You need the roles.view permission at Global System scope.</CardDescription>
           </CardHeader>
         </Card>
       </div>

@@ -18,7 +18,7 @@ export default async function FleetFinesPage({
   const actor = await getAuthContext();
   const params = await searchParams;
   const canOperate = fineAssignments(actor.roleAssignments).length > 0;
-  const admission = operationsOverviewAdmission(actor, canOperate, params.scope);
+  const admission = operationsOverviewAdmission(actor, canOperate, params.scope, fleetFinePath);
   if (admission === "overview") return <OperationsAdminOverview route={fleetFinePath} requestedScope={params.scope} canOperate={canOperate} />;
   if (admission === "denied") notFound();
 

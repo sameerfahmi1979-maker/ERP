@@ -1,9 +1,11 @@
 import { redirect } from "next/navigation";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { canReadPayrollInquiry } from "@/lib/reads/hr-payroll-inquiries-schema";
 import { Clock, DollarSign, FileText, Landmark, PauseCircle } from "lucide-react";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import Link from "next/link";
 import { HrReportsMenu } from "@/components/erp/hr-reports-menu";
+import { availableHrReports } from "@/server/report-screen-access";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -14,25 +16,26 @@ const PAYROLL_SECTIONS = [
     icon: DollarSign,
     title: "Salary Profiles",
     description: "View employee payroll profiles, gross salaries, and payroll group assignments.",
-    permission: "hr.payroll.view",
+    kind: "salary",
   },
   {
     href: "/admin/hr/payroll/wps",
     icon: Landmark,
     title: "WPS Readiness",
-    description: "Monitor WPS readiness status, missing data, and payroll holds across all employees.",
-    permission: "hr.payroll.view",
+    description: "Monitor WPS readiness, missing data, and payroll holds for employees in your scope.",
+    kind: "wps",
   },
-];
+] as const;
 
 export default async function HrPayrollHubPage() {
   const authContext = await getAuthContext();
 
-  const canView =
-    hasPermission(authContext, "hr.payroll.view") ||
-    authContext.roleCodes?.includes("system_admin");
-
-  if (!canView) {
+  const canView = canReadPayrollInquiry(authContext, "salary");
+  const canSetPolicy = hasPermission(authContext, "hr.payroll.run.policy") &&
+    authContext.permissionCodes.includes("hr.payroll.run.policy");
+  const canCalculate = authContext.permissionCodes.includes("hr.payroll.run.manage") &&
+    authContext.permissionCodes.includes("hr.payroll.view");
+  if (!canView && !canSetPolicy) {
     redirect("/access-denied");
   }
 
@@ -45,7 +48,9 @@ export default async function HrPayrollHubPage() {
             Manage payroll readiness, salary profiles, WPS enrollment, and payroll holds.
           </p>
         </div>
-        <HrReportsMenu reports={[{ reportCode: "HR_WPS_READINESS", label: "WPS Readiness" }]} />
+        {canReadPayrollInquiry(authContext, "wps") && hasPermission(authContext, "hr.payroll.view") &&
+          hasPermission(authContext, "reports.run") &&
+          <HrReportsMenu reports={availableHrReports(authContext, [{ reportCode: "HR_WPS_READINESS", label: "WPS Readiness" }])} />}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -78,12 +83,12 @@ export default async function HrPayrollHubPage() {
               </CardHeader>
             </Card>
           </Link>}
-        {authContext.permissionCodes.includes("hr.payroll.run.manage") && authContext.permissionCodes.includes("hr.payroll.view") &&
+        {(canCalculate || canSetPolicy) &&
           <Link href="/admin/hr/payroll/runs">
             <Card className="h-full transition-colors hover:bg-accent/50">
               <CardHeader>
                 <div className="flex items-center gap-2"><DollarSign className="h-5 w-5 text-primary" /><CardTitle>Payroll runs</CardTitle></div>
-                <CardDescription>Calculate monthly drafts and review each employee’s pay lines.</CardDescription>
+                <CardDescription>{canCalculate ? "Calculate monthly drafts and review each employee’s pay lines." : "Review monthly payroll rules for your assigned branches."}</CardDescription>
               </CardHeader>
             </Card>
           </Link>}
@@ -115,10 +120,7 @@ export default async function HrPayrollHubPage() {
             </Card>
           </Link>}
         {PAYROLL_SECTIONS.map((section) => {
-          const canAccess =
-            hasPermission(authContext, section.permission) ||
-            authContext.roleCodes?.includes("system_admin");
-          if (!canAccess) return null;
+          if (!canReadPayrollInquiry(authContext, section.kind)) return null;
           const Icon = section.icon;
           return (
             <Link key={section.href} href={section.href}>
@@ -136,7 +138,7 @@ export default async function HrPayrollHubPage() {
         })}
 
         {/* Payroll holds â€” note */}
-        <Card className="border-dashed">
+        {canView && <Card className="border-dashed">
           <CardHeader>
             <div className="flex items-center gap-2">
               <PauseCircle className="h-5 w-5 text-muted-foreground" />
@@ -146,7 +148,7 @@ export default async function HrPayrollHubPage() {
               Place or release payroll holds from the individual Employee Profile â†’ Payroll &amp; WPS tab.
             </CardDescription>
           </CardHeader>
-        </Card>
+        </Card>}
       </div>
     </div>
   );

@@ -1,5 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { OperationsAdminOverview } from "@/features/operations/admin-overview";
+import { operationsOverviewAdmission } from "@/lib/operations/admin-overview";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { FinishTripOrder, FleetOperationControls } from "@/features/fleet/operation-forms";
 import { fleetId } from "@/lib/fleet/asset-contract";
@@ -18,9 +20,13 @@ export default async function FleetOperationPage({params}:{params:Promise<{id:st
   const id=fleetId.safeParse(Number((await params).id));
   if (!id.success) notFound();
   const [data, actor] = await Promise.all([getFleetOperation(id.data), getAuthContext()]);
-  if (!data) notFound();
+  if (!data) {
+    if (operationsOverviewAdmission(actor, false, undefined) !== "overview") notFound();
+    return <OperationsAdminOverview route="/modules/fleet/operations" requestedScope={undefined} canOperate={false}
+      description="Order details require a Fleet operations assignment in the order’s scope. You can view the branch summary here." />;
+  }
   const workshopVisible = workshopPermissions.some(code => actor.permissionCodes.includes(code));
-  const choices=data.can_manage?await getOperationsChoices(data.company,data.branch):null;
+  const choices=data.can_manage?await getOperationsChoices(data.company,data.branch).catch(() => null):null;
   return <main className="space-y-5">
     <ERPPageHeader title={data.subject} description={data.number}
       breadcrumbs={[{label:"Fleet operations",href:"/modules/fleet/operations"},{label:data.number}]} />

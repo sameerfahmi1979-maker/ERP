@@ -76,7 +76,7 @@ export async function readDmsBrowser(input: unknown, context?: AuthContext, call
     };
     const documents = (head = false) => {
       const q = select("dms_documents", DOCUMENT_FIELDS, head).is("deleted_at", null).eq("is_archived", false).not("status", "in", '("archived","superseded","deleted")');
-      if (!(hasPermission(ctx, "dms.admin") || ctx.roleCodes.includes("system_admin"))) {
+      if (!hasPermission(ctx, "dms.admin")) {
         const levels = getAllowedConfidentialityLevels(ctx);
         if (ctx.profile?.id) q.or(`confidentiality_level.in.(${levels.join(",")}),owner_user_id.eq.${ctx.profile.id},created_by.eq.${ctx.profile.id}`);
         else q.in("confidentiality_level", levels);

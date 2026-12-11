@@ -58,8 +58,10 @@ export async function readHrTimeRecords(input: unknown, context?: AuthContext, s
     if (!view && !(leave && manage)) return {success: true as const, data: timeRecordRestrictedSchema.parse({operation: p.operation, kind: p.kind, employeeId: p.employeeId, ...pageScope, availability: "restricted"})};
     // Native writes additionally require employee-management authority. These
     // booleans are current UI admission only; no business action is replaced.
-    const employeeManage = manage && (await permitted("hr.employees.update") || await permitted("hr.employee_profile.manage"));
-    const access = {canManage: manage && employeeManage};
+    // A manage-only leave grant permits read-back, while F11 requires both
+    // view and manage on this employee before opening a time editor.
+    const canManage = view && manage && (await permitted("hr.employees.update") || await permitted("hr.employee_profile.manage"));
+    const access = {canManage};
     if (p.kind === "corrections") {
       const parent = await bind(db.from("employee_attendance_daily_summary").select("id,employee_id").eq("id", p.summaryId!).eq("employee_id", p.employeeId)).maybeSingle();
       signal?.throwIfAborted();

@@ -8,7 +8,7 @@ const ctx=vi.hoisted(()=>({store:null as ReturnType<typeof createWorkspaceDraftS
 vi.mock('next/navigation',()=>({usePathname:()=>'/admin/roles/record/99001',useRouter:()=>({refresh:vi.fn()})}));
 vi.mock('@/components/workspace/workspace-provider',()=>({useWorkspaceContext:()=>({state:{activeTabId:'role-owner',tabs:[{id:'role-owner',route:'/admin/roles/record/99001'}]},dispatch:ctx.dispatch})}));
 vi.mock('@/components/workspace/workspace-draft-provider',()=>({useWorkspaceDraftStoreContext:()=>ctx.store}));
-vi.mock('@tanstack/react-query',()=>({useQuery:()=>({data:[{module_code:'hr',permissions:[{id:1,permission_name:'Synthetic self view',permission_code:'hr.synthetic.view',assigned:false,is_active:true},{id:2,permission_name:'Synthetic legacy view',permission_code:'hr.synthetic.legacy',assigned:true,is_active:true}]}],refetch:vi.fn()})}));
+vi.mock('@tanstack/react-query',()=>({useQuery:()=>({data:{can_manage:true,groups:[{module_code:'hr',permissions:[{id:1,permission_name:'Synthetic self view',permission_code:'hr.synthetic.view',assigned:false,is_active:true},{id:2,permission_name:'Synthetic legacy view',permission_code:'hr.synthetic.legacy',assigned:true,is_active:true}]}]},refetch:vi.fn()})}));
 vi.mock('@/server/actions/permissions',()=>({saveRolePermissionDraftChanges:(input:unknown)=>ctx.save(input)}));
 vi.mock('@/server/actions/roles',()=>({getRolePermissionsAction:vi.fn()}));
 import { RolePermissionsSection } from '@/features/roles/role-permissions-section';
@@ -31,4 +31,24 @@ it('view-only and non-global system-role viewers cannot stage grants',()=>{
   expect(ui.queryByText('Review changes')).toBeNull();ui.unmount();
  }
  expect(ctx.save).not.toHaveBeenCalled();
+});
+
+it("locks every reserved administrator grant even for a global administrator", () => {
+  for (const roleCode of ["system_admin", "group_admin", "company_admin", "branch_admin"]) {
+    const ui = render(<RolePermissionsSection roleId={99002} roleCode={roleCode} isSystemRole canManage isGlobalAdmin />);
+    expect(ui.getByText(/inherited from the scope policy/)).toBeTruthy();
+    for (const box of ui.getAllByRole("checkbox")) {
+      expect(box.hasAttribute("data-disabled") || box.hasAttribute("disabled")).toBe(true);
+    }
+    ui.unmount();
+  }
+  expect(ctx.save).not.toHaveBeenCalled();
+});
+
+it("prevents a grant to a held role while leaving an existing grant revocable", () => {
+  const ui = render(<RolePermissionsSection roleId={99001} heldRoleIds={[99001]} isSystemRole={false} canManage isGlobalAdmin={false} />);
+  const [grant, revoke] = ui.getAllByRole("checkbox");
+  expect(grant.hasAttribute("data-disabled") || grant.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(revoke);
+  expect(ui.getByText("Review changes")).toBeTruthy();
 });

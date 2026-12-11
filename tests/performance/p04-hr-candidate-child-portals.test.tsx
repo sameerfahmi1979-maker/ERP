@@ -44,7 +44,7 @@ vi.mock('@/components/workspace/workspace-draft-provider', () => ({useWorkspaceD
 vi.mock('@/hooks/use-workspace', () => ({useWorkspace: () => ({closeTab: vi.fn(), markDirty: vi.fn(), updateTabRoute: vi.fn(), isTabActive: () => true})}));
 vi.mock('sonner', () => ({toast: {error: state.error, success: state.success, warning: state.warning}}));
 vi.mock('@/server/actions/hr/recruitment', () => ({
-  createCandidate: state.mutate, updateCandidate: state.mutate, getRecruitmentSalaryAccess: state.salary, listJobRequisitions: state.requisitions,
+  createCandidate: state.mutate, updateCandidate: state.mutate, getRecruitmentSalaryAccess: state.salary, listCandidateRequisitionChoices: state.requisitions,
   listCandidateDocuments: state.docs, archiveCandidateDocument: state.mutate, linkCandidateDmsDocument: state.mutate, verifyCandidateDocument: state.mutate,
   listCandidateInterviews: state.interviews, archiveInterview: state.mutate, createInterview: state.mutate, updateInterview: state.mutate,
   listCandidateOffers: state.offers, archiveOffer: state.mutate, changeOfferStatus: state.mutate, createOffer: state.mutate, updateOffer: state.mutate,

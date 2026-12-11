@@ -5,12 +5,13 @@ import {readDmsDocumentPage}from '@/server/reads/dms-documents';
 import {searchDocuments}from '@/server/ai/search/documents';
 import {searchGlobal}from '@/server/ai/search/global';
 import type {AuthContext}from '@/lib/rbac/check';
+import {syntheticAuthContext} from './fixtures/auth-context';
 const m=vi.hoisted(()=>({db:null as SupabaseClient|null,ctx:{} as AuthContext,denied:false,requests:[]as Array<{url:URL;method:string;prefer:string}>}));
 vi.mock('@/lib/supabase/server',()=>({createClient:async()=>m.db}));
-vi.mock('@/lib/rbac/check',()=>({getAuthContext:async()=>m.ctx,hasPermission:()=>true}));
+vi.mock('@/lib/rbac/check',async()=>({...await import('@/lib/rbac/scope'),getAuthContext:async()=>m.ctx}));
 const nullable=['subject_id','subject_type','linked_type','expiry_state'];
 const row={id:1,document_no:'SYN-DOC-1',title:'Synthetic document',confidentiality_level:'internal',status:'active',document_type_id:1,issue_date:null,expiry_date:null,updated_at:'2026-11-01T00:00:00Z',current_version_id:1,document_type:{type_code:'SYN',name_en:'Synthetic'}};
-beforeEach(()=>{m.requests=[];m.denied=false;m.ctx={profile:{id:1,must_change_password:false},isAccountActive:true,roleCodes:['system_admin'],permissionCodes:['dms.documents.view'],roleAssignments:[]}as unknown as AuthContext;
+beforeEach(()=>{m.requests=[];m.denied=false;m.ctx=syntheticAuthContext(['dms.documents.view','ai.search.view']);
  m.db=sdk('https://synthetic.example.invalid','synthetic-not-a-key',{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},global:{fetch:async(input,init)=>{const url=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url),method=init?.method??'GET';m.requests.push({url,method,prefer:new Headers(init?.headers).get('prefer')??''});
  if(nullable.some(k=>url.searchParams.get(k)==='null'))return new Response(JSON.stringify({code:'22P02',message:'invalid bigint input'}),{status:400});
  if(m.denied)return new Response(JSON.stringify({code:'42501',message:'SYNTHETIC denied'}),{status:403});
@@ -34,6 +35,12 @@ it.each([true,false])('sends file presence %s as an RPC GET argument with exact 
 });
 it('retains explicit subject/type/link/expiry restrictions rather than clearing hard filters',async()=>{const r=await searchDocuments({query:'',subject:{type:'employee',id:7},filters:{linkedType:'employee',expiryState:'expired',documentTypeIds:[1]}},m.ctx);expect(r.success).toBe(true);const q=m.requests.find(q=>q.url.pathname.endsWith('ai_mod02_search_documents'))!.url;expect(q.searchParams.get('subject_id')).toBe('7');expect(q.searchParams.get('subject_type')).toBe('employee');expect(q.searchParams.get('linked_type')).toBe('employee');expect(q.searchParams.get('expiry_date')).toContain('lt.');expect(q.searchParams.get('document_type_id')).toContain('in.(1)');});
 it('global search also omits default-null arguments on the actual SDK transport',async()=>{const r=await searchGlobal({query:'Synthetic',domains:['party']},m.ctx);expect(r.success).toBe(true);const q=m.requests.find(q=>q.url.pathname.endsWith('ai_mod02_search_global'))!;for(const k of nullable)expect(q.url.searchParams.has(k)).toBe(false);expect(q.prefer).toContain('count=exact');});
+it('rejects a global administrator label without a valid assignment before transport',async()=>{
+  m.ctx=syntheticAuthContext(['dms.documents.view']);
+  m.ctx.roleCodes=['system_admin'];
+  expect(await searchGlobal({query:'Synthetic',domains:['party']},m.ctx)).toMatchObject({success:false,error:'Permission denied'});
+  expect(m.requests).toHaveLength(0);
+});
 it('database rejection stays a failure and does not trigger an unfiltered fallback',async()=>{m.denied=true;expect((await readDmsDocumentPage({},m.ctx)).success).toBe(false);expect(m.requests).toHaveLength(1);expect(m.requests[0].url.pathname).toBe('/rest/v1/rpc/ai_mod02_search_documents');});
 it('preserves false, zero, empty arrays and literal search text without mutating semantic criteria',()=>{const args={subject_id:null,expiry_state:undefined,include_content:false,zero:0,document_type_ids:[],text_query:'null',metadata_filters:'[]'};expect(defaultNullRpcGetArgs(args)).toEqual({include_content:false,zero:0,document_type_ids:[],text_query:'null',metadata_filters:'[]'});expect(args.subject_id).toBeNull();});
 it('sorts by batch-counted tags and requests details only for the returned page',async()=>{

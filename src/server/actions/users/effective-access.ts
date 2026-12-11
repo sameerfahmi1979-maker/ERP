@@ -16,7 +16,7 @@ export type ActionResult<T = unknown> = {
   success: boolean;
   data?: T;
   error?: string;
-  subject?: { id: number; active: boolean; requiredChange: boolean; globalAdmin: boolean };
+  subject?: { id: number; active: boolean; globalAdmin: boolean };
 };
 
 export type EffectivePermissionRow = {
@@ -224,7 +224,8 @@ export async function getUserEffectiveAccess(
       },
     }).catch(() => {});
 
-    return { success: true, data: rows, subject: { id: target.id, active: target.status === "active", requiredChange: target.must_change_password === true, globalAdmin } };
+    // Access inventory reports effective availability without disclosing the security reason.
+    return { success: true, data: rows, subject: { id: target.id, active, globalAdmin } };
   } catch (error) {
     logger.error("getUserEffectiveAccess exception", error);
     return { success: false, error: sanitizeServerActionError(error) };

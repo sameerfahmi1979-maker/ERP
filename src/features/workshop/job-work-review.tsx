@@ -29,9 +29,12 @@ export async function WorkshopWorkReview({ mode, query }: {
   const needed = hr ? ["hr.workshop.labour.review", "hr.attendance.view"] : ["hr.payroll.workshop.review", "hr.payroll.view"];
   const canOperate = needed.every(code => actor.permissionCodes.includes(code));
   if (hr) {
-    const admission = operationsOverviewAdmission(actor, canOperate, query.scope);
+    const admission = operationsOverviewAdmission(actor, canOperate, query.scope, "/admin/hr/operations/workshop-labour");
     if (admission === "overview") return <OperationsAdminOverview route={"/admin/hr/operations/workshop-labour"} requestedScope={query.scope} canOperate={canOperate} />;
     if (admission === "denied") notFound();
+  } else if (operationsOverviewAdmission(actor, canOperate, query.scope, "/admin/hr/payroll/workshop") === "overview") {
+    return <OperationsAdminOverview route="/admin/hr/operations/workshop-labour" requestedScope={query.scope} canOperate={false}
+      description="Workshop overtime review requires a separate payroll assignment. You can view the related operations summary here." />;
   } else if (!canOperate) notFound();
 
   const scopes = await listWorkshopReviewScopes(mode);

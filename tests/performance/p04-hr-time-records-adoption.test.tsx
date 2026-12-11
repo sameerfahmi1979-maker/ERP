@@ -352,3 +352,22 @@ it.each(["rejected", "thrown"])("a %s business save retains the existing draft a
   expect((within(dialog).getByLabelText("Notes") as HTMLInputElement).value).toBe("UNCERTAIN_OR_REJECTED_DRAFT");
   if (mode === "thrown") {const original=state.commands.mock.calls[0];await act(async () => {await state.submits.get("Edit Daily Attendance")!();});expect(state.mutate).toHaveBeenCalledTimes(2);expect(state.commands.mock.calls[1]).toEqual(original);}
 });
+
+it("does not admit a role label without a valid administrator assignment", () => {
+  mount({...auth, permissionCodes: [], roleCodes: ["system_admin"], roleAssignments: []});
+  expect(screen.getByText("You do not have permission to view time records.")).toBeTruthy();
+  expect(state.read).not.toHaveBeenCalled();
+});
+it("admits the verified global assignment without requiring duplicated permission codes", async () => {
+  mount({...auth, permissionCodes: [], roleCodes: ["system_admin"], roleAssignments: [
+    {roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: []},
+  ]});
+  await ready();
+  expect(screen.getByRole("heading", {name: "Leave Requests & Balances"})).toBeTruthy();
+});
+it("allows leave read-back without offering an editor to a manage-only account", async () => {
+  mount({...auth, permissionCodes: ["hr.employees.view", "hr.leave.manage"]});
+  await waitFor(() => expect(state.read.mock.calls.some(([, p]) => p.kind === "leave")).toBe(true));
+  expect(screen.queryByRole("button", {name: "Leave Request"})).toBeNull();
+  expect(state.mutate).not.toHaveBeenCalled();
+});

@@ -24,7 +24,7 @@ const manage = "common_md.work_sites.manage";
 const contract = { operationId: "10000000-0000-4000-8000-000000000051", revision: "1" };
 const query = {
   select: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
-  is: vi.fn().mockReturnThis(), range: vi.fn(), single: vi.fn(), in: vi.fn().mockResolvedValue({data:[],error:null}),
+  is: vi.fn().mockReturnThis(), range: vi.fn(), maybeSingle: vi.fn(), in: vi.fn().mockResolvedValue({data:[],error:null}),
 };
 
 beforeEach(() => {
@@ -55,7 +55,7 @@ it.each([
   { site: siblingSite, requested: "edit", expected: "view" },
   { site: { ...ownSite, owner_company_id: 2 }, requested: "edit", expected: "view" },
 ])("uses $expected mode for a $requested request at the record route", async ({ site, requested, expected }) => {
-  query.single.mockResolvedValueOnce({ data: site, error: null });
+  query.maybeSingle.mockResolvedValueOnce({ data: site, error: null });
   query.order.mockResolvedValueOnce({ data: [], error: null });
   const page = await WorkSiteRecordPage({ params: Promise.resolve({ id: String(site.id) }), searchParams: Promise.resolve({ mode: requested }) });
   expect(page.props.mode).toBe(expected);

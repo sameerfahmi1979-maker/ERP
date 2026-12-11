@@ -62,7 +62,7 @@ export interface GovernanceSummary{counts:Record<string,number>;inReviewTemplate
 export async function getGovernanceSummary():Promise<ActionResult<GovernanceSummary>>{
  try{
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,'reports.view')&&!hasPermission(ctx,'reports.manage')&&!hasPermission(ctx,'reports.template.approve'))return {success:false,error:'You do not have permission to view governance summary.'};
+  if(!hasPermission(ctx,'reports.view')&&!hasPermission(ctx,'reports.manage'))return {success:false,error:'You do not have permission to view governance summary.'};
   const catalogue=await listReportTemplates();if(!catalogue.success)return {success:false,error:catalogue.error??'Template governance could not be loaded.'};
   const rows:Partial<ReportTemplate>[]=(catalogue.data??[]).map(t=>({
    id:t.id,workspace_revision:t.workspace_revision,is_active:t.is_active,template_code:t.template_code,template_name:t.template_name,template_type:t.template_type,branding_profile_id:t.branding_profile_id,

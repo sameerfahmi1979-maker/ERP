@@ -25,7 +25,7 @@ vi.mock('@/hooks/use-hr-candidate-record',()=>({
   data:{canView:false,canManage:false,canManageCandidate:true}}),
 }));
 vi.mock('sonner',()=>({toast:{error:mocks.error,success:vi.fn()}}));
-vi.mock('@/server/actions/hr/recruitment',()=>({createCandidate:mocks.create,updateCandidate:mocks.update,getRecruitmentSalaryAccess:vi.fn(),listJobRequisitions:vi.fn()}));
+vi.mock('@/server/actions/hr/recruitment',()=>({createCandidate:mocks.create,updateCandidate:mocks.update,getRecruitmentSalaryAccess:vi.fn(),listCandidateRequisitionChoices:vi.fn()}));
 vi.mock('@/features/hr/recruitment/tabs/candidate-conversion-tab',()=>({CandidateConversionTab:()=>null}));
 vi.mock('@/features/hr/recruitment/tabs/candidate-documents-tab',()=>({CandidateDocumentsTab:()=>null}));
 vi.mock('@/features/hr/recruitment/tabs/candidate-interviews-tab',()=>({CandidateInterviewsTab:()=>null}));

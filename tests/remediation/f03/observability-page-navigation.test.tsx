@@ -72,10 +72,19 @@ it.each([
   expect(read).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])("uses the same global capability for the Intelligence dashboard link (%s)", async globalGrant => {
-  actor(["dms.admin", "settings.ai.view"], globalGrant ? ["settings.ai.view"] : []);
+it("denies scoped Intelligence access even with global observability access", async () => {
+  actor(["dms.admin", "settings.ai.view"], ["settings.ai.view"]);
+  await expect(DmsIntelligencePage()).rejects.toThrow("redirect:/access-denied");
+  expect(state.intelligenceStats).not.toHaveBeenCalled();
+});
+
+it("allows a verified Global System Administrator to open Intelligence and its observability link", async () => {
+  actor([], []);
+  state.ctx.roleCodes = ["system_admin"];
+  state.ctx.roleAssignments = [{ roleId: 5, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] }];
   const page = await DmsIntelligencePage() as ReactElement<{ children: ReactElement<{ canOpenAiObservability?: boolean }>[] }>;
   const client = page.props.children.find(child => child && child.type === DmsIntelligenceAdminPageClient);
-  expect(client?.props.canOpenAiObservability).toBe(globalGrant);
+  expect(client?.props.canOpenAiObservability).toBe(true);
+  expect(state.intelligenceStats).toHaveBeenCalledOnce();
 });
 

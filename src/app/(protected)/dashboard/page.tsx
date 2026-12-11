@@ -5,7 +5,7 @@ import {ERPPageHeader} from "@/components/erp/page-header";
 import {ERPStatCard} from "@/components/erp/stat-card";
 import {ERPSectionCard} from "@/components/erp/section-card";
 import {getAuthContext,hasPermission,isGlobalAdmin} from "@/lib/rbac/check";
-import {getFirstPermittedRoute} from "@/lib/rbac/route-access-registry";
+import {canAccessRoute,getFirstPermittedRoute} from "@/lib/rbac/route-access-registry";
 import {readHomeDashboard} from "@/server/reads/home-dashboard";
 
 export default async function DashboardPage(){
@@ -19,12 +19,12 @@ export default async function DashboardPage(){
     {title:"Registered Parties",value:label(data.parties),icon:Building2,iconColor:"text-teal-600",description:"All permitted party records, including inactive parties."},
   ];
   const links=[
-    {permission:"hr.employees.view",label:"Employees",href:"/admin/hr/employees"},
-    {permission:"hr.dashboard.view",label:"HR Dashboard",href:"/admin/hr/dashboard"},
-    {permission:"dms.documents.view",label:"Documents",href:"/dms/documents"},
-    {permission:"audit.view",label:"Audit Logs",href:"/admin/audit"},
-    {permission:"reports.view",label:"Reports",href:"/admin/reports"},
-  ].filter(item=>hasPermission(ctx,item.permission));
+    {label:"Employees",href:"/admin/hr/employees"},
+    {label:"HR Dashboard",href:"/admin/hr/dashboard"},
+    {label:"Documents",href:"/dms/documents"},
+    {label:"Audit Logs",href:"/admin/audit"},
+    {label:"Reports",href:"/admin/reports"},
+  ].filter(item=>canAccessRoute(item.href,ctx.permissionCodes,isGlobalAdmin(ctx),ctx.globalPermissionCodes));
   return <div className="space-y-6 max-w-[1400px]">
     <ERPPageHeader title="Executive Dashboard" description="Current records available to your account" breadcrumbs={[{label:"Home",href:"/"},{label:"Dashboard"}]}/>
     <p className="text-xs text-muted-foreground">Read at {data.asOf}. Counts describe currently permitted records and can change after refresh.</p>

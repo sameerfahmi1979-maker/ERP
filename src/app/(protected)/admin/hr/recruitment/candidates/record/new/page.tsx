@@ -4,7 +4,7 @@ import { CandidateWorkspaceForm } from "@/features/hr/recruitment/candidate-work
 
 export default async function NewCandidatePage() {
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "hr.recruitment.manage") && !ctx.roleCodes?.includes("system_admin")) {
+  if (!hasPermission(ctx, "hr.recruitment.manage")) {
     redirect("/access-denied");
   }
 

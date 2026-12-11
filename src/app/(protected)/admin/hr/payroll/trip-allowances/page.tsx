@@ -3,6 +3,9 @@ import { notFound } from "next/navigation";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { OperationsAdminOverview } from "@/features/operations/admin-overview";
+import { operationsOverviewAdmission } from "@/lib/operations/admin-overview";
+import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { fleetSelectClass } from "@/features/fleet/asset-form";
 import { fleetPayrollReviewQuery } from "@/lib/fleet/payroll-review-query";
@@ -14,10 +17,15 @@ export default async function PayrollTripAllowancesPage({searchParams}:{
   searchParams:Promise<Record<string,string|string[]|undefined>>;
 }) {
   const ctx=await getAuthContext();
-  const companies=[...new Set((ctx.roleAssignments??[]).flatMap(a=>a.ownerCompanyId&&
+  const companies=[...new Set((ctx.roleAssignments??[]).flatMap(a=>a.ownerCompanyId&&!administratorScope(a.roleCode)&&
     a.permissionCodes.includes("hr.payroll.trip_allowance.review")?[a.ownerCompanyId]:[]))];
-  if (!canUseApplication(ctx)||companies.length===0) notFound();
-  const params=await searchParams;
+  if (!canUseApplication(ctx)) notFound();
+  const params = await searchParams;
+  if (!companies.length) {
+    if (operationsOverviewAdmission(ctx, false, params.scope) !== "overview") notFound();
+    return <OperationsAdminOverview route="/modules/fleet/allowances" requestedScope={params.scope} canOperate={false}
+      description="Trip allowance review requires a separate payroll assignment. You can view the related operations summary here." />;
+  }
   const company=params.company===undefined?companies[0]:Number(params.company);
   if (!companies.includes(company)) notFound();
   const day=z.iso.date().safeParse(params.day??new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Dubai"}).format(new Date()));

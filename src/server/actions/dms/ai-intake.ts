@@ -93,7 +93,7 @@ async function matchEntitiesToParties(
       const pattern = `%${name.replace(/[%_]/g, "")}%`;
       const { data } = await supabase
         .from("parties")
-        .select("id, party_no, display_name, legal_name_en, trade_name_en")
+        .select("id, party_code, display_name, legal_name_en, trade_name_en")
         .or(
           `display_name.ilike.${pattern},legal_name_en.ilike.${pattern},trade_name_en.ilike.${pattern}`
         )
@@ -118,7 +118,7 @@ async function matchEntitiesToParties(
           entityId: pid,
           entityName: partyName,
           confidenceScore: exact ? 0.9 : 0.6,
-          reason: `Matched ${entity.entityType || "entity"} "${name}"${entity.role ? ` (${entity.role})` : ""} from the document to party ${p.party_no ?? pid}`,
+          reason: `Matched ${entity.entityType || "entity"} "${name}"${entity.role ? ` (${entity.role})` : ""} from the document to party ${p.party_code ?? pid}`,
         });
       }
     } catch (err) {
@@ -1437,21 +1437,23 @@ async function runAiIntake(
 
 export async function getAiIntakeSession(
   sessionCode: string
-): Promise<ActionResult<IntakeSessionData>> {
+): Promise<ActionResult<IntakeSessionData> & { readFailure?: "denied" | "missing" | "unavailable" }> {
   try {
-    const supabase = await createClient();
     const ctx = await getAuthContext();
-    if (!ctx.profile) return { success: false, error: "Not authenticated" };
-    if (!canViewIntake(ctx)) return { success: false, error: "Permission denied" };
+    if (!ctx.profile || !canViewIntake(ctx)) {
+      return { success: false, readFailure: "denied", error: ctx.profile ? "Permission denied" : "Not authenticated" };
+    }
 
+    const supabase = await createClient();
     const { data: session, error: sessionError } = await supabase
       .from("dms_upload_sessions")
       .select("*")
       .eq("session_code", sessionCode)
       .is("deleted_at", null)
-      .single();
+      .maybeSingle();
 
-    if (sessionError || !session) return { success: false, error: "Intake session not found" };
+    if (sessionError) return { success: false, readFailure: "unavailable", error: "Unable to load intake session." };
+    if (!session) return { success: false, readFailure: "missing", error: "Intake session not found" };
 
     const typedSession = session as Record<string, unknown>;
     const sessionId = typedSession.id as number;
@@ -1505,8 +1507,8 @@ export async function getAiIntakeSession(
     };
 
     return { success: true, data: intakeData };
-  } catch (e) {
-    return { success: false, error: String(e) };
+  } catch {
+    return { success: false, readFailure: "unavailable", error: "Unable to load intake session." };
   }
 }
 

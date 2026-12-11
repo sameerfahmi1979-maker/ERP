@@ -1,6 +1,7 @@
 "use client";
 
 import { administratorScope } from "@/lib/rbac/administrator-policy";
+import { matrixAssigned, permissionEditReason, type PermissionEditor } from "./permission-access";
 
 import {
   AlertDialog,
@@ -105,7 +106,7 @@ type StatsBarProps = {
   rolePermissions: Array<{ role_id: number; permission_id: number }>;
 };
 
-function StatsBar({ permissions, roles, rolePermissions }: StatsBarProps) {
+function StatsBar({ permissions, roles }: StatsBarProps) {
   const modulesCount = useMemo(
     () => new Set(permissions.map((p) => permissionModuleGroup(p.module_code))).size,
     [permissions],
@@ -167,6 +168,12 @@ function PermissionSummaryCard({ permission }: PermissionSummaryCardProps) {
               {permission.description}
             </p>
           )}
+          {permission.permission_code === "users.security.manage" && (
+            <p className="text-xs mt-2">To open a user record, the operator also needs <code>users.view</code> in the relevant scope. Security actions require authority over all of the account’s assignments.</p>
+          )}
+          {permission.permission_code === "users.view" && (
+            <p className="text-xs mt-2">Password resets and account security actions require a separate <code>users.security.manage</code> grant.</p>
+          )}
         </div>
       </div>
     </div>
@@ -180,7 +187,7 @@ type RoleAssignmentPanelProps = {
   roles: Role[];
   originalPermissions: Map<string, boolean>; // key: `${permissionId}:${roleId}`
   draftChanges: Map<string, PermissionDraftChange>;
-  canManage: boolean;
+  access: PermissionEditor;
   onToggle: (role: Role, permission: Permission, currentOriginalAssigned: boolean) => void;
 };
 
@@ -189,7 +196,7 @@ function RoleAssignmentPanel({
   roles,
   originalPermissions,
   draftChanges,
-  canManage,
+  access,
   onToggle,
 }: RoleAssignmentPanelProps) {
   const [roleSearch, setRoleSearch] = useState("");
@@ -219,8 +226,8 @@ function RoleAssignmentPanel({
 
       const status = getStatus(originalAssigned, draftChanges, selectedPermission.id, role.id);
 
-      if (roleFilter === "assigned") return originalAssigned || status === "pending_grant";
-      if (roleFilter === "unassigned") return !originalAssigned || status === "pending_revoke";
+      if (roleFilter === "assigned") return status === "assigned" || status === "pending_grant";
+      if (roleFilter === "unassigned") return status === "not_assigned" || status === "pending_revoke";
       if (roleFilter === "pending") return draftChanges.has(key);
       return true;
     });
@@ -243,6 +250,7 @@ function RoleAssignmentPanel({
                       <div>
                         <div className="flex items-center gap-1.5">
                           <span className="font-medium text-sm">{role.display_name ?? role.role_name}</span>
+                          {!role.is_active && <Badge variant="outline">Inactive</Badge>}
                           {role.is_system_role && (
                             <Badge variant="outline" className="text-[10px] h-4 px-1 border-blue-300 text-blue-700 dark:border-blue-800 dark:text-blue-200">
                               System
@@ -281,16 +289,17 @@ return (<>
                 const isPendingGrant = status === "pending_grant";
                 const isPendingRevoke = status === "pending_revoke";
                 const isCurrentlyOn = isPendingGrant || (status === "assigned");
+                const reason = permissionEditReason(role, selectedPermission, originalAssigned, access);
 
 
 return (<>
-                      {administratorScope(role.role_code) && <span className="text-xs text-muted-foreground">Inherited within assigned scope</span>}
+                      {reason && <span className="text-xs text-muted-foreground whitespace-normal">{reason}</span>}
                       <Switch
                         checked={isCurrentlyOn}
-                        disabled={!canManage || administratorScope(role.role_code) !== null}
+                        disabled={reason !== null}
                         onCheckedChange={() => onToggle(role, selectedPermission, originalAssigned)}
                         aria-label={
-                          isCurrentlyOn
+                          reason ? `${role.role_name} – ${selectedPermission.permission_name}. ${reason}` : isCurrentlyOn
                             ? `Revoke ${selectedPermission.permission_name} permission from ${role.role_name}`
                             : `Grant ${selectedPermission.permission_name} permission to ${role.role_name}`
                         }
@@ -465,6 +474,8 @@ type PermissionCommandCenterProps = {
   roles: Role[];
   rolePermissions: RolePermission[];
   canManage: boolean;
+  isGlobalAdmin: boolean;
+  heldRoleIds: readonly number[];
 };
 
 export function PermissionCommandCenter({
@@ -472,27 +483,47 @@ export function PermissionCommandCenter({
   roles,
   rolePermissions,
   canManage,
+  isGlobalAdmin,
+  heldRoleIds,
 }: PermissionCommandCenterProps) {
+  const access = useMemo(() => ({ canManage, isGlobalAdmin, heldRoleIds }), [canManage, isGlobalAdmin, heldRoleIds]);
   const router = useRouter();
   const savingRef = useRef(false);
   const { getDraftDefault, writeDraftField, clearDraft } = useWorkspaceFormDraft({
     formId: "permission-command-center", enabled: canManage, ownerRoute: "/admin/permissions",
   });
-  const [selectedPermission, setSelectedPermission] = useState<Permission | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const selectedPermission = permissions.find(permission => permission.id === selectedId) ?? null;
   // Build the original assignment lookup map
   const originalPermissions = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const rp of rolePermissions) {
       map.set(`${rp.permission_id}:${rp.role_id}`, true);
     }
+    for (const role of roles) {
+      if (!administratorScope(role.role_code)) continue;
+      for (const permission of permissions) {
+        const key = `${permission.id}:${role.id}`;
+        map.set(key, matrixAssigned(role, permission, map.has(key)));
+      }
+    }
     return map;
-  }, [rolePermissions]);
+  }, [rolePermissions, roles, permissions]);
+
+  const roleMap = useMemo(() => new Map(roles.map(role => [role.id, role])), [roles]);
+  const permissionMap = useMemo(() => new Map(permissions.map(permission => [permission.id, permission])), [permissions]);
+  const canApply = useCallback((change: PermissionDraftChange) => {
+    const role = roleMap.get(change.roleId);
+    const permission = permissionMap.get(change.permissionId);
+    return role && permission && role.role_code === change.roleCode && permission.permission_code === change.permissionCode &&
+      !permissionEditReason(role, permission, change.originalAssigned, access);
+  }, [roleMap, permissionMap, access]);
 
   const [draftChanges, setDraftChanges] = useState<Map<string, PermissionDraftChange>>(
-    () => retainPendingPermissionChanges(
+    () => new Map([...retainPendingPermissionChanges(
       parseCommandCenterDraft(getDraftDefault("permission_changes", "[]")),
       originalPermissions,
-    ),
+    )].filter(([, change]) => canApply(change))),
   );
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
   const [showReviewDialog, setShowReviewDialog] = useState(false);
@@ -512,16 +543,9 @@ export function PermissionCommandCenter({
     return () => window.removeEventListener("beforeunload", warn);
   }, [draftChanges.size]);
 
-  // Role lookup map
-  const roleMap = useMemo(() => {
-    const map = new Map<number, Role>();
-    for (const r of roles) map.set(r.id, r);
-    return map;
-  }, [roles]);
-
   const handleToggle = useCallback(
     (role: Role, permission: Permission, originalAssigned: boolean) => {
-      if (!canManage || savingRef.current || administratorScope(role.role_code) !== null) return;
+      if (savingRef.current || permissionEditReason(role, permission, originalAssigned, access)) return;
       const key = `${permission.id}:${role.id}`;
       setDraftChanges((prev) => {
         const next = new Map(prev);
@@ -548,7 +572,7 @@ export function PermissionCommandCenter({
       });
       setFailedKeys((previous) => { const next = new Set(previous); next.delete(key); return next; });
     },
-    [canManage],
+    [access],
   );
 
   const handleDiscard = useCallback(() => {
@@ -567,8 +591,8 @@ export function PermissionCommandCenter({
 
   const handleSave = useCallback(async () => {
     if (!canManage || savingRef.current || draftChanges.size === 0) return;
-    if ([...draftChanges.values()].some(change => administratorScope(change.roleCode) !== null)) {
-      toast.error('Administrator access is inherited. Remove these draft grant changes and review the administrator scope policy.');
+    if ([...draftChanges.values()].some(change => !canApply(change))) {
+      toast.error("A role or permission has changed. Reload and review your draft before saving.");
       return;
     }
     savingRef.current = true;
@@ -609,7 +633,7 @@ export function PermissionCommandCenter({
       if (failed.length > 0) {
         setFailedKeys(new Set(failed.map((r) => `${r.permissionId}:${r.roleId}`)));
         toast.error(
-          `${failed.length} change${failed.length !== 1 ? "s" : ""} could not be saved. Review the failed items and try again.`,
+          result.error ?? `${failed.length} change${failed.length !== 1 ? "s" : ""} could not be saved. Review the failed items and try again.`,
         );
       }
 
@@ -629,7 +653,7 @@ export function PermissionCommandCenter({
       savingRef.current = false;
       setIsSaving(false);
     }
-  }, [draftChanges, canManage, router]);
+  }, [draftChanges, canManage, canApply, router]);
 
   const changesList = [...draftChanges.values()];
   const hasDraft = changesList.length > 0;
@@ -644,8 +668,8 @@ export function PermissionCommandCenter({
         <div className="flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-4 py-2.5 dark:border-amber-800 dark:bg-amber-950">
           <Lock className="h-4 w-4 text-amber-600 shrink-0 dark:text-amber-300" />
           <p className="text-sm text-amber-800 dark:text-amber-200">
-            You have view-only access to this screen. Permission assignment requires the{" "}
-            <span className="font-mono text-xs bg-amber-100 px-1 rounded dark:bg-amber-950">roles.manage</span> permission.
+            You have view-only access. To change role permissions, you need{" "}
+            <span className="font-mono text-xs bg-amber-100 px-1 rounded dark:bg-amber-950">roles.manage</span> at Global System scope.
           </p>
         </div>
       )}
@@ -665,7 +689,7 @@ export function PermissionCommandCenter({
           <PermissionExplorer
             permissions={permissions}
             selectedPermission={selectedPermission}
-            onSelect={setSelectedPermission}
+            onSelect={permission => setSelectedId(permission.id)}
           />
         </div>
 
@@ -685,7 +709,7 @@ export function PermissionCommandCenter({
               roles={roles}
               originalPermissions={originalPermissions}
               draftChanges={draftChanges}
-              canManage={canManage}
+              access={access}
               onToggle={handleToggle}
             />
           </div>

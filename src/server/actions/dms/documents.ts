@@ -1,4 +1,5 @@
 "use server";
+import { readAllPages } from "@/server/reads/all-pages";
 import {readAllDmsDocuments} from "@/server/reads/dms-documents";
 import { traceRequest } from "@/lib/performance/request";
 
@@ -170,8 +171,7 @@ function canAccessDocumentByConfidentiality(
   ownerUserId: number | null,
   createdBy: number | null
 ): boolean {
-  const isAdmin =
-    hasPermission(ctx, "dms.admin") || ctx.roleCodes.includes("system_admin");
+  const isAdmin = hasPermission(ctx, "dms.admin");
   if (isAdmin) return true;
 
   const profileId = ctx.profile?.id ?? null;
@@ -367,28 +367,22 @@ export async function getDmsNewDocumentDefaults(): Promise<
     }
 
     const supabase = await createClient();
-    const [catResult, typeResult] = await Promise.all([
-      supabase
+    const [categories, documentTypes] = await Promise.all([
+      readAllPages(async (from, to) => await supabase
         .from("dms_document_categories")
-        .select("id, name_en, category_code")
+        .select("id, name_en, category_code", { count: "exact" })
         .eq("is_active", true)
         .is("deleted_at", null)
-        .order("sort_order"),
-      supabase
+        .order("sort_order").order("id").range(from, to), { identity: row => row.id }),
+      readAllPages(async (from, to) => await supabase
         .from("dms_document_types")
-        .select("id, name_en, type_code, category_id, requires_expiry_tracking, is_renewable, default_confidentiality")
+        .select("id, name_en, type_code, category_id, requires_expiry_tracking, is_renewable, default_confidentiality", { count: "exact" })
         .eq("is_active", true)
         .is("deleted_at", null)
-        .order("sort_order"),
+        .order("sort_order").order("id").range(from, to), { identity: row => row.id }),
     ]);
 
-    return {
-      success: true,
-      data: {
-        categories: catResult.data ?? [],
-        documentTypes: typeResult.data ?? [],
-      },
-    };
+    return { success: true, data: { categories, documentTypes } };
   } catch (err) {
     logger.error("getDmsNewDocumentDefaults error", err);
     return { success: false, error: "Failed to load defaults" };

@@ -123,7 +123,7 @@ export async function queryParties(
 
     const { data, error } = await supabase
       .from("parties")
-      .select("id, display_name, party_ref, party_type_code, is_active, updated_at")
+      .select("id, display_name, party_code, party_types!primary_party_type_id(type_code), updated_at")
       .eq("is_active", true)
       .ilike("display_name", `%${q}%`)
       .order("display_name")
@@ -131,12 +131,11 @@ export async function queryParties(
 
     if (error) return { results: [], source, failed: true };
 
-    const rows = (data ?? []) as Array<{
+    const rows = (data ?? []) as unknown as Array<{
       id: number;
       display_name: string | null;
-      party_ref: string | null;
-      party_type_code: string | null;
-      is_active: boolean;
+      party_code: string | null;
+      party_types: { type_code: string | null } | null;
       updated_at: string | null;
     }>;
 
@@ -146,8 +145,8 @@ export async function queryParties(
       entityType: "party",
       entityId: row.id,
       title: row.display_name ?? `Party #${row.id}`,
-      subtitle: row.party_ref ?? null,
-      snippet: row.party_type_code ? `Type: ${row.party_type_code}` : null,
+      subtitle: row.party_code ?? null,
+      snippet: row.party_types?.type_code ? `Type: ${row.party_types.type_code}` : null,
       route: `/admin/master-data/parties/record/${row.id}`,
       relevanceScore: 65,
       updatedAt: row.updated_at ?? null,

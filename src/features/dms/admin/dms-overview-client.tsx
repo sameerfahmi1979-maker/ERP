@@ -17,6 +17,8 @@ import Link from "next/link";
 
 type Props = {
   stats: DmsAdminOverviewStats;
+  canManageWorkflows: boolean;
+  canAdminister: boolean;
 };
 
 type StatCard = {
@@ -28,7 +30,7 @@ type StatCard = {
   color: string;
 };
 
-export function DmsOverviewClient({ stats }: Props) {
+export function DmsOverviewClient({ stats, canManageWorkflows, canAdminister }: Props) {
   const cards: StatCard[] = [
     {
       title: "Document Categories",
@@ -93,7 +95,7 @@ export function DmsOverviewClient({ stats }: Props) {
 
       {/* Stats Grid */}
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
-        {cards.map((card) => {
+        {cards.filter(card => canManageWorkflows || card.href !== "/admin/dms/approval-workflows").map((card) => {
           const Icon = card.icon;
           return (
             <Link
@@ -119,7 +121,7 @@ export function DmsOverviewClient({ stats }: Props) {
         })}
       </div>
 
-      <DmsStandardFileNameBulkRenamePanel />
+      {canAdminister && <DmsStandardFileNameBulkRenamePanel />}
 
       {/* Quick Links */}
       <div className="rounded-lg border border-border/50 bg-card p-4">
@@ -131,7 +133,7 @@ export function DmsOverviewClient({ stats }: Props) {
             { href: "/admin/dms/metadata-definitions", label: "Manage Metadata Fields", icon: ListTree },
             { href: "/admin/dms/tags", label: "Manage Tags", icon: Tag },
             { href: "/admin/dms/retention-policies", label: "Manage Retention Policies", icon: Clock },
-            { href: "/admin/dms/intelligence", label: "AI Intelligence Admin", icon: Brain },
+            ...(canAdminister ? [{ href: "/admin/dms/intelligence", label: "AI Intelligence Admin", icon: Brain }] : []),
           ].map((link) => {
             const Icon = link.icon;
             return (

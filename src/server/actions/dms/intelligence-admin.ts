@@ -58,10 +58,7 @@ export async function getDmsIntelligenceAdminStats(): Promise<
   ActionResult<DmsIntelligenceAdminStats>
 > {
   const ctx = await getAuthContext();
-  if (
-    !hasPermission(ctx, "dms.admin") &&
-    !ctx.roleCodes.includes("system_admin")
-  ) {
+  if (!hasGlobalPermission(ctx, "dms.admin")) {
     return { success: false, error: "Permission denied — requires dms.admin." };
   }
 
@@ -259,10 +256,7 @@ export async function adminBackfillMissingOcrText(
   input: OcrBackfillInput
 ): Promise<ActionResult<OcrBackfillResult>> {
   const ctx = await getAuthContext();
-  if (
-    !hasPermission(ctx, "dms.admin") &&
-    !ctx.roleCodes.includes("system_admin")
-  ) {
+  if (!hasGlobalPermission(ctx, "dms.admin")) {
     return { success: false, error: "Admin permission required." };
   }
   if (!ctx.profile) return { success: false, error: "Not authenticated." };
@@ -472,10 +466,7 @@ export type OcrBackfillQueueSummary = {
  */
 export async function getDmsOcrBackfillQueueSummary(): Promise<ActionResult<OcrBackfillQueueSummary>> {
   const ctx = await getAuthContext();
-  if (
-    !hasPermission(ctx, "dms.admin") &&
-    !ctx.roleCodes.includes("system_admin")
-  ) {
+  if (!hasGlobalPermission(ctx, "dms.admin")) {
     return { success: false, error: "Admin permission required." };
   }
 
@@ -492,12 +483,14 @@ export async function getDmsOcrBackfillQueueSummary(): Promise<ActionResult<OcrB
 
     const counts = await Promise.all(
       statusCodes.map(async (status) => {
-        const { count } = await admin
+        const result = await admin
           .from("dms_ai_job_queue")
           .select("id", { count: "exact", head: true })
           .eq("job_type", DMS_AI_JOB_TYPE.OCR_BACKFILL)
           .eq("job_status", status);
-        return { status, count: count ?? 0 };
+        const count = verifiedDmsCount(result);
+        if (count === null) throw new Error("OCR queue status unavailable.");
+        return { status, count };
       })
     );
 

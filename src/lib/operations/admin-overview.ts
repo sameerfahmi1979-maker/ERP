@@ -1,10 +1,13 @@
 import type { AuthContext } from "@/lib/rbac/check";
-import { canUseApplication } from "@/lib/rbac/scope";
+import { canUseApplication, hasRole } from "@/lib/rbac/scope";
+import { administratorScope, assignmentScopeError } from "@/lib/rbac/administrator-policy";
+import { canAccessRoute } from "@/lib/rbac/route-access-registry";
 import type { WorkQueueScope } from "./work-queue-contract";
 
 export const operationsOverviewRoutes = {
   "/modules/fleet": { area: "fleet", title: "Fleet management", totalLabel: "Registered assets", pendingLabel: "Active assets", companyOnly: false },
   "/modules/fleet/operations": { area: "dispatch", title: "Dispatch, trips and rentals", totalLabel: "Operation orders", pendingLabel: "Open orders", companyOnly: false },
+  "/modules/fleet/time": { area: "fleet-time", title: "Fleet time", totalLabel: "Open time checks", pendingLabel: null, companyOnly: false },
   "/modules/fleet/fines": { area: "fines", title: "Fines and incidents", totalLabel: "Recorded cases", pendingLabel: null, companyOnly: false },
   "/modules/fleet/allowances": { area: "allowances", title: "Trip allowances and delivery proof", totalLabel: "Allowance evidence versions", pendingLabel: null, companyOnly: false },
   "/modules/fleet/allowance-rates": { area: "allowance-rates", title: "Trip allowance rates", totalLabel: "Rate versions", pendingLabel: "Versions awaiting approval", companyOnly: true },
@@ -24,14 +27,17 @@ export function operationsOverviewAdmission(
   actor: AuthContext,
   canOperate: boolean,
   requestedScope: string | string[] | undefined,
+  route?: OperationsOverviewRoute | "/admin/hr/payroll/workshop",
 ): "operation" | "overview" | "denied" {
   if (!canUseApplication(actor)) return "denied";
-  const administrator = actor.roleAssignments?.some(assignment =>
-    assignment.roleCode === "system_admin" && assignment.ownerCompanyId === null && assignment.branchId === null);
-  if (administrator) {
+  if (actor.roleAssignments?.some(a => a.roleCode === "system_admin") && hasRole(actor, "system_admin")) {
+    // A global grant and an unrelated scoped role cannot form a workflow grant.
     const hasOperatingAssignment = actor.roleAssignments?.some(assignment =>
-      assignment.ownerCompanyId !== null &&
-      !["system_admin", "group_admin", "company_admin", "branch_admin"].includes(assignment.roleCode));
+      assignment.ownerCompanyId !== null && assignment.roleId > 0 && assignment.roleCode.trim() &&
+      !administratorScope(assignment.roleCode) &&
+      !assignmentScopeError(assignment.roleCode, assignment.ownerCompanyId, assignment.branchId) &&
+      (route !== "/modules/fleet/allowance-rates" || assignment.branchId === null) &&
+      (!route || canAccessRoute(route, assignment.permissionCodes, false)));
     if (!canOperate || !hasOperatingAssignment || requestedScope !== undefined) return "overview";
   }
   return canOperate ? "operation" : "denied";

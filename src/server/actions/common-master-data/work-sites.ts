@@ -3,6 +3,7 @@
 import { readCataloguePage } from "@/lib/master-data/catalogue-page";
 import { literalContains } from "@/lib/reads/search";
 
+import { readCommonMasterRecord } from "@/server/queries/common-master-record";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
 import { hasRole } from "@/lib/rbac/scope";
@@ -143,23 +144,15 @@ export async function listWorkSites(filters?: { owner_company_id?: number; branc
   }
 }
 
-export async function getWorkSiteById(id: number): Promise<ActionResult<WorkSiteRow>> {
-  try {
-    const ctx = await getAuthContext();
-    if (!canView(ctx)) return { success: false, error: "Permission denied" };
-    const supabase = await createClient();
-    const { data, error } = await supabase
+export async function getWorkSiteById(id: number) {
+  return readCommonMasterRecord<WorkSiteRow>(id, canView, supabase =>
+    supabase
       .from("work_sites")
       .select("*, owner_company:owner_companies(id,legal_name_en), branch:branches(id,branch_name_en)")
       .eq("id", id)
       .is("deleted_at", null)
-      .single();
-    if (error) return { success: false, error: error.message };
-    if (!data) return { success: false, error: "Work site not found" };
-    return { success: true, data: data as WorkSiteRow };
-  } catch (e) {
-    return { success: false, error: e instanceof Error ? e.message : String(e) };
-  }
+      .maybeSingle<WorkSiteRow>()
+  );
 }
 
 async function saveWorkSite(id: number | null, input: Partial<CreateInput>, contract: WorkspaceSaveContract | undefined, archive = false): Promise<WorkspaceSaveResult> {

@@ -6,7 +6,7 @@ import {
 import type { WorkQueueScope } from "@/lib/operations/work-queue-contract";
 
 const assignment = (roleCode: string, ownerCompanyId: number | null, branchId: number | null) =>
-  ({ roleCode, ownerCompanyId, branchId, permissionCodes: [] });
+  ({ roleId: 1, roleCode, ownerCompanyId, branchId, permissionCodes: [] });
 
 function actor(roleCode: string, company: number | null, branch: number | null) {
   return {
@@ -28,12 +28,25 @@ describe("operations administrator overview", () => {
     expect(operationsOverviewAdmission(admin, true, "1.2")).toBe("overview");
     expect(operationsOverviewAdmission(admin, true, undefined)).toBe("overview");
     const mixed = { ...admin, roleAssignments: [
-      ...admin.roleAssignments, assignment("operator", 1, 2),
+      ...admin.roleAssignments!, assignment("operator", 1, 2),
     ] };
     expect(operationsOverviewAdmission(mixed, true, undefined)).toBe("operation");
     expect(operationsOverviewAdmission(actor("system_admin", 1, 2), false, undefined)).toBe("denied");
     expect(operationsOverviewAdmission(actor("group_admin", null, null), false, undefined)).toBe("denied");
     expect(operationsOverviewAdmission({ ...admin, isAccountActive: false }, true, undefined)).toBe("denied");
+  });
+
+  it("requires a matching non-administrative grant for a mixed administrator's workflow", () => {
+    const admin = actor("system_admin", null, null);
+    const mixed = { ...admin, permissionCodes: ["fleet.assets.view", "fleet.time.enter"], roleAssignments: [
+      ...admin.roleAssignments!, { ...assignment("operator", 1, 2), permissionCodes: ["fleet.time.enter"] },
+    ] };
+    expect(operationsOverviewAdmission(mixed, true, undefined, "/modules/fleet")).toBe("overview");
+    expect(operationsOverviewAdmission(mixed, true, undefined, "/modules/fleet/time")).toBe("operation");
+    expect(operationsOverviewAdmission(mixed, true, "1.2", "/modules/fleet/time")).toBe("overview");
+    expect(operationsOverviewAdmission({ ...admin, roleAssignments: [
+      { ...admin.roleAssignments![0], roleId: 0 },
+    ] }, false, undefined)).toBe("denied");
   });
 
   it("matches only exact active scope values and never guesses a branch", () => {
@@ -49,8 +62,8 @@ describe("operations administrator overview", () => {
     expect(operationsOverviewScope(scopes, ["1.2"], false)).toBeUndefined();
   });
 
-  it("keeps all eleven audited menu destinations and the allowance detail entry in the overview registry", () => {
-    expect(Object.keys(operationsOverviewRoutes)).toHaveLength(12);
+  it("includes the Fleet time queue and audited operating destinations", () => {
+    expect(operationsOverviewRoutes["/modules/fleet/time"]).toMatchObject({ area: "fleet-time", companyOnly: false });
     expect(operationsOverviewRoutes["/modules/fleet/allowance-rates"]).toMatchObject({ companyOnly: true });
     expect(operationsOverviewRoutes["/modules/workshop/job-work"]).toMatchObject({ companyOnly: false });
     expect(operationsOverviewRoutes["/admin/hr/operations/workshop-referrals"]).toBeDefined();

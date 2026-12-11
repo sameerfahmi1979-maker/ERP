@@ -36,10 +36,12 @@ import {
 } from "@/features/dms/admin/dms-constants";
 import type { DmsCategoryRow } from "@/server/actions/dms/categories";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 
 type Props = {
   rows: DmsDocumentTypeRow[];
   categories: DmsCategoryRow[];
+  categoriesFailed: boolean;
   authContext: AuthContext;
 };
 
@@ -83,15 +85,6 @@ const CONFIDENTIALITY_LABELS: Record<string, { label: string; color: string }> =
   legal: { label: "Legal", color: "bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-400" },
   executive: { label: "Executive", color: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400" },
 };
-
-function canManage(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
 
 const DMS_LIST_FIELDS: DmsListField[] = [
   {
@@ -188,10 +181,11 @@ const DMS_LIST_FIELDS: DmsListField[] = [
   }
 ];
 
-export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) {
+export function DmsDocumentTypesTable({ rows, categories, categoriesFailed, authContext }: Props) {
   const router = useRouter();
-  const manage = canManage(authContext);
+  const manage = hasGlobalPermission(authContext, "dms.documents.manage_types");
 
+  const manageRules = manage || hasGlobalPermission(authContext, "dms.admin");
   const [profileType,setProfileType]=useState<number|null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DmsDocumentTypeRow | null>(null);
@@ -300,16 +294,16 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
   };
 
   const filteredRows = useMemo(() => rows.filter((row) => {
-    if (filterCategory !== "all" && String(row.category_id) !== filterCategory) return false;
+    if (!categoriesFailed && filterCategory !== "all" && String(row.category_id) !== filterCategory) return false;
     if (filterStatus === "active" && !row.is_active) return false;
     if (filterStatus === "inactive" && row.is_active) return false;
     if (filterSystem === "system" && !row.is_system) return false;
     if (filterSystem === "custom" && row.is_system) return false;
     if (searchText && !row.type_code.toLowerCase().includes(searchText.toLowerCase()) && !row.name_en.toLowerCase().includes(searchText.toLowerCase())) return false;
     return true;
-  }), [rows, filterCategory, filterStatus, filterSystem, searchText]);
+  }), [rows, categoriesFailed, filterCategory, filterStatus, filterSystem, searchText]);
 
-  const listView = useDmsListView("document-types", filteredRows, DMS_LIST_FIELDS.filter(field => field.id !== "actions" || (manage)));
+  const listView = useDmsListView("document-types", filteredRows, DMS_LIST_FIELDS.filter(field => field.id !== "actions" || manageRules));
   const table = useSortPaginate(listView.rows, {
     memoryKey: "dms:document-types",
     defaultSortKey: "sort_order",
@@ -325,6 +319,12 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
     <div className="space-y-4">
 
 
+      {categoriesFailed && (
+        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          Categories could not be loaded. Adding and editing types is unavailable.
+          <Button variant="outline" size="sm" onClick={() => router.refresh()}>Retry</Button>
+        </div>
+      )}
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
         <Input
@@ -333,7 +333,7 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
           placeholder="Search by code or name..."
           className="h-8 w-52 text-xs"
         />
-        <Select value={filterCategory} onValueChange={(v) => setFilterCategory(v ?? "all")}>
+        <Select disabled={categoriesFailed} value={categoriesFailed ? "all" : filterCategory} onValueChange={(v) => setFilterCategory(v ?? "all")}>
           <SelectTrigger className="h-8 w-44 text-xs">
             <SelectValue placeholder="All categories" />
           </SelectTrigger>
@@ -369,7 +369,7 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
         </p>
 
         {manage && (
-          <Button onClick={openAdd} size="sm">
+          <Button disabled={categoriesFailed} onClick={openAdd} size="sm">
             <PlusCircle className="mr-2 h-4 w-4" />
             Add Type
           </Button>
@@ -389,7 +389,7 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
               <SortColHeader data-column="metadata" field="metadata_defs" sortKey={table.sortKey} sortDir={table.sortDir} onSort={table.toggleSort} align="center">Fields</SortColHeader>
               <SortColHeader data-column="is_system" field="is_system" sortKey={table.sortKey} sortDir={table.sortDir} onSort={table.toggleSort} align="center">Type</SortColHeader>
               <SortColHeader data-column="is_active" field="is_active" sortKey={table.sortKey} sortDir={table.sortDir} onSort={table.toggleSort} align="center">Status</SortColHeader>
-              {manage && <th data-column="actions" className="px-4 py-2.5 w-28" />}
+              {manageRules && <th data-column="actions" className="px-4 py-2.5 w-28" />}
             </ConfiguredRow>
           </thead>
           <tbody className="divide-y divide-border/50">
@@ -449,19 +449,21 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
                       {row.is_active ? "Active" : "Inactive"}
                     </Badge>
                   </td>
-                  {manage && (
+                  {manageRules && (
                     <td data-column="actions" className="px-4 py-2.5">
                       <div className="flex items-center gap-0.5 justify-end">
                         <Button size="sm" variant="ghost" onClick={()=>setProfileType(row.id)}>AI rules</Button>
-                        <Button aria-label="Edit" size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(row)} title="Edit">
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button aria-label={row.is_active ? "Deactivate" : "Activate"} size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleToggle(row)} title={row.is_active ? "Deactivate" : "Activate"}>
-                          <Power className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button aria-label="Duplicate as Custom" size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleDuplicate(row)} title="Duplicate as Custom">
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
+                        {manage && <>
+                          <Button disabled={categoriesFailed} aria-label="Edit" size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(row)} title="Edit">
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button aria-label={row.is_active ? "Deactivate" : "Activate"} size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleToggle(row)} title={row.is_active ? "Deactivate" : "Activate"}>
+                            <Power className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button aria-label="Duplicate as Custom" size="icon" variant="ghost" className="h-7 w-7" onClick={() => handleDuplicate(row)} title="Duplicate as Custom">
+                            <Copy className="h-3.5 w-3.5" />
+                          </Button>
+                        </>}
                       </div>
                     </td>
                   )}
@@ -483,7 +485,7 @@ export function DmsDocumentTypesTable({ rows, categories, authContext }: Props) 
       {profileType!==null&&<DmsPreparationProfile documentTypeId={profileType} onClose={()=>setProfileType(null)}/>}
       {/* Add / Edit Dialog */}
       <ERPChildDialogForm
-        open={dialogOpen}
+        open={dialogOpen && !categoriesFailed}
         onOpenChange={setDialogOpen}
         title={editing ? "Edit Document Type" : "Add Document Type"}
         subtitle="Define a DMS document type with classification and AI settings"

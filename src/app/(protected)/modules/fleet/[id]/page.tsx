@@ -1,6 +1,8 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { OperationsAdminOverview } from "@/features/operations/admin-overview";
+import { operationsOverviewAdmission } from "@/lib/operations/admin-overview";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { DmsEntityDocumentsTab } from "@/features/dms/entity-documents/dms-entity-documents-tab";
 import { FleetAssetEditor, FleetEvidenceForm } from "@/features/fleet/asset-editor";
@@ -158,12 +160,16 @@ export default async function FleetAssetPage({ params,searchParams }: {
   searchParams: Promise<{ custodyBefore?:string; f10_open?:string; assetPanel?: string; assetPage?: string }>;
 }) {
   const actor = await getAuthContext();
-  if (!actor.permissionCodes.includes("fleet.assets.view")) notFound();
   const id = fleetId.safeParse(Number((await params).id));
   if (!id.success) notFound();
+  const overview = operationsOverviewAdmission(actor, false, undefined) === "overview"
+    ? <OperationsAdminOverview route="/modules/fleet" requestedScope={undefined} canOperate={false}
+        description="Asset details require an assigned Fleet role in the asset’s scope. You can view the branch summary here." />
+    : null;
+  if (!actor.permissionCodes.includes("fleet.assets.view")) return overview ?? notFound();
   const query=await searchParams;
   const before=fleetId.safeParse(Number(query.custodyBefore));
-  const assetRead = getFleetAsset(id.data);
+  const assetRead = getFleetAsset(id.data).catch(() => "failed" as const);
   const custodyRead = getFleetCustody(id.data, before.success ? before.data : undefined).catch(() => null);
   const asset = await assetRead;
   const workshopLink = workshopPermissions.some(code => actor.permissionCodes.includes(code)) &&
@@ -173,9 +179,10 @@ export default async function FleetAssetPage({ params,searchParams }: {
   const custodyPanel = <Suspense fallback={<p role="status" className="text-sm">Loading custody…</p>}>
     <FleetCustody asset={id.data} read={custodyRead} />
   </Suspense>;
-  if (!asset) {
+  if (!asset || asset === "failed") {
     const custody = await custodyRead;
-    if (!custody) notFound();
+    if (!custody && asset === "failed") return <p role="alert">The asset could not be loaded. Please try again.</p>;
+    if (!custody) return overview ?? notFound();
     return <main className="space-y-6">
       <ERPPageHeader title={custody.asset_name} description={custody.asset_no}
         breadcrumbs={[{ label: "Fleet assets", href: "/modules/fleet" }, { label: custody.asset_no }]} />

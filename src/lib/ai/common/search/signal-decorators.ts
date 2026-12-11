@@ -84,7 +84,7 @@ async function fetchComplianceBadges(
 
     const { data } = await supabase
       .from("erp_ai_compliance_findings")
-      .select("entity_id, finding_severity, status")
+      .select("entity_id, severity")
       .eq("entity_type", entityTypeName)
       .in("entity_id", group.ids)
       .eq("status", "open")
@@ -95,7 +95,7 @@ async function fetchComplianceBadges(
       const key = makeKey(group.entityType, r.entity_id as number);
       const existing = map.get(key) ?? { openComplianceCount: 0, criticalComplianceCount: 0 };
       existing.openComplianceCount = (existing.openComplianceCount ?? 0) + 1;
-      if (r.finding_severity === "critical") {
+      if (r.severity === "critical") {
         existing.criticalComplianceCount = (existing.criticalComplianceCount ?? 0) + 1;
       }
       map.set(key, existing);
@@ -115,20 +115,28 @@ async function fetchDuplicateBadges(
   for (const group of groups) {
     if (group.ids.length === 0) continue;
 
+    const entityType = group.entityType === "organization" ? "company" : group.entityType;
+    const ids = group.ids.filter(id => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) continue;
     const { data } = await supabase
       .from("erp_ai_duplicate_candidates")
-      .select("entity_id_a, status")
-      .eq("entity_type", group.entityType)
-      .in("entity_id_a", group.ids)
+      .select("entity_type_a, entity_id_a, entity_type_b, entity_id_b")
+      .or(
+        `and(entity_type_a.eq.${entityType},entity_id_a.in.(${ids.join(",")})),` +
+        `and(entity_type_b.eq.${entityType},entity_id_b.in.(${ids.join(",")}))`
+      )
       .eq("status", "pending")
       .is("deleted_at", null);
 
     for (const row of data ?? []) {
-      const r = row as Record<string, unknown>;
-      const key = makeKey(group.entityType, r.entity_id_a as number);
-      const existing = map.get(key) ?? { pendingDuplicateCount: 0 };
-      existing.pendingDuplicateCount = (existing.pendingDuplicateCount ?? 0) + 1;
-      map.set(key, existing);
+      // A candidate may match both sides. Count it once for each requested record.
+      const matches = new Set<number>();
+      if (row.entity_type_a === entityType && ids.includes(row.entity_id_a)) matches.add(row.entity_id_a);
+      if (row.entity_type_b === entityType && ids.includes(row.entity_id_b)) matches.add(row.entity_id_b);
+      for (const id of matches) {
+        const key = makeKey(group.entityType, id);
+        map.set(key, { pendingDuplicateCount: (map.get(key)?.pendingDuplicateCount ?? 0) + 1 });
+      }
     }
   }
   return map;

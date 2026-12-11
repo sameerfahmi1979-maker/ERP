@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useState, useEffect } from "react";
 import { Input } from "@/components/ui/input";
@@ -11,6 +11,7 @@ import { RequiredLabel } from "@/components/erp/required-label";
 import { useWorkspaceFormDirty as useFormDirty } from "@/hooks/use-workspace-form-dirty";
 import { Shield, ShieldAlert, Users, Lock, Clock } from "lucide-react";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission, hasPermission, isGlobalAdmin } from "@/lib/rbac/scope";
 import { useWorkspaceFormNavigation as useWorkspace } from "@/hooks/use-workspace-form-navigation";
 import { useWorkspaceFormSection } from "@/hooks/use-workspace-form-section";
 import {
@@ -29,6 +30,7 @@ type RoleWorkspaceFormProps = {
 };
 
 const FORM_ID = "role-workspace-form";
+const ROLE_RECORD_PERMISSIONS = new Set(["users.view", "users.roles.assign", "roles.view", "roles.manage", "permissions.view"]);
 
 const selectClass =
   "flex h-9 w-full rounded-md border border-input bg-background text-foreground px-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-40";
@@ -37,11 +39,24 @@ export function RoleWorkspaceForm({ role, mode, authContext }: RoleWorkspaceForm
   const { closeTab, activeTab, markDirty, forceCloseActiveTab } = useWorkspace();
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const canViewPermissions = hasGlobalPermission(authContext, "permissions.view");
+  const canViewAssignments = hasPermission(authContext, "users.view");
+  const authorityKey = JSON.stringify([
+    authContext.profile?.id,
+    authContext.roleAssignments?.map(assignment => ({
+      ...assignment,
+      permissionCodes: assignment.permissionCodes.filter(code => ROLE_RECORD_PERMISSIONS.has(code)).sort(),
+    })).filter(assignment => assignment.permissionCodes.length > 0 ||
+      assignment.roleCode === "system_admin" || assignment.roleCode === "group_admin"
+    ).sort((left, right) => left.roleId - right.roleId ||
+      (left.ownerCompanyId ?? 0) - (right.ownerCompanyId ?? 0) ||
+      (left.branchId ?? 0) - (right.branchId ?? 0)),
+  ]);
   const sections = [
     { id: "overview", label: "Overview", icon: Shield },
     ...(mode !== "add" ? [
-      { id: "permissions", label: "Permissions", icon: Lock },
-      { id: "assigned-users", label: "Assigned Users", icon: Users },
+      ...(canViewPermissions ? [{ id: "permissions", label: "Permissions", icon: Lock }] : []),
+      ...(canViewAssignments ? [{ id: "assigned-users", label: "Assigned Users", icon: Users }] : []),
       { id: "audit", label: "Audit Info", icon: Clock },
     ] : []),
   ];
@@ -52,11 +67,8 @@ export function RoleWorkspaceForm({ role, mode, authContext }: RoleWorkspaceForm
   const isViewing = mode === "view";
   const isAdding = mode === "add";
 
-  const canManage = authContext.permissionCodes?.includes("roles.manage") ||
-    authContext.roleCodes?.includes("system_admin");
-  // Inline isGlobalAdmin check to avoid server-only import in client component
-  const isAdmin = authContext.roleCodes.includes("system_admin") ||
-    authContext.roleCodes.includes("group_admin");
+  const canManage = hasGlobalPermission(authContext, "roles.manage");
+  const isAdmin = isGlobalAdmin(authContext);
 
   // For system roles: editable only by global admin
   const canEditThisRole = isAdding || (!role?.is_system_role ? canManage : isAdmin);
@@ -83,8 +95,8 @@ export function RoleWorkspaceForm({ role, mode, authContext }: RoleWorkspaceForm
     const formData = new FormData(form);
     setIsSubmitting(true);
     try {
-      const isAssignable = formData.get("is_assignable") === "true";
-      const isActive = formData.get("is_active") === "true";
+      const isAssignable = role?.role_code === "system_admin" ? role.is_assignable !== false : formData.get("is_assignable") === "true";
+      const isActive = role?.role_code === "system_admin" ? role.is_active : formData.get("is_active") === "true";
 
       if (isEditing && role) {
         const result = await updateRole({
@@ -327,30 +339,30 @@ export function RoleWorkspaceForm({ role, mode, authContext }: RoleWorkspaceForm
       </ERPRecordSectionPanel>
 
       {/* ── PERMISSIONS ─────────────────────────────────────── */}
-      {!isAdding && role && (
+      {!isAdding && role && canViewPermissions && (
         <ERPRecordSectionPanel id="permissions" activeId={activeSection} title="Permissions" lazyMount>
           <RolePermissionsSection
-            key={role.id}
+            key={`${role.id}:${authorityKey}`}
             roleId={role.id}
+            roleCode={role.role_code}
             isSystemRole={role.is_system_role}
-            canManage={!isViewing && (canManage ?? false)}
+            heldRoleIds={authContext.roleAssignments?.map(assignment => assignment.roleId) ?? []}
+            canManage={!isViewing && canManage}
             isGlobalAdmin={isAdmin}
+            authorityKey={authorityKey}
             onDirtyChange={setPermissionsDirty}
           />
         </ERPRecordSectionPanel>
       )}
 
       {/* ── ASSIGNED USERS ──────────────────────────────────── */}
-      {!isAdding && role && (
+      {!isAdding && role && canViewAssignments && (
         <ERPRecordSectionPanel id="assigned-users" activeId={activeSection} title="Assigned Users" lazyMount>
           <RoleAssignedUsersSection
+            key={`${role.id}:${authorityKey}`}
             roleId={role.id}
             roleName={role.role_name}
-            canManageUsers={
-              authContext.permissionCodes?.includes("users.roles.assign") ||
-              authContext.roleCodes?.includes("system_admin") ||
-              false
-            }
+            authorityKey={authorityKey}
           />
         </ERPRecordSectionPanel>
       )}

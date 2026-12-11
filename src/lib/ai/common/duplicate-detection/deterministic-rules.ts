@@ -22,16 +22,17 @@ export async function detectDuplicatePartyTrn(
 ): Promise<DuplicateRuleResult[]> {
   const { data, error } = await supabase
     .from("party_tax_registrations")
-    .select("party_id, trn")
-    .is("deleted_at", null)
-    .not("trn", "is", null)
-    .neq("trn", "");
+    .select("party_id, tax_registration_number")
+    .eq("is_active", true)
+    .is("archived_at", null)
+    .not("tax_registration_number", "is", null)
+    .neq("tax_registration_number", "");
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byTrn = new Map<string, number[]>();
-  for (const row of data as { party_id: number; trn: string }[]) {
-    const key = row.trn.trim().toUpperCase();
+  for (const row of data as { party_id: number; tax_registration_number: string }[]) {
+    const key = row.tax_registration_number.trim().toUpperCase();
     if (!key) continue;
     const list = byTrn.get(key) ?? [];
     list.push(row.party_id);
@@ -73,10 +74,11 @@ export async function detectDuplicatePartyIban(
   const { data, error } = await supabase
     .from("party_bank_details")
     .select("party_id, iban")
-    .is("deleted_at", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
     .not("iban", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byIban = new Map<string, number[]>();
   for (const row of data as { party_id: number; iban: string }[]) {
@@ -120,10 +122,11 @@ export async function detectDuplicatePartyLicense(
   const { data, error } = await supabase
     .from("party_licenses")
     .select("party_id, license_number")
-    .is("deleted_at", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
     .not("license_number", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byLicense = new Map<string, number[]>();
   for (const row of data as { party_id: number; license_number: string }[]) {
@@ -169,10 +172,11 @@ export async function detectDuplicatePartyEmail(
   const { data, error } = await supabase
     .from("party_contacts")
     .select("party_id, email")
-    .is("deleted_at", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
     .not("email", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byEmail = new Map<string, number[]>();
   for (const row of data as { party_id: number; email: string }[]) {
@@ -218,10 +222,10 @@ export async function detectDuplicatePartyName(
   const { data, error } = await supabase
     .from("parties")
     .select("id, display_name")
-    .is("deleted_at", null)
+    .eq("is_active", true)
     .not("display_name", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byName = new Map<string, number[]>();
   for (const row of data as { id: number; display_name: string }[]) {
@@ -267,10 +271,10 @@ export async function detectDuplicateCompanyName(
   const { data, error } = await supabase
     .from("owner_companies")
     .select("id, trade_name")
-    .is("deleted_at", null)
+    .eq("status", "active")
     .not("trade_name", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byName = new Map<string, number[]>();
   for (const row of data as { id: number; trade_name: string }[]) {
@@ -316,10 +320,10 @@ export async function detectDuplicateBranchLicense(
   const { data, error } = await supabase
     .from("branches")
     .select("id, trade_license_branch_ref")
-    .is("deleted_at", null)
+    .eq("status", "active")
     .not("trade_license_branch_ref", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byRef = new Map<string, number[]>();
   for (const row of data as { id: number; trade_license_branch_ref: string }[]) {
@@ -368,7 +372,7 @@ export async function detectDuplicateSiteName(
     .is("deleted_at", null)
     .not("site_name", "is", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byKey = new Map<string, number[]>();
   for (const row of data as {
@@ -423,7 +427,7 @@ export async function detectDuplicateDocumentHash(
     .not("document_id", "is", null)
     .is("discarded_at", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byHash = new Map<string, number[]>();
   for (const row of data as { document_id: number; sha256_hash: string }[]) {
@@ -471,7 +475,7 @@ export async function detectDuplicateDocumentLink(
     .select("document_id, entity_type, entity_id")
     .is("deleted_at", null);
 
-  if (error || !data) return [];
+  if (error || !data) throw new Error("Duplicate detection source unavailable");
 
   const byDoc = new Map<number, Array<{ entity_type: string; entity_id: number }>>();
   for (const row of data as { document_id: number; entity_type: string; entity_id: number }[]) {
@@ -516,11 +520,12 @@ export async function detectLicenseExpiryConflict(
   const { data: licenses, error } = await supabase
     .from("party_licenses")
     .select("id, party_id, expiry_date, dms_license_document_id")
-    .is("deleted_at", null)
+    .eq("is_active", true)
+    .is("archived_at", null)
     .not("expiry_date", "is", null)
     .not("dms_license_document_id", "is", null);
 
-  if (error || !licenses) return [];
+  if (error || !licenses) throw new Error("Duplicate detection licence source unavailable");
 
   const results: DuplicateRuleResult[] = [];
   for (const lic of licenses as {
@@ -529,13 +534,14 @@ export async function detectLicenseExpiryConflict(
     expiry_date: string;
     dms_license_document_id: number;
   }[]) {
-    const { data: doc } = await supabase
+    const { data: doc, error: documentError } = await supabase
       .from("dms_documents")
       .select("id, expiry_date, document_no")
       .eq("id", lic.dms_license_document_id)
       .is("deleted_at", null)
       .maybeSingle();
 
+    if (documentError) throw new Error("Duplicate detection document source unavailable");
     if (!doc) continue;
     const docRow = doc as { id: number; expiry_date: string | null; document_no: string | null };
     if (!docRow.expiry_date || docRow.expiry_date === lic.expiry_date) continue;

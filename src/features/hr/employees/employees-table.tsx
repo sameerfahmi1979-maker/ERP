@@ -2,7 +2,7 @@
 
 import { WorklistColgroup, WorklistFitControl, WorklistScrollRegion } from "@/components/erp/table/worklist-fit-control";
 import { HrIconButton } from "@/features/hr/employees/hr-icon-button";
-import { QueryReadBoundary } from "@/components/erp/query-read-boundary";
+import { readHasFailed } from "@/components/erp/query-read-boundary";
 import {EMPLOYEE_QUALITY_FILTERS,type EmployeeQualityFilter}from '@/lib/hr/employee-foundation';
 
 import { useCallback, useEffect, useMemo, useState} from "react";
@@ -12,7 +12,7 @@ import { useWorkspaceTableState } from "@/hooks/use-workspace-table-state";
 import type { AuthContext } from "@/lib/rbac/check";
 import { hasPermission } from "@/lib/rbac/scope";
 import type { EmployeeRegisterRow } from "@/server/reads/employees";
-import {EmployeeArchiveDialog} from './employee-archive-dialog';
+import {EmployeeArchiveDialog, type ArchiveRecordRead} from './employee-archive-dialog';
 import {EmployeeRecoveryInbox}from './employee-recovery-inbox';
 import {hrReadIdentity} from '@/lib/reads/hr-read-identity';
 import { useServerPage, type ServerPageSeed } from "@/hooks/use-server-page";
@@ -22,7 +22,7 @@ import { Input } from "@/components/ui/input";
 import type { ERPComboboxOption } from "@/components/erp/combobox";
 import { SortColHeader } from "@/components/erp/table/sort-col-header";
 import { TablePagination } from "@/components/erp/table/table-pagination";
-import { ConfiguredRow, EditColumns, EditFilters, useListColumns, type ListColumn } from "@/components/erp/table/list-controls";
+import { ConfiguredRow, EditColumns, EditFilters, useListColumns, type FilterValues, type ListColumn } from "@/components/erp/table/list-controls";
 import { useEmployeeFilterChoices } from "@/hooks/lookups/use-employee-filter-choices";
 
 import {
@@ -76,6 +76,8 @@ type EmployeeFilters = {
   designationId: number | null;
   nationalityId: number | null;
 };
+
+type ChoiceFilter = keyof Pick<EmployeeFilters, "companyId" | "departmentId" | "designationId" | "nationalityId">;
 
 
 type Props = {
@@ -140,6 +142,7 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
   const [archiveIdentity,setArchiveIdentity]=useState(archivePrincipal);
   if(archiveIdentity!==archivePrincipal){setArchiveIdentity(archivePrincipal);setArchiveTarget(null);}
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [sortKey, setSortKey] = usePersistentUiState<string | null>("employees:sort-key", "employee_code");
   const [sortDir, setSortDir] = usePersistentUiState<SortDir>("employees:sort-direction", "asc");
 
@@ -147,8 +150,6 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
   const pageSize = pagination.pageSize;
 
   const canCreate = hasPermission(authContext, "hr.employees.create");
-  const canUpdate = hasPermission(authContext, "hr.employees.update");
-  const canArchive = hasPermission(authContext, "hr.employees.archive");
 
   const columnState = useListColumns("hr-employees", EMP_COLUMNS, "hr-employees", { trailingWidth: 104 });
   const showNationality = true; // ConfiguredRow owns visibility and ordering.
@@ -157,8 +158,6 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
 
   const companyRead = useEmployeeFilterChoices("companies", {selectedId:filters.companyId??undefined});
   const countryRead = useEmployeeFilterChoices("countries", {selectedId:filters.nationalityId??undefined});
-  const companyOptions = companyRead.options;
-  const countryOptions = countryRead.options;
   // Lookup capabilities are separate from employee access. Do not request a
   // forbidden master-data list and then disable an otherwise permitted grid.
   const canFilterDepartments = hasPermission(authContext, "common_md.view") || hasPermission(authContext, "common_md.departments.view");
@@ -174,8 +173,6 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
     },
     staleTime: 60_000,
   });
-  const { data: departmentOptions = [], isLoading: loadingDepartments } = uiRead1;
-
   const uiRead2 = useQuery({
     queryKey: ["read", "employee-filter-designations", filters.companyId, filters.departmentId, filters.designationId],
     enabled: canFilterDesignations,
@@ -186,7 +183,29 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
     },
     staleTime: 60_000,
   });
-  const { data: designationOptions = [], isLoading: loadingDesignations } = uiRead2;
+  const filterChoices: Array<{
+    id: ChoiceFilter;
+    label: string;
+    options: ERPComboboxOption[];
+    query: Parameters<typeof readHasFailed>[0] & { isPending: boolean; isFetching: boolean };
+  }> = [
+    { id: "companyId", label: "Company", options: companyRead.options, query: companyRead },
+    ...(canFilterDepartments ? [{ id: "departmentId" as const, label: "Department", options: uiRead1.data ?? [], query: uiRead1 }] : []),
+    ...(canFilterDesignations ? [{ id: "designationId" as const, label: "Designation", options: uiRead2.data ?? [], query: uiRead2 }] : []),
+    { id: "nationalityId", label: "Nationality", options: countryRead.options, query: countryRead },
+  ];
+  const lookupFields = filterChoices.map(choice => {
+    const failed = readHasFailed(choice.query);
+    return { ...choice, failed, blocked: failed || choice.query.isPending || choice.query.isFetching };
+  });
+  const failedLookups = lookupFields.filter(field => field.failed);
+  const lookupFeedback = failedLookups.length > 0 && <div className="space-y-2">
+    {failedLookups.map(({ id, label, query }) => <div key={id} className="flex flex-wrap items-center gap-2 text-sm">
+      <p role="alert">{label} choices could not be loaded.</p>
+      <Button type="button" variant="outline" size="sm" disabled={query.isFetching}
+        onClick={() => { void query.refetch(); }}>Retry {label} choices</Button>
+    </div>)}
+  </div>;
 
   const statusOptions: ERPComboboxOption[] = useMemo(
     () => EMPLOYEE_STATUS_FILTER_VALUES.map((s) => ({ value: s, label: statusFilterLabel(s) })),
@@ -198,7 +217,16 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
   const rows=uiReadEmployees.data?.rows??[];
   const totalCount=uiReadEmployees.data?.totalCount??0;
   const fetching=uiReadEmployees.isBusy;
-  const fetchEmployees=()=>{void uiReadEmployees.refetch();};
+  const pageFailed = uiReadEmployees.isError;
+  const fetchEmployees = () => { void uiReadEmployees.refetch().catch(() => { /* The read owner may have retired. */ }); };
+
+  let archiveRecordRead: ArchiveRecordRead = { status: "changed" };
+  if (fetching) archiveRecordRead = { status: "checking" };
+  else if (!uiReadEmployees.canUseData) archiveRecordRead = { status: "unavailable", retry: fetchEmployees };
+  else if (archiveTarget && rows.some(row => row.id === archiveTarget.id &&
+    row.workspace_revision === archiveTarget.workspace_revision && row.actions?.archive === true)) {
+    archiveRecordRead = { status: "current" };
+  }
 
   // ERP REALTIME.1C — live employee list sync (Pattern C hybrid).
   // When another user creates/updates/archives an employee, re-fetch with
@@ -230,6 +258,21 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
     },
     [setFilters, setPagination]
   );
+
+  const applyFilters = (values: FilterValues) => {
+    const patch: Partial<EmployeeFilters> = {
+      quality: EMPLOYEE_QUALITY_FILTERS.some(option => option.value === values.quality) ? values.quality as EmployeeQualityFilter : null,
+      status: values.status || null,
+    };
+    for (const { id, blocked, options } of lookupFields) {
+      const value = values[id];
+      // An open filter dialog keeps its draft during failures. A blocked field
+      // cannot apply a stale choice or be cleared by another field's Apply.
+      if (filtersOpen && (blocked || (value && value !== String(filters[id]) && !options.some(option => String(option.value) === value)))) continue;
+      patch[id] = value ? Number(value) : null;
+    }
+    setFilter(patch);
+  };
 
   const toggleSort = (field: string) => {
     setPagination(prev=>({...prev,pageIndex:0}));
@@ -293,7 +336,6 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
   return (
     <div className="space-y-4">
       <EmployeeRecoveryInbox authContext={authContext}/>
-    <QueryReadBoundary queries={[uiReadEmployees, companyRead, countryRead,...(canFilterDepartments ? [uiRead1] : []), ...(canFilterDesignations ? [uiRead2] : [])]}><div className="space-y-4">
       {/* Row 1: Search + actions */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative flex-1 min-w-[200px]">
@@ -317,7 +359,7 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
           <HrIconButton aria-label="Refresh"
             variant="outline"
             size="sm"
-            onClick={() => {void uiReadEmployees.refetch();}}
+            onClick={fetchEmployees}
             disabled={fetching}
             title="Refresh"
           >
@@ -349,22 +391,28 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
 
       <div className="flex flex-wrap items-center gap-2">
         <EditFilters scopeLabel="Search and filters query all permitted employees. Apply a changed company before choosing its department, and a changed department before its designation."
+          onOpenChange={setFiltersOpen}
           definitions={[
             {id:"quality",label:"Data review",type:"select",options:[...EMPLOYEE_QUALITY_FILTERS]},
             {id:"status",label:"Status",type:"select",options:statusOptions.map(o=>({value:String(o.value),label:o.label}))},
-            {id:"companyId",label:"Company",type:"select",options:companyOptions.map(o=>({value:String(o.value),label:o.label}))},
-            ...(canFilterDepartments ? [{id:"departmentId",label:loadingDepartments ? "Department (loading)" : "Department",type:"select" as const,options:departmentOptions.map(o=>({value:String(o.value),label:o.label}))}] : []),
-            ...(canFilterDesignations ? [{id:"designationId",label:loadingDesignations ? "Designation (loading)" : "Designation",type:"select" as const,options:designationOptions.map(o=>({value:String(o.value),label:o.label}))}] : []),
-            {id:"nationalityId",label:"Nationality",type:"select",options:countryOptions.map(o=>({value:String(o.value),label:o.label}))}
+            ...lookupFields.map(({ id, label, blocked, failed, options }) => ({
+              id, label, type: "select" as const, disabled: blocked,
+              options: failed ? [] : options.map(option => ({ value: String(option.value), label: option.label })),
+            })),
           ]}
           values={Object.fromEntries(Object.entries(filters).map(([key,value])=>[key,value == null ? "" : String(value)]))}
-          onApply={values=>setFilter({quality:EMPLOYEE_QUALITY_FILTERS.some(option=>option.value===values.quality)?values.quality as EmployeeQualityFilter:null,status:values.status || null,companyId:values.companyId ? Number(values.companyId) : null,departmentId:values.departmentId ? Number(values.departmentId) : null,designationId:values.designationId ? Number(values.designationId) : null,nationalityId:values.nationalityId ? Number(values.nationalityId) : null})} />
+          onApply={applyFilters}>{filtersOpen && lookupFeedback}</EditFilters>
         <span className="text-xs text-muted-foreground">Search, filters and sorting apply to all permitted employees.</span>
         {(!canFilterDepartments || !canFilterDesignations) && <span className="text-xs text-muted-foreground">Some filters are unavailable with your current permissions.</span>}
       </div>
+      {!filtersOpen && lookupFeedback}
+      {pageFailed && <div className="flex flex-wrap items-center gap-2 text-sm">
+        <p role="alert">Employee records could not be loaded.</p>
+        <Button type="button" variant="outline" size="sm" disabled={fetching} onClick={fetchEmployees}>Retry employee list</Button>
+      </div>}
 
       {/* Table */}
-      <WorklistScrollRegion attach={viewport.attachViewport} aria-label="Scrollable employees" aria-busy={fetching} inert={fetching||undefined} className="rounded-md border border-border relative">
+      <WorklistScrollRegion attach={viewport.attachViewport} aria-label="Scrollable employees" aria-busy={fetching} inert={fetching||pageFailed||undefined} className="rounded-md border border-border relative">
         {fetching && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/50">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -451,13 +499,13 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
             </ConfiguredRow>
           </thead>
           <tbody>
-            {sortedRows.length === 0 ? (
+            {pageFailed && sortedRows.length === 0 ? null : sortedRows.length === 0 ? (
               <tr>
                 <td colSpan={colSpan} className="text-center py-10 text-muted-foreground">
                   <div className="flex flex-col items-center gap-2">
                     <Users className="h-8 w-8 opacity-30" />
                     <p className="text-sm">
-                      {uiReadEmployees.isError ? "Employee records could not be loaded." : fetching ? "Loading employees…" : search || activeFilterCount > 0
+                      {fetching ? "Loading employees…" : search || activeFilterCount > 0
                         ? "No employees found matching your search or filters"
                         : "No employees found"}
                     </p>
@@ -523,23 +571,29 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
                       >
                         <ExternalLink className="h-3 w-3" />
                       </HrIconButton>
-                      {canUpdate && (
+                      {emp.actions?.edit === true && (
                         <HrIconButton aria-label="Edit"
                           size="icon"
                           variant="ghost"
                           className="h-11 w-11 sm:h-8 sm:w-8"
-                          onClick={() => openEdit(emp)}
+                          disabled={!uiReadEmployees.canUseData}
+                          onClick={() => { if (uiReadEmployees.canUseData) openEdit(emp); }}
                           title="Edit"
                         >
                           <Edit className="h-3 w-3" />
                         </HrIconButton>
                       )}
-                      {canArchive && (
+                      {emp.actions?.archive === true && (
                         <HrIconButton aria-label="Archive"
                           size="icon"
                           variant="ghost"
                           className="h-11 w-11 sm:h-8 sm:w-8 text-destructive hover:text-destructive"
-                          onClick={() => {setArchiveIdentity(archivePrincipal);setArchiveTarget(emp);}}
+                          disabled={!uiReadEmployees.canUseData}
+                          onClick={() => {
+                            if (!uiReadEmployees.canUseData) return;
+                            setArchiveIdentity(archivePrincipal);
+                            setArchiveTarget(emp);
+                          }}
                           title="Archive"
                         >
                           <Archive className="h-3 w-3" />
@@ -565,19 +619,19 @@ export function EmployeesTable({ initialRows, initialTotal, initialUpdatedAt, in
         />
       </WorklistScrollRegion>
 
-      <div className="text-xs text-muted-foreground">
-        {uiReadEmployees.isError ? "Employee count unavailable" : totalCount === 0
+      <div role="status" className="text-xs text-muted-foreground">
+        {pageFailed ? "Employee count unavailable" : fetching ? "Loading employee count…" : totalCount === 0
           ? "No results"
           : `Showing ${Math.min((page - 1) * pageSize + 1, totalCount)}–${Math.min(page * pageSize, totalCount)} of ${totalCount} employees`}
       </div>
 
-      {archiveTarget&&archiveIdentity===archivePrincipal&&<EmployeeArchiveDialog key={`${archivePrincipal}:${archiveTarget.id}`} employee={archiveTarget} authContext={authContext} onClose={()=>setArchiveTarget(null)} onArchived={()=>{toast.success(`Employee ${archiveTarget.employee_code} archived`);setArchiveTarget(null);fetchEmployees();}}/>}
+      {archiveTarget&&archiveIdentity===archivePrincipal&&<EmployeeArchiveDialog key={`${archivePrincipal}:${archiveTarget.id}`} employee={archiveTarget} authContext={authContext} recordRead={archiveRecordRead} onClose={()=>setArchiveTarget(null)} onArchived={()=>{toast.success(`Employee ${archiveTarget.employee_code} archived`);setArchiveTarget(null);fetchEmployees();}}/>}
 
       <HrDocumentEmployeeCreateWizard
         open={wizardOpen}
         onOpenChange={setWizardOpen}
         authContext={authContext}
       />
-    </div></QueryReadBoundary></div>
+    </div>
   );
 }

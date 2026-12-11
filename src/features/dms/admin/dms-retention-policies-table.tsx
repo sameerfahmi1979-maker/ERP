@@ -41,6 +41,7 @@ import {
 } from "@/server/actions/dms/retention-policies";
 import { ALLOWED_ACTIONS_ON_EXPIRY } from "@/features/dms/admin/dms-constants";
 import type { AuthContext } from "@/lib/rbac/check";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 import { format } from "date-fns";
 
 type Props = {
@@ -74,15 +75,6 @@ const ACTION_LABELS: Record<string, { label: string; color: string }> = {
   delete_prompt: { label: "Delete Prompt", color: "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400" },
   review: { label: "Review", color: "bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-400" },
 };
-
-function canManage(ctx: AuthContext) {
-  return (
-    ctx.permissionCodes?.includes("dms.documents.manage_types") ||
-    ctx.permissionCodes?.includes("dms.admin") ||
-    ctx.roleCodes?.includes("system_admin") ||
-    ctx.roleCodes?.includes("group_admin")
-  );
-}
 
 const DMS_LIST_FIELDS: DmsListField[] = [
   {
@@ -148,7 +140,7 @@ const DMS_LIST_FIELDS: DmsListField[] = [
 
 export function DmsRetentionPoliciesTable({ rows, authContext }: Props) {
   const router = useRouter();
-  const manage = canManage(authContext);
+  const manage = hasGlobalPermission(authContext, "dms.documents.manage_types");
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<DmsRetentionPolicyRow | null>(null);

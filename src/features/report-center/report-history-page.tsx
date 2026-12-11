@@ -26,6 +26,7 @@ import {useEffect, useRef, useState} from "react";
 import {useReportHistory, type ReportHistoryProps} from "@/hooks/use-report-history";
 import {reportHistoryIdentity, type ReportHistoryDetail, type ReportHistoryRow} from "@/lib/reads/report-history-schema";
 import { ReportDeliveryLogPanel } from "./report-delivery-log-page";
+import { hasGlobalPermission } from "@/lib/rbac/scope";
 
 const STATUS_CONFIG = {
   success: { label: "Success", icon: CheckCircle2, color: "text-emerald-600" },
@@ -46,6 +47,7 @@ export function ReportHistoryPage(props: ReportHistoryProps) {
 
 function ReportHistoryView(props: ReportHistoryProps & {identity: string}) {
   const read = useReportHistory(props, props.identity), runs = read.rows, isLoading = read.busy, detailRun = read.detail;
+  const canViewDeliveries = hasGlobalPermission(props.authContext, "reports.history.view");
   if (read.denied) return <div role="alert">Your access to report history could not be verified. Sign in again or contact your administrator.</div>;
   const columns: ColumnDef<ReportHistoryRow>[] = [
     {
@@ -190,7 +192,7 @@ function ReportHistoryView(props: ReportHistoryProps & {identity: string}) {
     <>
       <ERPPageHeader
         title="Report History"
-        description="View past report runs, output details, and delivery logs"
+        description={canViewDeliveries ? "View past report runs, output details, and delivery logs" : "View past report runs and output details"}
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Admin" },
@@ -241,14 +243,14 @@ function ReportHistoryView(props: ReportHistoryProps & {identity: string}) {
           {read.detailBusy && <div role="status">Loading run details...</div>}
           {read.detailUnavailable && <div role="status">This report run is no longer available.</div>}
           {!read.detailBusy && !!read.detailError && <div role="alert">Could not load complete run details. <Button onClick={() => void read.retryDetail()}>Retry run details</Button></div>}
-          {detailRun && <RunDetailPanel key={`${props.identity}:${detailRun.id}`} run={detailRun} />}
+          {detailRun && <RunDetailPanel key={`${props.identity}:${detailRun.id}`} run={detailRun} canViewDeliveries={canViewDeliveries} />}
         </DialogContent>
       </Dialog>
     </>
   );
 }
 
-function RunDetailPanel({ run }: { run: ReportHistoryDetail }) {
+function RunDetailPanel({ run, canViewDeliveries }: { run: ReportHistoryDetail; canViewDeliveries: boolean }) {
   const redactionSummary = run.redaction_summary_json as {
     wasRedacted?: boolean;
     totalFieldsRedacted?: number;
@@ -302,10 +304,10 @@ function RunDetailPanel({ run }: { run: ReportHistoryDetail }) {
         )}
       </div>
 
-      <div className="col-span-4 space-y-2">
+      {canViewDeliveries && <div className="col-span-4 space-y-2">
         <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Email Deliveries</div>
         <PrivateDeliveryPanel runId={run.id} />
-      </div>
+      </div>}
     </div>
   );
 }

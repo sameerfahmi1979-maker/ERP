@@ -23,7 +23,8 @@ import { usePartyCatalogue } from "./use-party-catalogue";
 import { useRealtimeSync } from "@/hooks/realtime/use-realtime-sync";
 import { useWorkspace } from "@/hooks/use-workspace";
 import type { AuthContext } from "@/lib/rbac/check";
-import {hasPermission,hasGlobalPermission} from '@/lib/rbac/scope';
+import { hasGlobalPermission } from "@/lib/rbac/scope";
+import { canCreateParty, canEditPartyOverview } from "@/lib/master-data/party-permissions";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { format } from "date-fns";
@@ -62,9 +63,9 @@ export function PartiesTable({ parties, totalCount, sortAscendingFirst, authCont
   const queryClient = useQueryClient();
   const { openTab } = useWorkspace();
 
-  const canCreate = hasPermission(authContext,"master_data.parties.create") && hasGlobalPermission(authContext,"numbering.rules.generate")
+  const canCreate = canCreateParty(authContext)
     && (!defaultTypeCode || !ALLOWED_DEFAULT_TYPE_CODES.has(defaultTypeCode) || hasGlobalPermission(authContext,'master_data.parties.manage_types'));
-  const canEdit = hasPermission(authContext,"master_data.parties.edit");
+  const canEdit = canEditPartyOverview(authContext);
   const canDeactivate = hasGlobalPermission(authContext,"master_data.parties.deactivate");
   const [lifecycleParty,setLifecycleParty]=useState<PartyCatalogueRow|null>(null);
   const initialPage = useMemo(() => ({ rows: parties, totalCount, sortAscendingFirst }), [parties, totalCount, sortAscendingFirst]);

@@ -49,7 +49,12 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
     (query.branchId !== undefined && branchId !== query.branchId)) {
     return { success: false, error: "Permission denied" };
   }
-  if (branchId !== null && !canViewScope(companyId, branchId)) {
+  // Aggregate reads may cover only the branches assigned to the caller. Check
+  // the confirmed company even when the legacy monitor overload is missing.
+  const canViewConfirmedScope = canViewScope(companyId, branchId) ||
+    (branchId === null && !query.companyOnly && snapshot.data.choices.some(company =>
+      company.id === companyId && company.branches.some(branch => canViewScope(companyId, branch.id))));
+  if (!canViewConfirmedScope) {
     return { success: false, error: "Permission denied" };
   }
 

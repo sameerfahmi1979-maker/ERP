@@ -9,6 +9,7 @@ import {hrSearchReadRequestSchema, hrSearchAllowedCategories, hrSearchCriteriaIs
 } from "@/lib/reads/hr-search-read-schema";
 import type {HrSearchCategory, HrSearchResult} from "@/lib/hr/search/types";
 import {hrDashboardCalendar} from '@/lib/hr/dashboard-metrics';
+import {canReadPayrollInquiry} from "@/lib/reads/hr-payroll-inquiries-schema";
 
 type Source = {key: string; table: string; category: HrSearchCategory; columns: string[]; search: string[]; employee?: true; employeeSearch?: true;
   employeeStatuses?: string[]; active?: true; medical?: true; confidential?: true; status?: string; date?: string;
@@ -127,7 +128,12 @@ export async function readHrSearch(input: unknown, context?: AuthContext, signal
       return {success: true as const, data: hrSearchSuggestionsReadSchema.parse({criteria: p, kind: "quick-suggestions", limit: 8, complete: false, rows: groups.flat()})};
     }
     const meaning=allowed.includes("compliance")&&(!p.categories.length||p.categories.includes("compliance"))?await prepareHrSearchMeaning(db,p.query,ctx,signal):null;
-    const sources = HR_SEARCH_READ_SOURCES.filter(s => allowed.includes(s.category) && (!p.categories.length || p.categories.includes(s.category)) && (!s.medical || hasPermission(ctx, "hr.medical.view")) && (!s.confidential || hasPermission(ctx, "hr.confidential.view"))&&(!meaning||(meaning.bySource.get(s.key)?.length??0)>0));
+    const sources = HR_SEARCH_READ_SOURCES.filter(s =>
+      allowed.includes(s.category) && (!p.categories.length || p.categories.includes(s.category)) &&
+      (!s.medical || hasPermission(ctx, "hr.medical.view")) &&
+      (!s.confidential || hasPermission(ctx, "hr.confidential.view")) &&
+      (s.key !== "wps" || canReadPayrollInquiry(ctx, "wps")) &&
+      (!meaning || (meaning.bySource.get(s.key)?.length ?? 0) > 0));
     const build = (s: Source, head = false) => {
       const columns = ["id", ...s.columns];
       if (s.employee) columns.push(`employee_id,employee:employees!employee_id!inner(id,employee_code,full_name_en)`);

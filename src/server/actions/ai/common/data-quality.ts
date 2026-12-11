@@ -6,7 +6,7 @@
  * FIX.1 (2026-06-18):
  * - F-001: Replaced broken logAuditEvent() with standard logAudit() using correct audit_logs schema.
  * - F-003: isDataQualityMonitorEnabled() now checks only ERP_AI_DATA_QUALITY_MONITOR (not legacy ERP_AI_DATA_QUALITY).
- * - F-007: Replaced custom checkPermission() with standard getAuthContext() + hasPermission().
+ * - Global monitor actions share the same scope checks as the page.
  */
 
 import { buildEntityLink } from '@/lib/ai/common/data-quality/route-links';
@@ -21,48 +21,31 @@ import type {
   DataQualityStatus,
   DataQualitySummary,
 } from '@/lib/ai/common/data-quality/types';
-import { getAuthContext, hasGlobalPermission, hasPermission } from '@/lib/rbac/check';
+import { getAuthContext } from '@/lib/rbac/check';
+import { dataQualityPermissions } from '@/lib/ai/common/data-quality/permissions';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { logAudit } from '@/server/actions/audit';
 
-// ---------- permission helpers ----------
-
-type AuthCtx = Awaited<ReturnType<typeof getAuthContext>>;
-
-function canViewDataQuality(ctx: AuthCtx): boolean {
-  return (
-    hasGlobalPermission(ctx, 'ai.data_quality.view') ||
-    hasGlobalPermission(ctx, 'ai.common.view') ||
-    hasGlobalPermission(ctx, 'ai.common.admin')
-  );
-}
-
-function canScanDataQuality(ctx: AuthCtx): boolean {
-  return (
-    hasPermission(ctx, 'ai.data_quality.scan') ||
-    hasPermission(ctx, 'ai.common.admin')
-  );
-}
-
-function canReviewDataQuality(ctx: AuthCtx): boolean {
-  return (
-    hasPermission(ctx, 'ai.data_quality.review') ||
-    hasPermission(ctx, 'ai.common.admin')
-  );
-}
-
-// ---------- public actions ----------
-
-export async function isDataQualityMonitorEnabled(): Promise<boolean> {
+async function readMonitorFlag(): Promise<boolean | null> {
   const admin = createAdminClient();
-  const { data } = await admin
+  const { data, error } = await admin
     .from('erp_ai_feature_flags')
     .select('is_enabled')
     .eq('feature_code', 'ERP_AI_DATA_QUALITY_MONITOR')
     .eq('is_enabled', true)
     .limit(1)
     .maybeSingle();
-  return !!data;
+  return error ? null : !!data;
+}
+
+export async function isDataQualityMonitorEnabled(): Promise<boolean | null> {
+  try {
+    const ctx = await getAuthContext();
+    if (!dataQualityPermissions(ctx).canView) return null;
+    return await readMonitorFlag();
+  } catch {
+    return null;
+  }
 }
 
 export async function getDataQualitySummary(
@@ -71,7 +54,7 @@ export async function getDataQualitySummary(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { data: null, error: 'Not authenticated' };
-    if (!canViewDataQuality(ctx)) return { data: null, error: 'Insufficient permissions' };
+    if (!dataQualityPermissions(ctx).canView) return { data: null, error: 'Insufficient permissions' };
 
     const summary = await buildDataQualitySummary();
     return { data: summary, error: null };
@@ -86,7 +69,7 @@ export async function getDataQualityFindings(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { data: [], error: 'Not authenticated' };
-    if (!canViewDataQuality(ctx)) return { data: [], error: 'Insufficient permissions' };
+    if (!dataQualityPermissions(ctx).canView) return { data: [], error: 'Insufficient permissions' };
 
     const admin = createAdminClient();
     let query = admin
@@ -119,16 +102,16 @@ export async function getDataQualityFindings(
     }
 
     const { data, error } = await query;
-    if (error) return { data: [], error: error.message };
+    if (error || !Array.isArray(data)) return { data: [], error: 'Findings could not be loaded.' };
 
-    const findings: DataQualityFinding[] = (data ?? []).map((f) => ({
+    const findings: DataQualityFinding[] = data.map((f) => ({
       ...f,
       source_link: buildEntityLink(f.entity_type, f.entity_id),
     }));
 
     return { data: findings, error: null };
-  } catch (err) {
-    return { data: [], error: (err as Error).message };
+  } catch {
+    return { data: [], error: 'Findings could not be loaded.' };
   }
 }
 
@@ -138,7 +121,7 @@ export async function getDataQualityFindingDetail(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { data: null, error: 'Not authenticated' };
-    if (!canViewDataQuality(ctx)) return { data: null, error: 'Insufficient permissions' };
+    if (!dataQualityPermissions(ctx).canView) return { data: null, error: 'Insufficient permissions' };
 
     const admin = createAdminClient();
     const { data, error } = await admin
@@ -166,14 +149,14 @@ export async function runDataQualityScan(
   input?: DataQualityScanInput
 ): Promise<{ data: DataQualityScanResult | null; error: string | null }> {
   try {
-    const enabled = await isDataQualityMonitorEnabled();
+    const ctx = await getAuthContext();
+    if (!ctx.profile) return { data: null, error: 'Not authenticated' };
+    if (!dataQualityPermissions(ctx).canScan) return { data: null, error: 'Insufficient permissions to run scan' };
+    const enabled = await readMonitorFlag();
+    if (enabled === null) return { data: null, error: 'Scan availability could not be verified.' };
     if (!enabled && !input?.dryRun) {
       return { data: null, error: 'Data Quality Monitor feature is disabled' };
     }
-
-    const ctx = await getAuthContext();
-    if (!ctx.profile) return { data: null, error: 'Not authenticated' };
-    if (!canScanDataQuality(ctx)) return { data: null, error: 'Insufficient permissions to run scan' };
 
     const userId = ctx.profile.id;
 
@@ -222,7 +205,7 @@ async function updateFindingStatus(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { success: false, error: 'Not authenticated' };
-    if (!canReviewDataQuality(ctx)) return { success: false, error: 'Insufficient permissions' };
+    if (!dataQualityPermissions(ctx).canReview) return { success: false, error: 'Insufficient permissions' };
 
     const userId = ctx.profile.id;
     const admin = createAdminClient();
@@ -308,7 +291,7 @@ export async function getDataQualityFindingEvents(
   try {
     const ctx = await getAuthContext();
     if (!ctx.profile) return { data: [], error: 'Not authenticated' };
-    if (!canViewDataQuality(ctx)) return { data: [], error: 'Insufficient permissions' };
+    if (!dataQualityPermissions(ctx).canView) return { data: [], error: 'Insufficient permissions' };
 
     const admin = createAdminClient();
     const { data, error } = await admin
@@ -317,10 +300,10 @@ export async function getDataQualityFindingEvents(
       .eq('finding_id', findingId)
       .order('created_at', { ascending: true });
 
-    if (error) return { data: [], error: error.message };
+    if (error || !Array.isArray(data)) return { data: [], error: 'Finding history could not be loaded.' };
 
-    return { data: (data ?? []) as DataQualityFindingEvent[], error: null };
-  } catch (err) {
-    return { data: [], error: (err as Error).message };
+    return { data: data as DataQualityFindingEvent[], error: null };
+  } catch {
+    return { data: [], error: 'Finding history could not be loaded.' };
   }
 }

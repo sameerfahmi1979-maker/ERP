@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useLayoutEffect } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTabFromRoute, isWorkspaceRoute, safePersistedWorkspaceRoute } from "@/lib/workspace/workspace-route-registry";
@@ -12,7 +13,11 @@ vi.mock("@/components/erp/unsaved-changes-dialog",()=>({UnsavedChangesDialog:({o
 import { WorkspaceProvider, useWorkspaceContext } from "@/components/workspace/workspace-provider";
 import { WorkspaceTabBar } from "@/components/workspace/workspace-tab-bar";
 let context: NonNullable<ReturnType<typeof useWorkspaceContext>>;
-function Observe(){context=useWorkspaceContext()!;return null;}
+function Observe() {
+  const current = useWorkspaceContext()!;
+  useLayoutEffect(() => { context = current; }, [current]);
+  return null;
+}
 function mount(principal="actor-a", home="/dashboard"){return render(<WorkspaceDraftProvider><WorkspaceProvider principalId={principal} defaultRoute={home}><Observe/></WorkspaceProvider></WorkspaceDraftProvider>);}
 beforeEach(()=>{vi.stubGlobal('localStorage',window.localStorage);localStorage.clear();vi.clearAllMocks();nav.pathname="/dashboard";nav.query="";});
 afterEach(cleanup);
@@ -184,6 +189,10 @@ it.each(['/modules/fleet/42/extra', '/modules/fleet/42private', '/modules/financ
 it.each([
   ['/admin/ai/dashboard', 'ai.dashboard.view'],
   ['/admin/dms/ai-observability', 'dms.ai_observability.view'],
+  ['/admin/roles', 'roles.view'],
+  ['/admin/permissions', 'permissions.view'],
+  ['/admin/dms/intelligence', 'dms.admin'],
+  ['/admin/master-data/finance-basics/banks', 'master_data.lookups.lock'],
 ])('restores %s for a global reader and drops it when that grant becomes scoped', (route, code) => {
   const tab = createTabFromRoute(route + '?filter=private');
   expect(safePersistedWorkspaceRoute(tab.route)).toBe(route);

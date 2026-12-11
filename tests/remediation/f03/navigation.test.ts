@@ -69,7 +69,6 @@ it.each([
   ['/modules/fleet/12', 'fleet.assets.view'],
   ['/modules/fleet/operations/12', 'fleet.operations.view'],
   ['/modules/workshop/job-work/12', 'workshop.jobs.manage'],
-  ['/admin/reports/run/HR_WPS_READINESS', 'reports.run'],
 ])('rechecks the family access predicate for record %s', (path, grant) => {
   expect(canAccessRoute(path, [grant], false)).toBe(true);
   expect(canAccessRoute(path, ['dashboard.view'], false)).toBe(false);
@@ -96,4 +95,87 @@ it.each([
   expect(canAccessRoute(path, [code], false, [code])).toBe(true);
   expect(canAccessRoute(path, ['ai.assistant.view'], false, ['ai.assistant.view'])).toBe(false);
   expect(canAccessRoute(path, [], true, [])).toBe(true);
+});
+
+it.each([
+  ['/admin/roles', 'roles.view'],
+  ['/admin/roles/record/42?mode=edit', 'roles.view'],
+  ['/admin/roles/record/new', 'roles.manage'],
+  ['/admin/permissions/', 'permissions.view'],
+  ['/admin/dms/intelligence', 'dms.admin'],
+  ['/admin/common-master-data/designations', 'common_md.designations.view'],
+  ['/admin/common-master-data/approval-roles/record/42', 'common_md.view'],
+  ['/admin/common-master-data/dms-required-documents', 'common_md.dms_required_documents.view'],
+  ['/admin/master-data/uom/categories', 'master_data.uom.manage'],
+  ['/admin/master-data/finance-basics/banks/record/9', 'master_data.lookups.lock'],
+  ['/admin/master-data/finance-basics/currencies/record/new', 'master_data.finance_basics.manage'],
+])('keeps a scoped selector grant out of %s while allowing global readers and administrators', (route, code) => {
+  expect(canAccessRoute(route, [code], false)).toBe(false);
+  expect(canAccessRoute(route, [code], false, [code])).toBe(true);
+  expect(canAccessRoute(route, [], true)).toBe(true);
+});
+
+it('uses the permitted landing screen for both role catalogues and employee selectors', () => {
+  expect(getFirstPermittedRoute(['roles.view'], false)).toBe('/notifications');
+  expect(getFirstPermittedRoute(['roles.view'], false, ['roles.view'])).toBe('/admin/roles');
+  expect(getFirstPermittedRoute(['common_md.work_sites.view'], false)).toBe('/admin/common-master-data');
+  expect(getFirstPermittedRoute(['common_md.designations.view'], false)).toBe('/notifications');
+  expect(getFirstPermittedRoute([], true)).toBe('/dashboard');
+});
+
+it.each([
+  ['/admin/hr/time', ['hr.leave.view'], ['hr.leave.manage']],
+  ['/admin/hr/search', ['hr.compliance.view'], ['hr.admin']],
+  ['/admin/hr/settings/training-types', ['hr.settings.view'], ['hr.employees.view']],
+  ['/admin/hr/recruitment/candidates/record/new', ['hr.recruitment.manage'], ['hr.recruitment.view']],
+  ['/admin/hr/payroll/runs', ['hr.payroll.run.policy'], ['hr.payroll.run.manage']],
+  ['/admin/hr/payroll/runs', ['hr.payroll.run.manage', 'hr.payroll.view'], ['hr.payroll.view']],
+  ['/admin/hr/payroll/approvals', ['hr.payroll.run.approve', 'hr.payroll.view'], ['hr.payroll.run.approve']],
+  ['/admin/hr/payroll/settlement', ['hr.payroll.wps.issue', 'hr.payroll.view'], ['hr.payroll.wps.issue']],
+  ['/admin/hr/payroll/payslips', ['hr.payroll.payslip.view', 'hr.payroll.view'], ['hr.payroll.payslip.view']],
+  ['/admin/global-approvals', ['hr.actions.view', 'hr.actions.manage'], ['hr.actions.view']],
+  ['/admin/global-approvals', ['hr.leave.view', 'hr.leave.manage'], ['hr.leave.manage']],
+  ['/admin/global-approvals', ['dms.approvals.history.view'], ['hr.attendance.manage']],
+  ['/admin/master-data', ['master_data.dashboard.view'], ['master_data.geography.view']],
+  ['/admin/master-data/geography/areas', ['master_data.geography.view'], ['master_data.geography.manage']],
+  ['/admin/master-data/uom/categories/record/12', ['master_data.uom.view'], ['master_data.uom.manage']],
+  ['/admin/common-master-data', ['common_md.departments.view'], ['common_md.manage']],
+  ['/admin/dms/metadata-definitions', ['dms.documents.view'], ['dms.documents.upload']],
+  ['/admin/dms/retention-policies', ['dms.documents.view'], ['dms.documents.upload']],
+  ['/dms/renewals', ['dms.renewals.view'], ['dms.documents.view']],
+  ['/dms/documents/record/new', ['dms.documents.view', 'dms.documents.upload'], ['dms.documents.view']],
+  ['/admin/reports/templates/governance', ['reports.manage'], ['reports.template.approve']],
+  ['/assistant', ['ai.assistant.admin'], ['ai.common.admin']],
+])('uses the complete page requirements for %s', (path, granted, insufficient) => {
+  expect(canAccessRoute(path, granted, false)).toBe(true);
+  expect(canAccessRoute(path, insufficient, false)).toBe(false);
+  expect(canAccessRoute(path, [], true)).toBe(true);
+});
+
+it('keeps creation separate from reading and requires all three global party grants', () => {
+  const route = '/admin/master-data/parties/record/new';
+  const codes = ['master_data.party_master.view', 'master_data.parties.create', 'numbering.rules.generate'];
+  expect(canAccessRoute(route, codes, false, codes)).toBe(true);
+  for (const missing of codes) {
+    expect(canAccessRoute(route, codes, false, codes.filter(code => code !== missing))).toBe(false);
+  }
+});
+
+it.each(['hr.payroll.view', 'hr.payroll.view.self', 'hr.payroll.view.team'])('allows %s to read salaries and requires banking for WPS', payroll => {
+  expect(canAccessRoute('/admin/hr/payroll', [payroll], false)).toBe(true);
+  expect(canAccessRoute('/admin/hr/payroll/salaries', [payroll], false)).toBe(true);
+  expect(canAccessRoute('/admin/hr/payroll/wps', [payroll], false)).toBe(false);
+  for (const bank of ['hr.banking.view', 'hr.banking.view.self', 'hr.banking.view.team']) {
+    expect(canAccessRoute('/admin/hr/payroll/wps', [payroll, bank], false)).toBe(true);
+    expect(canAccessRoute('/admin/hr/payroll/wps', [bank, 'hr.admin', 'hr.payroll.manage'], false)).toBe(false);
+  }
+});
+
+it('requires global registry visibility and run authority for analytical report screens', () => {
+  const path = '/admin/reports/run/HR_WPS_READINESS';
+  expect(canAccessRoute(path, ['reports.run'], false)).toBe(false);
+  expect(canAccessRoute(path, ['reports.view'], false, ['reports.view'])).toBe(false);
+  expect(canAccessRoute(path, ['reports.view', 'reports.run'], false)).toBe(false);
+  expect(canAccessRoute(path, ['reports.view', 'reports.run'], false, ['reports.view'])).toBe(true);
+  expect(canAccessRoute(path, [], true)).toBe(true);
 });

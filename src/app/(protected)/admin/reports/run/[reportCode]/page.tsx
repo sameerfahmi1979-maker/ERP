@@ -5,6 +5,7 @@ import { ReportRunPage } from "@/features/report-center/report-run-page";
 import { PayrollFinanceReport } from "@/features/report-center/payroll-finance-report";
 import { PAYROLL_FINANCE_REPORT } from "@/lib/report-center/payroll-finance-contract";
 import { readActiveReportRegistryEntry } from "@/server/reads/report-registry-entry";
+import { canOpenReport } from "@/server/report-screen-access";
 
 type Props = {
   params: Promise<{ reportCode: string }>;
@@ -16,7 +17,7 @@ export default async function ReportRunRoutePage({ params, searchParams }: Props
   const sp = await searchParams;
 
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "reports.view") && !hasPermission(ctx, "reports.run")) {
+  if (!hasPermission(ctx, "reports.view") || !hasPermission(ctx, "reports.run")) {
     redirect("/admin/reports");
   }
 
@@ -33,19 +34,11 @@ export default async function ReportRunRoutePage({ params, searchParams }: Props
   if (registry.state === "missing") notFound();
   const registryEntry = registry.entry;
 
-  if (registryEntry.report_code === PAYROLL_FINANCE_REPORT) {
-    if (!["reports.view", "reports.run", "hr.payroll.finance.reconcile"].every(code => hasPermission(ctx, code))) {
-      redirect("/admin/reports");
-    }
-    return <PayrollFinanceReport actor={ctx} params={sp} />;
-  }
-
-  // Check that the user has at least one required permission
-  const hasReportPermission = registryEntry.required_permissions.length === 0
-    || registryEntry.required_permissions.some((p) => hasPermission(ctx, p));
-
-  if (!hasReportPermission) {
+  if (!canOpenReport(ctx, registryEntry)) {
     redirect("/admin/reports");
+  }
+  if (registryEntry.report_code === PAYROLL_FINANCE_REPORT) {
+    return <PayrollFinanceReport actor={ctx} params={sp} />;
   }
 
   // Extract initial filters from search params (e.g. ?employee_id=123)

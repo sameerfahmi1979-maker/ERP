@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { lookupCapabilities } from "@/features/master-data/lookups/permissions";
 import { getLookupDashboardStats } from "@/server/actions/master-data/lookups";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { LoadError } from "@/components/erp/load-error";
@@ -96,49 +97,50 @@ async function DashboardContent() {
         </Card>
       </div>
 
-      {/* Quick Links */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Quick Links</CardTitle>
-          <CardDescription>Navigate to master data management sections</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid gap-4 md:grid-cols-3">
-            <Link
-              href="/admin/master-data/lookups/categories"
-              className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
-            >
-              <Database className="h-5 w-5 text-primary" />
-              <div>
-                <p className="font-medium">Lookup Categories</p>
-                <p className="text-xs text-muted-foreground">Manage category definitions</p>
-              </div>
-            </Link>
+      {lookupCapabilities(ctx).read && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Quick Links</CardTitle>
+            <CardDescription>Navigate to master data management sections</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-4 md:grid-cols-3">
+              <Link
+                href="/admin/master-data/lookups/categories"
+                className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
+              >
+                <Database className="h-5 w-5 text-primary" />
+                <div>
+                  <p className="font-medium">Lookup Categories</p>
+                  <p className="text-xs text-muted-foreground">Manage category definitions</p>
+                </div>
+              </Link>
 
-            <Link
-              href="/admin/master-data/lookups/values"
-              className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
-            >
-              <FolderTree className="h-5 w-5 text-primary" />
-              <div>
-                <p className="font-medium">Lookup Values</p>
-                <p className="text-xs text-muted-foreground">Manage dropdown values</p>
-              </div>
-            </Link>
+              <Link
+                href="/admin/master-data/lookups/values"
+                className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
+              >
+                <FolderTree className="h-5 w-5 text-primary" />
+                <div>
+                  <p className="font-medium">Lookup Values</p>
+                  <p className="text-xs text-muted-foreground">Manage dropdown values</p>
+                </div>
+              </Link>
 
-            <Link
-              href="/admin/master-data/lookups/system"
-              className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
-            >
-              <Lock className="h-5 w-5 text-primary" />
-              <div>
-                <p className="font-medium">Locked System Values</p>
-                <p className="text-xs text-muted-foreground">View critical system values</p>
-              </div>
-            </Link>
-          </div>
-        </CardContent>
-      </Card>
+              <Link
+                href="/admin/master-data/lookups/system"
+                className="flex items-center gap-3 p-4 border rounded-lg hover:bg-accent transition-colors"
+              >
+                <Lock className="h-5 w-5 text-primary" />
+                <div>
+                  <p className="font-medium">Locked System Values</p>
+                  <p className="text-xs text-muted-foreground">View critical system values</p>
+                </div>
+              </Link>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Recently Updated */}
       <Card>

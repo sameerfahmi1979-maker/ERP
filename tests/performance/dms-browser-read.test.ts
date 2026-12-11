@@ -79,6 +79,22 @@ describe("DMS Browser shared-query adoption (Node, no browser)",()=>{
  it("types use complete native paging beyond one provider page",async()=>{state.types=Array.from({length:1101},(_,i)=>({id:i+1,type_code:"SYN-T"+i,name_en:"Synthetic "+i}));const r=await readDmsBrowser({operation:"types"},state.ctx);expect(r).toMatchObject({success:true,data:{totalCount:1101}});expect(r.data&&"rows"in r.data?r.data.rows.length:0).toBe(1101);expect(state.shared).not.toHaveBeenCalled();});
  it("type read failure is unavailable, not successful absence",async()=>{state.fault="dms_document_types";expect((await readDmsBrowser({operation:"types"},state.ctx)).success).toBe(false);});
  it("file metadata stays scoped to the selected parent and separate preview/download authority",async()=>{state.preview=false;const r=await readDmsBrowser({operation:"files",documentId:1},state.ctx);expect(r).toMatchObject({success:true,data:{canPreview:false,canDownload:true,rows:[{id:11,fileName:"synthetic.pdf"}]}});expect(JSON.stringify(r)).not.toMatch(/PRIVATE_RAW_TEXT|PRIVATE_URL/);expect(state.requests.filter(u=>u.pathname.endsWith("f03_has_document_permission"))).toHaveLength(2);});
+ it("applies the ordinary confidentiality filter despite a bare administrator role label", async () => {
+   state.ctx.roleCodes = ["system_admin"];
+   const result = await readDmsBrowser({operation: "files", documentId: 1}, state.ctx);
+   expect(result.success).toBe(true);
+   const parent = state.requests.find(url => url.pathname.endsWith("/f03_read_documents"));
+   expect(parent?.searchParams.get("or")).toContain("confidentiality_level.in.(internal,company)");
+ });
+ it("keeps file permissions independent for a verified global administrator", async () => {
+   state.ctx.permissionCodes = [];
+   state.ctx.roleAssignments = [{roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: []}];
+   state.download = false;
+   const result = await readDmsBrowser({operation: "files", documentId: 1}, state.ctx);
+   expect(result).toMatchObject({success: true, data: {canDownload: false, canPreview: true}});
+   const parent = state.requests.find(url => url.pathname.endsWith("/f03_read_documents"));
+   expect(parent?.searchParams.has("or")).toBe(false);
+ });
  it("hidden file parent is existence-safe and never reads children",async()=>{state.parent=false;const r=await readDmsBrowser({operation:"files",documentId:1},state.ctx);expect(r).toMatchObject({success:true,data:{availability:"unavailable"}});expect(r.data).not.toHaveProperty("rows");expect(state.requests.some(u=>u.pathname.endsWith("f03_read_document_files"))).toBe(false);});
  it.each(["f03_read_documents","f03_read_document_files","f03_has_document_permission"])("%s failure never becomes false absence or permission",async table=>{state.fault=table;expect((await readDmsBrowser({operation:"files",documentId:1},state.ctx)).success).toBe(false);});
  it("read route remains private/no-store and sanitizes failure text",async()=>{state.shared.mockResolvedValue({success:false,error:"PRIVATE"});const r=await POST(new Request("http://localhost/api/reads/dms-browser",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({operation:"search",query:"passport"})}));expect(r.status).toBe(503);expect(r.headers.get("cache-control")).toBe("private, no-store, max-age=0");expect(r.headers.get("vary")).toBe("Cookie");expect(await r.text()).not.toContain("PRIVATE");});

@@ -7,7 +7,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { ERPCombobox } from "@/components/erp/combobox";
 import { useQuery } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query/query-keys";
-import { listJobRequisitions } from "@/server/actions/hr/recruitment";
+import { useEffect, useState } from "react";
+import { listCandidateRequisitionChoices } from "@/server/actions/hr/recruitment";
 import { RequiredLabel } from "@/components/erp/required-label";
 
 type FormState = {
@@ -35,6 +36,7 @@ type FormState = {
 };
 
 type Props = {
+  readIdentity: string;
   form: FormState;
   setForm: (f: FormState | ((prev: FormState) => FormState)) => void;
   mode: "add" | "edit" | "view";
@@ -90,23 +92,29 @@ const RATING_OPTIONS = [
   { value: "not_suitable", label: "Not Suitable" },
 ];
 
-export function CandidateProfileTab({ form, setForm, mode, canManage, canManageSalary, canViewSalary = canManageSalary }: Props) {
+export function CandidateProfileTab({ readIdentity, form, setForm, mode, canManage, canManageSalary, canViewSalary = canManageSalary }: Props) {
   const isView = mode === "view" || !canManage;
 
-  const uiRead1 = useQuery({
-    queryKey: queryKeys.recruitment.requisitions(),
-    queryFn: () => listJobRequisitions({ pageSize: 200 }),
+  const [search, setSearch] = useState("");
+  const [debounced, setDebounced] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(search), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const choices = useQuery({
+    queryKey: [...queryKeys.recruitment.requisitions(), readIdentity, "candidate-choices", debounced, form.requisition_id],
+    queryFn: () => listCandidateRequisitionChoices(debounced, form.requisition_id),
+    gcTime: 0,
     staleTime: 60_000,
   });
-  const { data: reqRes } = uiRead1;
-  const requisitions = Array.isArray(reqRes?.data?.rows) ? reqRes.data.rows : [];
+  const requisitions = !choices.isError && choices.data?.success ? choices.data.data?.rows ?? [] : [];
 
   const set = (key: keyof FormState, value: string | number | null) => {
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
   return (
-    <QueryReadBoundary queries={[uiRead1]}><div className="p-6 space-y-8">
+    <QueryReadBoundary queries={[choices]}><div className="p-6 space-y-8">
       {/* Personal */}
       <section>
         <h3 className="text-sm font-semibold text-slate-700 mb-4 uppercase tracking-wide">Personal Information</h3>
@@ -163,9 +171,11 @@ export function CandidateProfileTab({ form, setForm, mode, canManage, canManageS
             <Label>Job Requisition</Label>
             <ERPCombobox name="requisition_id" ariaLabel="Job Requisition"
               value={form.requisition_id}
-              onValueChange={(v) => set("requisition_id", v ? Number(v) : null)}
+              onValueChange={(v) => { setSearch(""); set("requisition_id", v ? Number(v) : null); }}
               options={requisitions.map((r) => ({ value: r.id, label: `${r.requisition_code ?? ""} — ${r.requisition_title}` }))}
               placeholder="Select requisition..."
+              onSearchQueryChange={value => setSearch(value.slice(0, 200))}
+              resultsPending={choices.isFetching || search !== debounced}
               disabled={isView}
             />
           </div>

@@ -216,6 +216,38 @@ it.each(["self", "team"])("existing %s payroll/banking capabilities reach author
   const codes = [`hr.payroll.view.${suffix}`, `hr.banking.view.${suffix}`], ctx = {...context, permissionCodes: codes, roleAssignments: context.roleAssignments!.map(a => ({...a, permissionCodes: codes}))};
   mount(ctx); await screen.findAllByText(token("holds")); await screen.findByText("Synthetic bank"); expect(screen.queryByRole("button", {name: "Add Component"})).toBeNull(); expect(screen.queryByRole("button", {name: "Edit WPS Profile"})).toBeNull();
 });
+it.each([true, false])("a WPS 403 retires stale data and rechecks independent payroll authority (retained: %s)", async retained => {
+  const view = mount();
+  await screen.findByText("Synthetic bank");
+  await screen.findAllByText(token("holds"));
+  state.point.mockRejectedValueOnce(new ReadError("WPS unavailable", 403));
+  state.page.mockImplementation(async (input: PageInput) => {
+    if (!retained) throw new ReadError("Payroll revoked", 403);
+    return {rows: [payrollRecordFixture(input.kind, 2)], totalCount: 1};
+  });
+  await act(async () => {await view.client.invalidateQueries({queryKey: ["hr", "payroll", "wps-readiness", 880301]});});
+  if (retained) {
+    await screen.findByText(/Separate banking access is required/);
+    await screen.findAllByText(token("holds", 2));
+    await screen.findAllByText(token("salary-components", 2));
+  } else {
+    await screen.findByText("Payroll information is restricted.");
+  }
+  expect(screen.queryByText("Synthetic bank")).toBeNull();
+  expect(screen.queryAllByText(token("holds"))).toHaveLength(0);
+  expect(view.client.getQueryCache().getAll().some(q => q.queryKey.includes("wps-readiness"))).toBe(false);
+  expect(state.point.mock.calls.filter(c => c[0].kind === "wps")).toHaveLength(2);
+});
+it("a WPS authentication failure closes payroll without any follow-up read", async () => {
+  const view = mount();
+  await screen.findByText("Synthetic bank");
+  await screen.findAllByText(token("holds"));
+  state.page.mockClear();
+  state.point.mockRejectedValueOnce(new ReadError("Expired session", 401));
+  await act(async () => {await view.client.invalidateQueries({queryKey: ["hr", "payroll", "wps-readiness", 880301]});});
+  await screen.findByText("Payroll information is restricted.");
+  expect(state.page).not.toHaveBeenCalled();
+});
 it("forbidden subject read clears all private sections and closes child dialogs without retry", async () => {
   const view = mount(); await screen.findAllByText(token("holds")); state.page.mockRejectedValue(new ReadError("Subject access revoked", 403));
   await act(async () => {await view.client.invalidateQueries({queryKey: ["hr", "payroll", "holds", 880301]});}); await screen.findByText("Payroll information is restricted.");

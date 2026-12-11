@@ -3,7 +3,7 @@
 import { readAllPages } from "@/server/reads/all-pages";
 
 import { createClient } from "@/lib/supabase/server";
-import { getAuthContext, hasPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { logAudit } from "@/server/actions/audit";
 import { z } from "zod";
@@ -173,7 +173,7 @@ export async function createDmsMetadataDefinition(
     // Manually created definitions keep the original manage_types-only check.
     const isAuthorized = parsed.data.created_from_ai_suggestion
       ? canApproveAiMetadataSuggestions(ctx)
-      : hasPermission(ctx, "dms.documents.manage_types");
+      : hasGlobalPermission(ctx, "dms.documents.manage_types");
     if (!isAuthorized) {
       return { success: false, error: "Permission denied" };
     }
@@ -209,7 +209,7 @@ export async function updateDmsMetadataDefinition(
 ): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase
       .from("dms_metadata_definitions")
@@ -245,7 +245,7 @@ export async function updateDmsMetadataDefinition(
 export async function activateDmsMetadataDefinition(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_metadata_definitions").select("field_code").eq("id", id).single();
     const { error } = await supabase.from("dms_metadata_definitions").update({ is_active: true, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -261,7 +261,7 @@ export async function activateDmsMetadataDefinition(id: number): Promise<ActionR
 export async function deactivateDmsMetadataDefinition(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const { data: existing } = await supabase.from("dms_metadata_definitions").select("field_code").eq("id", id).single();
     const { error } = await supabase.from("dms_metadata_definitions").update({ is_active: false, updated_by: ctx.profile?.id ?? null }).eq("id", id);
@@ -277,14 +277,16 @@ export async function deactivateDmsMetadataDefinition(id: number): Promise<Actio
 export async function deleteDmsMetadataDefinition(id: number): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied — requires dms.documents.manage_types" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied — requires dms.documents.manage_types" };
     const supabase = await createClient();
-    const { data: existing } = await supabase.from("dms_metadata_definitions").select("field_code, document_type_id").eq("id", id).single();
-    const { count } = await supabase
+    const { data: existing, error: recordError } = await supabase.from("dms_metadata_definitions").select("field_code, document_type_id").eq("id", id).single();
+    if (recordError || !existing) return { success: false, error: "Could not verify the catalog record. Please retry." };
+    const { count, error: countError } = await supabase
       .from("dms_document_metadata_values")
       .select("id", { count: "exact", head: true })
       .eq("definition_id", id);
-    if ((count ?? 0) > 0) return { success: false, error: "Metadata field has existing values — deactivate instead" };
+    if (countError || count === null) return { success: false, error: "Could not verify catalog usage. Please retry." };
+    if (count > 0) return { success: false, error: "Metadata field has existing values — deactivate instead" };
     const { error } = await supabase.from("dms_metadata_definitions").update({ deleted_at: new Date().toISOString(), updated_by: ctx.profile?.id ?? null }).eq("id", id);
     if (error) return { success: false, error: error.message };
     await logAudit({ module_code: "DMS", entity_name: "dms_metadata_definitions", entity_id: id, entity_reference: existing?.field_code ?? String(id), action: "DMS_METADATA_FIELD_DELETED" });
@@ -301,7 +303,7 @@ export async function reorderDmsMetadataDefinitions(
 ): Promise<ActionResult> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
+    if (!hasGlobalPermission(ctx, "dms.documents.manage_types")) return { success: false, error: "Permission denied" };
     const supabase = await createClient();
     const updates = orderedIds.map((id, index) =>
       supabase.from("dms_metadata_definitions").update({ sort_order: index, updated_by: ctx.profile?.id ?? null }).eq("id", id).eq("document_type_id", documentTypeId)

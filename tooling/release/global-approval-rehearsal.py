@@ -61,7 +61,8 @@ def candidate(path):
     else:
         body = sql
     version, name = path.stem.split("_", 1)
-    require(re.fullmatch(r"2026121112[0-9]{2}00_global_[a-z0-9_]+", path.stem), "version or name")
+    require(re.fullmatch(r"2026121112[0-9]{2}00_global_[a-z0-9_]+", path.stem)
+            or path.stem == "20261211121130_global_approval_responsibilities", "version or name")
     literal = ",".join("'" + p.replace("'", "''") + "'" for p in parts)
     statement_sha = sha(json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode())
     history = f"""
@@ -165,7 +166,8 @@ def main():
     # Fail closed if a previously reviewed file was accidentally left out of
     # the working tree. No unsupported migration is silently skipped.
     expected = {1, 3, 4, 5, 6, 8, 9, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26}
-    require(diagnose or expected.issubset({int(x["file"][10:12]) for x, _ in items}),
+    expected_versions = {f"2026121112{minute:02}00" for minute in expected} | {"20261211121130"}
+    require(diagnose or expected_versions.issubset({x["file"][:14] for x, _ in items}),
             "expected migration missing")
     require(len(set(x["file"][:14] for x, _ in items)) == len(items) <= 38, "duplicate or excessive versions")
     manifest = [x for x, _ in items]

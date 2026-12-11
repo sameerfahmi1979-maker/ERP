@@ -25,7 +25,7 @@ CREATE FUNCTION erp_private.business_principal_is_active() RETURNS boolean LANGU
 CREATE FUNCTION erp_private.ai_mod05_lock_actor() RETURNS void LANGUAGE sql AS $$SELECT$$;
 CREATE FUNCTION erp_private.ai_mod05_feedback_visible(bigint,boolean,jsonb) RETURNS boolean LANGUAGE sql AS $$SELECT false$$;
 CREATE FUNCTION erp_private.f07_intake_source(bigint) RETURNS jsonb LANGUAGE sql AS $$SELECT '{}'::jsonb$$;
-CREATE FUNCTION erp_private.ai_mod04_profile(bigint,boolean) RETURNS jsonb LANGUAGE sql AS $$SELECT '{"status":"active","promptVersion":"prep/1"}'::jsonb$$;
+CREATE FUNCTION erp_private.ai_mod04_profile(bigint,boolean) RETURNS jsonb LANGUAGE sql AS $$SELECT '{"status":"active","promptVersion":"dms-preparation/1"}'::jsonb$$;
 CREATE FUNCTION erp_private.dms_four_fill_profile_revision(bigint) RETURNS text LANGUAGE sql AS $$SELECT repeat('f',64)$$;
 CREATE FUNCTION erp_private.ai_mod04_profile_current(bigint) RETURNS boolean LANGUAGE sql AS $$SELECT true$$;
 CREATE FUNCTION erp_private.ai_mod04_type_schema_hash(bigint) RETURNS text LANGUAGE sql AS $$SELECT repeat('b',64)$$;
@@ -53,6 +53,9 @@ END $$;
 SET fixture.valid='true';
 SET fixture.actor='3';
 INSERT INTO public.dms_document_types VALUES(5,'SYN',true,NULL);
+INSERT INTO erp_private.dms_intake_agent_reviews VALUES(102,11,101,8,9,'verified',now(),7,'source',
+  '{"sourceHash":"source","typeId":5,"revision":"dms-intake-review/2","sourceObject":{"id":"obj","version":"v1","lastModified":"2026-11-01T00:00:00Z"},
+    "providerId":2,"model":"review","providerRevision":"2026-11-01T00:00:00.123457Z","verifiedFields":["test_field"],"reasons":[]}',32,2);
 INSERT INTO public.erp_ai_provider_configs VALUES
   (1,'model','2026-11-01T00:00:00.123456Z',true,true,NULL,false),
   (2,'review','2026-11-01T00:00:00.123457Z',true,true,NULL,false);
@@ -65,8 +68,8 @@ DO $$
 DECLARE data jsonb; detail jsonb; receipt jsonb;
 BEGIN
  data:=jsonb_build_object('datasetId',1,'observations','[]'::jsonb,'candidate',jsonb_build_object(
-   'mode','reviewed_provider_results','model','model','documentTypeId',5,'promptVersion','prep/1','schemaHash',repeat('b',64),
-   'profileRulesHash',encode(sha256(convert_to('{"promptVersion": "prep/1"}','UTF8')),'hex'),'approvalReference','DMS-RECEIPT/101/102'));
+   'mode','reviewed_provider_results','model','model','documentTypeId',5,'promptVersion','dms-preparation/1','schemaHash',repeat('b',64),
+   'profileRulesHash',encode(sha256(convert_to('{"promptVersion": "dms-preparation/1"}','UTF8')),'hex'),'approvalReference','DMS-RECEIPT/101/102'));
  BEGIN
    PERFORM public.ai_mod05_record_receipt(jsonb_set(data,'{candidate,approvalReference}','"DMS-RECEIPT/101/999"'));
    RAISE EXCEPTION 'fabricated reference accepted';
@@ -116,7 +119,7 @@ SET fixture.actor='3';
 SET fixture.published='false';
 ALTER TABLE public.user_profiles ADD COLUMN auth_user_id uuid;
 ALTER TABLE public.erp_ai_provider_configs ADD COLUMN provider_type text DEFAULT 'openai';
-ALTER TABLE public.dms_document_types ADD COLUMN ai_active_preparation_profile jsonb DEFAULT '{"promptVersion":"prep/1"}',
+ALTER TABLE public.dms_document_types ADD COLUMN ai_active_preparation_profile jsonb DEFAULT '{"promptVersion":"dms-preparation/1"}',
   ADD COLUMN requires_approval boolean DEFAULT false, ADD COLUMN requires_expiry_tracking boolean DEFAULT false;
 CREATE TABLE erp_private.dms_pipeline_agent_controls(worker_auth_user_id uuid);
 CREATE TABLE public.dms_metadata_definitions(document_type_id bigint,is_active boolean,deleted_at timestamptz,is_required boolean,field_code text);
@@ -141,7 +144,7 @@ CREATE OR REPLACE FUNCTION erp_private.dms_four_fill_profile_revision(bigint) RE
  SELECT repeat(CASE WHEN current_setting('fixture.published')::boolean THEN '1' ELSE 'f' END,64)
 $$;
 CREATE OR REPLACE FUNCTION erp_private.ai_mod04_profile(bigint,boolean) RETURNS jsonb LANGUAGE sql AS $$
- SELECT jsonb_build_object('status','active','promptVersion','prep/1','evaluationReference',
+ SELECT jsonb_build_object('status','active','promptVersion','dms-preparation/1','evaluationReference',
    CASE WHEN current_setting('fixture.published')::boolean THEN 'AI-EV-000002' ELSE 'AI-EV-000001' END)
 $$;
 CREATE OR REPLACE FUNCTION erp_private.dms_catalog_reference_execution(bigint,bigint,bigint,bigint,text,text,text,text,bigint,bigint,bigint[]) RETURNS jsonb LANGUAGE sql AS $$
@@ -158,9 +161,6 @@ INSERT INTO erp_private.dms_pipeline_cases VALUES(15,11,101,'source',8,9,repeat(
 INSERT INTO erp_private.dms_pipeline_jobs VALUES(31,15,8,9,'ai_fill','completed','filled','{"extractionRevision":"analysis"}',1,101),
   (32,15,8,9,'review','completed','accepted','{"reviewId":102}',2,101);
 INSERT INTO erp_private.dms_four_fill_dispatches VALUES(31,11,'analysis_first','2026-11-01T00:01:00Z','source','in',1);
-INSERT INTO erp_private.dms_intake_agent_reviews VALUES(102,11,101,8,9,'verified',now(),7,'source',
-  '{"sourceHash":"source","typeId":5,"revision":"dms-intake-review/2","sourceObject":{"id":"obj","version":"v1","lastModified":"2026-11-01T00:00:00Z"},
-    "providerId":2,"model":"review","providerRevision":"2026-11-01T00:00:00.123457Z","verifiedFields":["test_field"],"reasons":[]}',32,2);
 UPDATE erp_private.ai_mod05_datasets SET reviewer=2;
 DO $$
 DECLARE cand jsonb; execution jsonb; detail jsonb;
@@ -168,6 +168,9 @@ BEGIN
   SELECT candidate-'providerExecution' INTO cand FROM erp_private.ai_mod05_evaluations WHERE id=1;
   execution:=erp_private.ai_mod05_resolve_pair(1,cand);
   IF execution IS NULL THEN RAISE EXCEPTION 'original receipt failed'; END IF;
+  IF erp_private.ai_mod05_resolve_pair(1,jsonb_set(cand,'{promptVersion}','"v3.8-source-dates"')) IS NULL
+     OR erp_private.ai_mod05_resolve_pair(1,jsonb_set(cand,'{promptVersion}','"v3.9-evidence-roles"')) IS NOT NULL THEN
+    RAISE EXCEPTION 'historical review accepted a different fill contract'; END IF;
   INSERT INTO erp_private.ai_mod05_evaluations(id,dataset_id,candidate,result,observations,actor,state)
     VALUES(2,1,cand||jsonb_build_object('providerExecution',execution),erp_private.ai_mod05_score(NULL,NULL,NULL,NULL),'[]',3,'draft');
   PERFORM set_config('fixture.actor','4',false);
@@ -194,11 +197,38 @@ UPDATE erp_private.dms_intake_agent_reviews SET receipt=receipt||jsonb_build_obj
   'physicalEvidence','{"revision":"eid-physical-original/1","sourceHash":"source","fields":{"emirates_id_number":{"side":"front"}}}'::jsonb,
   'verifiedFields','["emirates_id_number"]'::jsonb);
 DO $$
-DECLARE cand jsonb;
+DECLARE cand jsonb; runtime jsonb; execution jsonb; detail jsonb;
 BEGIN
   SELECT candidate-'providerExecution' INTO cand FROM erp_private.ai_mod05_evaluations WHERE id=2;
-  IF erp_private.ai_mod05_resolve_pair(1,cand) IS NULL THEN RAISE EXCEPTION 'new review witness unavailable'; END IF;
+  runtime:=jsonb_set(cand,'{promptVersion}','"v3.9-evidence-roles"');
+  IF erp_private.ai_mod05_resolve_pair(1,cand) IS NOT NULL OR erp_private.ai_mod05_resolve_pair(1,runtime) IS NOT NULL
+    THEN RAISE EXCEPTION 'new review accepted old job and publication'; END IF;
+  UPDATE public.dms_ai_extraction_jobs SET prompt_version='v3.9-evidence-roles';
+  IF erp_private.ai_mod05_resolve_pair(1,runtime) IS NOT NULL THEN RAISE EXCEPTION 'old publication accepted'; END IF;
+  UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_set(raw_response_json,'{dmsFourFill,promptVersion}','"v3.9-evidence-roles"');
+  IF erp_private.ai_mod05_resolve_pair(1,cand) IS NULL THEN RAISE EXCEPTION 'preparation baseline unavailable'; END IF;
+  IF erp_private.ai_mod05_resolve_pair(1,jsonb_set(cand,'{promptVersion}','"v3.8-source-dates"')) IS NOT NULL
+    THEN RAISE EXCEPTION 'new review accepted a historical extraction candidate'; END IF;
+  execution:=erp_private.ai_mod05_resolve_pair(1,runtime);
+  IF execution IS NULL THEN RAISE EXCEPTION 'new review witness unavailable'; END IF;
+  IF erp_private.ai_mod05_recurring_evaluation_current(2,8,9) IS NOT FALSE
+    THEN RAISE EXCEPTION 'historical approval transferred to a new review'; END IF;
+  INSERT INTO erp_private.ai_mod05_evaluations(id,dataset_id,candidate,result,observations,actor,state)
+    VALUES(3,1,runtime||jsonb_build_object('providerExecution',execution),erp_private.ai_mod05_score(NULL,NULL,NULL,NULL),'[]',3,'draft');
+  PERFORM set_config('fixture.actor','4',false);
+  detail:=public.ai_mod05_review_evidence(3);
+  PERFORM public.ai_mod05_approve_evidence(3,detail->>'evidenceDigest');
+  IF erp_private.ai_mod05_recurring_evaluation_current(3,8,9) IS NOT TRUE
+    THEN RAISE EXCEPTION 'approved current prompt unavailable'; END IF;
+  UPDATE public.dms_ai_extraction_jobs SET prompt_version='v3.8-source-dates';
+  IF erp_private.ai_mod05_recurring_evaluation_current(3,8,9) IS NOT FALSE
+    THEN RAISE EXCEPTION 'current approval survived historical job substitution'; END IF;
+  UPDATE public.dms_ai_extraction_jobs SET prompt_version='v3.9-evidence-roles';
+  UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,'{revision}','"dms-intake-review/2"');
+  IF erp_private.ai_mod05_recurring_evaluation_current(3,8,9) IS NOT FALSE
+    THEN RAISE EXCEPTION 'current approval survived a review downgrade'; END IF;
+  UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,'{revision}','"dms-intake-review/3"');
   UPDATE erp_private.dms_intake_agent_reviews SET receipt=jsonb_set(receipt,'{sourceObject,lastModified}','"2026-11-01T00:00:00.000001Z"');
   IF erp_private.ai_mod05_resolve_pair(1,cand) IS NOT NULL THEN RAISE EXCEPTION 'changed source object accepted'; END IF;
 END $$;
-SELECT 'Fresh Review version and changed object checks passed' AS outcome;
+SELECT 'Fresh Review prompt, approval isolation and changed object checks passed' AS outcome;

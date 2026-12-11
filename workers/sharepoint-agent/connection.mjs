@@ -17,7 +17,9 @@ function registeredControlMatcher(env, config) {
   const raw = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS;
   const checksum = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256;
   if (raw === undefined && checksum === undefined) {
-    if (env.DMS_HR_INVENTORY_ENABLED === '1') throw new ConnectionError('source_exclusion_registry_required');
+    if (env.DMS_HR_INVENTORY_ENABLED === '1' || (config.scopedDelta && config.intakeScope === 'hr_root')) {
+      throw new ConnectionError('source_exclusion_registry_required');
+    }
     return null;
   }
   const invalid = () => new ConnectionError('source_exclusion_registry_invalid');
@@ -122,7 +124,12 @@ export function readConnectionConfig(env, { intakeOnly = false } = {}) {
         env.GRAPH_HR_ROOT_FOLDER_ID !== undefined || env.GRAPH_CATALOG_FOLDER_ID !== undefined) {
       throw new ConnectionError('dms_intake_scope_invalid');
     }
-    checkIntakeScope(config, false);
+    const scopedDelta = env.DMS_FOUR_WORKER_SCOPED_DELTA;
+    if (scopedDelta !== undefined && scopedDelta !== 'false' && scopedDelta !== 'true') {
+      throw new ConnectionError('invalid_DMS_FOUR_WORKER_SCOPED_DELTA');
+    }
+    if (scopedDelta === 'true') config.scopedDelta = true;
+    checkIntakeScope(config, config.scopedDelta === true);
     const registry = registeredControlMatcher(env, config);
     if (registry) {
       config.isRegisteredControlVersion = registry.matches;
@@ -154,6 +161,54 @@ function isDeltaCursor(value, driveId, graphOrigin) {
   }
 }
 
+// Keep returned URLs opaque, but bind every saved, intermediate and terminal
+// token to the same folder. Never accept an anchor reset as a continuation.
+function isFolderDeltaCursor(value, config, origin, terminal) {
+  if (typeof value !== 'string' || Buffer.byteLength(value) > 32768 || value.includes('#')) return false;
+  try {
+    const url = new URL(value);
+    if (url.origin !== origin || url.username || url.password || value.split('?', 1)[0] !== origin + url.pathname) return false;
+    const parts = url.pathname.split('/');
+    if (parts.length !== 7 || parts[1] !== 'v1.0' || parts[2] !== 'drives' || decodeURIComponent(parts[3]) !== config.driveId ||
+        parts[4] !== 'items' || decodeURIComponent(parts[5]) !== config.sourceId) return false;
+    const action = decodeURIComponent(parts[6]);
+    const match = /^delta\(token=(?:'([^']+)'|([^'()]+))\)$/.exec(action);
+    if (action !== 'delta' && !match) return false;
+    let token = match?.[1] ?? match?.[2];
+    const seen = new Set();
+    for (const [name, content] of url.searchParams) {
+      const key = name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (key === '$select' || key === '$top') continue;
+      if (token !== undefined || !(key === 'token' || (terminal !== false && key === '$deltatoken') ||
+          (terminal !== true && (key === '$skiptoken' || key === 'skiptoken')))) return false;
+      token = content;
+    }
+    return Boolean(token?.trim()) && !/^'?latest'?$/i.test(token.trim());
+  } catch {
+    return false;
+  }
+}
+
+// A deletion can lack a parent. Reject any supplied conflicting identity before
+// treating the ID as a tombstone, including the GUID-only parent site form.
+function assertScopedIdentity(item, config) {
+  const parent = item?.parentReference;
+  const ids = item?.sharepointIds;
+  const [host, site, web] = config.siteId.split(',');
+  const mismatch = (value, ...expected) => value != null &&
+    (typeof value !== 'string' || !expected.includes(value.toLowerCase()));
+  if ((parent?.driveId != null && parent.driveId !== config.driveId) || mismatch(parent?.siteId, config.siteId, site) ||
+      mismatch(ids?.tenantId, config.tenantId.toLowerCase()) || mismatch(ids?.siteId, site) || mismatch(ids?.webId, web)) {
+    throw new ConnectionError('delta_item_mismatch');
+  }
+  if (ids?.siteUrl != null) {
+    const url = typeof ids.siteUrl === 'string' && URL.canParse(ids.siteUrl) && new URL(ids.siteUrl);
+    if (!url || url.origin !== 'https://' + host || url.username || url.password) throw new ConnectionError('delta_item_mismatch');
+  }
+}
+
 function folderMatchesSite(folder, expectedSite) {
   const reference = folder?.parentReference?.siteId?.toLowerCase();
   if (reference === expectedSite) return true;
@@ -172,15 +227,22 @@ function folderMatchesSite(folder, expectedSite) {
 export function createSharePointConnection(config, { fetch = globalThis.fetch, now = Date.now, loopbackOrigin, fourWorkerIntake = false } = {}) {
   const reconciliationLimit = fourWorkerIntake === true ? maxDmsIntakeBytes : maxApprovedBytes;
   const fixtureOrigin = loopbackOrigin === undefined ? null : readLoopbackOrigin(loopbackOrigin);
-  // Only the loopback rehearsal may omit an explicit Intake scope.
-  checkIntakeScope(config, fourWorkerIntake && !fixtureOrigin);
+  const scopedDelta = config.scopedDelta === true;
+  if (scopedDelta && (fourWorkerIntake !== true || !config.siteId)) throw new ConnectionError('dms_intake_scope_invalid');
+  // Only a legacy loopback rehearsal may omit an explicit Intake scope.
+  checkIntakeScope(config, scopedDelta || (fourWorkerIntake && !fixtureOrigin));
   const hrRoot = config.intakeScope === 'hr_root';
+  if (scopedDelta && hrRoot && (typeof config.isRegisteredControlVersion !== 'function' ||
+      !Array.isArray(config.registeredControlVersions))) throw new ConnectionError('source_exclusion_registry_required');
   const reserved = new Set([config.indexId, config.catalogId].filter(Boolean));
   const graphOrigin = fixtureOrigin ?? microsoftGraphOrigin;
   const downloadOrigin = fixtureOrigin ?? 'https://algtnet.sharepoint.com';
   let cachedToken;
   const tokenURL = `${fixtureOrigin ?? 'https://login.microsoftonline.com'}/${config.tenantId}/oauth2/v2.0/token`;
   const driveURL = `${graphOrigin}/v1.0/drives/${config.driveId}`;
+  const deltaURL = scopedDelta ? `${driveURL}/items/${config.sourceId}/delta` : `${driveURL}/root/delta`;
+  const validDeltaCursor = (cursor, terminal) => scopedDelta
+    ? isFolderDeltaCursor(cursor, config, graphOrigin, terminal) : isDeltaCursor(cursor, config.driveId, graphOrigin);
 
   async function request(stage, url, options) {
     let response;
@@ -231,6 +293,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const selection = 'id,name,folder,parentReference' + (config.siteId ? ',sharepointIds' : '') +
       (config.intakeScope ? ',remoteItem' : '');
     const folder = await get(`${stage}_metadata`, `${driveURL}/items/${id}?$select=${selection}`, signal);
+    if (scopedDelta) assertScopedIdentity(folder, config);
     if (folder?.id !== id || !folder.folder || folder.parentReference?.driveId !== config.driveId ||
         (config.siteId && !folderMatchesSite(folder, config.siteId)) || (config.intakeScope && folder.remoteItem) ||
         (parent && (folder.parentReference.id !== parent || (!hrRoot && folder.name !== '_AgentIndex')))) {
@@ -255,9 +318,11 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   async function readItem(id, signal, strictPermission = false, controlMetadata = false) {
     try {
-      const selection = 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (controlMetadata ? ',root,deleted' : '');
+      const selection = 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (controlMetadata ? ',root,deleted' : '') +
+        (scopedDelta ? ',sharepointIds' : '');
       const item = await get('delta_item', `${driveURL}/items/${id}?$select=${selection}`, signal);
       if (item?.id !== id) throw new ConnectionError('delta_item_mismatch');
+      if (scopedDelta) assertScopedIdentity(item, config);
       return item;
     } catch (error) {
       if (error instanceof ConnectionError && (error.message === 'delta_item_http_404' ||
@@ -267,20 +332,34 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   }
 
   async function readDeltaPage(cursor, shutdown) {
-    if (cursor !== null && !isDeltaCursor(cursor, config.driveId, graphOrigin)) throw new ConnectionError('delta_cursor_invalid');
+    if (cursor !== null && !validDeltaCursor(cursor)) throw new ConnectionError('delta_cursor_invalid');
     const deadline = AbortSignal.timeout(90_000);
     const signal = shutdown ? AbortSignal.any([deadline, shutdown]) : deadline;
-    const initial = new URLSearchParams({ token: 'latest', $top: '50', $select: 'id,parentReference,deleted' });
-    const result = await get('delta_page', cursor ?? `${driveURL}/root/delta?${initial}`, signal);
+    const initial = new URLSearchParams({ token: 'latest', $top: '50',
+      $select: 'id,parentReference,deleted' + (scopedDelta ? ',folder,remoteItem,package,sharepointIds' : '') });
+    const result = await get('delta_page', cursor ?? `${deltaURL}?${initial}`, signal);
     const next = result?.['@odata.nextLink'];
     const final = result?.['@odata.deltaLink'];
     const continuation = next ?? final;
     if (!Array.isArray(result?.value) || result.value.length > 512 ||
-        (next != null && (final != null || continuation === cursor)) || !isDeltaCursor(continuation, config.driveId, graphOrigin) ||
-        (cursor === null && (result.value.length !== 0 || next != null))) {
+        (next != null && (final != null || continuation === cursor)) || !validDeltaCursor(continuation, next == null)) {
       throw new ConnectionError('delta_page_invalid');
     }
-    return { entries: result.value, cursor: continuation, more: next != null, signal };
+    let entries = result.value;
+    if (scopedDelta) {
+      for (const entry of entries) {
+        assertScopedIdentity(entry, config);
+        if (entry?.id === config.sourceId && (!entry.folder || typeof entry.folder !== 'object' ||
+            Array.isArray(entry.folder) || entry.deleted || entry.remoteItem || entry.package || entry.file)) {
+          throw new ConnectionError('delta_page_invalid');
+        }
+      }
+      // Only a terminal latest anchor may echo the verified folder itself.
+      // During the walk any change, even to the folder, keeps the window open.
+      if (cursor === null && entries.length === 1 && entries[0]?.id === config.sourceId) entries = [];
+    }
+    if (cursor === null && (entries.length || next != null)) throw new ConnectionError('delta_page_invalid');
+    return { entries, cursor: continuation, more: next != null, signal };
   }
 
   async function inventoryWindowUnchanged(cursor, shutdown) {
@@ -476,7 +555,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
     if (!ancestors.includes(rootId) || (hrRoot && rootId !== config.sourceId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const base = new URL(`${driveURL}/items/${folderId}/children`);
-    const selection = new URLSearchParams({ $top: '25', $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' });
+    const selection = new URLSearchParams({ $top: '25',
+      $select: 'id,name,folder,file,remoteItem,parentReference,eTag,cTag,size' + (scopedDelta ? ',sharepointIds' : '') });
     function verifyCursor(value) {
       let url;
       try {
@@ -505,6 +585,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     }
     const entries = [];
     for (const child of data.value) {
+      if (scopedDelta) assertScopedIdentity(child, config);
       if (!itemId.test(child?.id ?? '') || child.parentReference?.id !== folderId ||
           child.parentReference.driveId !== config.driveId || ancestors.includes(child.id)) {
         throw new ConnectionError('reconciliation_child_out_of_scope');
@@ -681,6 +762,11 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       return readApprovedPdf(id, etag, signal, version);
     },
     async probe() {
+      if (scopedDelta) {
+        await verifySource();
+        await readDeltaPage(null);
+        return { source: 'verified', ...(hrRoot ? { index: 'verified' } : {}), delta: 'verified' };
+      }
       await verifyFolders();
       const query = new URLSearchParams({ token: 'latest', $select: 'id,parentReference,deleted' });
       const delta = await get('delta_cursor', `${driveURL}/root/delta?${query}`);

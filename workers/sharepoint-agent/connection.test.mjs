@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { createSharePointConnection, readConnectionConfig } from './connection.mjs';
+import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
 
 const env = {
   GRAPH_TENANT_ID: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
@@ -435,8 +437,8 @@ test('live Intake requires a matching root pin and never downgrades a partial HR
   }
 });
 
-function hrFixture() {
-  const config = readConnectionConfig(hrEnv, { intakeOnly: true });
+function hrFixture(settings = hrEnv) {
+  const config = readConnectionConfig(settings, { intakeOnly: true });
   const { sourceId, indexId, driveId, siteId } = config;
   const catalogId = hrEnv.GRAPH_CATALOG_FOLDER_ID;
   const parent = id => ({ id, driveId, siteId });
@@ -446,12 +448,14 @@ function hrFixture() {
   const rows = [folder(sourceId, 'library'), folder(indexId, sourceId), folder(catalogId, sourceId),
     folder('sibling', sourceId), folder('nested', sourceId), file('leaf', 'nested'), file('visible', sourceId)];
   const items = new Map(rows.map(entry => [entry.id, entry]));
-  const f = { items, parent, sourceId, reserved: [indexId, catalogId], listings: [], downloads: 0 };
+  const f = { config, items, parent, sourceId, reserved: [indexId, catalogId], listings: [], requests: [], downloads: 0 };
   f.graph = createSharePointConnection(config, { fourWorkerIntake: true, fetch: async input => {
     const url = new URL(input);
     if (url.hostname === 'login.microsoftonline.com') {
       return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
     }
+    f.requests.push(url.href);
+    if (f.delta && url.pathname.includes('/delta')) return f.delta(url);
     if (url.href === cursor) {
       return Response.json({ value: rows.map(({ id }) => ({ id })), '@odata.deltaLink': cursor.replace('opaque', 'next') });
     }
@@ -475,6 +479,164 @@ function hrFixture() {
     size: pngBytes.length, ancestors: ['nested', sourceId] }, sourceId);
   return f;
 }
+
+const folderDelta = root + '/items/' + hrEnv.GRAPH_SOURCE_FOLDER_ID + '/delta';
+function scopedSettings() {
+  const registry = JSON.stringify({
+    completeInventory: true, unconfirmedTestNameCount: 0,
+    scope: { tenantId: hrEnv.GRAPH_TENANT_ID, siteId: fixtureSite, driveId: hrEnv.GRAPH_DRIVE_ID,
+      sourceId: hrEnv.GRAPH_SOURCE_FOLDER_ID },
+    reservedSubtrees: [{ role: '_agentindex', itemId: hrEnv.GRAPH_INDEX_FOLDER_ID },
+      { role: '_document_catalog', itemId: hrEnv.GRAPH_CATALOG_FOLDER_ID }],
+    testItems: [{ itemId: 'visible', version: 'e:v1', caseId: 1 }],
+  });
+  return { ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: 'true', DMS_FOUR_WORKER_SOURCE_EXCLUSIONS: registry,
+    DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256: createHash('sha256').update(registry).digest('hex') };
+}
+
+test('folder delta requires explicit Intake opt-in, a pinned source and registered HR controls', async () => {
+  for (const flag of [undefined, 'false']) {
+    const f = hrFixture({ ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: flag });
+    await f.graph.readChangePage(cursor);
+    assert.equal(f.requests[0], cursor);
+    await assert.rejects(f.graph.readChangePage(folderDelta + '?token=foreign'), /delta_cursor_invalid/);
+  }
+  for (const flag of ['1', 'TRUE', '', true]) {
+    assert.throws(() => hrFixture({ ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: flag }), /invalid_DMS_FOUR_WORKER_SCOPED_DELTA/);
+  }
+  assert.throws(() => hrFixture({ ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: 'true' }), /source_exclusion_registry_required/);
+  const scoped = readConnectionConfig(scopedSettings(), { intakeOnly: true });
+  assert.throws(() => createSharePointConnection(scoped), /dms_intake_scope_invalid/);
+  assert.throws(() => createSharePointConnection({ ...scoped, isRegisteredControlVersion: undefined },
+    { fourWorkerIntake: true }), /source_exclusion_registry_required/);
+  assert.throws(() => createSharePointConnection({ ...scoped, intakeScope: undefined, pinnedRootId: undefined },
+    { fourWorkerIntake: true, loopbackOrigin: 'http://localhost:10000' }), /dms_intake_scope_invalid/);
+});
+
+test('folder delta probe verifies the pilot alone, and cannot switch to the drive or a foreign source', async () => {
+  const f = hrFixture({ ...pilotEnv, GRAPH_INDEX_FOLDER_ID: undefined, DMS_FOUR_WORKER_SCOPED_DELTA: 'true' });
+  f.delta = () => Response.json({ value: [], '@odata.deltaLink': folderDelta + '?token=pilot' });
+  assert.deepEqual(await f.graph.probe(), { source: 'verified', delta: 'verified' });
+  assert.deepEqual(f.requests.map(link => new URL(link).pathname), [
+    new URL(folderDelta).pathname.replace('/delta', ''), new URL(folderDelta).pathname,
+  ]);
+  assert.equal(new URL(f.requests[1]).searchParams.get('token'), 'latest');
+  f.items.get(f.sourceId).sharepointIds = { webId: 'foreign' };
+  await assert.rejects(f.graph.probe(), /delta_item_mismatch/);
+  assert.equal(f.requests.length, 3);
+});
+
+test('folder-only Intake anchors, walks, checks the window and resumes changes under the same root', async () => {
+  const f = hrFixture(scopedSettings());
+  const anchor = folderDelta + '?token=initial';
+  const next = folderDelta + '?%24skipToken=opaque%2Bpart%2Fvalue';
+  const end = folderDelta + '?$deltatoken=finished';
+  const log = [];
+  f.delta = url => {
+    log.push(url.href);
+    assert.equal(url.origin + url.pathname, folderDelta);
+    if (url.searchParams.get('token') === 'latest') {
+      return Response.json({ value: [f.items.get(f.sourceId)], '@odata.deltaLink': anchor });
+    }
+    if (log.length <= 3) return Response.json({ value: [], '@odata.deltaLink': anchor });
+    if (url.href === anchor) return Response.json({ '@odata.nextLink': next, value: [
+      { id: 'leaf', deleted: {} }, { id: 'leaf' }, { id: 'visible' },
+      ...f.reserved.map(id => ({ id })), { id: 'gone' }, { id: 'gone', deleted: {} },
+    ] });
+    assert.equal(url.href, next);
+    return Response.json({ value: [{ id: 'leaf' }], '@odata.deltaLink': end });
+  };
+  const adapter = createDmsFourIntakeAdapter({ graph: f.graph, config: {
+    ...f.config, authUserId: env.GRAPH_TENANT_ID, companyId: 1, branchId: 2,
+  } });
+  const scan = checkpoint => adapter.scan({ checkpoint, fence: async () => true });
+  const seen = [];
+  let checkpoint = null;
+  for (let i = 0; i < 4; i++) {
+    const page = await scan(checkpoint);
+    seen.push(...page.changes.map(row => [row.id, row.kind]));
+    checkpoint = page.checkpoint;
+    if (checkpoint.mode === 'delta') break;
+  }
+  assert.deepEqual(seen, [['leaf', 'file'], ['visible', 'unsupported']]);
+  assert.equal(checkpoint.fullInventoryIncomplete, false);
+  assert.equal(checkpoint.deltaCursor, anchor);
+  assert.deepEqual(log.slice(1), [anchor, anchor]);
+  const changed = await scan(checkpoint);
+  assert.equal(changed.checkpoint.deltaCursor, next);
+  assert.deepEqual(changed.changes.map(row => [row.id, row.kind]), [['leaf', 'file'], ['gone', 'unavailable']]);
+  assert.equal(changed.changes[1].reason, 'source_removed');
+  f.move(f.reserved[1]);
+  const moved = await scan(changed.checkpoint);
+  assert.equal(moved.checkpoint.deltaCursor, end);
+  assert.deepEqual(moved.changes, [{ id: 'leaf', kind: 'unavailable', reason: 'source_location_unconfirmed' }]);
+  assert.equal(f.downloads, 0);
+  assert.ok(f.requests.every(url => !url.includes('/root/delta')));
+});
+
+test('folder delta rejects cross-scope, ambiguous and reset cursors before dispatch or checkpointing', async () => {
+  const f = hrFixture(scopedSettings());
+  const bad = [cursor, folderDelta.replace('source-folder', 'sibling') + '?token=t',
+    folderDelta.replace('b!fixturedrive', 'wrong') + '?token=t', folderDelta.replace('graph.microsoft.com', 'elsewhere.invalid') + '?token=t',
+    folderDelta + '?token=latest', folderDelta + "(token='latest')", folderDelta + '?token=a&$skiptoken=b',
+    folderDelta + '?token=a&$expand=children', folderDelta + '?token=a#fragment', folderDelta + '?token=',
+    folderDelta + '?token=a&TOKEN=b', folderDelta + '?token=%27LATEST%27', folderDelta + '?token=a&$top=1&$top=2',
+    folderDelta + "(token='opaque')?token=other", folderDelta.replace('/delta', '/sibling/../delta') + '?token=t',
+    folderDelta.replace('https://', 'https://user@') + '?token=t', folderDelta + '?token=' + 'é'.repeat(16500)];
+  for (const link of bad) await assert.rejects(f.graph.readChangePage(link), /delta_cursor_invalid/);
+  assert.deepEqual(f.requests, []);
+  const saved = folderDelta + "(token='opaque')";
+  for (const link of [...bad, folderDelta + '?$skiptoken=intermediate']) {
+    f.delta = () => Response.json({ value: [], '@odata.deltaLink': link });
+    await assert.rejects(f.graph.readChangePage(saved), /delta_page_invalid/);
+  }
+  f.delta = () => Response.json({ value: [], '@odata.nextLink': saved });
+  await assert.rejects(f.graph.readChangePage(saved), /delta_page_invalid/);
+  f.delta = () => new Response(null, { status: 403 });
+  await assert.rejects(f.graph.readChangePage(null), /delta_page_http_403/);
+  assert.ok(f.requests.every(url => url.startsWith(folderDelta)));
+});
+
+test('a scoped anchor cannot drop records or accept a foreign deletion, and an expired token stays scoped', async () => {
+  const f = hrFixture(scopedSettings());
+  const saved = folderDelta + '?token=before';
+  for (const value of [[{ id: 'other' }], [{ id: f.sourceId, deleted: {} }], [f.items.get(f.sourceId), f.items.get('leaf')],
+    [{ id: f.sourceId, folder: 'invalid' }], [{ id: f.sourceId, folder: {}, remoteItem: {} }]]) {
+    f.delta = () => Response.json({ value, '@odata.deltaLink': saved });
+    await assert.rejects(f.graph.readChangePage(null), /delta_page_invalid/);
+  }
+  for (const identity of [{ parentReference: { driveId: 'foreign' } }, { parentReference: { siteId: 'foreign' } },
+    ...['tenantId', 'siteId', 'webId', 'siteUrl'].map(key => ({ sharepointIds: { [key]: 'foreign' } }))]) {
+    f.delta = () => Response.json({ value: [{ id: 'gone', deleted: {}, ...identity }], '@odata.deltaLink': saved });
+    await assert.rejects(f.graph.readChangePage(saved), /delta_item_mismatch/);
+  }
+  f.delta = url => url.href === saved ? new Response(null, { status: 410 })
+    : Response.json({ value: [], '@odata.deltaLink': folderDelta + '?token=fresh' });
+  const adapter = createDmsFourIntakeAdapter({ graph: f.graph, config: {
+    ...f.config, authUserId: env.GRAPH_TENANT_ID, companyId: 1, branchId: 2,
+  } });
+  const result = await adapter.scan({ checkpoint: { mode: 'delta', deltaCursor: saved, folders: [],
+    lastReconciledAt: Date.now() }, fence: async () => true });
+  assert.equal(result.checkpoint.deltaCursor, folderDelta + '?token=fresh');
+  assert.equal(result.checkpoint.fullInventory, true);
+  assert.deepEqual(result.checkpoint.folders, [{ id: f.sourceId, cursor: null }]);
+  assert.deepEqual(result.changes, []);
+  assert.ok(f.requests.every(url => !url.includes('/root/delta')));
+});
+
+test('folder delta keeps a changed walk incomplete and never publishes an orphan or foreign child', async () => {
+  const f = hrFixture(scopedSettings());
+  const saved = folderDelta + '?token=checkpoint';
+  f.delta = () => Response.json({ value: [f.items.get(f.sourceId)], '@odata.deltaLink': saved });
+  assert.equal(await f.graph.inventoryWindowUnchanged(saved), false);
+  f.items.get('leaf').parentReference = f.parent('absent');
+  f.delta = () => Response.json({ value: [{ id: 'leaf' }], '@odata.deltaLink': saved });
+  const changed = await f.graph.readChangePage(saved, undefined, { includeAllFiles: true });
+  assert.deepEqual(changed.changes, [{ id: 'leaf', kind: 'unavailable', reason: 'source_location_unconfirmed' }]);
+  f.items.get('visible').parentReference.siteId = 'foreign';
+  await assert.rejects(f.page(f.sourceId), /delta_item_mismatch/);
+  assert.equal(f.downloads, 0);
+});
 
 test('HR verifies both reserved folders as non-remote direct children on the pinned drive and site', async () => {
   await hrFixture().graph.verifySource();

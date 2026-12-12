@@ -38,19 +38,26 @@ export function isMonitorDuplicateSkip(event: AgentCenterMonitorEvent) {
 function eventLabel(event: AgentCenterMonitorEvent) {
   if (isMonitorDuplicateSkip(event)) return preUploadDuplicateLabel;
   if (event.kind === "retry") return eventLabels.retry;
+  if (event.kind === "blocked" && event.outcome === "retry") return "Held · retry unconfirmed";
+  if (event.stage === "review" && event.kind === "completed" && event.outcome === "accepted")
+    return "Review accepted · filing is a separate step";
+  if (event.stage === "lifecycle" && event.kind === "completed" && event.outcome === "clear")
+    return "Duplicate and renewal checks cleared";
   return (event.outcome && Object.hasOwn(confirmedOutcomes, event.outcome) ? confirmedOutcomes[event.outcome] : null)
     ?? eventLabels[event.kind];
 }
 
 const holdChecks = {
-  intake: "Check source access, file format and whether the original is already in DMS.",
-  ai_fill: "Check the retained original, document type and required fields before rerunning AI Fill.",
-  review: "Compare required fields and dates with the original pages and check the approval policy.",
-  lifecycle: "Compare identifiers and expiry dates with existing documents before filing or renewing.",
+  intake: "Check source access, file format, size and existing copies in DMS.",
+  ai_fill: "Check the retained original, extraction profile and required fields.",
+  review: "Verify the document type, required fields and date meanings against the original pages.",
+  lifecycle: "Verify who or what the document covers, then compare identifiers and dates with existing documents.",
 };
 
 function guidance(event: AgentCenterMonitorEvent) {
   if (event.kind === "retry") return "The worker queued a retry. No exact retry time is shown.";
+  if (event.stage === "ai_fill" && event.kind === "blocked" && event.outcome === "retry")
+    return "Check the last extraction job for the retained original before retrying. No retry is confirmed by this event.";
   if (event.outcome === "reconcile") return "Check the last recorded operation before retrying to avoid duplicate work.";
   if (event.kind === "blocked" || event.outcome === "held" || event.outcome === "correction_needed" || event.outcome === "failed") {
     return holdChecks[event.stage] + " No retry is confirmed by this event.";

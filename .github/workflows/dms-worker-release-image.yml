@@ -15,6 +15,11 @@ on:
     branches: [main]
 
 permissions: {}
+# Public repository. Pre-provision an inert private linux/amd64 image independently,
+# link ERP without inheriting public access and grant ERP Actions package write.
+# Never bootstrap a new package with the public repository's GITHUB_TOKEN.
+env:
+  WORKER_PACKAGE: erp-dms-worker-sealed-1251330804
 concurrency:
   group: dms-worker-private-release-${{ github.repository_id }}
   cancel-in-progress: false
@@ -24,21 +29,25 @@ defaults:
 
 jobs:
   registry-read:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/dms-worker-registry-compatibility-20261210' && github.repository == 'sameerfahmi1979-maker/ERP'
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    outputs:
+      package_id: ${{ steps.private.outputs.package_id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
       packages: read
     steps:
       - name: Verify package-specific discovery with a read-only token
+        id: private
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          # Keep the anonymous legacy marker outside the worker release namespace.
-          package="erp-dms-worker-private-$GITHUB_REPOSITORY_ID"
+          [[ "$WORKER_PACKAGE" == "erp-dms-worker-sealed-$GITHUB_REPOSITORY_ID" ]]
+          package="$WORKER_PACKAGE"
           path="$owner/$package"
           api="$GITHUB_API_URL/users/$owner/packages/container/$package"
           v2="https://ghcr.io/v2/$path"
@@ -49,10 +58,10 @@ jobs:
           verify_private() {
             local status
             status=$(metadata)
-            [[ "$status" == 200 ]] || { echo "::error::Exact package lookup returned $status"; exit 1; }
+            [[ "$status" == 200 ]] || { echo "::error::Private package lookup returned $status. Verify pre-provisioning and ERP Actions access."; exit 1; }
             jq -e --arg name "$package" --arg id "$GITHUB_REPOSITORY_ID" '
               .name == $name and .package_type == "container" and .visibility == "private" and
-              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
+              (.id | type == "number" and . > 0) and (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
               echo "::error::Private package visibility or repository association could not be verified."
               return 1
             }
@@ -65,6 +74,9 @@ jobs:
               token=$(jq -er '.token | select(length > 0)' "$scratch/anonymous")
               echo "::add-mask::$token"
               status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
+              if [[ -n "${1:-}" && ( "$status" == 401 || "$status" == 403 ) ]]; then
+                status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/manifests/$1")
+              fi
             fi
             [[ "$status" == 401 || "$status" == 403 ]] || {
               echo "::error::Anonymous registry access was not denied (HTTP $status). No worker may be published."
@@ -79,16 +91,12 @@ jobs:
             curl -sS -D "$scratch/$2.headers" -o "$scratch/$2" -w '%{http_code}' -H "Authorization: Bearer $bearer" \
               -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/json' "$v2/$1"
           }
-          state=$(metadata)
-          if [[ "$state" == 404 ]]; then
-            [[ "$(registry_read tags/list absent)" == 404 ]]
-            jq -e '.errors | length == 1 and .[0].code == "NAME_UNKNOWN"' "$scratch/absent" >/dev/null
-            echo "Confirmed missing package and denied anonymous access"
-          else
-            verify_private
-            [[ "$(registry_read tags/list tags)" == 200 ]]
-            echo "Confirmed private package and denied anonymous access"
-          fi
+          verify_private
+          [[ "$(registry_read tags/list tags)" == 200 ]]
+          jq -e '.tags | type == "array" and length > 0' "$scratch/tags" >/dev/null
+          package_id=$(jq -er '.id' "$scratch/package")
+          [[ "$package_id" =~ ^[1-9][0-9]*$ ]]
+          echo "package_id=$package_id" >> "$GITHUB_OUTPUT"
 
   gate:
     if: >-
@@ -165,7 +173,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: workers/sharepoint-agent
+          sparse-checkout: |
+            workers/sharepoint-agent
+            .github/workflows
+      - name: Test private package guards offline
+        run: node --test workers/sharepoint-agent/dms-release-privacy.test.mjs
       - &build
         name: Build the audited Dockerfile and fingerprint its installed files without running the application
         id: build
@@ -269,10 +281,11 @@ jobs:
           grep -q '"reason":"dms_four_worker_binding_required"' <<<"$rejected"
 
   publish:
-    needs: [gate, prove]
+    needs: [gate, prove, registry-read]
     if: >-
       github.event_name != 'push' && github.ref == 'refs/heads/main' &&
-      needs.gate.result == 'success' && needs.gate.outputs.release == 'true' && needs.prove.result == 'success'
+      needs.gate.result == 'success' && needs.gate.outputs.release == 'true' && needs.prove.result == 'success' &&
+      needs.registry-read.result == 'success'
     permissions:
       contents: read
       actions: read
@@ -314,6 +327,7 @@ jobs:
       - name: Verify a private GHCR namespace, publish one revision and read it back by digest
         env:
           GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ needs.registry-read.outputs.package_id }}
           CHECKS: ${{ needs.gate.outputs.checks }}
           INTAKE: ${{ steps.build.outputs.intake }}
           TREE: ${{ steps.build.outputs.tree }}
@@ -322,8 +336,8 @@ jobs:
           umask 077
           repo="repos/$GITHUB_REPOSITORY"
           owner=${GITHUB_REPOSITORY_OWNER,,}
-          # Keep the anonymous legacy marker outside the worker release namespace.
-          package="erp-dms-worker-private-$GITHUB_REPOSITORY_ID"
+          [[ "$WORKER_PACKAGE" == "erp-dms-worker-sealed-$GITHUB_REPOSITORY_ID" ]]
+          package="$WORKER_PACKAGE"
           path="$owner/$package"
           image="ghcr.io/$path"
           tag="sha-$GITHUB_SHA"
@@ -344,19 +358,21 @@ jobs:
           gh api "$repo" | jq -e --arg id "$GITHUB_REPOSITORY_ID" '
             (.id | tostring) == $id and .owner.type == "User" and .default_branch == "main"' >/dev/null
 
-          # Container packages for a personal owner start private, independently of repository visibility.
-          # https://docs.github.com/packages/working-with-a-github-packages-registry/working-with-the-container-registry
           metadata() {
             curl -sS -o "$scratch/package" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$api"
           }
           verify_private() {
             local status
             status=$(metadata)
-            [[ "$status" == 200 ]] || { echo "::error::Exact package lookup returned $status"; exit 1; }
+            [[ "$status" == 200 ]] || { echo "::error::Private package lookup returned $status. Verify pre-provisioning and ERP Actions access."; exit 1; }
             jq -e --arg name "$package" --arg id "$GITHUB_REPOSITORY_ID" '
               .name == $name and .package_type == "container" and .visibility == "private" and
-              (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
+              (.id | type == "number" and . > 0) and (.repository.id | tostring) == $id' "$scratch/package" >/dev/null || {
               echo "::error::Private package visibility or repository association could not be verified."
+              return 1
+            }
+            [[ "$(jq -er '.id' "$scratch/package")" == "$PACKAGE_ID" ]] || {
+              echo "::error::Package identity changed since read-only preflight."
               return 1
             }
           }
@@ -368,6 +384,9 @@ jobs:
               token=$(jq -er '.token | select(length > 0)' "$scratch/anonymous")
               echo "::add-mask::$token"
               status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/tags/list")
+              if [[ -n "${1:-}" && ( "$status" == 401 || "$status" == 403 ) ]]; then
+                status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$v2/manifests/$1")
+              fi
             fi
             [[ "$status" == 401 || "$status" == 403 ]] || {
               echo "::error::Anonymous registry access was not denied (HTTP $status). No worker may be published."
@@ -385,48 +404,7 @@ jobs:
           }
           deny_anonymous
           registry_token
-          state=$(metadata)
-          if [[ "$state" == 404 ]]; then
-            # Actions can address this exact package but cannot enumerate the account.
-            # A metadata 404 alone does not mean absent. Require the authenticated registry
-            # to say NAME_UNKNOWN and an anonymous pull to be denied before the inert marker.
-            echo 'Checking exact package absence'
-            absent_status=$(registry_read tags/list absent)
-            [[ "$absent_status" == 404 ]] || { echo "::error::Unexpected registry status $absent_status"; exit 1; }
-            jq -e '.errors | length == 1 and .[0].code == "NAME_UNKNOWN"' "$scratch/absent" >/dev/null
-            deny_anonymous
-            # Establish visibility using only a fixed, inert file. No checkout files enter this context.
-            mkdir "$scratch/empty"
-            printf 'private package visibility check\n' > "$scratch/empty/visibility"
-            marker="$image:visibility-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            printf 'FROM scratch\nCOPY visibility /visibility\n' |
-              docker buildx build --load --network none --provenance=false --sbom=false --tag "$marker" -f - "$scratch/empty"
-            docker image inspect "$marker" | jq -e '.[0] | (.RootFS.Layers | length) == 1 and
-              (.Config.Entrypoint // [] | length) == 0 and (.Config.Cmd // [] | length) == 0 and
-              (.Config.Labels // {} | length) == 0' >/dev/null
-            cid=$(docker create --entrypoint /inert --network none "$marker")
-            docker cp "$cid:/visibility" "$scratch/check"
-            docker rm "$cid" >/dev/null
-            cmp "$scratch/empty/visibility" "$scratch/check"
-            verify_main
-            deny_anonymous
-            [[ "$(metadata)" == 404 ]]
-            [[ "$(registry_read tags/list absent)" == 404 ]]
-            jq -e '.errors | length == 1 and .[0].code == "NAME_UNKNOWN"' "$scratch/absent" >/dev/null
-            echo 'Publishing the fixed marker only'
-            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-            docker push "$marker"
-            for wait in 1 2 4 8 16 30; do
-              state=$(metadata)
-              if [[ "$state" == 200 ]] && jq -e '.visibility == "private" and .repository.id != null' "$scratch/package" >/dev/null; then break; fi
-              if [[ "$state" != 404 && "$state" != 200 ]]; then break; fi
-              sleep "$wait"
-            done
-          elif [[ "$state" != 200 ]]; then
-            echo "::error::Package metadata lookup returned HTTP $state"
-            exit 1
-          fi
-
+          [[ "$PACKAGE_ID" =~ ^[1-9][0-9]*$ ]]
           echo 'Verifying exact package visibility, repository binding and anonymous denial'
           # Never send worker layers until both the package and authenticated registry reads agree.
           verify_private
@@ -440,12 +418,14 @@ jobs:
           docker pull --platform linux/amd64 "$image:$witness"
           docker tag dms-ci "$image:$tag"
           verify_main
-          deny_anonymous
+          deny_anonymous "$witness"
           verify_private
           # Never overwrite a prior publication. A retry may adopt only the identical tested image.
           collision=$(registry_read "manifests/$tag" collision)
           if [[ "$collision" == 404 ]]; then
             jq -e '.errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN"' "$scratch/collision" >/dev/null
+            verify_private
+            deny_anonymous "$witness"
             echo 'Publishing the verified worker'
             docker push "$image:$tag" 2>&1 | tee "$scratch/push"
             expected=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}) size: [0-9]+.*$/\1/p' "$scratch/push" | sort -u)
@@ -508,12 +488,12 @@ jobs:
           [[ "$(docker image inspect --format '{{.Id}}' "$pin")" == "$local_id" ]]
           verify_main
           verify_private
-          deny_anonymous
+          deny_anonymous "$digest"
           echo "Verified private worker manifest $digest"
           jq -n --arg commit "$GITHUB_SHA" --arg image "$pin" --arg intake "$INTAKE" --arg tree "$TREE" \
-            --arg checks "$CHECKS" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg packageId "$PACKAGE_ID" --arg checks "$CHECKS" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{sourceCommit:$commit,workerImage:$image,intakeArtifactSha256:$intake,installationSha256:$tree,
-              visibility:"private",engineeringRun:$checks,releaseRun:$run,releaseAttempt:$attempt}' \
+              visibility:"private",packageId:$packageId,anonymousPullDenied:true,engineeringRun:$checks,releaseRun:$run,releaseAttempt:$attempt}' \
               > "$RUNNER_TEMP/worker-release.json"
           {
             echo '### Verified private worker image'

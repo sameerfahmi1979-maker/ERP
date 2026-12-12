@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { ERPCombobox } from "@/components/erp/combobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,6 +19,32 @@ const layouts = [
   { value: "emirates-id/L3-scan-unlinked", label: "Emirates ID · L3 scan without an employee link" },
 ] satisfies { value: Layout; label: string }[];
 const option = ({ id, name }: Choice) => ({ value: id, label: name });
+
+// The native preview currently identifies blockers by exact messages. They are
+// display hints only. The original blocker list still controls issuance.
+const baselineReason = "Qualify the profile baseline with original evidence, provider execution and independent Quality review.";
+const candidateReason = "Complete an independently reviewed provider evaluation with matching current providers.";
+const filingActions = new Map([
+  ["Choose a retained intake in the current branch and source checkpoint.",
+    "Choose an existing intake from this branch whose original is still available in the monitored folder. Check its source in Agent Center."],
+  ["Assign an active independent Review worker for this branch.",
+    "Ask the administrator to assign a separate active Review worker to this branch. The worker cannot be the filing owner."],
+  ["The current owner cannot receive filing notices.",
+    "Ask the administrator to verify your account and filing notice permissions for this branch."],
+  ["Activate a current Emirates ID profile.",
+    "In Document Types, verify the active Emirates ID preparation profile and its approved evaluation before checking again."],
+  ["Reconcile the existing service revision before issuing another.",
+    "Check the scope and expiry of the existing revision before replacing it. Revoke it only if filing under that revision should stop."],
+  ["Publish a branch filing policy for this profile with a separate publisher.",
+    "In Policies, save a draft for this branch with action dms.document.file, type EMIRATES_ID and the current AI Fill profile hash. A different Global Admin must publish it."],
+  [baselineReason,
+    "In AI Quality, verify the baseline against the originals and recorded provider execution. Have a separate reviewer approve the dataset and baseline."],
+  [candidateReason,
+    "In AI Quality, compare a second evaluation against the baseline using the current AI Fill and Review providers. Request independent approval."],
+  ["Refresh the current branch and Quality evidence.",
+    "Recheck the branch, worker assignment and AI Quality evidence against the current profile, then check filing requirements again."],
+]);
+const unknownAction = "An unrecognized check blocked filing. Ask the administrator to verify the deployed filing rules before retrying.";
 
 export default function DmsRecurringAuthorization({ companies, branches }: {
   companies: Choice[]; branches: (Choice & { companyId: number })[];
@@ -116,12 +143,18 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
     <h2 className="text-lg font-semibold">Recurring DMS filing authority</h2>
     <p>Authorize one Emirates ID layout for a branch. The ERP checks the published policy and both independent Quality evaluations. Manage worker schedules in Agent Center.</p>
     {check && receipt === null && <div className="space-y-2 rounded-lg border p-3" role="status">
-      {check.revision && <p className="break-all">Profile revision for policy publication <code>{check.revision}</code></p>}
-      {!!check.blockers.length && <ul className="list-disc space-y-1 pl-5">
-        {check.blockers.map((reason, index) => <li key={index}>{reason}</li>)}
-      </ul>}
+      {!!check.blockers.length && <>
+        <h3 className="font-semibold">Before issuing filing authority</h3>
+        <ul className="list-disc space-y-1 pl-5">
+          {Array.from(new Set(check.blockers.map(reason => filingActions.get(reason) ?? unknownAction)))
+            .map(action => <li key={action}>{action}</li>)}
+        </ul>
+        {check.blockers.some(reason => reason === baselineReason || reason === candidateReason) &&
+          <Link className="inline-block underline" href="/admin/ai/data-quality" prefetch={false}>Open AI Quality</Link>}
+      </>}
+      {check.revision && <p className="break-all">AI Fill profile hash <code>{check.revision}</code></p>}
       {check.active !== null && !request && <>
-        <p>Active filing authority · Revision {check.active}</p>
+        <p>Existing filing authority · Revision {check.active}</p>
         <Button type="button" variant="outline" onClick={() => {
           if (check.active !== null) setRequest({ intent: "revoke", operation: crypto.randomUUID(), revision: check.active });
         }}>Review revocation</Button>

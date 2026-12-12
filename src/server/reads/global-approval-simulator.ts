@@ -7,7 +7,8 @@ export async function readApprovalCoverage(forExport = false) {
   try {
     const ctx = await getAuthContext();
     if (!isGlobalAdmin(ctx) || !ctx.roleAssignments?.some(a =>
-      a.roleCode === "system_admin" && a.ownerCompanyId === null && a.branchId === null)
+      a.roleCode === "system_admin" && Number.isSafeInteger(a.roleId) && a.roleId > 0 &&
+      a.ownerCompanyId === null && a.branchId === null)
       || (forExport && !hasGlobalPermission(ctx, "reports.export"))) return { status: "denied" as const };
     const db = await createClient();
     const { data, error } = await db.rpc("global_approval_simulator");

@@ -1,7 +1,7 @@
 "use server";
 
 import { approvalActions } from "@/lib/global-approvals/registry";
-import { compareRoutes, scenarioSchema } from "@/lib/global-approvals/simulator";
+import { compareRoutes, scenarioSchema, simulationNotice } from "@/lib/global-approvals/simulator";
 import { readApprovalCoverage } from "@/server/reads/global-approval-simulator";
 import { getGlobalApprovalSettings } from "./policies";
 
@@ -16,6 +16,7 @@ export async function exportApprovalSimulation(input: unknown) {
     if (result.error) return null;
     return {
       purpose: "Synthetic route comparison only. No authorization, approval or filing is implied.",
+      limitations: simulationNotice(parsed.data.action),
       asOf: coverage.snapshot.asOf, scenario: parsed.data, comparisons: result.rows,
       dmsCoverage: parsed.data.action === "dms.document.file"
         ? coverage.snapshot.rows.filter(row => !parsed.data.subtype || parsed.data.subtype === row.type) : undefined,

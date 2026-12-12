@@ -28,6 +28,10 @@ export function assignedLocation(role: UserRoleAssignment) {
 // Display hints for returned grant codes only. Never infer permissions from
 // a role name or use these labels to check access or decide approval.
 export function sensitiveGrantLabel(code: string): string | undefined {
+  if (code === "hr.payroll.wps.download") return "Payroll download";
+  if (code.endsWith(".download")) return "Downloads";
+  if (code.endsWith(".export")) return "Exports";
+  if (code.endsWith(".delete")) return "Deletion";
   if (/^hr\.payroll\./.test(code)) return "Payroll";
   if (/^hr\.recovery\./.test(code)) return "Fines and recovery";
   if (/^master_data\.parties\.[a-z_]+_bank_details$/.test(code)) return "Party bank details";
@@ -37,4 +41,13 @@ export function sensitiveGrantLabel(code: string): string | undefined {
   if (/^dms\.documents\.view\.(hr|finance|legal|executive)$/.test(code)) return "Restricted documents";
   if (code === "users.roles.assign" || code === "users.roles.remove") return "Role administration";
   if (code === "reports.sensitive_fields.use" || code === "reports.sensitive_fields.approve") return "Sensitive reports";
+}
+
+type RemovalIdentity = Pick<UserRoleAssignment, "user_role_id" | "owner_company_id" | "branch_id" | "assigned_at">;
+
+/** Do not reuse an open confirmation after a refresh changes the selected assignment. */
+export function sameRemovalTarget(previous: RemovalIdentity, current: RemovalIdentity) {
+  return previous.user_role_id === current.user_role_id &&
+    previous.owner_company_id === current.owner_company_id &&
+    previous.branch_id === current.branch_id && previous.assigned_at === current.assigned_at;
 }

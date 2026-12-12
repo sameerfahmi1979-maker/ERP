@@ -17,7 +17,7 @@ import { useWorkspaceFormDraft } from "@/hooks/use-workspace-form-draft";
 import { parsePermissionDraft, type PermissionDraft } from "./permission-draft";
 import { permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 import { administratorScope } from "@/lib/rbac/administrator-policy";
-import { permissionEditReason } from "@/features/permissions/permission-access";
+import { permissionEditReason, requiresRecordedGrant } from "@/features/permissions/permission-access";
 import { needsBusinessRole } from "@/features/permissions/operational-scope";
 import { RolePresetPreview } from "./role-preset-preview";
 import { bulkRoleRestriction, moduleAccessPreview } from "@/lib/rbac/module-access";
@@ -72,6 +72,7 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
   const access = { canManage: canEdit, isGlobalAdmin: isGlobalAdmin && !!data?.is_global_admin, heldRoleIds };
   const rows = groups.flatMap(group => group.permissions.map(permission => ({
     ...permission, module_code: group.module_code, moduleLabel: permissionModuleLabel(group.module_code),
+    inherited: permission.inherited && (reserved !== "global" || !requiresRecordedGrant(permission)),
     lock: permissionEditReason(role, permission, permission.assigned, access),
   })));
   const byId = new Map(rows.map(row => [row.id, row]));
@@ -140,7 +141,7 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
     }
   };
 
-  const totalAssigned = groups.reduce((n, g) => n + g.permissions.filter((p) => p.assigned || p.inherited).length, 0);
+  const totalAssigned = rows.filter(p => p.assigned || p.inherited).length;
   const totalPerms = groups.reduce((n, g) => n + g.permissions.length, 0);
   type PermissionRow = typeof rows[number];
   const columns: ColumnDef<PermissionRow>[] = [
@@ -160,7 +161,8 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
             checked={p.inherited || (change?.assigned ?? p.assigned)}
             disabled={!!p.lock || toggling !== null || !!saveError}
             onCheckedChange={() => handleToggle(p.id, p.assigned)} />
-          {p.inherited && <Badge variant="outline">{needsBusinessRole(p.permission_code) ? "Business role required" : "Inherited"}</Badge>}
+          {reserved && needsBusinessRole(p.permission_code) ? <Badge variant="outline">Business role required</Badge> :
+            p.inherited && <Badge variant="outline">Inherited</Badge>}
           {change && <Badge variant="outline">Unsaved</Badge>}
         </div>;
       },

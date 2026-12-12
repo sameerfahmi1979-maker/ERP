@@ -6,7 +6,7 @@ import {HR_TIME_CONFIG, hrTimeCriteriaSchema, hrTimePageSchema, type HrTimePage}
 const projections = {
   attendance: "id,employee_id,attendance_date,attendance_type,total_hours,overtime_hours,late_minutes,is_missing_punch,approval_status",
   shifts: "id,employee_id,effective_from,effective_to,weekly_off_day,overtime_eligible,attendance_required,work_calendar:work_calendars!employee_shift_assignments_work_calendar_id_fkey(calendar_name),work_shift:work_shifts!employee_shift_assignments_work_shift_id_fkey(shift_name)",
-  leave: "id,employee_id,start_date,end_date,total_days,approval_status,employee:employees!employee_leave_requests_employee_id_fkey(employee_code,full_name_en,full_name_ar),leave_type:hr_leave_types!employee_leave_requests_leave_type_id_fkey(name_en,code)",
+  leave: "id,workspace_revision,employee_id,start_date,end_date,total_days,approval_status,employee:employees!employee_leave_requests_employee_id_fkey(employee_code,full_name_en,full_name_ar),leave_type:hr_leave_types!employee_leave_requests_leave_type_id_fkey(name_en,code)",
 } as const;
 const relationships = {employee_name: ["employee", "employees", "employee_leave_requests_employee_id_fkey", "full_name_en"], shift_name: ["work_shift", "work_shifts", "employee_shift_assignments_work_shift_id_fkey", "shift_name"], calendar_name: ["work_calendar", "work_calendars", "employee_shift_assignments_work_calendar_id_fkey", "calendar_name"], leave_type_name: ["leave_type", "hr_leave_types", "employee_leave_requests_leave_type_id_fkey", "name_en"]} as const;
 /** Authenticated native RLS is authoritative. No service-role business reads,

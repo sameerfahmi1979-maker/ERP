@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { WorkQueuePage, WorkQueueScope } from "@/lib/operations/work-queue-contract";
 import { canViewApprovalInbox, orderApprovals, type ApprovalItem } from "@/lib/global-approvals/inbox";
+import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
 import { readApprovalInbox } from "./global-approval-inbox";
 import { eligibleKinds, readWorkflowItem } from "./global-approval-workflows";
 
@@ -74,7 +75,7 @@ describe("current user's consolidated approvals", () => {
       kind: "document", documentId: 1, approvalId: 1001, href: null,
     });
     expect(result?.items.find(item => item.id === "employee/1")?.target).toEqual({
-      kind: "employee", employeeId: 45, requestId: 1, approve: false, reject: true,
+      kind: "employee", employeeId: 45, requestId: 1, revision: 2, approve: false, reject: true,
     });
     expect(mocks.rpc).toHaveBeenCalledWith("global_hr_inbox_authority", { p_kind: "approval", p_ids: [1, 2] });
     expect(JSON.stringify(result)).not.toMatch(/private|No authority/);
@@ -97,10 +98,47 @@ describe("current user's consolidated approvals", () => {
     mocks.rpc.mockResolvedValue({ data: [{ id: 7, revision: 4, can_approve: true, can_reject: true }] });
     const result = await readApprovalInbox(context);
     expect(result?.items.map(item => item.id)).toEqual(["attendance-summary/7", "leave-request/7", "overtime/7"]);
-    expect(result?.items[0].target).toMatchObject({ approve: true, reject: false });
+    expect(result?.items[0].target).toMatchObject({ approve: true, reject: false, revision: 4 });
     expect(mocks.rpc).toHaveBeenCalledTimes(3);
     expect(mocks.from).toHaveBeenCalledWith("employee_overtime_records");
     expect(JSON.stringify(result)).not.toMatch(/Private subject|Medical absence/);
+  });
+
+  it("requires an exact first-review token and current revision before showing a pending vote", async () => {
+    const context = actor("hr.leave.view", "hr.leave.manage", "hr.leave.approve");
+    mocks.auth.mockResolvedValue(context);
+    mocks.time.mockResolvedValue({ success: true, data: { kind: "leave", totalCount: 1,
+      rows: [{id: 7, employee_id: 45, approval_status: "pending", workspace_revision: 4,
+        start_date: "2026-11-01", end_date: "2026-11-02", total_days: 2 }] } });
+    for (const revision of [4, 3]) {
+      mocks.rpc.mockResolvedValueOnce({ data: [] }).mockResolvedValueOnce({ data: [
+        { id: 7, revision, review_token: "a".repeat(64) },
+      ] });
+      const result = await readApprovalInbox(context);
+      if (revision === 4) expect(result?.items[0].target).toEqual({
+        kind: "first-leave", requestId: 7, employeeId: 45, revision, token: "a".repeat(64),
+      });
+      else expect(result).toMatchObject({ items: [], warnings: [{ reason: "stale" }] });
+    }
+  });
+
+  it("requires current admissions, an exact receipt and no user-supplied final approval", async () => {
+    const command = { kind: "first-leave", employeeId: 45, requestId: 7, revision: 4,
+      operation: reviewId, token: "a".repeat(64) };
+    mocks.auth.mockResolvedValueOnce(actor("hr.leave.view", "hr.leave.manage"))
+      .mockResolvedValue(actor("hr.leave.view", "hr.leave.manage", "hr.leave.approve"));
+    expect(await recordFirstLeaveReview({ ...command, decision: "approve" })).toEqual({ok: false, uncertain: false});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: false});
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    const receipt = { id: 7, revision: 4, operation: reviewId, replayed: true, status: "awaiting_second_review" };
+    mocks.rpc.mockResolvedValueOnce({data: {...receipt, status: "approved"}})
+      .mockResolvedValueOnce({data: {...receipt, id: 8}}).mockResolvedValueOnce({data: receipt});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: true});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: true});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: true});
+    expect(mocks.rpc).toHaveBeenCalledWith("global_hr_record_leave_first", {
+      p_id: 7, p_employee: 45, p_revision: 4, p_operation: reviewId, p_token: command.token,
+    });
   });
 
   it("rejects duplicate and foreign authority claims without exposing their native records", async () => {
@@ -147,7 +185,27 @@ describe("current user's consolidated approvals", () => {
     expect(result?.items[0].target).toMatchObject({ href: "/dms/documents/record/101" });
     const changed = await readApprovalInbox(context);
     expect(changed?.items).toEqual([]);
-    expect(changed?.warnings[0].reason).toBe("unavailable");
+    expect(changed?.warnings[0].reason).toBe("stale");
+  });
+
+  it("rejects repeated native rows across pages even when hidden and the count stays constant", async () => {
+    const context = actor("dms.approvals.act");
+    mocks.auth.mockResolvedValue(context);
+    const rows = Array.from({ length: 100 }, (_, i) => ({ ...doc(i + 1), isRedacted: i === 99 }));
+    mocks.documents.mockResolvedValueOnce(documents(rows, 101)).mockResolvedValueOnce(documents([rows[99]], 101));
+    const result = await readApprovalInbox(context);
+    expect(result?.items).toEqual([]);
+    expect(result?.warnings[0].reason).toBe("stale");
+  });
+
+  it("distinguishes loss of access from a failed read and keeps verified sources", async () => {
+    const context = actor("dms.approvals.act", "hr.payroll.run.approve", "hr.payroll.view");
+    mocks.auth.mockResolvedValue(context);
+    mocks.documents.mockResolvedValue(documents([doc(2)]));
+    mocks.scopes.mockResolvedValue({ status: "restricted" });
+    const result = await readApprovalInbox(context);
+    expect(result?.items.map(item => item.id)).toEqual(["document/1002"]);
+    expect(result?.warnings[0].reason).toBe("denied");
   });
 
   it("labels a bounded result as incomplete and points to its native continuation", async () => {
@@ -169,6 +227,7 @@ describe("current user's consolidated approvals", () => {
     const result = await readApprovalInbox(context);
     expect(result?.items).toHaveLength(1);
     expect(result?.items[0].title).toContain("Version 7");
+    expect(mocks.queue).toHaveBeenCalledOnce();
     const first = result!.items[0];
     const overdue: ApprovalItem = { ...first, id: "late", due: "2026-12-01", overdue: true };
     expect(orderApprovals([first, overdue])[0]).toBe(overdue);

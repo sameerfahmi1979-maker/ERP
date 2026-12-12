@@ -12,7 +12,7 @@ vi.mock("@/server/actions/dms/ai-search", () => ({askDmsDocumentsQuestion: (...a
 vi.mock("@/server/actions/dms/semantic-search", () => ({semanticSearchDmsDocuments: (...args: unknown[]) => state.semantic(...args)}));
 vi.mock("@/features/dms/browser/dms-browser-search-bar", () => ({DmsBrowserSearchBar: ({onSearch}: {onSearch: (s: string) => void}) => <input aria-label="Test search" onChange={e => onSearch(e.target.value)}/> }));
 vi.mock("@/features/dms/browser/dms-browser-filter-bar", () => ({DEFAULT_FILTERS: {documentTypeIds: [], status: "", issueDateFrom: "", issueDateTo: "", linkedEntityType: "", semanticOn: false},
-  DmsBrowserFilterBar: ({filters, onChange}: {filters: Record<string, unknown>; onChange: (v: unknown) => void}) => <><button onClick={() => onChange({...filters, status: "expired"})}>Expired filter</button><button onClick={() => onChange({...filters, semanticOn: true})}>Semantic filter</button></>}));
+  DmsBrowserFilterBar: ({filters, onChange}: {filters: Record<string, unknown>; onChange: (v: unknown) => void}) => <><button onClick={() => onChange({...filters, status: "expired"})}>Expired filter</button><button onClick={() => onChange({...filters, semanticOn: !filters.semanticOn})}>Semantic filter</button></>}));
 vi.mock("@/features/dms/browser/dms-browser-results-list", () => ({DmsBrowserResultsList: ({rows, total, onSelect, onLoadMore, hasMore}: {rows: Array<{id: number; title: string}>; total: number; onSelect: (r: unknown) => void; onLoadMore: () => void; hasMore: boolean}) => <div><span>{total} exact matches</span>{rows.map(r => <button key={r.id} onClick={() => onSelect(r)}>{r.title}</button>)}{hasMore && <button onClick={onLoadMore}>Load next page</button>}</div>}));
 vi.mock("@/features/dms/browser/dms-browser-preview", async original => {
   const actual = await original<typeof import("@/features/dms/browser/dms-browser-preview")>();
@@ -311,6 +311,42 @@ it.each([null, "Semantic summary"])("semantic action's actual array contract ren
   expect(screen.queryByText(/Some suggestions could not be loaded/)).toBeNull();
   expect(state.semantic).toHaveBeenCalledExactlyOnceWith("needle"); expect(state.ai).not.toHaveBeenCalled();
   expect(calls("files").at(-1)?.[1]).toMatchObject({documentId: 2});
+});
+it("keeps the exact preview and completed AI question when semantic search fails", async () => {
+  const query = "find some synthetic documents";
+  state.ai.mockResolvedValue(providerResponses("ACTIVE", 90).ai);
+  state.semantic.mockRejectedValue(Error("PRIVATE_SEMANTIC"));
+  mount(); enter(query);
+  await screen.findByRole("button", {name: /ACTIVE_AI_PRIVATE/});
+  fireEvent.click(screen.getByRole("button", {name: "Document 1"}));
+  await screen.findByText("Synthetic 1.pdf");
+  const toggle = screen.getByRole("button", {name: "Semantic filter"});
+  fireEvent.click(toggle);
+  await screen.findByText(/Some suggestions could not be loaded/);
+  expect(screen.queryByText(/PRIVATE_SEMANTIC/)).toBeNull();
+  expect(screen.getByText("Synthetic 1.pdf")).toBeTruthy();
+  fireEvent.click(toggle);
+  expect(screen.queryByText(/Some suggestions could not be loaded/)).toBeNull();
+  expect(screen.getByText("Synthetic 1.pdf")).toBeTruthy();
+  expect(screen.getByRole("button", {name: /ACTIVE_AI_PRIVATE/})).toBeTruthy();
+  expect(state.ai).toHaveBeenCalledExactlyOnceWith(query);
+  expect(state.semantic).toHaveBeenCalledExactlyOnceWith(query);
+  expect(calls("search")).toHaveLength(1);
+  expect(calls("files")).toHaveLength(1);
+});
+it("semantic preference alone reads no documents and disabling it retires pending suggestions", async () => {
+  let finish!: (value: SemanticResponse) => void;
+  state.semantic.mockImplementation(() => new Promise<SemanticResponse>(resolve => {finish = resolve;}));
+  mount();
+  const toggle = await screen.findByRole("button", {name: "Semantic filter"});
+  fireEvent.click(toggle);
+  expect(calls("search")).toHaveLength(0);
+  await selected();
+  fireEvent.click(toggle);
+  await act(async () => finish(providerResponses("RETIRED", 90).semantic));
+  expect(state.candidates).not.toHaveBeenCalled();
+  expect(screen.queryByText(/RETIRED/)).toBeNull();
+  expect(screen.getByText("Synthetic 1.pdf")).toBeTruthy();
 });
 it("a successful empty semantic array is not a provider failure or an exact-base reset", async () => {
   state.semantic.mockResolvedValue({success: true, data: []}); mount();

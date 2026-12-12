@@ -2,12 +2,30 @@
 
 **Document:** `docs/standards/ERP_DMS_AI_FIRST_UPLOAD_TO_FILL_WORKFLOW_STANDARD.md`  
 **Status:** APPROVED STANDARD (DMS.10A)  
-**Applies to:** All DMS document intake flows, upload dialogs, and AI-assisted creation  
+**Applies to:** Interactive DMS document intake, upload dialogs and AI-assisted creation
 **Version:** 1.0 — 2026-06-15  
 
 ---
 
 ## 1. Core Principle
+
+### Scope of interactive confirmation and scheduled filing
+
+Interactive AI suggestions require explicit confirmation. Queue visibility, a
+worker switch, an administrator role and an extraction score do not grant
+filing authority. The interactive path may never impersonate a service.
+
+The separate scheduled path defined in DMS revision 3 requires a published
+standing policy with independent authorization, an eligible service identity,
+verified source and evidence revisions, a duplicate and renewal verdict,
+company and branch checks, and a current lease and operation ID at the native
+commit. Recheck revocation and stop state before committing. A missing optional
+employee link does not establish company ownership. Archival filing cannot
+authorize a business transaction such as a leave or payroll change.
+
+The ERP simplification releases preserve the deployed checks. The scheduled
+exception takes effect only after its separate DMS release passes the evidence,
+replay and authority tests. This standard grants no worker permission.
 
 > In the ALGT ERP DMS, the primary document creation path is **Upload-First, AI-Fills, User-Reviews, then Save**. Manual data entry before upload is the fallback path, not the default.
 

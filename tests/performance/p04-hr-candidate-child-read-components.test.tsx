@@ -315,3 +315,31 @@ it("actual parent identity cleanup retires old private keys but preserves alread
   expect((screen.getByLabelText("Internal Notes") as HTMLTextAreaElement).value).toBe("Preserve candidate edit across capability refresh");
   expect((within(dialog).getByLabelText("Notes") as HTMLTextAreaElement).value).toBe("Preserve permitted offer edit");
 });
+
+it("shows missing onboarding evidence inline and opens the scoped task editor without completing it", async () => {
+  childFailure = request => candidateChildFixtureReply(request, {success: true, data:
+    fixtureRows("onboarding", candidate.id).map(row => ({...row, evidence_required: true}))});
+  mount(); await ready(); await visit(scenarios[3]);
+  expect(screen.getByText("Synthetic defined completion")).toBeTruthy();
+  expect(screen.getByText("Required document missing")).toBeTruthy();
+  expect(screen.queryByRole("button", {name: "Mark complete"})).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "Link evidence"}));
+  const dialog = await screen.findByRole("dialog", {name: "Edit Task"});
+  expect(within(dialog).getByText("Evidence document")).toBeTruthy();
+  expect(state.mutate).not.toHaveBeenCalled();
+});
+
+it("reserves completion of an evidenced task for its current assignee", async () => {
+  rowCount = 2;
+  childFailure = request => candidateChildFixtureReply(request, {success: true, data:
+    fixtureRows("onboarding", candidate.id).map((row, index) => ({...row, assigned_to: 880106 + index,
+      evidence_required: true, dms_document_id: 882001 + index}))});
+  mount(); await ready(); await visit(scenarios[3]);
+  expect(screen.getAllByText("Required document linked")).toHaveLength(2);
+  expect(screen.getByText("Only the assigned person can complete this task.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name: "Mark complete"}));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.change(within(dialog).getByLabelText("Decision reason / acceptance evidence"), {target: {value: "Synthetic evidence reviewed"}});
+  fireEvent.click(within(dialog).getByRole("button", {name: "Save"}));
+  await waitFor(() => expect(state.mutate).toHaveBeenCalledWith(880200, {}));
+});

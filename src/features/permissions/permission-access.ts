@@ -1,4 +1,5 @@
 import { administratorScope } from "@/lib/rbac/administrator-policy";
+import { requiresExplicitRecordGrant } from "@/lib/rbac/scope";
 import type { Permission, Role } from "@/types/domain";
 
 export type PermissionEditor = {
@@ -7,12 +8,17 @@ export type PermissionEditor = {
   heldRoleIds: readonly number[];
 };
 
-/** Global administrators have implicit access. Scoped administrator grants
+export function requiresRecordedGrant(permission: { administrator_scope?: string | null; permission_code: string }) {
+  return permission.administrator_scope === "held" || requiresExplicitRecordGrant(permission.permission_code);
+}
+
+/** Global administrators have ordinary administrative access. Sensitive and scoped grants
  * are materialized by the database, so never fill a missing row by inference. */
 export function matrixAssigned(role: Role, permission: Permission, assigned: boolean): boolean {
   const scope = administratorScope(role.role_code);
   if (!scope) return assigned;
-  return role.is_active && role.is_system_role && permission.is_active && (scope === "global" || assigned);
+  return role.is_active && role.is_system_role && permission.is_active &&
+    ((scope === "global" && !requiresRecordedGrant(permission)) || assigned);
 }
 
 export function permissionEditReason(

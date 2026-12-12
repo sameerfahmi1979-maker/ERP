@@ -66,11 +66,11 @@ beforeEach(() => {
 });
 
 describe("T09: one HR officer with separate scoped roles", () => {
-  it("saves reviewed standard changes without transferring medical or touching locked grants", async () => {
+  it.each(["full", "user"])("saves %s without transferring medical or touching locked grants", async (level) => {
     const roles: Array<[number, ModuleAccessRow[]]> = [[1, hrRows(true)], [2, hrRows(false)]];
     assertScopes(actor(roles), [1, 2]);
     for (const [roleId, rows] of roles) {
-      const draft = moduleAccessPreview("full", rows);
+      const draft = moduleAccessPreview(level, rows);
       expect(draft.reason).toBeNull();
       const expected = [2, 3].map(permissionId => ({ permissionId, roleId, action: "grant", expectedAssigned: false }));
       rpc.mockResolvedValueOnce({ data: expected.map(change => ({ ...change, success: true })) });
@@ -84,7 +84,7 @@ describe("T09: one HR officer with separate scoped roles", () => {
         const index = rows.findIndex(row => row.id === receipt.permissionId);
         rows[index] = { ...rows[index], assigned: receipt.action === "grant" };
       }
-      expect(moduleAccessPreview("full", rows).changes).toEqual([]);
+      expect(moduleAccessPreview(level, rows).changes).toEqual([]);
       expect(moduleAccessPreview("none", rows).changes.map(change => change.id)).toEqual([1, 2, 3]);
       assertScopes(actor(roles), [1, 2]);
     }

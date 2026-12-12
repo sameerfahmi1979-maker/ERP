@@ -45,6 +45,9 @@ export async function readWorkshopReferrals(before?: number) {
 const workshopReceipt = z.object({
   assessment: fleetId, job: fleetId.nullable(), cycle: fleetId.nullable(), state: z.string().min(1), replayed: z.boolean(),
 });
+const repairReceipt = workshopReceipt.extend({
+  revision: fleetId, authorized: z.enum(["estimate", "overrun"]),
+});
 const maintenanceReceipt = z.object({
   id: fleetId, clock: fleetId.nullable(), reminder_active: z.boolean().nullable(), replayed: z.boolean(),
 });
@@ -68,6 +71,13 @@ export async function saveWorkshopAction(input: unknown): Promise<OperationsComm
       if (["22023", "42501", "PT409", "P0409"].includes(error.code)) return { ok: false, uncertain: false, error: error.message };
       if (["22007", "22008", "22P02", "22003"].includes(error.code)) return { ok: false, uncertain: false, error: "Check the date, quantity or reference." };
       return { ok: false, uncertain: true, error: "The Workshop action could not be confirmed. Retry using the same details." };
+    }
+    if (action === "authorize-repair") {
+      const approval = repairReceipt.safeParse(raw);
+      if (!approval.success || approval.data.assessment !== data.assessment || approval.data.job !== data.job ||
+          approval.data.revision !== data.revision || approval.data.state !== (approval.data.authorized === "estimate" ? "planned" : "qc")) {
+        return { ok: false, uncertain: true, error: "The repair approval could not be confirmed. Retry using the same details." };
+      }
     }
     const result = (isMaintenance ? maintenanceReceipt : workshopReceipt).safeParse(raw);
     if (!result.success) return { ok: false, uncertain: true, error: "The Workshop action could not be confirmed. Retry using the same details." };

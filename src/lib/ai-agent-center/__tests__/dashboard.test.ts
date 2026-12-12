@@ -34,6 +34,13 @@ describe("Sample 1 workflow", () => {
     const activity = renderToStaticMarkup(createElement(AgentCenterInspector, { ...props, tab: "activity" }));
     expect(activity).toContain("Intake 1151");
     expect(activity).toContain("Intake 1131");
+    expect(activity).toContain('href="/dms/intake/SESSION_1131"');
+    expect(activity).not.toContain('href="/dms/intake/SESSION_1151"');
+    const withheld = renderToStaticMarkup(createElement(AgentCenterInspector, {
+      ...props, tab: "activity", snapshot: { ...snapshot, attention: { ...attention, sessionCode: null } },
+    }));
+    expect(withheld).toContain("View timeline");
+    expect(withheld).not.toContain('href="/dms/');
   });
 
   it("renders the seven agents in order with accessible measured progress", () => {

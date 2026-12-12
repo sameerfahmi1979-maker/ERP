@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { permissions } from "../../../docs/security/administrator-capabilities.json";
-import { bulkRoleRestriction, moduleAccessLevels, moduleAccessPreview, type ModuleAccessRow } from "@/lib/rbac/module-access";
+import { bulkRoleRestriction, currentModulePreset, moduleAccessLevels, moduleAccessPreview, modulePresetLevels, type ModuleAccessRow } from "@/lib/rbac/module-access";
 
 const row = (id: number, code: string, action = "view", patch: Partial<ModuleAccessRow> = {}): ModuleAccessRow =>
   Object.freeze({
@@ -137,5 +137,60 @@ describe("bulk role protection", () => {
     expect(bulkRoleRestriction(" ", false)).toBeTruthy();
     expect(bulkRoleRestriction("custom", undefined as unknown as boolean)).toBeTruthy();
     expect(bulkRoleRestriction("ordinary_team", false)).toBeNull();
+  });
+});
+
+describe("simplified module presets", () => {
+  const catalog = Object.freeze([
+    ...saved, row(5,"dms.validation.review","review"), row(6,"dms.entity_matching.review","review"),
+    row(7,"dms.expiry.manage","manage"), row(8,"dms.documents.view.hr"),
+    row(9,"dms.documents.download","download"), row(10,"dms.documents.manage_security","manage"),
+  ]);
+  const assigned = (...ids: number[]) => catalog.map(item => ({ ...item, assigned: ids.includes(item.id) }));
+
+  it("recognizes only exact saved levels and preserves custom exceptions", () => {
+    expect(modulePresetLevels.map(item => item.label)).toEqual(["None","Viewer","User","Manager","Admin"]);
+    expect(currentModulePreset(catalog)).toBe("None");
+    expect(currentModulePreset(assigned(1))).toBe("Viewer");
+    expect(currentModulePreset(assigned(1,2,3))).toBe("User");
+    expect(currentModulePreset(assigned(1,2,3,5,6))).toBe("Manager");
+    expect(currentModulePreset(assigned(1,2,3,7))).toBe("Admin");
+    for (const ids of [[1,2], [2,3], [1,2,3,5], [1,2,3,5,6,7], [8], [1,9], [1,2,3,4], [1,10]]) {
+      expect(currentModulePreset(assigned(...ids))).toBe("Custom");
+    }
+  });
+
+  it("offers exact inspection candidates without automatically staging them, in either direction", () => {
+    for (const [level, additions, checks] of [
+      ["none",[],[]], ["viewer",[1],[]], ["user",[1,2,3],[]],
+      ["manager",[1,2,3],[5,6]], ["admin",[1,2,3],[7]],
+    ] as const) {
+      const preview = moduleAccessPreview(level,catalog);
+      expect(preview.reason).toBeNull();
+      expect(preview.changes.map(item => item.id)).toEqual(additions);
+      expect(preview.reviewItems.map(item => item.id)).toEqual(checks);
+      const granted = moduleAccessPreview(level,assigned(...catalog.map(item => item.id)));
+      expect(granted.changes.every(item => item.id <= 3)).toBe(true);
+      expect(granted.items.slice(3).every(item => item.proposed === null)).toBe(true);
+    }
+  });
+
+  it("blocks incomplete and unsupported levels and excludes stale or protected review rights", () => {
+    for (const level of ["user","manager","admin"]) {
+      const blocked = moduleAccessPreview(level,catalog.filter(item => item.id !== 2));
+      expect(blocked.reason).toBeTruthy();
+      expect(blocked.changes).toEqual([]);
+      if (level !== "user") expect(blocked.reviewItems.length).toBeGreaterThan(0);
+    }
+    for (const patch of [
+      {lock:"Protected"}, {inherited:true}, {is_active:false}, {administrator_scope:"held"},
+      {administrator_scope:"global"}, {source_module_code:"dms_alt"}, {action_code:"approve"},
+      {permission_code:"dms.future.review"}, {id:1},
+    ]) {
+      const blocked = moduleAccessPreview("manager",[...saved,{...catalog[4],...patch}]);
+      expect(blocked.reason).toBeTruthy();
+      expect(blocked.changes).toEqual([]);
+      expect(blocked.reviewItems).toEqual([]);
+    }
   });
 });

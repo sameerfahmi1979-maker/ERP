@@ -53,10 +53,10 @@ function AssignRoleDialogFields({
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [addAnotherScope, setAddAnotherScope] = useState(false);
-  const [selectedScope, setSelectedScope] = useState<"global" | "company" | "branch">(user.branch_id ? "branch" : "company");
+  const [selectedScope, setSelectedScope] = useState<"global" | "company" | "branch" | "">("");
   const [roleId, setRoleId] = useState<string>("");
-  const [ownerCompanyId, setOwnerCompanyId] = useState<string>(user.owner_company_id ? String(user.owner_company_id) : "");
-  const [branchId, setBranchId] = useState<string>(user.branch_id ? String(user.branch_id) : "");
+  const [ownerCompanyId, setOwnerCompanyId] = useState("");
+  const [branchId, setBranchId] = useState("");
 
   const assignableRoles = useMemo(() => filterAssignableRoles(roles).filter(r => canAssignGlobal || !["system_admin","group_admin","company_admin"].includes(r.role_code)), [roles, canAssignGlobal]);
 
@@ -89,7 +89,7 @@ function AssignRoleDialogFields({
   // Detect high-privilege role selection
   const selectedRole = assignableRoles.find((r) => String(r.id) === roleId);
   const isHighPrivilege = selectedRole && HIGH_PRIVILEGE_ROLE_CODES.has(selectedRole.role_code);
-  const location = assignmentLocation(selectedScope,
+  const location = !selectedScope ? "Choose a scope" : assignmentLocation(selectedScope,
     companyOptions.find(company => company.value === ownerCompanyId)?.label,
     branchOptions.find(branch => branch.value === branchId)?.label,
   );
@@ -98,6 +98,10 @@ function AssignRoleDialogFields({
     if (isSubmitting) return;
     if (!selectedRole) {
       toast.error("Please select a role");
+      return;
+    }
+    if (!selectedScope || (selectedScope === "global" && !canAssignGlobal)) {
+      toast.error("Choose an available scope.");
       return;
     }
     if (selectedScope !== "global" && !ownerCompanyId) {
@@ -112,7 +116,6 @@ function AssignRoleDialogFields({
     if (selectedScope === 'branch' && !filteredBranches.some(b => String(b.id) === branchId)) { toast.error('Choose a branch belonging to the selected company.'); return; }
     const shapeError = assignmentScopeError(selectedRole?.role_code ?? '', selectedScope === 'global' ? null : Number(ownerCompanyId), selectedScope === 'branch' ? Number(branchId) : null);
     if (shapeError) { toast.error(shapeError); return; }
-    setIsSubmitting(true);
     const data = {
       user_profile_id: user.id,
       role_id: parseInt(roleId, 10),
@@ -120,6 +123,12 @@ function AssignRoleDialogFields({
       branch_id: selectedScope === "branch" ? parseInt(branchId, 10) || null : null,
       is_active: true,
     };
+    if (user.roles?.some(row => row.role_id === data.role_id &&
+        row.owner_company_id === data.owner_company_id && row.branch_id === data.branch_id)) {
+      toast.error("This role is already assigned at the selected scope.");
+      return;
+    }
+    setIsSubmitting(true);
     try {
       const result = await assignRoleToUser(data);
       if (result.pendingReview) {
@@ -140,7 +149,7 @@ function AssignRoleDialogFields({
         toast.error(result.error || "Failed to assign role");
       }
     } catch {
-      toast.error("An unexpected error occurred");
+      toast.error("Assignment unconfirmed. Reload this user before retrying.");
     } finally {
       setIsSubmitting(false);
     }
@@ -160,7 +169,7 @@ function AssignRoleDialogFields({
       submitLabel="Assign Role"
     >
       <div className="space-y-4">
-        {selectedScope !== 'global' && <label className="flex items-center gap-2 text-sm">
+        {selectedScope && selectedScope !== 'global' && <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={addAnotherScope} onChange={event => setAddAnotherScope(event.target.checked)} />
           Keep open to add another company or branch
         </label>}
@@ -179,9 +188,15 @@ function AssignRoleDialogFields({
           <ERPCombobox ariaLabel="Role"
             value={roleId}
             onValueChange={(v) => {
-              setRoleId(v != null ? String(v) : "");
-              const requiredScope = administratorScope(assignableRoles.find(r => String(r.id) === String(v))?.role_code ?? '');
-              if (requiredScope) { setSelectedScope(requiredScope); if (requiredScope !== 'branch') setBranchId(''); }
+              const nextRoleId = v == null ? "" : String(v);
+              if (nextRoleId === roleId) return;
+              setRoleId(nextRoleId);
+              // A role may mandate a scope type, never a home company or branch.
+              const nextRole = assignableRoles.find(r => String(r.id) === nextRoleId);
+              setSelectedScope(administratorScope(nextRole?.role_code ?? "") ?? "");
+              setOwnerCompanyId("");
+              setBranchId("");
+              setAddAnotherScope(false);
             }}
             options={roleOptions}
             placeholder="Select role..."
@@ -195,10 +210,15 @@ function AssignRoleDialogFields({
           <RequiredLabel htmlFor="scope">Scope</RequiredLabel>
           <ERPCombobox ariaLabel="Scope"
             value={selectedScope}
+            disabled={!selectedRole}
             onValueChange={(v) => {
               // Clearing a required selector must never widen the assignment.
               if (v !== "global" && v !== "company" && v !== "branch") return;
+              if (v === selectedScope || (v === "global" && !canAssignGlobal)) return;
               setSelectedScope(v);
+              setOwnerCompanyId("");
+              setBranchId("");
+              setAddAnotherScope(false);
             }}
             options={[
               { value: "global", label: "Global System — all companies and branches" },
@@ -210,7 +230,7 @@ function AssignRoleDialogFields({
           />
         </div>
 
-        {selectedScope !== "global" && (
+        {selectedScope && selectedScope !== "global" && (
           <div>
             <RequiredLabel required>Organization</RequiredLabel>
             <ERPCombobox ariaLabel="Organization"
@@ -249,6 +269,7 @@ function AssignRoleDialogFields({
           <div role="status" className="rounded-md border bg-muted/30 p-3 text-sm space-y-1 wrap-anywhere">
             <p><strong>What</strong> · {administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)}</p>
             <p><strong>Where</strong> · {location}</p>
+            <p>Other assignments remain unchanged.</p>
             <p className="text-muted-foreground">
               {administratorAccessSummary(selectedRole.role_code) ??
                 "Check sensitive permissions before assigning. Wider access may require independent approval."}

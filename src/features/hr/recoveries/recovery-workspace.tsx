@@ -230,12 +230,15 @@ export async function RecoveryWorkspace({ query }: {
     : scopes?.length === 1 ? scopes[0] : undefined;
   const caseId = recoveryId(query.case);
   const before = recoveryId(query.before);
-  const { month: currentMonth, invalidMonth } = payrollPeriod(query.month);
+  const { month: currentMonth, invalidMonth } = payrollPeriod(caseId ? query.month ?? "" : query.month);
   const invalidCase = query.case !== undefined && !caseId;
   const invalidPage = query.before !== undefined && !before;
   const shouldRead = selected && !invalidMonth && !invalidCase && !invalidPage;
   const data = shouldRead ? await readRecoveryWorkspace(selected.id, currentMonth + "-01", caseId, before) : null;
-  const row = data?.case;
+  const candidate = data?.case;
+  const row = candidate && candidate.id === caseId && (data.can_review || data.can_reconcile) &&
+    [candidate.deduction, candidate.refund].every(item => !item?.month || item.month === currentMonth + "-01")
+    ? candidate : null;
   function href(branch: number, caseId?: number, cursor?: number) {
     const value = new URLSearchParams({ branch: String(branch), month: currentMonth });
     if (caseId) value.set("case", String(caseId));
@@ -256,7 +259,10 @@ export async function RecoveryWorkspace({ query }: {
     {invalidMonth && <p role="alert">Choose a valid payroll month.</p>}
     {invalidCase && <p role="alert">Choose a valid recovery case.</p>}
     {invalidPage && <p role="alert">Choose a valid page of recovery cases.</p>}
-    {shouldRead && !data && <p role="alert">This recovery case or branch could not be loaded.</p>}
+    {selected && shouldRead && (!data || (caseId && !row)) && <p role="alert">
+      {data ? "This recovery case is unavailable for the selected branch and month." : "This recovery case or branch could not be loaded."}{" "}
+      <Link className="text-primary underline" href={href(selected.id, undefined, before)}>Return to cases for {currentMonth}</Link>
+    </p>}
     {selected &&
       <form method="get" className="flex flex-wrap items-end gap-2">
         <input type="hidden" name="branch" value={selected.id} />{caseId && <input type="hidden" name="case" value={caseId} />}
@@ -264,18 +270,18 @@ export async function RecoveryWorkspace({ query }: {
         <Button type="submit" variant="outline">Apply month</Button>
       </form>}
     {selected && data && <>
-      {(data.can_review || data.can_reconcile) && <section className="space-y-2">
-        <h2 className="text-lg font-semibold">Cases</h2>
+      {(data.can_review || data.can_reconcile) && <details key={row?.id ?? "cases"} open={!row} className="space-y-2">
+        <summary className="cursor-pointer text-lg font-semibold">{row ? "Other recovery cases" : "Cases"}</summary>
         {data.cases.length === 0 ? <p className="text-sm text-muted-foreground">No cases in this branch.</p> :
           <ul className="divide-y rounded-lg border">{data.cases.map(item => <li key={item.id}>
-            <Link className="block px-3 py-2 text-sm aria-[current=page]:bg-muted" href={href(selected.id, item.id, before)}
+            <Link className="block px-3 py-2 text-sm aria-[current=page]:bg-muted" href={href(selected.id, item.id, before) + "#recovery-case"}
               aria-current={item.id === row?.id ? "page" : undefined}>
               #{item.id} · {display(item.source_kind)} · {formatDate.format(new Date(item.occurred_at))} · {display(item.subject_status)}
             </Link>
           </li>)}</ul>}
         {data.cases.length === 100 && <Link className="text-primary underline" href={href(selected.id, undefined, data.cases[99].id)}>Older cases</Link>}
-      </section>}
-      {row && <section className="space-y-4 rounded-lg border p-4">
+      </details>}
+      {row && <section id="recovery-case" key={`${selected.id}:${currentMonth}:${row.id}`} className="space-y-4 rounded-lg border p-4">
         <h2 className="text-xl font-semibold">{display(row.source_kind)} #{row.id} · {money(row.source_amount, row.currency)}</h2>
         <p className="text-sm">{display(row.source_status)} · {display(row.subject_status)}{row.employee_id && ` · Employee #${row.employee_id}`}
           {row.incident_id && ` · Incident #${row.incident_id}`}</p>
@@ -284,7 +290,7 @@ export async function RecoveryWorkspace({ query }: {
         {data.can_review && <HrCase row={row} branch={selected.id} />}
         {data.can_reconcile && <AccountsCase row={row} branch={selected.id} month={currentMonth} />}
       </section>}
-      {data.can_manage_policy && <section className="space-y-3">
+      {data.can_manage_policy && <section key={`policy:${selected.id}`} className="space-y-3">
         <h2 className="text-lg font-semibold">Recovery policies</h2>
         {data.policies.map(policy => <Panel key={policy.id} title={`Policy #${policy.id} · ${display(policy.kind)} · ${policy.approved_at ? "Approved" : "Pending"}`}>
           <p className="text-sm">{policy.validity} · {policy.legal_basis} · {money(policy.case_limit, policy.currency)} case limit · {money(policy.period_limit, policy.currency)} period limit</p>

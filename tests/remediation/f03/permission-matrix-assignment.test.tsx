@@ -132,6 +132,16 @@ it.each(["company_admin", "branch_admin"])("preserves the database-derived admin
   expect(screen.getByText(/Inherited within the assigned/)).toBeDefined();
 });
 
+it.each([["hr.banking.view", "branch"], ["supply.approve", "held"]] as const)(
+  "does not display ungranted %s as an implicit administrator right", (permission_code, administrator_scope) => {
+  render(<PermissionCommandCenter permissions={[{ ...permission, permission_code, administrator_scope }]}
+    roles={[{ ...role, role_code: "system_admin" }]} rolePermissions={[]} canManage isGlobalAdmin heldRoleIds={[]} />);
+  fireEvent.click(screen.getByText("Individual permissions"));
+  fireEvent.click(screen.getByText("Select permission"));
+  expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("switch").hasAttribute("data-disabled")).toBe(true);
+});
+
 it("does not infer a missing derived grant for a scoped administrator", () => {
   const toggle = showRole("branch_admin");
   expect(toggle.getAttribute("aria-checked")).toBe("false");
@@ -191,13 +201,14 @@ it("allows revocation of an inactive permission from an ordinary role", () => {
   expect(screen.getByText("Pending Revoke")).toBeDefined();
 });
 
-function showModule(code = "dms_manager", admin = true) {
+function showModule(code = "dms_manager", admin = true, review = false) {
   const rights = [
     ["dms.view", "View documents", "view"],
     ["dms.documents.upload", "Upload files", "create"],
     ["dms.documents.edit", "Edit files", "edit"],
     ["dms.approvals.act", "Act on approvals", "approve"],
     ["dms.confidential.read", "Sensitive access", "read"],
+    ...(review ? [["dms.validation.review", "Review validation", "review"]] : []),
   ].map(([permission_code, permission_name, action_code], i) => ({
     ...permission, id:i+1, permission_code, permission_name, action_code, module_code:"dms", administrator_scope:"branch",
   }));
@@ -207,6 +218,19 @@ function showModule(code = "dms_manager", admin = true) {
   fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:String(role.id)}});
   fireEvent.change(screen.getByLabelText("Choose module"), {target:{value:"dms"}});
 }
+
+it("shows custom rights retained by None and limits Manager staging to standard rights", () => {
+  showModule("dms_manager", true, true);
+  expect(screen.getByText(/Saved level: Custom/)).toBeTruthy();
+  fireEvent.click(screen.getByText("None"));
+  expect(screen.getByText("1 assigned outside this preset")).toBeTruthy();
+  expect(screen.getByText(/Sensitive access · dms.confidential.read/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Manager"));
+  expect(screen.getByText("Review separately before saving")).toBeTruthy();
+  fireEvent.click(screen.getByText("Add standard rights to draft"));
+  const changes = JSON.parse(state.write.mock.calls.at(-1)![1]);
+  expect(changes.map((v:typeof draft) => [v.permissionId, v.action])).toEqual([[1,"grant"], [2,"grant"]]);
+});
 
 it("stages exact changes in the shared draft and keeps approval separate across views", () => {
   showModule();

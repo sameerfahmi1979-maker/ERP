@@ -42,7 +42,7 @@ import { EmployeeIdentityLink } from "./employee-identity-link";
 import { directoryActions } from "./directory-actions";
 import { isGlobalAdmin, hasPermission, hasGlobalPermission, hasPermissionInScope } from "@/lib/rbac/scope";
 import { administratorRoleLabel, administratorScope, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
-import { assignedLocation, assignmentLocation } from "./assignment-summary";
+import { assignedLocation, assignmentLocation, sameRemovalTarget } from "./assignment-summary";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 
@@ -286,8 +286,10 @@ export function UserWorkspaceForm({
     if (success) forceCloseActiveTab();
   };
 
+  const canConfirmRemoval = roleToRemove && canRemoveRole(roleToRemove) && user?.roles.some(row =>
+    row.role_id === roleToRemove.role_id && sameRemovalTarget(roleToRemove, row));
   const handleRemoveRoleConfirm = async () => {
-    if (!roleToRemove || !canRemoveRole(roleToRemove)) return;
+    if (!roleToRemove || !canConfirmRemoval || isRemovingRole) return;
     setIsRemovingRole(true);
     try {
       const result = await removeRoleFromUser({ user_role_id: roleToRemove.user_role_id });
@@ -725,12 +727,12 @@ export function UserWorkspaceForm({
         />
       )}
 
-      <AlertDialog open={!!roleToRemove && canRemoveRole(roleToRemove)} onOpenChange={(open) => { if (!open && !isRemovingRole) setRoleToRemove(null); }}>
+      <AlertDialog open={!!canConfirmRemoval} onOpenChange={(open) => { if (!open && !isRemovingRole) setRoleToRemove(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role</AlertDialogTitle>
             <AlertDialogDescription>
-              Remove Role immediately removes {roleToRemoveLabel} from this user for {roleToRemoveScope}.
+              Remove Role immediately removes {roleToRemoveLabel} from this user for {roleToRemoveScope}. Other assignments remain unchanged.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

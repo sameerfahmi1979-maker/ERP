@@ -95,6 +95,9 @@ function JobActions({ finding, job, asset, documents }: {
 function JobCard({ finding, job, asset, documents, current }: {
   finding: Finding; job: WorkshopJob; asset: number; documents: WorkshopDocument[]; current: boolean;
 }) {
+  const reviewable = job.estimate !== null && job.estimate >= 0 && (job.repair_review === "estimate"
+    ? job.state === "planned"
+    : job.state === "qc" && job.cost !== null && job.cost > job.estimate);
   return <details id={`workshop-job-${job.id}`} className="scroll-mt-32 rounded-md border px-3 py-2 target:ring-2 target:ring-primary" open={current}>
     <summary className="cursor-pointer text-sm font-semibold">WO-{finding.id}/{job.cycle} · {titles[job.state]}</summary>
     <div className="mt-3 grid gap-3 text-sm">
@@ -123,7 +126,12 @@ function JobCard({ finding, job, asset, documents, current }: {
       {current && job.repair_review && <div className="space-y-2 rounded-md border p-3">
         <p>{job.repair_review === "estimate" ? "The revised estimate needs independent approval before work starts."
           : "The actual cost exceeds the estimate. An independent manager must approve the overrun before release."}</p>
-        {job.can_authorize_repair && <WorkshopForm asset={asset} action="authorize-repair"
+        <p>Job revision {job.revision}
+          {reviewable && job.repair_review === "overrun" && job.estimate !== null && job.cost !== null &&
+            ` · Overrun AED ${(job.cost - job.estimate).toFixed(2)}`}
+        </p>
+        {!reviewable && <p role="alert">The repair amount or job status could not be verified. Reload the job before approval.</p>}
+        {reviewable && job.can_authorize_repair && <WorkshopForm key={job.revision} asset={asset} action="authorize-repair"
           button={job.repair_review === "estimate" ? "Approve revised estimate" : "Approve actual repair cost"}
           reasonLabel="Approval reason" makeData={() => ({ assessment: finding.id, job: job.id, revision: job.revision })} />}
       </div>}

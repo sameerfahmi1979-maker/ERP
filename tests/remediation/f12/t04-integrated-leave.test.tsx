@@ -52,6 +52,26 @@ it("clears a stale preview and sends the exact reviewed request on retry", async
   expect((screen.getByLabelText(/^To$/) as HTMLInputElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Retry original action" }));
   await waitFor(() => expect(actions.write.mock.calls[1][0]).toEqual(actions.write.mock.calls[0][0]));
+  await screen.findByText("Leave request #9 saved (pending). Some details could not be refreshed. Reload recent requests.");
+  expect(screen.queryByRole("button", { name: "Retry original action" })).toBeNull();
+  expect(actions.write).toHaveBeenCalledTimes(2);
+});
+
+it("retires the previous PRO decision when the confirmed review cannot refresh", async () => {
+  const row = { id: 45, category: "annual", status: "pending", from: "2026-11-18", to: "2026-11-18" };
+  actions.list.mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error("Offline"));
+  actions.request.mockResolvedValueOnce({ ...row, revision: 1, days: [] }).mockRejectedValueOnce(new Error("Offline"));
+  actions.write.mockResolvedValue({ data: { id: 45, status: "reviewed", revision: 2, replayed: false } });
+  mount();
+  fireEvent.click(screen.getByText("Review requests"));
+  fireEvent.click(screen.getByRole("button", { name: "Load recent requests" }));
+  fireEvent.click(await screen.findByRole("button", { name: /#45/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm PRO review" }));
+  await screen.findByText("Leave request #45 saved (reviewed). Some details could not be refreshed. Reload recent requests.");
+  expect(screen.queryByRole("button", { name: "Confirm PRO review" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry original action" })).toBeNull();
+  expect(actions.write).toHaveBeenCalledTimes(1);
+  expect(actions.write.mock.calls[0][0]).toMatchObject({ employee: 51, id: 45, action: "review", data: { revision: 1 } });
 });
 
 it("shows pending sick evidence to PRO without loading certificate choices", async () => {

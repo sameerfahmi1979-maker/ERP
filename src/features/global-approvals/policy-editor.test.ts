@@ -140,13 +140,13 @@ it("permits a complete scoped DMS automation proposal and rejects other automate
   const { unmount } = render(editor({ policies: [automatic] }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(false);
-  expect(screen.getByText("No approval for qualified files")).toBeTruthy();
+  expect(screen.getByText("Automatic approval for qualified files")).toBeTruthy();
   expect(screen.getByText(/independent AI Quality approval and duplicate clearance/)).toBeTruthy();
   unmount();
   render(editor({ policies: [{ ...automatic, module: "hr", action: "hr.leave.decide" }], actionOptions: ["hr.leave.decide"] }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(true);
-  expect(screen.queryByText("No approval for qualified files")).toBeNull();
+  expect(screen.queryByText("Automatic approval for qualified files")).toBeNull();
   expect(screen.getByText("Unsupported mode")).toBeTruthy();
   expect(screen.getByText(/No registered action supports/)).toBeTruthy();
 });
@@ -166,7 +166,7 @@ it.each(["Clear Action", "Clear Module"])("resets unattended approval when the t
   render(editor({ policies: [automatic], ownDraftKeys: [draft.policyId + ":1"] }));
   fireEvent.click(button("Edit draft"));
   const mode = screen.getByRole("combobox", { name: "Approval mode" });
-  expect(mode.textContent).toBe("No approval for qualified files");
+  expect(mode.textContent).toBe("Automatic approval for qualified files");
   fireEvent.click(button(clear));
   expect(mode.textContent).toBe("Single approval");
   expect(button("Save draft").disabled).toBe(true);
@@ -211,5 +211,25 @@ it("does not retain authority to save after access is revoked", () => {
   rerender(editor({ canManage: false }));
   expect(screen.getByText(/policy or your access changed/)).toBeTruthy();
   expect(screen.queryByText("Save draft")).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it.each(["branch", "company", "module"])("honors the native module constraint on %s roles", scope => {
+  const role = { ...props.roleOptions[0], scope };
+  const { rerender } = render(editor({ roleOptions: [{ ...role, moduleCode: "HR" }] }));
+  fireEvent.click(button("Publish"));
+  expect(button("Publish policy").disabled).toBe(true);
+  expect(screen.getByText(/Choose an available approval role/)).toBeTruthy();
+  rerender(editor({ roleOptions: [{ ...role, moduleCode: "DMS" }] }));
+  expect(button("Publish policy").disabled).toBe(false);
+});
+
+it("keeps unsupported unattended conditions visible and blocks publication", () => {
+  const policy = { ...draft, mode: "automatic" as const, steps: [], subtype: "EMIRATES_ID",
+    conditions: { revision: "b".repeat(64), minEvidenceQuality: 99 } };
+  render(editor({ policies: [policy] }));
+  fireEvent.click(button("Publish"));
+  expect(screen.getByText(/Revision 3 can verify only/)).toBeTruthy();
+  expect(button("Publish policy").disabled).toBe(true);
   expect(save).not.toHaveBeenCalled();
 });

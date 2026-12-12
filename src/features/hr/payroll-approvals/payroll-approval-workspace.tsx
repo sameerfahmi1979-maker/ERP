@@ -182,14 +182,18 @@ function PinnedSnapshot({ selection, workspace, snapshot }: { selection: Selecti
   const review = workspace.review;
   const draft = workspace.draft;
   const actions = review?.actions.filter(action => {
-    if (action === "approve" && review.recovery_schedule_required && !review.recovery_schedule_snapshot) return false;
+    // An action must still be offered by the native reviewer check for this exact version.
+    const pending = action === "approve" || action === "reject" || action === "withdraw";
+    if (review.state !== (pending ? "submitted" : "approved")) return false;
+    if (action === "approve" && (review.blocking_count > 0 ||
+      (review.recovery_schedule_required && !review.recovery_schedule_snapshot))) return false;
     const accountsAction = action === "withdraw" || action === "request-release";
-    return accountsAction ? workspace.can_submit : workspace.can_approve;
+    return accountsAction ? scope.can_submit && workspace.can_submit : scope.can_approve && workspace.can_approve;
   }) ?? [];
   const formScope = { company: scope.company_id, branch: scope.branch_id, version: snapshot.version, digest: snapshot.digest };
   const reasons = snapshot.exception_count;
   const blockers = snapshot.blocking_count;
-  const canSubmit = !review && workspace.can_submit && draft?.can_submit && blockers === 0;
+  const canSubmit = !review && scope.can_submit && workspace.can_submit && draft?.can_submit && blockers === 0;
   const bankStatus = review?.bank_state;
 
   return <section id="payroll-snapshot" className="space-y-4 rounded-lg border bg-card p-4 sm:p-5" aria-labelledby="selected-payroll-version">
@@ -227,6 +231,10 @@ function PinnedSnapshot({ selection, workspace, snapshot }: { selection: Selecti
       </dl>
     </details>
     {review && <RecoverySchedules review={review} />}
+    {review?.state === "submitted" && !actions.includes("approve") && !actions.includes("reject") &&
+      <p role="status" className="text-sm text-muted-foreground">
+        An independent payroll reviewer must decide this submission. You cannot approve or reject this version.
+      </p>}
     {canSubmit && draft && <PayrollApprovalForm key={draft.version} {...formScope} target={{
       actions: ["submit"], run: draft.run, acknowledge: reasons > 0, returnTo: reviewHref({ scope, month }),
     }} />}
@@ -324,13 +332,17 @@ function EmployeeDetail({ detail }: { detail: NonNullable<Workspace["detail"]> }
 export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollReviewScopes();
   const { scope, requested } = payrollScope(scopes, params, scopeKey);
-  const { month, invalidMonth } = payrollPeriod(params.month);
+  const { month, invalidMonth } = payrollPeriod(params.review !== undefined ? params.month ?? "" : params.month);
   const query = payrollReviewQuery.safeParse({
     company: scope?.company_id, branch: scope?.branch_id, month: invalidMonth ? undefined : month + "-01",
     review: params.review, employee: optionalId(params.employee), before: optionalId(params.before),
   });
   const workspace = query.success ? await readPayrollReview(query.data) : null;
-  const matched = query.success && workspace && (query.data.review === undefined || workspace.review?.id === query.data.review);
+  const matched = query.success && workspace && workspace.review?.id === query.data.review &&
+    workspace.detail?.id === query.data.employee &&
+    (!workspace.draft || workspace.draft.month === query.data.month) &&
+    (!workspace.review || workspace.review.month === query.data.month) &&
+    workspace.reviews.every(review => review.month === query.data.month);
   const selection: Selection | null = scope && query.success && matched ? {
     scope, month, review: workspace?.review?.id, employee: query.data.employee, before: query.data.before,
   } : null;
@@ -338,7 +350,7 @@ export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
   const draft = latest && !workspace?.reviews.some(review => review.version === latest.version) ? latest : null;
   const snapshot = workspace?.review ?? draft;
   let draftLink: string | undefined;
-  if (scope && workspace?.can_submit &&
+  if (selection && scope?.can_submit && workspace?.can_submit &&
       hasPermissionInScope(await getAuthContext(), "hr.payroll.run.manage", scope.company_id, scope.branch_id)) {
     const runScopes = await listPayrollRunScopes();
     if (runScopes?.some(entry => entry.company_id === scope.company_id && entry.branch_id === scope.branch_id && entry.can_calculate)) {
@@ -359,14 +371,15 @@ export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
     </p>}
     {scope && invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">Choose a valid payroll month.</p>}
     {scope && !invalidMonth && !selection && <p role="alert" className="rounded-lg border p-4 text-sm">
-      The selected payroll version could not be loaded. <Link href={reviewHref({ scope, month })} className={linkClass}>Reload this month</Link>.
+      {workspace ? "The payroll details no longer match this selection." : "The selected payroll version could not be loaded."}{" "}
+      <Link href={reviewHref({ scope, month })} className={linkClass}>Reload this month</Link>.
     </p>}
     {selection && workspace && <>
       <Versions selection={selection} workspace={workspace} draft={draft} />
       {snapshot ? <>
         <PinnedSnapshot selection={selection} workspace={workspace} snapshot={snapshot} />
         <Employees selection={selection} workspace={workspace} snapshot={snapshot} />
-        {workspace.detail && (!selection.employee || workspace.detail.id === selection.employee) && <EmployeeDetail detail={workspace.detail} />}
+        {workspace.detail && <EmployeeDetail detail={workspace.detail} />}
         {workspace.review && <History review={workspace.review} />}
       </> : <p className="rounded-lg border p-4 text-sm text-muted-foreground">
         {workspace.reviews.length ? "Select a submitted version to review its totals and history." : "There are no payroll versions for this branch and month."}

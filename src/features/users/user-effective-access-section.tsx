@@ -43,7 +43,8 @@ export function UserEffectiveAccessSection({ userProfileId, authContext, assignm
     retry: false,
     refetchOnWindowFocus: false,
   });
-  const permissions = allowed ? data?.data ?? EMPTY_PERMISSIONS : EMPTY_PERMISSIONS;
+  const permissions = allowed && !queryError && data?.subject?.active === true
+    ? data.data ?? EMPTY_PERMISSIONS : EMPTY_PERMISSIONS;
   const error = queryError?.message;
 
   const active = !loading && !queryError && data?.subject?.active === true;
@@ -56,17 +57,28 @@ export function UserEffectiveAccessSection({ userProfileId, authContext, assignm
 
   const moduleCount = new Set(permissions.map(p=>permissionModuleGroup(p.module_code ?? "other"))).size;
   const totalCount = permissions.length;
-  const sensitive = active ? [...new Set(permissions.map(p => sensitiveGrantLabel(p.permission_code)).filter(Boolean))] : [];
+  function locationFor(p: EffectivePermissionRow) {
+    const assignment = assignments.find(a => a.role_code === p.source_role_code && a.scope === p.scope_type &&
+      a.owner_company_id === p.owner_company_id && a.branch_id === p.branch_id);
+    return assignment ? assignedLocation(assignment) : permissionScopeLabel(p);
+  }
+
+  // Keep the role and both location IDs together, even for identically named branches.
+  const sensitive = new Map<string, { row: EffectivePermissionRow; labels: Set<string> }>();
+  for (const row of permissions) {
+    const label = sensitiveGrantLabel(row.permission_code);
+    if (!label) continue;
+    const key = JSON.stringify([row.source_role_code, row.scope_type, row.owner_company_id, row.branch_id]);
+    const group = sensitive.get(key) ?? { row, labels: new Set<string>() };
+    group.labels.add(label);
+    sensitive.set(key, group);
+  }
 
   const columns: ColumnDef<EffectivePermissionRow>[] = [
 {id:"permission",header:"Permission",size:300,accessorFn:p=>[p.permission_name,p.permission_code].filter(Boolean).join(" "),cell:({row})=><div><p className="font-medium">{row.original.permission_name ?? row.original.permission_code}</p><p className="text-xs text-muted-foreground">{row.original.permission_code}</p></div>},
 {id:"module",header:"Module",accessorFn:p=>permissionModuleLabel(p.module_code ?? "other")},
 {id:"role",header:"Source role",accessorFn:p=>p.source_role_name ?? p.source_role_code},
-{id:"scope",header:"Where · Scope",accessorFn:p=>{
-  const match = assignments.find(a => a.role_code === p.source_role_code && a.scope === p.scope_type &&
-    a.owner_company_id === p.owner_company_id && a.branch_id === p.branch_id);
-  return match ? assignedLocation(match) : permissionScopeLabel(p);
-}},
+{id:"scope",header:"Where · Scope",accessorFn:locationFor},
 {id:"basis",header:"Access from",accessorFn:p=>p.access_basis === "administrator_policy" ? "Administrator scope policy" : "Assigned role"}];
 
   if (!allowed) {
@@ -92,10 +104,17 @@ export function UserEffectiveAccessSection({ userProfileId, authContext, assignm
         </div>
       )}
 
-      {sensitive.length > 0 && (
-        <p role="note" className="text-sm rounded-md border bg-muted/30 p-3">
-          <strong>Sensitive permissions</strong> · {sensitive.join(", ")}. Check the source role and scope for each grant.
-        </p>
+      {sensitive.size > 0 && (
+        <div role="note" className="text-sm rounded-md border bg-muted/30 p-3">
+          <strong>Sensitive permissions</strong>
+          <ul className="mt-1 space-y-1 wrap-anywhere">
+            {Array.from(sensitive, ([key, { row, labels }]) => (
+              <li key={key}>
+                {locationFor(row)} · {row.source_role_name ?? row.source_role_code} · {[...labels].join(", ")}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {/* Summary strip */}
       {!loading && !error && (

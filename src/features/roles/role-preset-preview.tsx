@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { moduleAccessLevels, moduleAccessPreview, type ModuleAccessRow } from "@/lib/rbac/module-access";
+import { currentModulePreset, moduleAccessLevels, moduleAccessPreview, modulePresetLevels, type ModuleAccessRow } from "@/lib/rbac/module-access";
 import type { PermissionDraft } from "./permission-draft";
 import { permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 
@@ -43,15 +43,23 @@ export function RolePresetPreview({ rows, draft, onStage, restriction }: Props) 
           <select className={selectClass} value={level} disabled={!selection.length}
             onChange={event => setLevel(event.target.value)}>
             <option value="">Select a preset</option>
-            {moduleAccessLevels.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            {modulePresetLevels.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            <optgroup label="Individual actions">
+              {moduleAccessLevels.filter(item => item.id !== "none").map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            </optgroup>
           </select>
         </label>
       </div>
+      {selection.length > 0 && <p>Saved level: {currentModulePreset(selection)}</p>}
       {preview && <>
         <p aria-live="polite" className="font-medium">
           {preview.counts.added} proposed additions · {preview.counts.removed} proposed removals · {preview.counts.unchanged} unchanged · {preview.counts.excluded} excluded
         </p>
-        <p className="text-muted-foreground">Full Control covers standard view, create and edit permissions. Approval, sensitive access and restricted actions stay separate. Check each user’s company and branch in Users.</p>
+        <p className="text-muted-foreground">None removes standard rights only. User and Full Control cover standard view, create and edit permissions. Approval, sensitive access and restricted actions stay separate. Check each user’s company and branch in Users.</p>
+        {preview.reviewItems.length > 0 && <p>
+          Review these rights individually in the permission table. The preset leaves them unchanged.
+          {preview.reviewItems.map(item => <code key={item.id} className="block break-all">{item.code}</code>)}
+        </p>}
         {(restriction || preview.reason) && <p>{restriction || preview.reason}</p>}
         <ul className="max-h-72 divide-y overflow-auto rounded-md border" aria-label="Permission comparison">
           {preview.items.map((item, index) => (
@@ -70,7 +78,7 @@ export function RolePresetPreview({ rows, draft, onStage, restriction }: Props) 
           existingEdits
             ? <p>Review or revert the existing draft for this module before adding another preset.</p>
             : <Button type="button" variant="outline" onClick={() => onStage(moduleCode, level)}>
-                Add to permission draft
+                {preview.reviewItems.length ? "Add standard rights to draft" : "Add to permission draft"}
               </Button>
         )}
       </>}

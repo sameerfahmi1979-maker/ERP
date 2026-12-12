@@ -55,19 +55,55 @@ export function hasAssignmentInScope(
     permits(a));
 }
 
+// Global administrative navigation is not evidence of a sensitive record grant.
+// The native workflow still decides eligibility, independence and transaction state.
+export function requiresExplicitRecordGrant(code: string): boolean {
+  return /^(?:hr\.(?:payroll|banking|medical|confidential|recovery|exit\.settlement)\.|dms\.documents\.view\.|reports\.sensitive_fields\.|master_data\.finance_basics\.)/.test(code) ||
+    code === "finance.view" || code === "hr.leave.payroll.read" ||
+    /^master_data\.parties\.(?:view|manage|verify)_bank_details$/.test(code);
+}
+
+/** Scope-only explanation. Never disclose other assignments or infer business
+ * approval from a positive result. The caller resolves and verifies the record. */
+export function scopedGrantDecision(
+  ctx: AuthContext, codes: readonly string[], companyId: number, branchId: number | null,
+) {
+  if (!canUseApplication(ctx)) return { allowed: false, reason: "inactive_session" } as const;
+  if (!validId(companyId) || (branchId !== null && !validId(branchId))) {
+    return { allowed: false, reason: "invalid_scope" } as const;
+  }
+  if (!codes.length || codes.some(code => !code.trim())) {
+    return { allowed: false, reason: "missing_permission" } as const;
+  }
+  const granted = new Set<string>();
+  let inScope = false;
+  const allowed = hasAssignmentInScope(ctx, companyId, branchId, a => {
+    inScope = true;
+    let matches = true;
+    for (const code of codes) {
+      if ((a.ownerCompanyId === null || !requiresGlobalPermission(code)) && a.permissionCodes.includes(code)) {
+        granted.add(code);
+      } else matches = false;
+    }
+    return matches;
+  });
+  if (allowed) return { allowed: true, reason: "assigned" } as const;
+  if (!inScope) return { allowed: false, reason: "wrong_scope" } as const;
+  if (codes.every(code => granted.has(code))) return { allowed: false, reason: "split_grants" } as const;
+  return { allowed: false, reason: "missing_permission" } as const;
+}
+
 /** Action and sensitivity must come from the same assignment, even for overlapping roles. */
 export function hasPermissionsInScope(
   ctx: AuthContext, codes: readonly string[], companyId: number, branchId: number | null,
 ): boolean {
-  if (!codes.length || codes.some(code => !code.trim())) return false;
-  return hasAssignmentInScope(ctx, companyId, branchId, a => codes.every(code =>
-    (a.ownerCompanyId === null || !requiresGlobalPermission(code)) && a.permissionCodes.includes(code)));
+  return scopedGrantDecision(ctx, codes, companyId, branchId).allowed;
 }
 
 export function hasPermissionInScope(ctx: AuthContext, code: string, companyId: number, branchId: number | null = null): boolean {
   // Existing administrative reads have an explicit global override. A decision
   // or transfer must use the compound helper, which never bypasses its grants.
-  return (!!code.trim() && validId(companyId) && (branchId === null || validId(branchId)) && isGlobalAdmin(ctx)) ||
+  return (!!code.trim() && !requiresExplicitRecordGrant(code) && validId(companyId) && (branchId === null || validId(branchId)) && isGlobalAdmin(ctx)) ||
     hasPermissionsInScope(ctx, [code], companyId, branchId);
 }
 

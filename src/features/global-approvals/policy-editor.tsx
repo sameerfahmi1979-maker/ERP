@@ -15,7 +15,7 @@ import {
   type ApprovalPolicyVersion as Policy, type ApprovalStep,
 } from "@/lib/global-approvals/policy";
 import { saveGlobalApprovalPolicy } from "@/server/actions/global-approvals/policies";
-import { approvalModeChoices, filingRequirements, unattendedFiling } from "@/lib/global-approvals/registry";
+import { approvalAdapter, approvalModeChoices, filingRequirements, unattendedFiling } from "@/lib/global-approvals/registry";
 
 type Option = { id: number; name: string };
 type Props = {
@@ -33,7 +33,7 @@ type Selection = { intent: Intent; initial: Policy; source?: Policy };
 
 const modes = {
   single: "Single approval", multiple: "Multiple approvals",
-  automatic: "No approval for qualified files", exception_only: "Review exceptions only",
+  automatic: "Automatic approval for qualified files", exception_only: "Review exceptions only",
 } satisfies Record<Policy["mode"], string>;
 const modeLabel = (p: Policy) => approvalModeChoices(p.action).includes(p.mode)
   ? modes[p.mode] : "Unsupported mode";
@@ -47,8 +47,9 @@ const formatDate = (time: string) => Number.isFinite(Date.parse(time))
 const newStep = (): ApprovalStep => ({ roleId: 0, rule: "one" });
 const eligibleRoles = (options: Props, p: Policy) =>
   options.roleOptions.filter(role => p.companyId !== null && role.companyId === p.companyId &&
+    (role.moduleCode === null || role.moduleCode.toLowerCase() === p.module) &&
     (role.scope === "company" || (role.scope === "branch" && p.branchId !== null) ||
-      (role.scope === "module" && !!p.module && role.moduleCode === p.module)));
+      (role.scope === "module" && role.moduleCode !== null)));
 
 function draft(source?: Policy): Policy {
   const effectiveFrom = new Date().toISOString().slice(0, 16) + ":00Z";
@@ -115,23 +116,22 @@ const numberConditions = {
 function executionNote(p: Policy): string {
   if (!p.action) return "Select an action to see the available approval options.";
   if (!approvalModeChoices(p.action).includes(p.mode)) return "Choose a supported mode before publishing.";
-  switch (p.action) {
-    case "hr.wps.release":
-    case "hr.settlement.release":
+  switch (approvalAdapter(p.action)) {
+    case "treasury":
       return "Treasury uses this route in enabled scopes. A separate handoff records the payment outcome.";
-    case "reports.email.send":
-      return "Report delivery checks this route for a verified attachment and exact recipient in one company.";
-    case "admin.access.grant":
+    case "report":
+      return "Report delivery checks the company policy for normal-sensitivity reports only. The attachment and recipient must match the approved request.";
+    case "access":
       return "The scoped grant workflow checks this policy. Global access retains its own independent review.";
-    case "supply.purchase.commit":
+    case "hold":
       return "Matching purchase lines will be held. The quantity workflow cannot verify priced commitments.";
-    case "dms.document.file":
+    case "filing":
       if (p.mode === "automatic" || p.mode === "exception_only") {
-        return "Only EMIRATES_ID layouts L3, L3-scan and L3-scan-unlinked can skip officer approval. The server checks the active profile hash at worker authorization. Filing also requires independent AI Quality approval and duplicate clearance.";
+        return "Revision 3 can approve only qualified EMIRATES_ID layouts L3, L3-scan and L3-scan-unlinked. The server checks the active profile hash at worker authorization. Filing also requires independent AI Quality approval and duplicate clearance.";
       }
       return "Officer filing stays in the DMS approval workflow. This rule cannot enable unattended filing.";
     default:
-      return "The existing module controls this action. You can simulate the proposed route here. Publishing does not switch the module to the new route.";
+      return "The module keeps its own approvals. You can simulate this route here. Publishing the policy does not activate it in the module.";
   }
 }
 

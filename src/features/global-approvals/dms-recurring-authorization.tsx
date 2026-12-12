@@ -94,7 +94,8 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
       if (result.blockers.length || result.active !== null) return;
       const parsed = recurringAuthorizationSchema.safeParse(result.request);
       if (!parsed.success || parsed.data.intent !== "issue" || parsed.data.policy.companyId !== company ||
-          parsed.data.policy.branchId !== branch || parsed.data.policy.layout !== layout) {
+          parsed.data.policy.branchId !== branch || parsed.data.policy.layout !== layout ||
+          parsed.data.policy.profileRevision !== result.revision) {
         setMessage("No matching filing request was returned. Check the scope and try again.");
         return;
       }
@@ -133,8 +134,10 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
     setMessage("");
     try {
       const result = await manageDmsRecurringAuthorization(request);
-      if (result.ok && result.operation === request.operation) setReceipt(result.revision);
-      else setMessage(result.ok ? "Receipt mismatch. Reconcile the original operation." : result.message);
+      if (result.ok && result.operation === request.operation && Number.isSafeInteger(result.revision)
+        && result.revision > 0 && (request.intent !== "revoke" || result.revision === request.revision)) {
+        setReceipt(result.revision);
+      } else setMessage(result.ok ? "Receipt mismatch. Reconcile the original operation." : result.message);
     } catch {
       setMessage("No confirmed receipt. Retry this unchanged request with the same operation ID.");
     } finally {
@@ -205,11 +208,15 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
     </> : <>
       {policy ? <div className="space-y-1">
         <p className="font-semibold">{companies.find(c => c.id === policy.companyId)?.name} / {branches.find(b => b.companyId === policy.companyId && b.id === policy.branchId)?.name}</p>
+        {!advanced && <p>Source intake {intake} identifies the monitored folder. This covers all qualifying originals in that scope.</p>}
         <p>{policy.layout} · {policy.workerService} · Employee linking deferred</p>
         <p>Dataset {policy.datasetId} revision {policy.datasetRevision} · Evaluation {policy.evaluationId}</p>
         <p>Expires {policy.expiresAt}</p>
         <p>Once enabled, the scheduled worker may file qualifying originals under this authority.</p>
-      </div> : <p>Revoking revision {request.intent === "revoke" && request.revision} stops further filing under that authority. Existing documents are preserved.</p>}
+      </div> : <>
+        {!advanced && <p>{companies.find(c => c.id === company)?.name} / {available.find(b => b.id === branch)?.name} · {layout} · Source intake {intake}</p>}
+        <p>Revoking revision {request.intent === "revoke" && request.revision} stops further filing under that authority. Existing documents are preserved.</p>
+      </>}
       <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-3 text-xs">{JSON.stringify(request, null, 2)}</pre>
       {receipt !== null ? <p role="status" className="break-all font-medium">
         {policy ? "Issue" : "Revocation"} receipt for service revision {receipt} · Operation {request.operation}. Confirm current worker activity in Agent Center.

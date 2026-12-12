@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { approvalActions, approvalModeChoices } from "@/lib/global-approvals/registry";
+import { approvalActions, approvalAdapter, approvalModeChoices } from "@/lib/global-approvals/registry";
 import type { ApprovalMode, ApprovalPolicyVersion } from "@/lib/global-approvals/policy";
 import { saveGlobalApprovalPolicy } from "./policies";
 
@@ -79,4 +79,28 @@ it("keeps manual filing, incomplete drafts and revocation available", async () =
       subtype: "PASSPORT", conditions: {}, status: intent === "revoke" ? "published" as const : "draft" as const };
     expect(await saveGlobalApprovalPolicy(definition, intent, "Preserve existing route", definition)).toEqual({ ok: true });
   }
+});
+
+it("distinguishes direct consumers, a hold and workflows that stay native", () => {
+  const consumers = approvalActions.filter(a => a.adapter !== "native" && a.adapter !== "hold");
+  expect(Object.fromEntries(consumers.map(a => [a.action, a.adapter]))).toEqual({
+    "admin.access.grant": "access", "dms.document.file": "filing", "reports.email.send": "report",
+    "hr.wps.release": "treasury", "hr.settlement.release": "treasury",
+  });
+  expect(approvalAdapter("supply.purchase.commit")).toBe("hold");
+  expect(approvalAdapter("hr.leave.decide")).toBe("native");
+  expect(approvalAdapter("future.sensitive.release")).toBeUndefined();
+});
+
+it.each(["automatic", "exception_only"] as const)("enforces facts supplied by the revision 3 service in %s", async mode => {
+  const policy = draft("dms.document.file", mode);
+  for (const unsupported of [{ documentFamily: "PASSPORT" }, { minEvidenceQuality: 0 }, { risk: "low" as const },
+    { currency: "AED" }, { requesterRelationship: "employee" }]) {
+    const invalid = { ...policy, conditions: { ...policy.conditions, ...unsupported } };
+    expect(await saveGlobalApprovalPolicy(invalid, "publish", "Invalid service facts", invalid))
+      .toMatchObject({ ok: false, error: expect.stringContaining("Revision 3") });
+  }
+  expect(rpc.mock.calls.every(([name]) => name === "global_approval_settings")).toBe(true);
+  const valid = { ...policy, conditions: { ...policy.conditions, documentFamily: "EMIRATES_ID" } };
+  expect(await saveGlobalApprovalPolicy(valid, "publish", "Reviewed service facts", valid)).toEqual({ ok: true });
 });

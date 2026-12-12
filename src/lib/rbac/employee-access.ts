@@ -1,7 +1,7 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { assertAccountActive, canUseApplication, isGlobalAdmin, type AuthContext } from "./check";
-import { hasAssignmentInScope, requiresGlobalPermission } from "./scope";
+import { hasAssignmentInScope, requiresExplicitRecordGrant, requiresGlobalPermission } from "./scope";
 
 export type EmployeeSubject = { id: number; owner_company_id: number; branch_id: number | null; reporting_manager_id: number | null };
 function hasEmployeeAccess(
@@ -9,7 +9,8 @@ function hasEmployeeAccess(
 ): boolean {
   if (!Number.isSafeInteger(subject.id) || subject.id <= 0 || required.some(code => !code.trim())) return false;
   return hasAssignmentInScope(ctx, subject.owner_company_id, subject.branch_id, a => {
-    if (a.roleCode === "system_admin" || a.roleCode === "group_admin") return true;
+    if ((a.roleCode === "system_admin" || a.roleCode === "group_admin") &&
+        !required.some(requiresExplicitRecordGrant)) return true;
     const permits = (code: string) => (a.ownerCompanyId === null || !requiresGlobalPermission(code)) &&
       (a.permissionCodes.includes(code) ||
         (linkedEmployeeId === subject.id && a.permissionCodes.includes(code + ".self")) ||

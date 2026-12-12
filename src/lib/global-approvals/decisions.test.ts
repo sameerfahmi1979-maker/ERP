@@ -43,6 +43,14 @@ describe("approval command boundary", () => {
 });
 
 describe("native outcome reconciliation", () => {
+  it.each(["timeout", "mismatch"])("checks authorization again before disclosing a pending operation after %s", async outcome => {
+    const authorizeCurrentRead = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const readNativeReceipt = outcome === "timeout" ? vi.fn().mockRejectedValue(new Error("timeout"))
+      : vi.fn().mockResolvedValue({ ...receipt, revision: "10" });
+    await expect(reconcileApprovalReceipt(claim, { authorizeCurrentRead, readNativeReceipt }))
+      .rejects.toThrow("approval_access_denied");
+    expect(readNativeReceipt).toHaveBeenCalledExactlyOnceWith(claim.operationId);
+  });
   it.each([
     { reservedBy: 77 }, { companyId: 5 }, { branchId: null }, { subject: "movement-34" },
     { revision: "9 " }, { occurrence: "renewal" }, { digest: "a".repeat(64) },

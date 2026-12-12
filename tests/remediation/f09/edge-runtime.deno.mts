@@ -13,7 +13,10 @@ Object.defineProperty(Deno,"serve",{configurable:true,value:(fn: typeof handler)
 let calls=0;
 globalThis.fetch=(()=>{calls++;throw Error("External I/O forbidden in health/auth runtime tests");}) as typeof fetch;
 await import("../../../supabase/functions/dms-expiry-scheduler/index.ts");
-const request=(method:string,mode:string,credential?:string)=>new Request("http://127.0.0.1/scheduler?mode="+mode,{method,headers:credential?{"x-dms-scheduler-secret":credential}:{}});
+const runId='c0a50b87-437b-43ba-940f-c29e74539654';
+const request=(method:string,mode:string,credential?:string)=>new Request("http://127.0.0.1/scheduler?mode="+mode,{method,headers:{
+ ...(credential?{"x-dms-scheduler-secret":credential}:{}),...(mode==='run'?{'x-dms-scheduler-run':runId}:{})
+}});
 function eq(actual:unknown,expected:unknown){if(JSON.stringify(actual)!==JSON.stringify(expected))throw Error("Runtime assertion failed");}
 Deno.test("actual Edge handler refuses GET",async()=>{eq((await handler!(request("GET","health",secret))).status,405);eq(calls,0);});
 Deno.test("actual Edge handler requires machine authentication",async()=>{eq((await handler!(request("POST","health"))).status,401);eq(calls,0);});
@@ -23,7 +26,10 @@ Deno.test("actual Edge handler refuses unknown mode",async()=>{eq((await handler
 Deno.test("missing internal credential fails readiness closed",async()=>{Deno.env.delete("INTERNAL_API_SECRET");try{eq((await handler!(request("POST","health",secret))).status,503);eq(calls,0);}finally{Deno.env.set("INTERNAL_API_SECRET",secret);}});
 Deno.test('settings failure cannot default to enabled or report successful processing',async()=>{
  const prior=globalThis.fetch;let writes=0;
- globalThis.fetch=async(_input,init)=>{if(init?.method&&init.method!=='GET')writes++;return Response.json({message:'PRIVATE SETTINGS ERROR'},{status:503});};
+ globalThis.fetch=async(input,init)=>{
+  if(String(input).includes('/rpc/dms_expiry_claim_run')&&init?.method==='POST')return Response.json(true);
+  if(init?.method&&init.method!=='GET')writes++;return Response.json({message:'PRIVATE SETTINGS ERROR'},{status:503});
+ };
  try{const response=await handler!(request('POST','run',secret));eq(response.status,500);const body=await response.text();if(body.includes('PRIVATE SETTINGS ERROR'))throw Error('Private failure leaked');eq(writes,0);}
  finally{globalThis.fetch=prior;}
 });
@@ -33,6 +39,7 @@ Deno.test('partial recipient failure leaves source eligible and does not hide th
  const expiry=new Date(`${today}T00:00:00Z`);expiry.setUTCDate(expiry.getUTCDate()+7);
  globalThis.fetch=async(input,init)=>{
   const url=String(input),method=init?.method??'GET';
+  if(url.includes('/rpc/dms_expiry_claim_run')&&method==='POST')return Response.json(true);
   if(url.includes('/dms_notification_settings'))return Response.json({is_enabled:true,email_enabled:false,include_document_owner:true,include_document_creator:true});
   if(url.includes('/dms_expiry_reminders')&&method==='GET')return Response.json([{id:1,document_id:2,reminder_days_before:7,reminder_date:today,document:{id:2,document_no:'SYNTHETIC',title:'Synthetic',status:'active',owner_user_id:3,created_by:4,expiry_date:expiry.toISOString().slice(0,10)}}]);
   if(url.includes('/dms_expiry_reminders')&&method==='PATCH'){markers++;return Response.json(null);}

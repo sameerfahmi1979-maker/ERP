@@ -40,7 +40,9 @@ const lines = [
   routine('20261021192601', 'erp_private.f12_leave_sources'),
   routine('20261021192601', 'erp_private.f12_apply_leave_movements'),
   migration('20261211121600'),
+  migration('20261212231000'),
   read(here + 'global-hr-assertions.sql'),
+  read(here + 'global-hr-two-step.native.sql'),
   "SELECT 'Synthetic global HR native assertions passed' AS result;",
 ];
 process.stdout.write(lines.join('\n'));

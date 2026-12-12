@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import type { ApprovalPolicyVersion } from "@/lib/global-approvals/policy";
 import { approvalActions } from "@/lib/global-approvals/registry";
 import {
-  compareRoutes, coverageLabels, draftKey, scenarioSchema, scopeLabel,
+  compareRoutes, coverageLabels, draftKey, scenarioSchema, scopeLabel, simulationNotice,
   type CoverageRow, type CoverageSnapshot, type Scenario,
 } from "@/lib/global-approvals/simulator";
 import { exportApprovalSimulation } from "@/server/actions/global-approvals/simulator";
@@ -82,11 +82,11 @@ export function SimulatorPanel({ snapshot, policies }: {
     <p role="alert">Could not verify the active catalog and scopes. No coverage totals are available.</p>{retry}
   </div>;
   const types = [...new Set(snapshot.rows.map(row => row.type))].sort();
-  const drafts = policies.filter(p => p.status === "draft" && (!p.action || p.action === action)
-    && (!p.module || p.module === action.split(".")[0])).map(p => ({
+  const dms = action === "dms.document.file";
+  const drafts = policies.filter(p => p.status === "draft" && p.action === action
+    && (!dms || !type || !p.subtype || p.subtype === type)).map(p => ({
       value: draftKey(p), label: (p.subtype ?? p.action ?? p.module ?? "Default") + " · " + p.policyId + " v" + p.version,
     }));
-  const dms = action === "dms.document.file";
   const required = snapshot.rows.filter(r => r.required);
   const gaps = required.filter(r => r.status !== "configured").length;
   const unmapped = types.filter(t => required.some(r => r.type === t) && required.every(r => r.type !== t || r.status === "required_gap")).length;
@@ -106,7 +106,7 @@ export function SimulatorPanel({ snapshot, policies }: {
       searchPlaceholder="Find a scope, type or workflow" emptyMessage="No matching combinations." />
     <div className="space-y-1">
       <h3 className="font-semibold">Compare a synthetic example</h3>
-      <p className="text-muted-foreground">Compare published rules with one draft across all scopes. No request is changed. A stage may require more than one vote.</p>
+      <p className="text-muted-foreground">Compare published rules with one draft across the scopes shown above. Pending requests keep their original workflow. A stage may require more than one vote.</p>
     </div>
     <form className="space-y-3" onChange={resetResult} onSubmit={event => {
       event.preventDefault();
@@ -130,13 +130,14 @@ export function SimulatorPanel({ snapshot, policies }: {
           onValueChange={v => { if (v) { setAction(String(v)); setDraft(null); setType(null); resetResult(); } }} /></div>
         {dms ? <div className="min-w-0">Document type<ERPCombobox ariaLabel="Document type" allowClear
           value={type} placeholder="All active types" options={options(types)}
-          onValueChange={v => { setType(v ? String(v) : null); resetResult(); }} /></div>
+          onValueChange={v => { setType(v ? String(v) : null); setDraft(null); resetResult(); }} /></div>
           : <label>Subtype<Input name="subtype" maxLength={160} /></label>}
         <div className="min-w-0">Proposed draft<ERPCombobox ariaLabel="Proposed draft" allowClear
           value={draft} options={drafts} placeholder="Published rules only" emptyText="No drafts for this action"
           onValueChange={v => { setDraft(v ? String(v) : null); resetResult(); }} /></div>
         <label>Effective time (UTC)<Input type="datetime-local" step="1" name="at" /></label>
       </div>
+      <p className="text-muted-foreground">{simulationNotice(action)}</p>
       <details>
         <summary className="cursor-pointer font-medium">Optional facts and exception handling</summary>
         <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -147,7 +148,7 @@ export function SimulatorPanel({ snapshot, policies }: {
           <label>Currency<Input name="currency" maxLength={3} placeholder="AED" /></label>
           <label>Evidence quality (0–100)<Input name="quality" type="number" min={0} max={100} step="any" /></label>
           <label>Requester relationship<Input name="relationship" maxLength={160} /></label>
-          <label>Revision<Input name="revision" maxLength={160} /></label>
+          <label>{dms ? "AI Fill profile hash" : "Revision"}<Input name="revision" maxLength={160} /></label>
         </div>
         <label className="mt-3 flex items-center gap-2"><input name="exception" type="checkbox" />Use the exception route</label>
       </details>
@@ -157,7 +158,7 @@ export function SimulatorPanel({ snapshot, policies }: {
     {(message || result?.error) && <p role="alert">{message || result?.error}</p>}
     {example && result && !result.error && <>
       <p role="status">{example.assumeReviewers ? "Hypothetical reviewers assumed." : "No reviewer eligibility assumed."}{" "}
-        {example.exception ? "Exception route." : "Normal route."} Effective at {new Date(example.at).toISOString()}. Live assignments and execution remain subject to native checks.</p>
+        {example.exception ? "Exception route." : "Normal route."} Effective at {example.at}. Live assignments and execution remain subject to native checks.</p>
       <ERPDataTable presentation="worklist" tableId="global-approval-route-comparison" columns={dms ? comparisonColumns : otherColumns}
         data={result.rows} resultsLabel="Route comparison" enableRowSelection={false} enablePreferences={false}
         searchPlaceholder="Find a route or change" emptyMessage="No matching routes."

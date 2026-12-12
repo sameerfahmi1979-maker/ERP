@@ -39,9 +39,9 @@ const crosswalk: readonly [string, Family, string[]][] = [
   ["dms", "S", ["dms.documents.view.internal", "dms.documents.view.company", "dms.documents.view.hr", "dms.documents.view.finance", "dms.documents.view.legal", "dms.documents.view.executive"]],
   ["finance", "S", ["finance.view"]],
   ["fleet", "V", ["fleet.view"]],
-  ["hr", "V", ["hr.view", "hr.employees.view", "hr.employee_profile.view", "hr.compliance.view", "hr.attendance.view", "hr.leave.view", "hr.recruitment.view", "hr.actions.view", "hr.dashboard.view"]],
-  ["hr", "U", ["hr.employees.create", "hr.employees.update", "hr.search.use"]],
-  ["hr", "A", ["hr.employee_profile.manage", "hr.compliance.manage", "hr.attendance.manage", "hr.leave.manage", "hr.recruitment.manage", "hr.actions.manage"]],
+  ["hr", "V", ["hr.view", "hr.employees.view", "hr.employee_profile.view", "hr.compliance.view", "hr.attendance.view", "hr.leave.view", "hr.dashboard.view"]],
+  ["hr", "U", ["hr.employees.create", "hr.employees.update"]],
+  ["hr", "A", ["hr.employee_profile.manage", "hr.compliance.manage", "hr.attendance.manage", "hr.leave.manage"]],
   ["hr", "S", ["hr.payroll.view.self", "hr.payroll.view.team", "hr.medical.view.self", "hr.medical.view.team", "hr.banking.view", "hr.banking.manage", "hr.banking.view.self", "hr.banking.view.team", "hr.confidential.view", "hr.confidential.manage", "hr.confidential.view.self", "hr.confidential.view.team", "hr.medical.view", "hr.medical.manage", "hr.payroll.view", "hr.payroll.manage"]],
   ["hse", "V", ["hse.view"]],
   ["inventory", "V", ["inventory.view"]],
@@ -59,6 +59,15 @@ const crosswalk: readonly [string, Family, string[]][] = [
 const byCode = new Map<string, { module: string; family: Family }>();
 for (const [module, family, codes] of crosswalk) {
   for (const code of codes) byCode.set(code, { module, family });
+}
+
+/** Inspection only. These candidates are never part of an automatic draft. */
+export function moduleReviewCandidate(code: string, moduleCode: string, action: string | null) {
+  const entry = byCode.get(code);
+  if (entry?.module !== moduleCode) return null;
+  if (entry.family === "M" && action === "review") return "manager";
+  if (entry.family === "A" && action === "manage") return "admin";
+  return null;
 }
 
 export function previewPermissionPreset(id: string, rows: readonly PreviewRow[]) {

@@ -188,7 +188,7 @@ jobs:
           # Pin the executable recipe, context rules and installation inputs in both jobs.
           [[ "$(git hash-object --no-filters Dockerfile)" == 9aeaf1aa4f7a06f89c83bbbc6c0625c59c94ba37 ]]
           [[ "$(git hash-object --no-filters .dockerignore)" == 082a09c6bc4df5e4db90b527fb7ed452ab631a86 ]]
-          [[ "$(git hash-object --no-filters package.json)" == ed38756eecb4cd0f2fa2ccf2edce92157186ca61 ]]
+          [[ "$(git hash-object --no-filters package.json)" == 79e8d05d0d55861367d6fc44e001d4632a45d961 ]]
           [[ "$(git hash-object --no-filters package-lock.json)" == dd2cb55ed122c32693e1eeef7006b96d135eca46 ]]
           [[ -z "$(find . -type l -print -quit)" ]]
           # Exclude Dockerfile-specific ignore overrides and any alternative build context.

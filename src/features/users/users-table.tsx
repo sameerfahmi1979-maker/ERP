@@ -20,7 +20,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { formatRoleScopeLabel } from "@/lib/users/role-scope";
+import { assignedLocation } from "./assignment-summary";
 import { cn } from "@/lib/utils";
 import { adminUpdateUserProfile, deleteUser } from "@/server/actions/users";
 import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
@@ -213,10 +213,10 @@ export function UsersTable({
         return (
           <div className="flex flex-wrap gap-1 max-w-[220px]">
             {userRoles.map((r) => (
-              <Badge key={r.user_role_id} variant="secondary" className="text-[10px] font-medium">
+              <Badge key={r.user_role_id} variant="secondary" className="max-w-full flex-wrap whitespace-normal wrap-anywhere text-[10px] font-medium">
                 {r.role_name}
                 <span className="ml-1 opacity-60">
-                  ({formatRoleScopeLabel(r.scope, r.scope_company_name, r.scope_branch_name)})
+                  ({assignedLocation(r)})
                 </span>
               </Badge>
             ))}

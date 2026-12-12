@@ -1,30 +1,35 @@
 "use client";
 
 import { useState } from "react";
-import { permissionPresets, previewPermissionPreset } from "@/lib/rbac/permission-preset-preview";
+import { Button } from "@/components/ui/button";
+import { moduleAccessLevels, moduleAccessPreview, type ModuleAccessRow } from "@/lib/rbac/module-access";
+import type { PermissionDraft } from "./permission-draft";
 import { permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 
 type Props = {
-  rows: Parameters<typeof previewPermissionPreset>[1];
-  dirty: boolean;
+  rows: readonly ModuleAccessRow[];
+  draft: PermissionDraft;
+  restriction?: string | null;
+  onStage?: (moduleCode: string, level: string) => void;
 };
 
 const selectClass = "mt-1 h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring";
 
-/** Compare only saved grants. There is deliberately no draft or mutation callback. */
-export function RolePresetPreview({ rows, dirty }: Props) {
+/** Compare saved grants only. Staging still requires the role's normal review and save. */
+export function RolePresetPreview({ rows, draft, onStage, restriction }: Props) {
   const [moduleCode, setModuleCode] = useState("");
   const [level, setLevel] = useState("");
   const modules = [...new Set(rows.map(row => row.module_code))];
   const selection = rows.filter(row => row.module_code === moduleCode);
-  const preview = selection.length && level ? previewPermissionPreset(level, selection) : null;
+  const preview = selection.length && level ? moduleAccessPreview(level, selection) : null;
+  const existingEdits = preview?.items.some(item => typeof item.proposed === "boolean" && draft[item.id]);
 
   return <details className="rounded-md border bg-card p-3 text-sm">
     <summary className="cursor-pointer font-medium">Compare permission presets</summary>
     <div className="mt-3 space-y-3">
       <p className="text-muted-foreground">
-        Preview a module against this role’s saved permissions. Your selections leave all grants and assignments unchanged.
-        {dirty && " Unsaved edits are excluded."}
+        Compare one module against this role’s saved permissions. Any saved change affects everyone assigned this role.
+        {Object.keys(draft).length > 0 && " Unsaved edits are excluded."}
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <label>Module to compare
@@ -38,7 +43,7 @@ export function RolePresetPreview({ rows, dirty }: Props) {
           <select className={selectClass} value={level} disabled={!selection.length}
             onChange={event => setLevel(event.target.value)}>
             <option value="">Select a preset</option>
-            {permissionPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            {moduleAccessLevels.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
           </select>
         </label>
       </div>
@@ -46,7 +51,8 @@ export function RolePresetPreview({ rows, dirty }: Props) {
         <p aria-live="polite" className="font-medium">
           {preview.counts.added} proposed additions · {preview.counts.removed} proposed removals · {preview.counts.unchanged} unchanged · {preview.counts.excluded} excluded
         </p>
-        <p className="text-muted-foreground">Sensitive and restricted permissions stay under separate controls. Check the user’s company and branch in Users.</p>
+        <p className="text-muted-foreground">Full Control covers standard view, create and edit permissions. Approval, sensitive access and restricted actions stay separate. Check each user’s company and branch in Users.</p>
+        {(restriction || preview.reason) && <p>{restriction || preview.reason}</p>}
         <ul className="max-h-72 divide-y overflow-auto rounded-md border" aria-label="Permission comparison">
           {preview.items.map((item, index) => (
             <li key={`${item.code}-${index}`} className="flex flex-wrap items-center justify-between gap-2 p-2">
@@ -60,6 +66,13 @@ export function RolePresetPreview({ rows, dirty }: Props) {
             </li>
           ))}
         </ul>
+        {onStage && !restriction && !preview.reason && preview.changes.length > 0 && (
+          existingEdits
+            ? <p>Review or revert the existing draft for this module before adding another preset.</p>
+            : <Button type="button" variant="outline" onClick={() => onStage(moduleCode, level)}>
+                Add to permission draft
+              </Button>
+        )}
       </>}
     </div>
   </details>;

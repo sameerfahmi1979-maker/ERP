@@ -73,6 +73,18 @@ function monitorLane(stage: Monitor["events"][number]["stage"]) {
   return monitorWorkers.find(worker => worker.stage === stage)?.key ?? null;
 }
 
+// Acknowledged controls describe scheduling, never the separate service and policy grants.
+function reviewFilingNote(runtime: Monitor["runtimes"][number], current: boolean) {
+  if (!current || runtime.heartbeatStatus !== "online" || runtime.controlVersion === null ||
+    runtime.controlVersion !== runtime.acknowledgedVersion) return "Waiting for current Review telemetry. Filing status is unconfirmed.";
+  if (runtime.enabled === false || runtime.paused) return "Review is stopped or paused. New filing cycles cannot start.";
+  if (runtime.mode === "observe") return "Observe reports a heartbeat only. Review and automatic filing are inactive.";
+  if (runtime.workerGrantsPresent === false) return "Review lacks required permissions. Automatic filing is blocked.";
+  if (runtime.windowOpen === false) return "The Review schedule is closed. Automatic filing waits for the next working window.";
+  if (runtime.enabled !== true || runtime.paused !== false || runtime.mode !== "recommend") return "Review mode and filing status are unconfirmed.";
+  return "Recommend allows document checks. Only scheduled reviews can file verified documents. Filing services and policy authorization are unconfirmed here.";
+}
+
 function monitorState(runtime: Monitor["runtimes"][number] | undefined): Omit<MonitorLane, "key"> {
   if (!runtime || runtime.heartbeatStatus === "unbound") return { label: "Telemetry unavailable", status: "unavailable" };
   if (runtime.controlVersion !== null && runtime.controlVersion !== runtime.acknowledgedVersion) {
@@ -520,6 +532,10 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
               {runtime.queue.held > 0 && <div><dt>Held</dt><dd>{runtime.queue.held}</dd></div>}
               {runtime.queue.retryScheduled > 0 && <div><dt>Retries scheduled</dt><dd>{runtime.queue.retryScheduled}</dd></div>}
             </dl>}
+            {monitorAgent === key && runtime?.stage === "review" && !aggregate &&
+              <p className="text-sm text-muted-foreground" role="note" aria-label="Automatic filing conditions">
+                {reviewFilingNote(runtime, motionAllowed)}
+              </p>}
           </AgentCenterWorkerControls>)}
         </section>
         <div className="ac-monitor-network" hidden={view !== "monitor"}>

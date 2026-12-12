@@ -179,13 +179,21 @@ export function assemble(commit, packageDir, output, resolutionFile, resolutionS
   for (const name of keys) {
     try {
       // The pinned PR83 package omitted a few public-only files. Preserve
-      // those omissions for unchanged files and the two reviewed test-only
-      // edits. A runtime change or deletion still requires reconciliation.
+      // unchanged omissions. The reviewed browser update also needs the
+      // in-flight request helper. Require a pinned, byte-exact Git resolution.
       if (baseline === '4ab5278a3f6322253e2cc9213339f47b3264184b' &&
           !production.has(name) && current.has(name) && base.has(name) &&
-          (base.get(name).equals(current.get(name)) ||
-           name === 'src/features/global-approvals/approval-inbox-table.test.ts' ||
-           name === 'src/lib/global-approvals/decisions.test.ts')) {
+          resolutions.has(name) && (name === 'src/features/dms/browser/pending-search.ts' ||
+          name === 'src/features/global-approvals/approval-inbox-table.test.ts' ||
+          name === 'src/lib/global-approvals/decisions.test.ts')) {
+        const { bytes } = resolveConflict(name, current.get(name), resolutions);
+        check(bytes.equals(current.get(name)), 'Required exact Git bytes: ' + name);
+        files.set(name, bytes);
+        (decisions.reviewed ??= []).push(name);
+        continue;
+      }
+      if (baseline === '4ab5278a3f6322253e2cc9213339f47b3264184b' &&
+          !production.has(name) && current.has(name) && base.get(name)?.equals(current.get(name))) {
         (decisions.omitted ??= []).push(name);
         continue;
       }

@@ -219,14 +219,26 @@ it('retains the authorized profile when the exact medical projection fails', asy
   expect(document.body.textContent).not.toContain('Synthetic private medical details');
 });
 
-it.each(['system_admin', 'group_admin'])('uses the exact global %s assignment without requiring employee linkage or explicit grants', async roleCode => {
+it.each(['system_admin', 'group_admin'])('retains ordinary global %s access without granting medical records by role name', async roleCode => {
   const auth = {...syntheticAuthContext(), roleCodes: [roleCode], roleAssignments: [
     {roleCode, roleId: 1, ownerCompanyId: null, branchId: null, permissionCodes: []},
   ]};
   state.from.mockReturnValueOnce(query({data: [employee(1, 3, 31), employee(2, 4, null)], count: 2}));
   const list = await readEmployees({}, auth);
   expect(list.data?.rows.map(row => row.actions)).toEqual([{edit: true, archive: true}, {edit: true, archive: true}]);
-  expect(await readEmployeeDossier(1, auth)).toMatchObject({status: 'available', canEdit: true, employee: {blood_group: 'A+'}});
+  expect(await readEmployeeDossier(1, auth)).toMatchObject({status: 'available', canEdit: true, employee: {blood_group: null}});
+  expect(state.rpc).not.toHaveBeenCalled();
+  expect(state.adminFrom).not.toHaveBeenCalled();
+});
+it.each(['system_admin', 'group_admin'])('requires employee view and medical access together for %s', async roleCode => {
+  const admin = {roleCode, roleId: 1, ownerCompanyId: null, branchId: null, permissionCodes: [view]};
+  const medicalOnly = {roleCode: 'medical', roleId: 2, ownerCompanyId: 3, branchId: 31, permissionCodes: [medical]};
+  const auth = {...syntheticAuthContext([view, medical]), roleCodes: [roleCode, 'medical'], roleAssignments: [admin, medicalOnly]};
+  expect(await readEmployeeDossier(1, auth)).toMatchObject({status: 'available', canEdit: true, employee: {blood_group: null}});
+  expect(state.rpc).not.toHaveBeenCalled();
+  const combined = {...auth, roleAssignments: [{...admin, permissionCodes: [view, medical]}]};
+  expect(await readEmployeeDossier(1, combined)).toMatchObject({status: 'available', canEdit: true, employee: {blood_group: 'A+'}});
+  expect(state.rpc).toHaveBeenCalledExactlyOnceWith('f03_employee_blood_group', { employee_id: 1 });
   expect(state.adminFrom).not.toHaveBeenCalled();
 });
 it('keeps scoped grants separate when a second role has no employee view', async () => {

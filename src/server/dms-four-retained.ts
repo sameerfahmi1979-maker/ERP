@@ -2,7 +2,7 @@ import "server-only";
 import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getAuthContext, type AuthContext } from "@/lib/rbac/check";
-import { hasPermissionInScope } from "@/lib/rbac/scope";
+import { hasPermissionsInScope } from "@/lib/rbac/scope";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { prepareIntakeSource } from "./dms-intake-source-attestation";
@@ -59,9 +59,11 @@ export type DmsFourRetainedInventory =
   | { status: "invalid" | "denied" | "unconfirmed" };
 
 function canInspect(ctx: AuthContext, scope: Scope) {
-  return ["dms.agents.operate", "dms.documents.view", "dms.documents.preview",
-    "dms.documents.upload", "dms.documents.review_ai"].every(permission =>
-    hasPermissionInScope(ctx, permission, scope.companyId, scope.branchId));
+  // The retained HR manifest includes originals that have not yet been classified.
+  return hasPermissionsInScope(ctx, [
+    "dms.agents.operate", "dms.documents.view", "dms.documents.preview",
+    "dms.documents.upload", "dms.documents.review_ai", "dms.documents.view.hr",
+  ], scope.companyId, scope.branchId);
 }
 
 async function isActiveScope(client: SupabaseClient, scope: Scope) {
@@ -86,7 +88,7 @@ async function readIntake(client: SupabaseClient, scope: Scope, entry: ReviewedE
 
 async function inspectOriginal(
   client: SupabaseClient, actorId: number, scope: Scope, entry: ReviewedEntry, signal?: AbortSignal,
-): Promise<InventoryRow> {
+): Promise<InventoryRow | null> {
   const { sourceKey, sourceVersion, intakeId, resultId, sourceHash, original } = entry;
   const reference = { sourceKey, sourceVersion, intakeId };
   const hold = (reason: HoldReason): InventoryRow => ({ ...reference, status: "held", reason });
@@ -106,6 +108,9 @@ async function inspectOriginal(
       (plan.source.expiry !== null && !(Date.parse(plan.source.expiry) > Date.now()))) {
     return hold("source_or_intake_unavailable");
   }
+  // Recheck each original before the privileged read. A revoked grant stops the entire inventory.
+  const fresh = await getAuthContext();
+  if (fresh.profile?.id !== actorId || !canInspect(fresh, scope) || !await isActiveScope(client, scope)) return null;
   signal?.throwIfAborted();
   const verified = await readVerifiedIntakeSource(createAdminClient().storage.from("dms-temp"), plan.source).catch(() => null);
   signal?.throwIfAborted();
@@ -160,6 +165,7 @@ export async function readDmsFourRetainedIntakes(
         return { sourceKey: entry.sourceKey, sourceVersion: entry.sourceVersion, intakeId: entry.intakeId,
           status: "held", reason: "verification_unavailable" };
       });
+      if (row === null) return { status: "denied" };
       inspected.push(row);
     }
     signal?.throwIfAborted();

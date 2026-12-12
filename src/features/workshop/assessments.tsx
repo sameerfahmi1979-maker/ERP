@@ -95,7 +95,7 @@ function JobActions({ finding, job, asset, documents }: {
 function JobCard({ finding, job, asset, documents, current }: {
   finding: Finding; job: WorkshopJob; asset: number; documents: WorkshopDocument[]; current: boolean;
 }) {
-  return <details className="rounded-md border px-3 py-2" open={current}>
+  return <details id={`workshop-job-${job.id}`} className="scroll-mt-32 rounded-md border px-3 py-2 target:ring-2 target:ring-primary" open={current}>
     <summary className="cursor-pointer text-sm font-semibold">WO-{finding.id}/{job.cycle} · {titles[job.state]}</summary>
     <div className="mt-3 grid gap-3 text-sm">
       <p>{job.scope}</p>

@@ -1,5 +1,6 @@
 import { ERPExportMenu } from "@/components/erp/export/erp-export-menu";
-import { LoadError } from "@/components/erp/load-error";
+import { AdminReadError } from "@/components/erp/admin-read-error";
+import { adminReadFailure } from "@/server/reads/admin-read";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { PermissionCommandCenter } from "@/features/permissions/permission-command-center";
@@ -40,13 +41,17 @@ async function renderPermissionsPage() {
   }
 
   const [permissions, roles, rolePermissions] = await Promise.all([
-    traceSpan("permissions.list", () => listPermissions(ctx)),
-    traceSpan("permissions.roles", () => listPermissionRoles(ctx)),
-    traceSpan("permissions.grants", () => getAllRolePermissions(ctx)),
+    traceSpan("permissions.list", () => listPermissions(ctx)).catch(adminReadFailure),
+    traceSpan("permissions.roles", () => listPermissionRoles(ctx)).catch(adminReadFailure),
+    traceSpan("permissions.grants", () => getAllRolePermissions(ctx)).catch(adminReadFailure),
   ]);
 
-  if (!permissions?.length || !roles?.length || !rolePermissions) {
-    return <LoadError title="Role permissions" retryHref="/admin/permissions" />;
+  if (!Array.isArray(permissions) || !permissions.length || !Array.isArray(roles) || !roles.length || !Array.isArray(rolePermissions)) {
+    return <div className="p-6 space-y-4">
+      {(!Array.isArray(permissions) || !permissions.length) && <AdminReadError title="Permission catalog" failure={Array.isArray(permissions) ? null : permissions} retryHref="/admin/permissions" />}
+      {(!Array.isArray(roles) || !roles.length) && <AdminReadError title="Role catalog" failure={Array.isArray(roles) ? null : roles} retryHref="/admin/permissions" />}
+      {!Array.isArray(rolePermissions) && <AdminReadError title="Role permissions" failure={rolePermissions} retryHref="/admin/permissions" />}
+    </div>;
   }
 
   const canManage = hasGlobalPermission(ctx, "roles.manage");

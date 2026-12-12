@@ -1,5 +1,6 @@
 "use client";
 import { HrIconButton } from "@/features/hr/employees/hr-icon-button";
+import { DependentLinkSummary } from "./dependent-link-summary";
 import { RecordCollection } from "@/components/erp/table/record-collection";
 import { QueryReadBoundary } from "@/components/erp/query-read-boundary";
 
@@ -215,13 +216,8 @@ function DependentDocumentLinksSession({
         </div>
       )}
 
-      {(stagedAdds.length > 0 || stagedRemoveIds.size > 0) && (
-        <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-2">
-          {stagedAdds.length > 0 && `${stagedAdds.length} document${stagedAdds.length !== 1 ? "s" : ""} will be linked`}
-          {stagedAdds.length > 0 && stagedRemoveIds.size > 0 && " · "}
-          {stagedRemoveIds.size > 0 && `${stagedRemoveIds.size} will be unlinked`}
-          {" when you save."}
-        </p>
+      {(dependentId === null || (uiRead1.isSuccess && !uiRead1.isFetching && !uiRead1.isError)) && (
+        <DependentLinkSummary additions={stagedAdds} removals={stagedRemoveIds} existing={existingLinks}/>
       )}
     </div></QueryReadBoundary>
   );

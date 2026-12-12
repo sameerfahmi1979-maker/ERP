@@ -1,6 +1,7 @@
 import "server-only";
 import type { AuthContext } from "@/lib/rbac/check";
-import { hasPermissionInScope, hasRole } from "@/lib/rbac/scope";
+import { hasAssignmentInScope, hasPermissionInScope } from "@/lib/rbac/scope";
+import { createClient } from "@/lib/supabase/server";
 import { canAccessRoute } from "@/lib/rbac/route-access-registry";
 import { decisionPermissions, type ApprovalItem } from "@/lib/global-approvals/inbox";
 import type { WorkQueuePage, WorkQueueScope } from "@/lib/operations/work-queue-contract";
@@ -48,35 +49,54 @@ export async function readWorkflowItem(ctx: AuthContext, scope: WorkQueueScope, 
   const params = url.searchParams;
   const sameScope = params.get("scope") === company + "." + branch;
   let detail = row.title;
+  let href = row.href;
   switch (row.source_type) {
     case "trip-leg": {
       if (row.kind !== "proof" || row.state !== "pending-exception-review"
           || url.pathname !== "/modules/fleet/allowances" || row.evidence !== "available") return null;
       const order = id(params.get("order"));
+      if (row.href !== `/modules/fleet/allowances?order=${order}`) return null;
       const review = verified(await readAllowanceOrder(order));
       if (review.id !== order || !review.can_approve) return null;
       const leg = review.legs.find(item => item.id === id(row.source_id));
       if (!leg?.exceptions.some(item => item.state === "pending" && item.can_decide)) return null;
+      href += `#trip-leg-${leg.id}`;
       break;
     }
     case "workshop-job": {
       if (row.kind !== "workshop" || row.state !== "qc" || url.pathname !== "/modules/workshop") return null;
       const asset = id(params.get("asset")), before = id(params.get("before"));
+      if (row.href !== `/modules/workshop?asset=${asset}&before=${before}`) return null;
       const review = verified(await readWorkshopAsset(asset, before));
-      if (review.asset !== asset || !review.cases.some(finding => finding.id === before - 1 && finding.release
-        && finding.jobs.some(job => job.id === id(row.source_id) && job.state === "qc" && job.independent_qc))) return null;
+      // Only the current cycle exposes JobActions on the native assessment card.
+      const job = review.cases.find(finding => finding.id === before - 1 && finding.release)?.jobs[0];
+      if (review.asset !== asset || !job || job.id !== id(row.source_id) || job.state !== "qc" || !job.independent_qc) return null;
+      href += `#workshop-job-${job.id}`;
       break;
     }
     case "recovery-case": {
-      // A system administrator sees an overview without the T19 subject exclusion.
-      // The recovery workspace expresses scope only, so never use that overview as a vote.
-      if (hasRole(ctx, "system_admin") || row.kind !== "recovery" || !["hr-review", "dispute-review", "financial-review"].includes(row.state)
-          || url.pathname !== "/admin/hr/operations/recoveries" || params.get("branch") !== String(branch)
-          || params.get("case") !== row.source_id) return null;
+      // T19 includes observer rows. Only an ordinary business assignment can
+      // qualify, including when its holder also has an administrator role.
+      const month = params.get("month");
+      if (row.kind !== "recovery" || !["hr-review", "dispute-review", "financial-review"].includes(row.state)
+          || !month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)
+          || row.href !== `/admin/hr/operations/recoveries?branch=${branch}&month=${month}&case=${row.source_id}`) return null;
+      const accounts = row.state === "financial-review";
+      const required = accounts ? ["hr.recovery.accounts", "hr.payroll.view"] : ["hr.recovery.review"];
+      if (!hasAssignmentInScope(ctx, company, branch, assignment =>
+        assignment.ownerCompanyId === company &&
+        !["system_admin", "group_admin", "company_admin", "branch_admin"].includes(assignment.roleCode) &&
+        required.every(code => assignment.permissionCodes.includes(code)))) return null;
       const record = id(row.source_id);
-      const review = verified(await readRecoveryWorkspace(branch, params.get("month") + "-01", record));
-      if (review.case?.id !== record || (row.state === "financial-review"
-        ? !review.can_reconcile || !review.case.accounts_basis : !review.can_review || !review.case.hr_basis)) return null;
+      const review = verified(await readRecoveryWorkspace(branch, month + "-01", record));
+      if (review.case?.id !== record || !(accounts ? review.can_reconcile : review.can_review)) return null;
+      const basis = accounts ? review.case.accounts_basis : review.case.hr_basis;
+      if (!basis) return null;
+      const { data, error } = await (await createClient()).rpc("global_recovery_inbox_authority", {
+        p_company: company, p_branch: branch, p_case: record, p_step: row.state, p_basis: basis,
+      });
+      if (error || typeof data !== "boolean") throw Error("Recovery eligibility unavailable");
+      if (!data) return null;
       break;
     }
     case "payroll-review": {
@@ -103,6 +123,6 @@ export async function readWorkflowItem(ctx: AuthContext, scope: WorkQueueScope, 
   return {
     id: row.source_type + "/" + row.source_id, area: areas[row.kind], reference: row.reference,
     title: detail + " · " + row.action, opened: row.opened_on, due: row.due_on,
-    overdue: (row.overdue_days ?? 0) > 0, evidence: evidence[row.evidence], target: { kind: "workflow", href: row.href },
+    overdue: (row.overdue_days ?? 0) > 0, evidence: evidence[row.evidence], target: { kind: "workflow", href },
   };
 }

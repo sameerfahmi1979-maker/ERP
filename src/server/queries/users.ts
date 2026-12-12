@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasPermission, type AuthContext } from "@/lib/rbac/check";
 import { readAllPages } from "@/server/reads/all-pages";
+import { checkAdminRead } from "@/server/reads/admin-read";
 
 const id = z.int().positive();
 const nullableText = z.string().nullable();
@@ -63,6 +64,7 @@ async function readDirectoryPage(params: ListUsersParams, offset: number, limit:
     p_offset: offset,
     p_limit: limit,
   }).single();
+  checkAdminRead({ error });
   if (error) throw Error("Users could not be loaded.");
 
   const result = pageSchema.safeParse(data);
@@ -107,8 +109,8 @@ export async function listUserRoleOptions(context?: AuthContext): Promise<UserRo
 
   const supabase = await createClient();
   const records = await readAllPages<UserRoleOption>(
-    async (from, to) => supabase.rpc("erp_users_role_options", {}, { count: "exact" })
-      .order("role_name").order("id").range(from, to),
+    async (from, to) => checkAdminRead(await supabase.rpc("erp_users_role_options", {}, { count: "exact" })
+      .order("role_name").order("id").range(from, to)),
     { identity: row => row.id },
   );
   return z.array(roleOptionSchema).parse(records);

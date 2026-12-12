@@ -16,7 +16,9 @@ vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => ({ storage: { 
 vi.mock("../dms-intake-source-attestation", () => ({ prepareIntakeSource: fakes.prepare }));
 vi.mock("../dms-verified-intake-source", () => ({ readVerifiedIntakeSource: fakes.verify }));
 
-const permissions = ["dms.agents.operate", "dms.documents.upload", "dms.documents.view", "dms.documents.preview", "dms.documents.review_ai"];
+const basePermissions = ["dms.agents.operate", "dms.documents.upload", "dms.documents.view", "dms.documents.preview", "dms.documents.review_ai"];
+const permissions = [...basePermissions, "dms.documents.view.hr"];
+const operator = { roleId: 1, roleCode: "operator", ownerCompanyId: 2, branchId: 3, permissionCodes: permissions };
 const ctx: AuthContext = {
   profile: { id: 1, must_change_password: false } as AuthContext["profile"],
   email: null,
@@ -24,7 +26,7 @@ const ctx: AuthContext = {
   permissionCodes: permissions,
   accountStatus: "active",
   isAccountActive: true,
-  roleAssignments: [{ roleId: 1, roleCode: "operator", ownerCompanyId: 2, branchId: 3, permissionCodes: permissions }],
+  roleAssignments: [operator],
 };
 const original = { id: "e24b91da-aa29-4f4a-8f11-ad68135e2bf3", version: "proof-v2" };
 const entry = { sourceKey: "graph:example:source", sourceVersion: "fixture-v1", intakeId: 42, resultId: null, sourceHash: "a".repeat(64), original };
@@ -68,6 +70,28 @@ beforeEach(() => {
 });
 
 describe("retained intake inventory", () => {
+  it.each([
+    ["missing HR access", [{ ...operator, permissionCodes: basePermissions }]],
+    ["split HR access", [
+      { ...operator, permissionCodes: basePermissions },
+      { ...operator, roleId: 2, roleCode: "hr", permissionCodes: ["dms.documents.view.hr"] },
+    ]],
+    ["split operations", [
+      { ...operator, permissionCodes: permissions.slice(1) },
+      { ...operator, roleId: 2, roleCode: "ops", branchId: null, permissionCodes: [permissions[0]] },
+    ]],
+    ["sibling branch", [{ ...operator, branchId: 4 }]],
+    ["other company", [{ ...operator, ownerCompanyId: 5, branchId: null }]],
+    ["global admin without business grants", [
+      { ...operator, roleCode: "system_admin", ownerCompanyId: null, branchId: null, permissionCodes: [] },
+    ]],
+  ] as const)("rejects %s before inspecting sources", async (_, assignments) => {
+    const roleAssignments = assignments.map(a => ({ ...a, permissionCodes: [...a.permissionCodes] }));
+    expect(await readDmsFourRetainedIntakes({ ...ctx, roleAssignments }, manifest)).toEqual({ status: "denied" });
+    expect(fakes.createClient).not.toHaveBeenCalled();
+    expect(fakes.storageFrom).not.toHaveBeenCalled();
+  });
+
   it("identifies AI Fill work on the same verified native intake", async () => {
     expect(await readDmsFourRetainedIntakes(ctx, manifest)).toEqual({
       status: "ready", sessions: [{ ...entry, status: "ready", stage: "ai_fill" }],
@@ -116,5 +140,15 @@ describe("retained intake inventory", () => {
   it("withholds the inventory when authority is revoked during the check", async () => {
     fakes.getAuthContext.mockResolvedValue({ ...ctx, roleAssignments: [] });
     expect(await readDmsFourRetainedIntakes(ctx, manifest)).toEqual({ status: "denied" });
+    expect(fakes.storageFrom).not.toHaveBeenCalled();
+  });
+
+  it("discards the inventory if HR access is lost after reading the original", async () => {
+    fakes.verify.mockImplementationOnce(async () => {
+      fakes.getAuthContext.mockResolvedValue({ ...ctx, roleAssignments: [{ ...operator, permissionCodes: basePermissions }] });
+      return { object: original, proof: { sha256: entry.sourceHash } };
+    });
+    expect(await readDmsFourRetainedIntakes(ctx, manifest)).toEqual({ status: "denied" });
+    expect(fakes.storageFrom).toHaveBeenCalledTimes(1);
   });
 });

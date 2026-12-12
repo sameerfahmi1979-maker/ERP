@@ -3,6 +3,14 @@ import { hasGlobalPermission, hasPermission, type AuthContext } from "@/lib/rbac
 import { PAYROLL_FINANCE_REPORT } from "@/lib/report-center/payroll-finance-contract";
 import type { ReportRegistryEntry } from "@/lib/report-center/types";
 
+/** The scoped payroll RPC is the only exception to global catalogue access. */
+export function reportCatalogueAccess(ctx: AuthContext) {
+  if (!hasPermission(ctx, "reports.view")) return null;
+  if (hasGlobalPermission(ctx, "reports.view")) return "global";
+  return hasPermission(ctx, "reports.run") && hasPermission(ctx, "hr.payroll.finance.reconcile")
+    ? PAYROLL_FINANCE_REPORT : null;
+}
+
 /** Screen preflight only. Collection still resolves each record's exact scope. */
 export function canOpenReport(
   ctx: AuthContext,

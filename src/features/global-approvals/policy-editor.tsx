@@ -15,6 +15,7 @@ import {
   type ApprovalPolicyVersion as Policy, type ApprovalStep,
 } from "@/lib/global-approvals/policy";
 import { saveGlobalApprovalPolicy } from "@/server/actions/global-approvals/policies";
+import { approvalModeChoices } from "@/lib/global-approvals/registry";
 
 type Option = { id: number; name: string };
 type Props = {
@@ -34,7 +35,6 @@ const modes = {
   single: "Single approval", multiple: "Multiple approvals",
   automatic: "Automatic", exception_only: "Exception only",
 } satisfies Record<Policy["mode"], string>;
-const modeOptions = Object.entries(modes).map(([value, label]) => ({ value, label }));
 const riskOptions = ["low", "medium", "high", "critical"].map(value => ({ value, label: value }));
 const roleRules = [{ value: "one", label: "One assignee" }, { value: "all", label: "All assignees" }];
 const grid = "grid gap-3 sm:grid-cols-2 lg:grid-cols-3";
@@ -134,6 +134,11 @@ function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy
   const fixedTarget = p.version > 1;
   const roles = eligibleRoles(options, p);
   const patch = (change: Partial<Policy>) => set({ ...p, ...change });
+  const modeChoices = approvalModeChoices(p.action);
+  const changeTarget = (module: string | null, action: string | null) => {
+    const reset = !approvalModeChoices(action).includes(p.mode);
+    patch({ module, action, subtype: null, ...(reset ? { mode: "single" as const, steps: [newStep()] } : {}) });
+  };
   const condition = (key: string, value: string | number | null) => {
     const next = { ...p.conditions };
     if (value === "" || value === null) Reflect.deleteProperty(next, key);
@@ -171,12 +176,12 @@ function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy
       <div className={grid}>
         <Choice label="Module" value={p.module} disabled={fixedTarget} placeholder="All modules"
           options={[...new Set(options.actionOptions.map(code => code.split(".")[0]))].map(value => ({ value, label: value }))}
-          onValueChange={module => patch({ module: module ? String(module) : null, action: null, subtype: null })} />
+          onValueChange={module => changeTarget(module ? String(module) : null, null)} />
         <Choice label="Action" disabled={fixedTarget} value={p.action} placeholder="Default for scope"
           options={options.actionOptions.filter(code => !p.module || code.startsWith(p.module + "."))
             .map(value => ({ value, label: value }))}
-          onValueChange={action => patch({ action: action ? String(action) : null,
-            module: action ? String(action).split(".")[0] : p.module, subtype: null })} />
+          onValueChange={action => changeTarget(action ? String(action).split(".")[0] : p.module,
+            action ? String(action) : null)} />
         <label>Subtype<Input value={p.subtype ?? ""} disabled={fixedTarget || !p.action}
           onChange={e => patch({ subtype: e.target.value || null })} /></label>
         {dateField("effectiveFrom", "Effective from (UTC) *")}
@@ -200,10 +205,11 @@ function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy
         </label>)}
       </div>
     </fieldset>
-    <Choice label="Approval mode" value={p.mode} required options={modeOptions}
+    <Choice label="Approval mode" value={p.mode} required
+      options={modeChoices.map(value => ({ value, label: modes[value] }))}
       onValueChange={value => {
         const mode = value as Policy["mode"];
-        if (mode === p.mode) return;
+        if (mode === p.mode || !modeChoices.includes(mode)) return;
         const steps = mode === "single" ? [newStep()] : mode === "multiple" ? [newStep(), newStep()] : [];
         patch({ mode, steps, ...(mode === "exception_only" && !p.fallback?.length ? { fallback: [newStep()] } : {}) });
       }} />

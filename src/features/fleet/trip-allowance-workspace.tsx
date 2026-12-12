@@ -124,7 +124,7 @@ function WitnessForm({data,leg}:{data:AllowanceOrder;leg:Leg}) {
 export function TripAllowanceWorkspace({data}:{data:AllowanceOrder}) {
   return <section className="space-y-4">
     {data.legs.length===0&&<p className="text-sm text-muted-foreground">No completed legs are available.</p>}
-    {data.legs.map(leg=><article key={leg.id} className="space-y-3 rounded-md border p-4 text-sm">
+    {data.legs.map(leg=><article key={leg.id} id={`trip-leg-${leg.id}`} className="scroll-mt-32 space-y-3 rounded-md border p-4 text-sm target:ring-2 target:ring-primary">
       <h2 className="font-semibold">Leg {leg.sequence} · {leg.origin} → {leg.destination}</h2>
       <p>{leg.worker} · {leg.asset} {leg.truck&&" · "+leg.truck} · {leg.date}</p>
       <p>{statusLabels[leg.state]??leg.state}</p>

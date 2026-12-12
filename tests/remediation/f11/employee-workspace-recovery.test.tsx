@@ -35,6 +35,7 @@ vi.mock('@/features/dms/entity-documents',()=>({DmsEntityDocumentsTab:()=>null})
 vi.mock('@/features/hr/ai/hr-ai-review-tab',()=>({HrAiReviewTab:()=>null}));
 vi.mock('@/features/hr/employees/employee-letters-forms',()=>({EmployeeLettersForms:()=>null}));
 import {EmployeeWorkspaceForm}from '@/features/hr/employees/employee-workspace-form';
+import {WORKSPACE_FIELD_ERRORS_EVENT} from '@/lib/workspace/field-errors';
 const auth=syntheticAuthContext(['hr.employees.view','hr.employees.update','hr.medical.view','hr.medical.manage'],{id:7,auth_user_id:'synthetic-a'});
 const employee={id:7,workspace_revision:1,full_name_en:'Synthetic original',gender:'male',employee_category_id:4,owner_company_id:3,blood_group:'A+',employee_status:'active'}as EmployeeListRow;
 const clients:QueryClient[]=[];
@@ -45,6 +46,30 @@ function mount(initial=auth,record=employee,section?:string){const client=new Qu
 it('F12-05 payroll entry selects the existing section without changing employee facts',()=>{mount(auth,employee,'payroll');expect(navigation.section).toBe('payroll');expect((screen.getByLabelText('Name')as HTMLInputElement).value).toBe('Synthetic original');expect(m.save).not.toHaveBeenCalled();});
 it('F12-05 changed entry waits for an in-flight save and preserves newer mounted edits without remounting',async()=>{const pending=deferred();m.save.mockReturnValue(pending.promise);const view=mount();fireEvent.change(screen.getByLabelText('Name'),{target:{value:'Submitted'}});fireEvent.click(screen.getByText('Save profile'));await waitFor(()=>expect(m.save).toHaveBeenCalledOnce());view.navigate('payroll');expect(navigation.section).toBe('profile');fireEvent.change(screen.getByLabelText('Name'),{target:{value:'Newer private draft'}});await act(async()=>pending.resolve({success:true,data:{id:7,revision:'2',replayed:false}}));await waitFor(()=>expect(navigation.section).toBe('payroll'));expect((screen.getByLabelText('Name')as HTMLInputElement).value).toBe('Newer private draft');expect(m.save).toHaveBeenCalledOnce();});
 function deferred(){let resolve!:(value:unknown)=>void;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};}
+it('reports all missing profile selections together before creating an employee', async () => {
+  const client = new QueryClient({defaultOptions:{queries:{retry:false}}});
+  clients.push(client);
+  const creator = syntheticAuthContext(['hr.employees.view','hr.employees.create'], {id:7,auth_user_id:'synthetic-a'});
+  render(<QueryClientProvider client={client}><RecordReadActivity active>
+    <EmployeeWorkspaceForm mode="add" employee={null} authContext={creator}/>
+  </RecordReadActivity></QueryClientProvider>);
+  const form = screen.getByLabelText('Name').closest('form')!;
+  const errors: unknown[] = [];
+  form.addEventListener(WORKSPACE_FIELD_ERRORS_EVENT, event => errors.push((event as CustomEvent).detail));
+  fireEvent.click(screen.getByText('Save profile'));
+  await waitFor(() => expect(errors).toEqual([{
+    gender: 'Select a gender.',
+    owner_company_id: 'Select an employer company.',
+    employee_category_id: 'Select an employee category.',
+  }]));
+  expect(m.save).not.toHaveBeenCalled();
+});
+it('preserves a legacy unassigned category when saving unrelated changes', async () => {
+  mount(auth, {...employee,employee_category_id:null});
+  fireEvent.change(screen.getByLabelText('Name'), {target:{value:'Changed synthetic name'}});
+  fireEvent.click(screen.getByText('Save profile'));
+  await waitFor(() => expect(m.save).toHaveBeenCalledOnce());
+});
 it('confirms a valid receipt and clears only the submitted draft',async()=>{mount();fireEvent.change(screen.getByLabelText('Name'),{target:{value:'New synthetic'}});fireEvent.click(screen.getByText('Save profile'));await waitFor(()=>expect(m.success).toHaveBeenCalledOnce());expect(JSON.parse(m.store!.getViewState(namespace)!)).toEqual({id:7,revision:'2'});});
 it('cache refresh failure does not misreport a confirmed commit as an uncertain save',async()=>{m.cache.mockImplementationOnce(()=>{throw Error('Synthetic cache failure');});mount();fireEvent.click(screen.getByText('Save profile'));await waitFor(()=>expect(m.success).toHaveBeenCalledOnce());expect(m.error).toHaveBeenCalledWith(expect.stringContaining('Employee saved, but related views'));expect(JSON.parse(m.store!.getViewState(namespace)!)).toEqual({id:7,revision:'2'});});
 it('navigation refresh failure retains the definitive save identity and does not ask for an uncertain retry',async()=>{m.refresh.mockImplementationOnce(()=>{throw Error('Synthetic route failure');});mount();let saved=false;await act(async()=>{saved=await m.submit!();});expect(saved).toBe(true);expect(m.error).toHaveBeenCalledWith(expect.stringContaining('Employee saved, but this workspace'));expect(JSON.parse(m.store!.getViewState(namespace)!)).toEqual({id:7,revision:'2'});});

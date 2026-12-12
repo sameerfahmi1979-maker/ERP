@@ -1,9 +1,10 @@
+import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { dubaiBusinessDate, formatBusinessDate } from "@/lib/dubai-calendar";
+import { formatBusinessDate } from "@/lib/dubai-calendar";
 import {
   payrollApprovalsPath, payrollReviewQuery, type PayrollReviewLine, type PayrollReviewScope, type PayrollReviewWorkspaceData,
 } from "@/lib/hr/payroll/approval-contract";
@@ -47,10 +48,6 @@ function amount(value: string | null, currency?: string | null) {
   if (!parts) return value;
   const [, sign, whole, fraction = ""] = parts;
   return (currency ? currency + " " : "") + sign + numberGroups.format(BigInt(whole)) + "." + fraction.padEnd(2, "0");
-}
-
-function one(input: Params[string]) {
-  return typeof input === "string" ? input : undefined;
 }
 
 function optionalId(input: Params[string]) {
@@ -326,14 +323,8 @@ function EmployeeDetail({ detail }: { detail: NonNullable<Workspace["detail"]> }
 
 export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollReviewScopes();
-  const requested = params.scope !== undefined || params.company !== undefined || params.branch !== undefined;
-  const requestedScope = params.scope === undefined ? one(params.company) + "." + one(params.branch) : one(params.scope);
-  const scope = requested ? scopes?.find(entry => scopeKey(entry) === requestedScope)
-    : scopes?.length === 1 ? scopes[0] : undefined;
-  const providedMonth = one(params.month)?.replace(/-01$/, "");
-  const month = providedMonth && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(providedMonth)
-    ? providedMonth : dubaiBusinessDate().slice(0, 7);
-  const invalidMonth = params.month !== undefined && month !== providedMonth;
+  const { scope, requested } = payrollScope(scopes, params, scopeKey);
+  const { month, invalidMonth } = payrollPeriod(params.month);
   const query = payrollReviewQuery.safeParse({
     company: scope?.company_id, branch: scope?.branch_id, month: invalidMonth ? undefined : month + "-01",
     review: params.review, employee: optionalId(params.employee), before: optionalId(params.before),

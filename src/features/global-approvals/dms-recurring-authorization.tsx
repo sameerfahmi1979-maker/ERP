@@ -1,12 +1,23 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { ERPCombobox } from "@/components/erp/combobox";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { recurringAuthorizationSchema, type RecurringAuthorization } from "@/lib/dms/recurring-authorization";
 import { manageDmsRecurringAuthorization } from "@/server/actions/dms-recurring-authorization";
+import { previewDmsFiling } from "@/server/actions/dms-filing-preview";
 
 type Choice = { id: number; name: string };
+type Layout = Extract<RecurringAuthorization, { intent: "issue" }>["policy"]["layout"];
+type Preview = Extract<Awaited<ReturnType<typeof previewDmsFiling>>, { ok: true }>;
+const layouts = [
+  { value: "emirates-id/L3", label: "Emirates ID · L3" },
+  { value: "emirates-id/L3-scan", label: "Emirates ID · L3 scan" },
+  { value: "emirates-id/L3-scan-unlinked", label: "Emirates ID · L3 scan without an employee link" },
+] satisfies { value: Layout; label: string }[];
+const option = ({ id, name }: Choice) => ({ value: id, label: name });
 
 export default function DmsRecurringAuthorization({ companies, branches }: {
   companies: Choice[]; branches: (Choice & { companyId: number })[];
@@ -16,6 +27,53 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [receipt, setReceipt] = useState<number | null>(null);
+  const [advanced, setAdvanced] = useState(false);
+  const [company, setCompany] = useState<number | null>(null);
+  const [branch, setBranch] = useState<number | null>(null);
+  const [layout, setLayout] = useState<Layout | null>(null);
+  const [intake, setIntake] = useState("");
+  const [days, setDays] = useState("30");
+  const [check, setCheck] = useState<Preview | null>(null);
+  const generation = useRef(0);
+  const available = branches.filter(b => b.companyId === company);
+  const valid = companies.some(c => c.id === company) && available.some(b => b.id === branch)
+    && layout && /^[1-9]\d*$/.test(intake) && Number.isSafeInteger(Number(intake))
+    && /^[1-9]\d*$/.test(days) && Number(days) <= 365;
+
+  function invalidate() {
+    generation.current++;
+    setCheck(null);
+    setMessage("");
+    setPending(false);
+  }
+
+  async function prepare() {
+    if (!valid || !company || !branch || !layout || pending) return;
+    const current = ++generation.current;
+    setPending(true);
+    setMessage("");
+    setCheck(null);
+    try {
+      const result = await previewDmsFiling({
+        companyId: company, branchId: branch, intakeId: Number(intake), layout, days: Number(days),
+      });
+      if (current !== generation.current) return;
+      if (!result.ok) return setMessage(result.message);
+      setCheck(result);
+      if (result.blockers.length || result.active !== null) return;
+      const parsed = recurringAuthorizationSchema.safeParse(result.request);
+      if (!parsed.success || parsed.data.intent !== "issue" || parsed.data.policy.companyId !== company ||
+          parsed.data.policy.branchId !== branch || parsed.data.policy.layout !== layout) {
+        setMessage("No matching filing request was returned. Check the scope and try again.");
+        return;
+      }
+      setRequest(parsed.data);
+    } catch {
+      if (current === generation.current) setMessage("Could not check filing requirements. Try again.");
+    } finally {
+      if (current === generation.current) setPending(false);
+    }
+  }
 
   function preview() {
     setMessage("");
@@ -56,13 +114,57 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
   const policy = request?.intent === "issue" ? request.policy : null;
   return <section className="min-w-0 max-w-3xl space-y-4 rounded-lg border p-4 text-sm">
     <h2 className="text-lg font-semibold">Recurring DMS filing authority</h2>
-    <p>Use a reviewed release request for one company, branch and Emirates ID layout. The database checks the published policy and both independent Quality evaluations. Worker schedules are managed in Agent Center.</p>
+    <p>Authorize one Emirates ID layout for a branch. The ERP checks the published policy and both independent Quality evaluations. Manage worker schedules in Agent Center.</p>
+    {check && receipt === null && <div className="space-y-2 rounded-lg border p-3" role="status">
+      {check.revision && <p className="break-all">Profile revision for policy publication <code>{check.revision}</code></p>}
+      {!!check.blockers.length && <ul className="list-disc space-y-1 pl-5">
+        {check.blockers.map((reason, index) => <li key={index}>{reason}</li>)}
+      </ul>}
+      {check.active !== null && !request && <>
+        <p>Active filing authority · Revision {check.active}</p>
+        <Button type="button" variant="outline" onClick={() => {
+          if (check.active !== null) setRequest({ intent: "revoke", operation: crypto.randomUUID(), revision: check.active });
+        }}>Review revocation</Button>
+      </>}
+    </div>}
     {!request ? <>
+      {!advanced ? <>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">Company
+            <ERPCombobox ariaLabel="Company" options={companies.map(option)} value={company} disabled={pending}
+              onValueChange={v => { invalidate(); setCompany(Number(v) || null); setBranch(null); }} />
+          </div>
+          <div className="space-y-1">Branch
+            <ERPCombobox ariaLabel="Branch" options={available.map(option)} value={branch} disabled={pending || !company}
+              onValueChange={v => { invalidate(); setBranch(Number(v) || null); }} />
+          </div>
+          <div className="space-y-1 sm:col-span-2">Document layout
+            <ERPCombobox ariaLabel="Document layout" options={layouts} value={layout} disabled={pending}
+              onValueChange={v => { invalidate(); setLayout(layouts.find(item => item.value === v)?.value ?? null); }} />
+          </div>
+          <label className="space-y-1">Source intake ID
+            <Input type="number" min={1} step={1} value={intake} disabled={pending}
+              onChange={e => { invalidate(); setIntake(e.target.value); }} />
+          </label>
+          <label className="space-y-1">Duration in days (1–365)
+            <Input type="number" min={1} max={365} step={1} value={days} disabled={pending}
+              onChange={e => { invalidate(); setDays(e.target.value); }} />
+          </label>
+        </div>
+        <p className="text-muted-foreground">The intake identifies the monitored folder. Authorization covers qualifying files in that scope. The ERP selects the qualified evaluation and sends notices to your account.</p>
+        <Button type="button" disabled={pending || !valid} onClick={prepare}>
+          {pending ? "Checking…" : "Check filing requirements"}
+        </Button>
+      </> : <>
       <label className="block font-medium" htmlFor="dms-release">Reviewed request (JSON)</label>
       <Textarea id="dms-release" className="font-mono text-xs" rows={8} spellCheck={false} autoComplete="off"
         maxLength={16384} value={draft} onChange={event => {setDraft(event.target.value); setMessage("");}} />
       <p className="text-muted-foreground">For issue, supply intent “issue”, operation UUID and the qualified dms-service/1 policy. For revocation, supply intent “revoke”, operation UUID and the exact service revision. Keep the same UUID and contents for retries. Exclude document values and credentials.</p>
       <Button type="button" onClick={preview} disabled={!draft.trim()}>Review request</Button>
+      </>}
+      <Button type="button" variant="ghost" disabled={pending} onClick={() => {
+        invalidate(); setAdvanced(!advanced);
+      }}>{advanced ? "Use guided setup" : "Advanced JSON request"}</Button>
     </> : <>
       {policy ? <div className="space-y-1">
         <p className="font-semibold">{companies.find(c => c.id === policy.companyId)?.name} / {branches.find(b => b.companyId === policy.companyId && b.id === policy.branchId)?.name}</p>
@@ -79,6 +181,11 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
       </Button>}
       <Button type="button" className="ml-2" variant="outline" disabled={pending} onClick={() => {
         if (receipt !== null) setDraft("");
+        else if (message) {
+          setDraft(JSON.stringify(request, null, 2));
+          setAdvanced(true);
+        }
+        invalidate();
         setRequest(null); setMessage(""); setReceipt(null);
       }}>{receipt !== null ? "Done" : "Back"}</Button>
     </>}

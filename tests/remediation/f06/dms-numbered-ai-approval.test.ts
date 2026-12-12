@@ -86,9 +86,10 @@ it.each(['recheck','attest','finish'].flatMap(stage=>['40003','08007','40000','4
  if(stage!=='finish')expect(m.rpc.mock.calls.some(([name])=>name==='finish_numbered_ai_intake')).toBe(false);
 });
 
-const filingInput={...input,aiResultId:27,links:[],allowDuplicate:false};
+const filingInput={...input,aiResultId:27,links:[],allowDuplicate:false,confidentialityLevel:'hr' as const};
 const filingSnapshot={
  ...snapshot,analysis_result_id:27,analysis_fingerprint:'d'.repeat(64),
+ type:{...snapshot.type,type_code:'EMIRATES_ID',default_confidentiality:'hr' as const},
  source:{...snapshot.source,uploaded_by:19,owning_company_id:4,owning_branch_id:5,ai_result_id:27,sha256_hash:sha},
 };
 const filingRequest={...filingInput,prepared:{...filingSnapshot,content_sha256:sha}};
@@ -163,6 +164,27 @@ it.each(['wrong-branch','no-hr','inactive','numbering','override','digest','same
  expect(await asWorker(changed)).toMatchObject({success:false});
  expect(m.rpc).not.toHaveBeenCalled();expect(m.admin).not.toHaveBeenCalled();
 });
+it.each([
+ {confidentialityLevel:undefined},{confidentialityLevel:'internal'},{partyId:12},
+ {links:[{entityType:'employee',entityId:42}]},
+])('rejects linked or non-HR worker input on both passes %#',async patch=>{
+ workerTransport();
+ for(const value of [filingInput,filingRequest]){
+  const changed={...value,...patch};
+  expect(aiApprovalInputSchema.safeParse(changed).success).toBe(true);
+  expect(await asWorker(changed)).toMatchObject({success:false,uncertain:false});
+ }
+ expect(m.client).not.toHaveBeenCalled();expect(m.admin).not.toHaveBeenCalled();
+});
+it.each([{type_code:'PASSPORT'},{default_confidentiality:'internal'}])(
+ 'rejects an incorrect worker type before downloading or reserving %#',async patch=>{
+  const {reply}=workerTransport();
+  const type={...filingSnapshot.type,...patch};
+  m.rpc.mockReturnValueOnce(reply({...filingSnapshot,type}));
+  expect(await asWorker(filingInput)).toMatchObject({success:false,uncertain:false});
+  expect(await asWorker({...filingRequest,prepared:{...filingRequest.prepared,type}})).toMatchObject({success:false,uncertain:false});
+  expect(m.rpc).toHaveBeenCalledOnce();expect(m.admin).not.toHaveBeenCalled();
+ });
 it('rejects a cross-branch preparation before opening privileged storage',async()=>{
  const {reply}=workerTransport();
  m.rpc.mockReturnValueOnce(reply({...filingSnapshot,source:{...filingSnapshot.source,owning_branch_id:6}}));

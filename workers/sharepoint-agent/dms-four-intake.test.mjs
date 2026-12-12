@@ -669,6 +669,64 @@ test('replays the exact native operation after interruption before admission or 
   assert.deepEqual(changed.calls, ['verify']);
 });
 
+test('temporary metadata interruptions retry before dispatch without reserving an effect', async () => {
+  for (const reason of ['reconciliation_file_unverified', 'reconciliation_file_changed']) {
+    const interrupted = fixture({ graph: { readReconciliationFile: async () => { throw new ConnectionError(reason); } } });
+    assert.deepEqual(await interrupted.adapter.intake(interrupted.intakeArgs), { outcome: 'retry', receipt: { reason } });
+    assert.deepEqual(interrupted.calls, ['verify']);
+  }
+});
+
+test('scoped busy terminal pages drain moved folders and resume an overdue incomplete inventory after restart', async () => {
+  const overdue = { ...checkpoint, fullInventoryIncomplete: true, lastReconciledAt: scanTime - 900_000 };
+  const listed = [];
+  const graph = {
+    isDeltaCursor: () => true, verifySource: async () => {},
+    readChangePage: async () => ({ cursor: 'final', more: false, changes: [
+      { kind: 'file', ...item }, { kind: 'folder', id: 'moved' },
+    ] }),
+    readReconciliationPage: async (_, folder) => {
+      listed.push(folder);
+      return { entries: [], next: null };
+    },
+    inventoryWindowUnchanged: async cursor => cursor === 'final',
+  };
+  const step = checkpoint => createDmsFourIntakeAdapter({ config: { ...config, scopedDelta: true }, graph, now: () => scanTime })
+    .scan({ checkpoint, fence: async () => true });
+  const terminal = await step(overdue);
+  assert.deepEqual(terminal.changes, [{ kind: 'file', ...item }]);
+  assert.equal(terminal.checkpoint.retryInventory, true);
+  assert.equal(terminal.checkpoint.fullInventory, false);
+  const moved = await step(terminal.checkpoint);
+  assert.equal(moved.checkpoint.retryInventory, true);
+  const restarted = await step(moved.checkpoint);
+  assert.deepEqual(listed, ['moved', 'root']);
+  assert.deepEqual(restarted.checkpoint, { ...checkpoint, deltaCursor: 'final', lastReconciledAt: scanTime });
+});
+
+test('a repeatedly expired scoped child continuation cannot starve siblings or authorize the sweep', async () => {
+  const graph = {
+    isDeltaCursor: () => true, isReconciliationCursor: () => true, verifySource: async () => {},
+    readReconciliationPage: async (_, folder, cursor) => {
+      if (folder === 'sibling') return { entries: [{ file: item }], next: null };
+      if (cursor) throw new ConnectionError('reconciliation_children_http_410');
+      return { entries: [], next: 'expired-again' };
+    },
+    inventoryWindowUnchanged: async () => assert.fail('a partial walk is inconclusive'),
+  };
+  const step = checkpoint => createDmsFourIntakeAdapter({ config: { ...config, scopedDelta: true }, graph, now: () => scanTime })
+    .scan({ checkpoint, fence: async () => true });
+  const reset = await step({ ...checkpoint, mode: 'inventory', fullInventory: true,
+    folders: [{ id: 'child', cursor: 'expired' }, { id: 'sibling', cursor: null }] });
+  const sibling = await step(reset.checkpoint);
+  assert.equal(sibling.changes[0].id, item.id);
+  const repeated = await step(sibling.checkpoint);
+  const end = await step(repeated.checkpoint);
+  assert.equal(end.checkpoint.mode, 'delta');
+  assert.equal(end.checkpoint.fullInventoryIncomplete, true);
+  assert.deepEqual(end.changes, []);
+});
+
 test('a temporary Graph verification failure after PUT preserves the original operation for recovery', async () => {
   const first = fixture({ client: { complete: async () => { throw new Error('ack interrupted'); } } });
   await assert.rejects(first.adapter.intake(first.intakeArgs), /ack interrupted/);

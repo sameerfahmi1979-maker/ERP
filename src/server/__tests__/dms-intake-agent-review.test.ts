@@ -9,7 +9,7 @@ const mock = vi.hoisted(() => ({
   claim: vi.fn(), record: vi.fn(), intake: vi.fn(), analyze: vi.fn(), prepare: vi.fn(), confirm: vi.fn(),
   approve: vi.fn(), recover: vi.fn(), notify: vi.fn(), info: vi.fn(), type: vi.fn(), from: vi.fn(),
   exactClaim: vi.fn(), exactBegin: vi.fn(), exactRecord: vi.fn(), readOriginal: vi.fn(), sourcePlan: vi.fn(),
-  activeProvider: vi.fn(), extract: vi.fn(),
+  activeProvider: vi.fn(), extract: vi.fn(), eid: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -38,6 +38,7 @@ vi.mock("@/lib/dms/ai/load-metadata-fields", () => ({
   ],
 }));
 vi.mock("@/lib/dms/file-content-extractor", () => ({ extractFileContent: mock.extract }));
+vi.mock("@/server/dms-eid-physical-original", () => ({ readEidPhysicalOriginal: mock.eid }));
 vi.mock("@/lib/dms/review-queue/review-queue-upsert", () => ({ upsertDmsReviewQueueItem: mock.notify }));
 vi.mock("@/server/actions/dms/ai-intake", () => ({ getAiIntakeSession: mock.intake }));
 vi.mock("@/server/actions/dms/intake-review", () => ({
@@ -454,6 +455,73 @@ describe("digital original evidence for rendered PDF review", () => {
       status: "held", reasons: ["required_field_evidence_missing"],
     });
   }, 30_000);
+});
+
+describe("physical Emirates ID proof on exact review", () => {
+  const pins = { providerConfigId: 3, providerRevision, promptVersion: "v3.9-evidence-roles",
+    firstInputDigest: "a".repeat(64), profileRevision: "b".repeat(64), secondInputDigest: null };
+  const fields = { issuer_country: "AE", emirates_id_number: "784-2000-0000000-0", full_name_en: "SYNTHETIC HOLDER",
+    date_of_birth: "2000-03-24", issue_date: "2025-06-25", expiry_date: "2035-06-25", card_number: "000000001" };
+  const intake = (fill: unknown) => ({ success: true, data: { ...row, ai_result: { ...row.ai_result,
+    extracted_fields_json: fields, issue_date_suggestion: fields.issue_date, expiry_date_suggestion: fields.expiry_date,
+    raw_response_json: { dmsFourFill: fill } } } });
+  const proof = { status: "verified", verifiedFields: Object.keys(fields), eidRoleCitationRevision: "eid-role-citations/1",
+    physicalEvidence: { revision: "eid-physical-original/1", sourceHash: target.sourceHash,
+      fields: { emirates_id_number: { page: 1, side: "front" } } },
+    sourceFields: Object.fromEntries(Object.entries(fields).map(([key, value]) =>
+      [key, { value, page: key === "card_number" ? 2 : 1 }])) };
+  const reading = { ...observed, classification: { ...observed.classification, suggestedTypeCode: "EMIRATES_ID" },
+    extraction: { ...observed.extraction, issueDateSuggestion: fields.issue_date, expiryDateSuggestion: fields.expiry_date,
+      fields: Object.entries(fields).map(([fieldCode, value]) => ({
+        ...observed.extraction.fields[0], fieldCode, value, sourceSnippet: null })) } };
+  beforeEach(() => {
+    const from = mock.from.getMockImplementation()!;
+    mock.from.mockImplementation((table: string) => table === "dms_metadata_definitions"
+      ? fakeRead([{ id: 30, field_code: "emirates_id_number", field_type: "text", is_required: true }]) : from(table));
+    mock.type.mockReturnValue({ ...originalType, type_code: "EMIRATES_ID" });
+    mock.extract.mockResolvedValue({ text: "", pageCount: 2, images: [{ base64: "a" }, { base64: "b" }], hasContent: true });
+    mock.intake.mockResolvedValue(intake(pins));
+    mock.eid.mockResolvedValue(proof);
+    mock.analyze.mockResolvedValue(reading);
+  });
+
+  it("records only the physical citations and pinned profile after independent agreement", async () => {
+    expect(await runExact()).toMatchObject({ status: "verified", reasons: ["automatic_filing_release_required"] });
+    expect(mock.analyze).toHaveBeenCalledTimes(1);
+    expect(mock.eid).toHaveBeenCalledWith({ bytes: Buffer.from("synthetic PDF"), mime: row.mime_type,
+      sourceHash: target.sourceHash, fields, issueDate: fields.issue_date, expiryDate: fields.expiry_date }, expect.any(AbortSignal));
+    const receipt = mock.exactRecord.mock.calls[0][0].p_receipt;
+    expect(receipt).toMatchObject({ revision: "dms-intake-review/3", physicalEvidence: proof.physicalEvidence,
+      scopedEvidenceProfileRevision: pins.profileRevision, eidRoleCitationRevision: proof.eidRoleCitationRevision,
+      verifiedFields: expect.arrayContaining(Object.keys(fields)) });
+    expect(receipt).not.toHaveProperty("sourceFields");
+    expect(JSON.stringify(receipt)).not.toContain(fields.emirates_id_number);
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { ...pins, profileRevision: "" }, { ...pins, promptVersion: "v3.8-source-dates" }])(
+    "holds unpinned or stale fill before dispatch %#", async fill => {
+      mock.intake.mockResolvedValue(intake(fill));
+      expect(await runExact()).toMatchObject({ status: "held", reasons: ["eid_fill_profile_unconfirmed"] });
+      expect(mock.analyze).not.toHaveBeenCalled();
+      expect(mock.eid).not.toHaveBeenCalled();
+    });
+
+  it("holds a changing Fill profile without recording citations", async () => {
+    mock.intake.mockResolvedValueOnce(intake(pins)).mockResolvedValue(intake({ ...pins, profileRevision: "c".repeat(64) }));
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["eid_fill_profile_changed"] });
+    expect(mock.exactRecord.mock.calls[0][0].p_receipt).not.toHaveProperty("physicalEvidence");
+  });
+  it("holds missing physical evidence despite provider agreement", async () => {
+    mock.eid.mockResolvedValue({ status: "held", reason: "eid_td1_unconfirmed" });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["eid_td1_unconfirmed"] });
+  });
+  it("holds an independent card number disagreement despite physical evidence", async () => {
+    mock.analyze.mockResolvedValue({ ...reading, extraction: { ...reading.extraction,
+      fields: reading.extraction.fields.filter(field => field.fieldCode !== "card_number") } });
+    expect(await runExact()).toMatchObject({ status: "held", reasons: ["required_field_conflict"] });
+    expect(mock.exactRecord.mock.calls[0][0].p_receipt).not.toHaveProperty("physicalEvidence");
+  });
 });
 
 describe("exact storage identity", () => {

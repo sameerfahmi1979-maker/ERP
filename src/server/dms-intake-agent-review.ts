@@ -1,10 +1,13 @@
 import "server-only";
+import { readLabelledScan } from "@/server/dms-labelled-scan";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { z } from "zod";
 import { canUseApplication, hasPermission, hasPermissionInScope, isGlobalAdmin, type AuthContext } from "@/lib/rbac/check";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getDmsAiProvider } from "@/lib/dms/ai/factory";
+import { SOURCE_ROLE_PROMPT_VERSION } from "@/lib/dms/ai/prompt-builders";
+import { readEidPhysicalOriginal } from "@/server/dms-eid-physical-original";
 import type { DmsAiMetadataField, DmsExtractedField } from "@/lib/dms/ai/types";
 import { loadMetadataFieldsForDocumentType } from "@/lib/dms/ai/load-metadata-fields";
 import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
@@ -30,6 +33,14 @@ const configSchema = z.object({
 });
 const claimSchema = z.strictObject({ id, sessionId: id, resultId: id, operationId: z.uuid().nullable() });
 const sourceHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+// Native Fill binds these pins to its dispatch and the catalog revision.
+// Never infer the profile from review-time metadata or a model response.
+const eidFillPins = z.object({
+  profileRevision: sourceHashSchema, promptVersion: z.literal(SOURCE_ROLE_PROMPT_VERSION),
+  providerConfigId: id, providerRevision: z.iso.datetime({ offset: true }),
+  firstInputDigest: sourceHashSchema, secondInputDigest: sourceHashSchema.nullish(),
+});
+type EidProof = Extract<Awaited<ReturnType<typeof readEidPhysicalOriginal>>, { status: "verified" }>;
 // Match readVerifiedIntakeSource's storage identity and retain only these
 // three fields, never the path, file name, metadata or document contents.
 const sourceObjectSchema = z.object({
@@ -65,6 +76,7 @@ const releaseSchema = z.strictObject({
 });
 type ReviewConfiguration = z.infer<typeof configSchema>;
 type ReviewReceipt = {
+  labelledScan?: { fieldCode: string; page: number; line: number }[];
   reasons: string[];
   revision?: typeof INTAKE_AGENT_REVIEW_REVISION;
   verifiedFields?: string[];
@@ -74,6 +86,9 @@ type ReviewReceipt = {
   sourceHash?: string;
   sourceObject?: SourceObject;
   typeId?: number;
+  physicalEvidence?: EidProof["physicalEvidence"];
+  eidRoleCitationRevision?: EidProof["eidRoleCitationRevision"];
+  scopedEvidenceProfileRevision?: string;
 };
 
 // Vision input can have an empty text field even for a digital bilingual PDF.
@@ -315,6 +330,9 @@ export async function runIndependentDmsReview(
       .eq("is_active", true).is("deleted_at", null).order("id").limit(201);
     const type = catalog.data?.find(item => item.id === result.suggested_document_type_id);
     if (catalog.error || !type || (catalog.data?.length ?? 0) > 200) return hold("document_catalog_unavailable");
+    const exactEid = exactTarget && type.type_code === "EMIRATES_ID";
+    const pins = exactEid ? eidFillPins.safeParse(result.raw_response_json?.dmsFourFill).data : undefined;
+    if (exactEid && !pins) return hold("eid_fill_profile_unconfirmed");
     const fields = await loadMetadataFieldsForDocumentType(client, type.id, "intake");
     const definitions = await client.from("dms_metadata_definitions").select("id,field_code,field_type,is_required")
       .eq("document_type_id", type.id).eq("is_active", true).is("deleted_at", null);
@@ -362,12 +380,19 @@ export async function runIndependentDmsReview(
     });
     if (exactTarget && signal.aborted) return outcome("unconfirmed", { reasons: ["review_interrupted"] });
     const trainingCode = trainingType(config.company, type.type_code);
+    const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
+    const eid = pins ? await readEidPhysicalOriginal({
+      bytes: original.bytes, mime: original.proof.mime, sourceHash: original.proof.sha256,
+      fields: expectedFields, issueDate: result.issue_date_suggestion, expiryDate: result.expiry_date_suggestion,
+    }, signal) : undefined;
+    if (eid?.status === "held") return hold(eid.reason);
+    if (eid && eid.physicalEvidence.sourceHash !== original.proof.sha256) return hold("eid_original_unbound");
     const training = trainingCode ? await verifyTrainingOriginal(trainingCode, [{
       bytes: original.bytes, sha256: original.proof.sha256, mime: original.proof.mime,
     }], observed) : null;
     let sourceText = content.text;
     let comparison = observed;
-    if (!training && !sourceText.trim() && original.proof.mime === "application/pdf") {
+    if (!training && !eid && !sourceText.trim() && original.proof.mime === "application/pdf") {
       sourceText = await renderedPdfEvidence(original.bytes, original.proof.sha256, content);
       if (sourceText) {
         const lines = sourceText.split(/\r?\n/u).map(line => line.replace(/[ \t]+/gu, " ").trim());
@@ -377,12 +402,21 @@ export async function runIndependentDmsReview(
         } };
       }
     }
+    // A model transcription alone cannot be original evidence. Only a complete
+    // render with independently matched labels can corroborate generic scans.
+    const scan = exactTarget && !sourceText.trim() && !training && !eid &&
+      type.type_code !== "EMIRATES_ID" && observed.preparation?.bundle === "single"
+      ? await readLabelledScan(content, fields, observed.extraction.fields, signal) : undefined;
+    if (signal.aborted) return outcome("unconfirmed", { reasons: ["independent_review_fenced"] });
     const fresh = await readCurrent();
     if (exactTarget && !await sourcePlanCurrent()) return hold("original_scope_changed");
     if (!fresh || fresh.draft_snapshot !== current.draft_snapshot || fresh.draft_values?.length || fresh.is_duplicate ||
         !await objectCurrent(original.plan.source.path, sourceObject)) return hold("intake_or_original_changed");
 
-    const expectedFields = z.record(z.string(), z.unknown()).catch({}).parse(result.extracted_fields_json);
+    if (pins && (fresh.ai_result?.suggested_document_type_id !== type.id ||
+        JSON.stringify(eidFillPins.safeParse(fresh.ai_result?.raw_response_json?.dmsFourFill).data) !== JSON.stringify(pins))) {
+      return hold("eid_fill_profile_changed");
+    }
     const release = exactTarget ? undefined : readFilingRelease(config, actor.id);
     const exact = release && release.providerRevision === providerRevision ? release.cases.find(item => item.sha256 === original.proof.sha256 &&
       item.input.uploadSessionId === claim.sessionId && item.input.aiResultId === claim.resultId) : undefined;
@@ -390,15 +424,27 @@ export async function runIndependentDmsReview(
     const releaseFields = exact?.input.metadataValues.map(item => fieldById.get(item.definitionId)?.field_code ?? "") ?? [];
     const checked = compareIndependentIntakeReview({
       typeCode: type.type_code, fields: expectedFields,
-      requiredCodes: [...definitions.data.filter(field => field.is_required).map(field => field.field_code), ...releaseFields],
+      requiredCodes: [...definitions.data.filter(field => field.is_required).map(field => field.field_code), ...releaseFields,
+        ...(eid?.verifiedFields ?? [])],
       issueDate: result.issue_date_suggestion, expiryDate: result.expiry_date_suggestion,
       expiryRequired: type.requires_expiry_tracking, formalApproval: type.requires_approval,
-    }, comparison, sourceText, training?.prepared ? projectLegacyTrainingFields(training) : undefined);
+    }, comparison, sourceText, eid?.sourceFields ?? (training?.prepared ? projectLegacyTrainingFields(training) : scan));
     if (training && !training.prepared) checked.reasons.push("training_original_evidence_unconfirmed");
     const receipt: ReviewReceipt = { ...checked, sourceHash: original.proof.sha256, typeId: type.id,
       providerId: config.provider, model: config.model, providerRevision: providerRevision ?? undefined,
       revision: INTAKE_AGENT_REVIEW_REVISION, ...(exactTarget && { sourceObject }) };
+    if (scan && checked.verifiedFields.length) {
+      receipt.labelledScan = checked.verifiedFields.map(fieldCode => ({
+        fieldCode, page: scan[fieldCode].page, line: scan[fieldCode].line,
+      }));
+    }
     if (receipt.reasons.length) return outcome(await record("held", receipt) ? "held" : "unconfirmed", receipt);
+    if (eid && pins) {
+      // Only citations belong on the receipt. The comparator's source values stay local.
+      receipt.physicalEvidence = eid.physicalEvidence;
+      receipt.eidRoleCitationRevision = eid.eidRoleCitationRevision;
+      receipt.scopedEvidenceProfileRevision = pins.profileRevision;
+    }
     if (!exact || !allowed("dms.documents.edit") || !allowed("dms.documents.upload")) {
       receipt.reasons.push("automatic_filing_release_required");
       return outcome(await record("verified", receipt) ? "verified" : "unconfirmed", receipt);

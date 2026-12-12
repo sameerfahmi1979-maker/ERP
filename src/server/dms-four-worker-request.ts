@@ -38,7 +38,10 @@ const change = z.discriminatedUnion("kind", [
 const checkpoint = z.strictObject({
   mode: z.enum(["inventory", "delta"]),
   deltaCursor: z.string().max(32768),
-  folders: z.array(z.strictObject({ id: sourceId, cursor: z.string().max(8192).nullable() })).max(5000),
+  folders: z.array(z.strictObject({
+    id: sourceId, cursor: z.string().max(8192).nullable(), restarted: z.literal(true).optional(),
+  })).max(5000),
+  retryInventory: z.literal(true).optional(),
   lastReconciledAt: z.int().nonnegative().optional(),
   fullInventory: z.boolean().optional(),
   fullInventoryIncomplete: z.boolean().optional(),

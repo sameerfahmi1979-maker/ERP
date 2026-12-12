@@ -4,7 +4,7 @@ import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
 import { DmsError } from "@/server/mobile/dms-v5/access";
 
 const mocks = vi.hoisted(() => ({
-  createClient: vi.fn(), readClaim: vi.fn(), compare: vi.fn(), source: vi.fn(), nativeRpc: vi.fn(), canUse: vi.fn(), inScope: vi.fn(),
+  createClient: vi.fn(), readClaim: vi.fn(), compare: vi.fn(), generic: vi.fn(), source: vi.fn(), nativeRpc: vi.fn(), canUse: vi.fn(), inScope: vi.fn(),
 }));
 vi.mock("@/lib/rbac/check", () => ({ canUseApplication: mocks.canUse, hasPermissionInScope: mocks.inScope }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
@@ -111,6 +111,7 @@ function fixture(options: FixtureOptions = {}) {
     rpc: (name: string, args: unknown) => {
       if (name === "dms_four_lifecycle_claim_snapshot") return { retry: () => mocks.readClaim(args) };
       if (name === "dms_four_service_eid_comparison") return { retry: (retry: boolean) => mocks.compare(args, retry) };
+      if (name === "dms_four_generic_comparison") return { retry: (retry: boolean) => mocks.generic(args, retry) };
       return query(name);
     },
   });
@@ -159,7 +160,7 @@ describe("deferred Emirates ID lifecycle comparison", () => {
     const calls = fixture({ ...unlinked, identities: [7] });
     mocks.compare.mockResolvedValueOnce(success(outsideScope));
     await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
-      outcome: "likely_duplicate", reason: "lifecycle_alternate_scan_officer_review_required", documentId: 8,
+      outcome: "likely_duplicate", reason: "lifecycle_matching_issuance", documentId: 8,
     });
     expect(mocks.compare).toHaveBeenCalledTimes(1);
     expect(calls).toContainEqual(["employee_identity_documents", "eq", "employee.owner_company_id", input.companyId]);
@@ -442,5 +443,87 @@ describe("scoped lifecycle comparison", () => {
     const initial = await mocks.nativeRpc();
     mocks.nativeRpc.mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, snapshot: "e".repeat(64) });
     await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({ outcome: "held", reason: "lifecycle_current_credential_changed" });
+  });
+});
+
+describe("lifecycle recovery", () => {
+  it.each(["08001", "08006", "40001", "40P01", "55P03", "53300", "57P03", "PGRST003"])(
+    "returns a fenced queue retry for transient read error %s without using the payload", async code => {
+      const calls = fixture();
+      mocks.readClaim.mockResolvedValueOnce({ error: { code }, data: { matchKind: "company_document" } });
+      await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+        outcome: "retry", reason: "lifecycle_read_unavailable",
+      });
+      expect(calls).toEqual([]);
+      expect(mocks.readClaim).toHaveBeenCalledTimes(1);
+    });
+  it("never queues another attempt after cancellation", async () => {
+    fixture();
+    const cancellation = new AbortController();
+    cancellation.abort(new Error("lease cancelled"));
+    await expect(evaluateDmsFourLifecycle(ctx, input, cancellation.signal)).rejects.toThrow("lease cancelled");
+    expect(mocks.readClaim).not.toHaveBeenCalled();
+  });
+  it.each(["42501", "PT409", "57014", "unknown"])("does not requeue a denial or unknown failure %s", async code => {
+    fixture();
+    mocks.readClaim.mockResolvedValueOnce({ error: { code }, data: null });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).rejects.toThrow("dms_lifecycle_read_unavailable");
+  });
+
+  it("keeps unresolved duplicate hints and contradictory uncited claims from clearing a linked document", async () => {
+    fixture({ match: false, snapshot: { duplicateDocumentId: 8 } });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "held", reason: "lifecycle_exact_original_unconfirmed",
+    });
+    const conflicts: Record<string, string>[] = [{ full_name: "Someone else" }, { former_passport_number: "P002222" }];
+    for (const fields of conflicts) {
+      fixture({ match: false, fields, snapshot: {
+        fieldConfidence: Object.fromEntries(Object.keys(priorFields).map(code => [code, { source_page: 1 }])),
+      } });
+      await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+        outcome: "held", reason: "lifecycle_credential_evidence_unverified",
+      });
+    }
+  });
+  it("requires stored and original issue dates before deciding a renewal", async () => {
+    const fields = { passport_number: "P009999", former_passport_number: "P001234",
+      issue_date: "2029-01-02", expiry_date: "2039-01-02" };
+    fixture({ fields, documentIssue: null });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "held", reason: "lifecycle_credential_relationship_unresolved",
+    });
+    fixture({ fields, snapshot: {
+      fieldConfidence: Object.fromEntries(Object.keys({ ...priorFields, ...fields })
+        .filter(code => code !== "issue_date").map(code => [code, { source_page: 1 }])),
+    } });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "held", reason: "lifecycle_credential_evidence_unverified",
+    });
+  });
+});
+
+describe("unlinked generic single-document comparison", () => {
+  const typeCode = "CERTIFICATE";
+  const snapshot = { typeCode, preparation: { sourceHash: originalHash, typeCode, bundle: "single" } };
+  const binding = { intakeId: input.intakeId, resultId: input.resultId, originalHash };
+
+  it.each(["clear", "likely_duplicate", "exact_duplicate"])("uses only the claim-bound %s disposition", async comparison => {
+    const calls = fixture({ unbound: true, snapshot });
+    mocks.generic.mockResolvedValueOnce(success({ ...binding, comparison }));
+    const decision = await evaluateDmsFourLifecycle(ctx, input);
+    expect(decision.outcome).toBe(comparison);
+    expect(decision).not.toHaveProperty("documentId");
+    expect(mocks.generic).toHaveBeenCalledExactlyOnceWith(mocks.readClaim.mock.calls[0][0], false);
+    expect(calls).toEqual([]);
+  });
+  it.each([null, { ...binding, comparison: "clear", resultId: 300 },
+    { ...binding, comparison: "clear", originalHash: priorHash }, { ...binding, comparison: "clear", documentId: 8 },
+    { ...binding, comparison: "renewal_candidate" }])("holds invalid or incomplete comparison %#", async reply => {
+    const calls = fixture({ unbound: true, snapshot });
+    mocks.generic.mockResolvedValueOnce(success(reply));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toEqual({
+      outcome: "held", reason: "lifecycle_comparison_incomplete",
+    });
+    expect(calls).toEqual([]);
   });
 });

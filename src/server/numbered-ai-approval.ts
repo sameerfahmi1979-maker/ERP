@@ -45,7 +45,8 @@ export async function approveDmsFourNumberedIntake(input:unknown,operationId:str
 
 function matchesFilingSource(request:z.infer<typeof aiApprovalInputSchema>,snapshot:z.infer<typeof aiApprovalSnapshotSchema>,actor:number){
  const {source}=snapshot;
- return source.id===request.uploadSessionId&&snapshot.type.id===request.documentTypeId&&!!snapshot.analysis_fingerprint
+ return snapshot.type.type_code==='EMIRATES_ID'&&snapshot.type.default_confidentiality==='hr'
+  &&source.id===request.uploadSessionId&&snapshot.type.id===request.documentTypeId&&!!snapshot.analysis_fingerprint
   &&source.uploaded_by!==actor&&source.owning_company_id===request.owningCompanyId&&source.owning_branch_id===request.owningBranchId
   &&request.aiResultId!=null&&source.ai_result_id===request.aiResultId&&snapshot.analysis_result_id===request.aiResultId
   &&source.sha256_hash!=null&&(!request.prepared||source.sha256_hash.toLowerCase()===request.prepared.content_sha256);
@@ -68,6 +69,7 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
    if(!ctx.isAccountActive||ctx.profile.must_change_password||hasPermission(ctx,'numbering.rules.generate')||
     ctx.roleAssignments?.some(a=>a.permissionCodes.includes('numbering.rules.generate'))||
     !request.owningCompanyId||!request.owningBranchId||!request.aiResultId||request.allowDuplicate||
+    request.confidentialityLevel!=='hr'||request.links.length!==0||request.partyId!=null||
     !['dms.documents.upload','dms.documents.view','dms.documents.preview','dms.documents.review_ai','dms.documents.view.hr'].every(code=>grants.includes(code))||
     (request.prepared&&!matchesFilingSource(request,request.prepared,ctx.profile.id)))return preparationFailure(failure('42501'));
   }

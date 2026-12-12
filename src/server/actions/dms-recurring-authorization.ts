@@ -29,7 +29,7 @@ export async function manageDmsRecurringAuthorization(input: unknown): Promise<R
     });
     if (error) {
       if (error.code === "42501") return { ok: false, message: command.intent === "issue"
-        ? "Check owner access, published scope, worker binding and both independent Quality evaluations."
+        ? "Check owner access, the published branch policy, the assigned worker and the verification results in AI Quality."
         : "The current account cannot revoke this authority." };
       if (["23505", "PT409", "40001"].includes(error.code)) return { ok: false,
         message: "Conflicting operation, missing exclusions or changed policy. Reconcile the original request before retrying." };

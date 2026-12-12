@@ -23,7 +23,7 @@ async function renderPermissionsPage() {
       <div className="p-6 space-y-4">
         <ERPPageHeader
           title="Role Permission Center"
-          description="Search permissions on the left, then assign and review roles on the right."
+          description="Select a role and module, then review changes before saving."
           breadcrumbs={[
             { label: "Dashboard", href: "/dashboard" },
             { label: "Admin" },
@@ -66,7 +66,7 @@ async function renderPermissionsPage() {
     <div className="p-6 space-y-4">
       <ERPPageHeader
         title="Role Permission Center"
-        description="Search permissions on the left, then assign and review roles on the right."
+        description="Select a role and module, then review changes before saving."
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Admin" },

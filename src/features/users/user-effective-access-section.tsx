@@ -13,6 +13,8 @@ import { hasPermission } from "@/lib/rbac/scope";
 import { hrReadIdentity } from "@/lib/reads/hr-read-identity";
 import { getUserEffectiveAccess, type EffectivePermissionRow } from "@/server/actions/users/effective-access";
 import { permissionModuleGroup, permissionModuleLabel, permissionScopeLabel } from "@/lib/rbac/permission-taxonomy";
+import type { UserRoleAssignment } from "@/types/domain";
+import { assignedLocation, sensitiveGrantLabel } from "./assignment-summary";
 
 function canViewEffectiveAccess(ctx: AuthContext): boolean {
   return ["users.view", "permissions.view", "audit.view"].some(code => hasPermission(ctx, code));
@@ -21,14 +23,16 @@ function canViewEffectiveAccess(ctx: AuthContext): boolean {
 type Props = {
   userProfileId: number;
   authContext: AuthContext;
+  assignments?: readonly UserRoleAssignment[];
 };
 const EMPTY_PERMISSIONS: EffectivePermissionRow[] = [];
 
-export function UserEffectiveAccessSection({ userProfileId, authContext }: Props) {
+export function UserEffectiveAccessSection({ userProfileId, authContext, assignments = [] }: Props) {
 
   const allowed = canViewEffectiveAccess(authContext);
   const { data, isPending: loading, error: queryError } = useQuery({
-    queryKey: ["user-effective-access", hrReadIdentity(authContext), userProfileId],
+    queryKey: ["user-effective-access", hrReadIdentity(authContext), userProfileId,
+      assignments.map(a => [a.user_role_id, a.role_id, a.owner_company_id, a.branch_id])],
     enabled: allowed,
     queryFn: async () => {
       const result = await getUserEffectiveAccess(userProfileId);
@@ -42,7 +46,8 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
   const permissions = allowed ? data?.data ?? EMPTY_PERMISSIONS : EMPTY_PERMISSIONS;
   const error = queryError?.message;
 
-  const isGlobalAdmin = data?.subject?.globalAdmin === true;
+  const active = !loading && !queryError && data?.subject?.active === true;
+  const isGlobalAdmin = active && data?.subject?.globalAdmin === true;
 
   const uniqueRoles = useMemo(
     () => [...new Set(permissions.map((p) => p.source_role_code))],
@@ -51,12 +56,17 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
 
   const moduleCount = new Set(permissions.map(p=>permissionModuleGroup(p.module_code ?? "other"))).size;
   const totalCount = permissions.length;
+  const sensitive = active ? [...new Set(permissions.map(p => sensitiveGrantLabel(p.permission_code)).filter(Boolean))] : [];
 
   const columns: ColumnDef<EffectivePermissionRow>[] = [
 {id:"permission",header:"Permission",size:300,accessorFn:p=>[p.permission_name,p.permission_code].filter(Boolean).join(" "),cell:({row})=><div><p className="font-medium">{row.original.permission_name ?? row.original.permission_code}</p><p className="text-xs text-muted-foreground">{row.original.permission_code}</p></div>},
 {id:"module",header:"Module",accessorFn:p=>permissionModuleLabel(p.module_code ?? "other")},
 {id:"role",header:"Source role",accessorFn:p=>p.source_role_name ?? p.source_role_code},
-{id:"scope",header:"Scope",accessorFn:permissionScopeLabel},
+{id:"scope",header:"Where · Scope",accessorFn:p=>{
+  const match = assignments.find(a => a.role_code === p.source_role_code && a.scope === p.scope_type &&
+    a.owner_company_id === p.owner_company_id && a.branch_id === p.branch_id);
+  return match ? assignedLocation(match) : permissionScopeLabel(p);
+}},
 {id:"basis",header:"Access from",accessorFn:p=>p.access_basis === "administrator_policy" ? "Administrator scope policy" : "Assigned role"}];
 
   if (!allowed) {
@@ -70,7 +80,7 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
 
   return (
     <div className="space-y-4">
-      {data?.subject && !data.subject.active && <p role="status" className="text-sm text-warning">This account is restricted. Its assigned roles do not currently authorize application access.</p>}
+      {!queryError && data?.subject && !data.subject.active && <p role="status" className="text-sm text-warning">This account is restricted. Its assigned roles do not currently authorize application access.</p>}
       {/* Global admin banner */}
       {isGlobalAdmin && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3 py-2.5 text-sm text-amber-800 dark:text-amber-300">
@@ -82,12 +92,17 @@ export function UserEffectiveAccessSection({ userProfileId, authContext }: Props
         </div>
       )}
 
+      {sensitive.length > 0 && (
+        <p role="note" className="text-sm rounded-md border bg-muted/30 p-3">
+          <strong>Sensitive permissions</strong> · {sensitive.join(", ")}. Check the source role and scope for each grant.
+        </p>
+      )}
       {/* Summary strip */}
       {!loading && !error && (
         <div className="flex items-center gap-3 text-sm text-muted-foreground">
           <Shield className="h-4 w-4 shrink-0" />
           <span>
-            <strong className="text-foreground">{totalCount}</strong> permissions across{" "}
+            <strong className="text-foreground">{totalCount}</strong> permission rows across{" "}
             <strong className="text-foreground">{moduleCount}</strong> modules from{" "}
             <strong className="text-foreground">{uniqueRoles.length}</strong> role
             {uniqueRoles.length !== 1 ? "s" : ""}

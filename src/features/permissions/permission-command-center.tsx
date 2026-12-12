@@ -33,6 +33,7 @@ import { useWorkspaceContext } from "@/components/workspace/workspace-provider";
 import { permissionModuleGroup, permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 import { parseCommandCenterDraft, retainPendingPermissionChanges } from "./command-center-draft";
 import { toast } from "sonner";
+import { ModuleAccessPanel } from "./module-access-panel";
 import { PermissionExplorer } from "./permission-explorer";
 import { PermissionReviewSaveDialog } from "./permission-review-save-dialog";
 
@@ -500,6 +501,7 @@ export function PermissionCommandCenter({
   const { getDraftDefault, writeDraftField, clearDraft } = useWorkspaceFormDraft({
     formId: "permission-command-center", enabled: canManage, ownerRoute: "/admin/permissions",
   });
+  const [advanced, setAdvanced] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const selectedPermission = permissions.find(permission => permission.id === selectedId) ?? null;
   // Build the original assignment lookup map
@@ -682,7 +684,18 @@ export function PermissionCommandCenter({
         </div>
       )}
 
-      {/* Two-panel layout */}
+      <div role="group" aria-label="Permission view" className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant={advanced ? "outline" : "default"} aria-pressed={!advanced}
+          onClick={() => setAdvanced(false)}>Module access</Button>
+        <Button type="button" size="sm" variant={advanced ? "default" : "outline"} aria-pressed={advanced}
+          onClick={() => setAdvanced(true)}>Individual permissions</Button>
+      </div>
+      <fieldset hidden={advanced} disabled={isSaving} aria-busy={isSaving} className="min-w-0">
+        <ModuleAccessPanel roles={roles} permissions={permissions} saved={originalPermissions}
+          pending={draftChanges} access={access} onToggle={handleToggle}
+          onDetail={p => { setSelectedId(p.id); setAdvanced(true); }} />
+      </fieldset>
+      {advanced && (
       <fieldset disabled={isSaving} aria-busy={isSaving}
         className={cn(
           "flex flex-col xl:flex-row gap-0 border rounded-lg overflow-hidden bg-card min-w-0",
@@ -724,6 +737,7 @@ export function PermissionCommandCenter({
         </div>
       </fieldset>
 
+      )}
       {/* Pending Changes sticky bar */}
       {hasDraft && (
         <PendingChangesBar

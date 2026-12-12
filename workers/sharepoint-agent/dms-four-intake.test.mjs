@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { ConnectionError, createSharePointConnection, readConnectionConfig } from './connection.mjs';
 import { createDmsFourIntakeAdapter, createDmsFourIntakeHandler } from './dms-four-intake.mjs';
-import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourQueueStep } from './dms-four-worker.mjs';
+import { createDmsFourWorkerClient, createDmsFourWorkerControl, runDmsFourIntakeScan, runDmsFourQueueStep } from './dms-four-worker.mjs';
 import { createDmsPilotClient, readDmsIntakePilotPolicy } from './dms-pilot.mjs';
 
 const bytes = Buffer.from('%PDF-1.7\nOriginal fixture\n%%EOF');
@@ -206,6 +206,92 @@ test('anchors delta before inventory and returns discoveries and continuation to
   const continued = await again.adapter.scan({ checkpoint: page.checkpoint, fence: async () => true });
   assert.deepEqual(again.calls, ['verify', ['inventory', 'root', 'folder-other', null]]);
   assert.deepEqual(continued.checkpoint.folders, [{ id: 'root', cursor: 'child-next' }]);
+});
+
+test('HR re-anchor requires an exact operator pin, keeps the old CAS version, and resumes on the folder cursor', async t => {
+  const drive = 'https://graph.microsoft.com/v1.0/drives/fixture-drive';
+  const deltaCursor = drive + '/root/delta?%24top=50&%24select=id%2CparentReference%2Cdeleted&token=old';
+  const old = { ...checkpoint, deltaCursor };
+  const version = 14;
+  const job = { checkpoint: old, checkpointVersion: version, kind: 'scan' };
+  const settings = { ...censusSettings(), DMS_FOUR_WORKER_SCOPED_DELTA: 'true' };
+  const pin = (cursor = deltaCursor) => [hrPins.intakeScopeSha256, version, old.lastReconciledAt,
+    createHash('sha256').update(cursor).digest('hex')].join(':');
+  const env = { ...settings, DMS_FOUR_INTAKE_REANCHOR: pin() };
+  const folderDelta = drive + '/items/root/delta';
+  const nextCursor = folderDelta + '?token=new';
+  const calls = [];
+  let fail = true;
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    calls.push(url.pathname);
+    if (url.origin === 'https://login.microsoftonline.com') {
+      return Response.json({ access_token: 'fixture', token_type: 'Bearer', expires_in: 3600 });
+    }
+    assert.equal(url.origin, 'https://graph.microsoft.com');
+    if (url.pathname.endsWith('/delta')) {
+      assert.equal(url.href.split('?')[0], folderDelta);
+      assert.equal(url.searchParams.get('token'), 'latest');
+      return Response.json({ value: [], '@odata.deltaLink': fail ? deltaCursor : nextCursor });
+    }
+    const id = url.pathname.split('/').at(-1);
+    assert.ok(['root', 'fixture-index', 'fixture-catalog'].includes(id));
+    return Response.json({ id, folder: {}, parentReference: { id: 'root', driveId: 'fixture-drive', siteId: hrVector[6] } });
+  });
+  for (const changed of [
+    { DMS_FOUR_INTAKE_REANCHOR: '' }, { DMS_FOUR_INTAKE_REANCHOR: pin().replace(hrPins.intakeScopeSha256, 'a'.repeat(64)) },
+    { DMS_FOUR_WORKER_SCOPED_DELTA: 'false' },
+  ]) {
+    assert.throws(() => boundIntake({ ...env, ...changed }), /reanchor/);
+  }
+  assert.throws(() => boundIntake({ ...censusSettings({ pilot: true }), DMS_FOUR_INTAKE_REANCHOR: pin() }), /reanchor/);
+  const assertCurrent = async () => {};
+  await assert.rejects(boundIntake(settings).scan({ job, assertCurrent }), /delta_cursor_invalid/);
+  for (const changed of [
+    { checkpointVersion: version - 1 }, { checkpointVersion: version + 1 }, { checkpoint: null },
+    { checkpoint: { ...old, deltaCursor: deltaCursor + 'mismatch' } },
+    { checkpoint: { ...old, lastReconciledAt: old.lastReconciledAt + 1 } },
+    { checkpoint: { ...old, fullInventoryIncomplete: true } },
+    { checkpoint: { ...old, mode: 'inventory', folders: [{ id: 'root', cursor: null }] } },
+  ]) {
+    await assert.rejects(boundIntake(env).scan({ job: { ...job, ...changed }, assertCurrent }), /reanchor|delta_cursor_invalid/);
+  }
+  for (const cursor of [deltaCursor.replace('fixture-drive', 'sibling'), deltaCursor.replace('old', 'latest'),
+    deltaCursor + '&token=other', deltaCursor + '&%24skiptoken=next', deltaCursor + '#fragment']) {
+    await assert.rejects(boundIntake({ ...env, DMS_FOUR_INTAKE_REANCHOR: pin(cursor) }).scan({
+      job: { ...job, checkpoint: { ...old, deltaCursor: cursor } }, assertCurrent,
+    }), /reanchor/);
+  }
+  assert.deepEqual(calls, []);
+  const handler = boundIntake(env);
+  await assert.rejects(handler.scan({ job, assertCurrent }), /delta_page_invalid/);
+  assert.equal(old.deltaCursor, deltaCursor);
+  fail = false;
+  let commits = 0;
+  const request = async (kind, payload) => {
+    if (kind === 'scan_claim') return job;
+    if (kind === 'scan_check') return { status: 'authorized' };
+    assert.equal(kind, 'scan_commit');
+    assert.equal(payload.checkpointVersion, version);
+    assert.deepEqual(payload.changes, []);
+    assert.equal(payload.more, true);
+    assert.deepEqual(payload.checkpoint, { ...old, mode: 'inventory', deltaCursor: nextCursor,
+      fullInventory: true, folders: [{ id: 'root', cursor: null }] });
+    commits++;
+    return { checkpointVersion: version + 1 };
+  };
+  const result = await runDmsFourIntakeScan({ request, signal: new AbortController().signal, scan: handler.scan });
+  assert.equal(commits, 1);
+  await assert.rejects(handler.intake({
+    job: { ...config, stage: 'intake', sourceItem: item, sourceVersion: item.version, operationId },
+    assertCurrent: async () => assert.fail('wait for the committed checkpoint'),
+  }), /delta_cursor_invalid/);
+  const restart = boundIntake(env);
+  await assert.rejects(restart.scan({ job: result.continuation, assertCurrent: async () => {
+    throw new Error('verified continuation reached fence');
+  } }), /verified continuation reached fence/);
+  delete env.DMS_FOUR_INTAKE_REANCHOR;
+  assert.throws(() => restart.assertIntakeScope(), /scope_changed/);
 });
 
 test('a saved cursor from another scope stops inventory, delta and queued uploads before dispatch', async () => {

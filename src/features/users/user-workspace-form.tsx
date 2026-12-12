@@ -42,7 +42,7 @@ import { EmployeeIdentityLink } from "./employee-identity-link";
 import { directoryActions } from "./directory-actions";
 import { isGlobalAdmin, hasPermission, hasGlobalPermission, hasPermissionInScope } from "@/lib/rbac/scope";
 import { administratorRoleLabel, administratorScope, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
-import { formatRoleScopeLabel } from "@/lib/users/role-scope";
+import { assignedLocation, assignmentLocation } from "./assignment-summary";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
 
@@ -314,17 +314,17 @@ export function UserWorkspaceForm({
   const roleToRemoveBranch = roleToRemove?.branch_id == null ? null : roleToRemove.scope_branch_name
     || branches.find(branch => branch.id === roleToRemove.branch_id)?.branch_name_en
     || `Branch #${roleToRemove.branch_id}`;
-  const roleToRemoveScope = [roleToRemoveCompany, roleToRemoveBranch].filter(Boolean).join(" / ") || "Global System";
+  const roleToRemoveScope = roleToRemove && assignedLocation({
+    ...roleToRemove, scope_company_name: roleToRemoveCompany, scope_branch_name: roleToRemoveBranch,
+  });
 
   const assignableRoles = filterAssignableRoles(roles).filter(() => hasPermission(authContext, "users.roles.assign")).filter(r => isGlobalAdmin(authContext) || !["system_admin","group_admin","company_admin"].includes(r.role_code));
   const selectClass =
     "flex h-9 w-full rounded-md border border-input bg-background text-foreground px-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-40";
 
   const assignedRoleColumns: ColumnDef<UserRoleAssignment>[] = [
-{id:"role",header:"Role",accessorFn:role=>administratorRoleLabel(role.role_code,role.role_name)},{id:"scope",header:"Company / branch access",accessorFn:role=>{
- const invalid=assignmentScopeError(role.role_code,role.owner_company_id ?? null,role.branch_id ?? null);
- return invalid ? 'Needs scope selection — '+invalid : formatRoleScopeLabel(role.scope,role.scope_company_name,role.scope_branch_name);
-}},
+{id:"role",header:"What · Role",accessorFn:role=>administratorRoleLabel(role.role_code,role.role_name)},
+{id:"scope",header:"Where · Company / branch",accessorFn:assignedLocation},
 {accessorKey:"assigned_at",header:"Assigned",meta:{filter:{type:"date"}},cell:({row})=>format(new Date(row.original.assigned_at),"d MMM yyyy HH:mm")},
 {id:"actions",header:"Actions",enableHiding:false,enableSorting:false,cell:({row})=>!canRemoveRole(row.original)?null:<Button type="button" variant="outline" onClick={()=>setRoleToRemove(row.original)} aria-label={`Remove role ${row.original.role_name}`}>Remove</Button>}];
 
@@ -586,9 +586,17 @@ export function UserWorkspaceForm({
                 </div>
                 <div className="col-span-12 flex gap-2.5 p-3 rounded-lg border border-border bg-muted/20">
                   <ShieldAlert className="h-4 w-4 shrink-0 text-indigo-500 mt-0.5" />
-                  <p className="text-[10px] text-muted-foreground leading-normal font-medium">
-                    {administratorAccessSummary(initialRole?.role_code ?? '') ?? 'Choose the smallest required scope. Global access must be selected deliberately. With no initial role, the new account has no business access.'} Privileged access requires independent approval. After creation, use Assigned Roles to add more companies or branches. The home company does not limit explicitly assigned access.
-                  </p>
+                  <div role="status" className="text-sm space-y-1 wrap-anywhere">
+                    {initialRole ? <>
+                      <p><strong>What</strong> · {administratorRoleLabel(initialRole.role_code, initialRole.role_name)}</p>
+                      <p><strong>Where</strong> · {assignmentLocation(
+                        initialRoleScope === 'global' ? 'global' : initialRoleBranch || requiredInitialScope === 'branch' ? 'branch' : 'company',
+                        grantOptions.companies.find(company => String(company.id) === initialRoleScope)?.legal_name_en,
+                        grantOptions.branches.find(branch => String(branch.owner_company_id) === initialRoleScope && String(branch.id) === initialRoleBranch)?.branch_name_en,
+                      )}</p>
+                      <p className="text-muted-foreground">{administratorAccessSummary(initialRole.role_code) ?? "Review sensitive permissions before assigning."} Privileged access requires independent approval.</p>
+                    </> : <p>No initial role selected. The home company alone grants no business access.</p>}
+                  </div>
                 </div>
               </div>
             </ERPRecordSectionPanel>
@@ -598,7 +606,7 @@ export function UserWorkspaceForm({
           {mode !== "add" && (
             <ERPRecordSectionPanel id="roles" activeId={activeSection} title="Assigned Roles">
               <div className="space-y-3">
-                <p className="text-sm text-muted-foreground">Each row is one company or branch assignment. Add more assignments as needed; removing one does not remove the others.</p>
+                <p className="text-sm text-muted-foreground">Each row is a separate assignment. Check Effective Access for the permissions granted at each scope.</p>
                 <ERPDataTable presentation="embedded" tableId={`user.roles:${user?.id}`} resultsLabel="Assigned roles" data={user?.roles ?? []} columns={assignedRoleColumns} enableRowSelection={false}/>
                 {inspectPermit && permitReady && (
                   <div className="space-y-2 rounded-md border p-3 text-sm">
@@ -649,7 +657,7 @@ export function UserWorkspaceForm({
               {user ? (
                 <div className="space-y-5">
                   {actions?.employeeLink && <EmployeeIdentityLink profileId={user.id} readOnly={isViewing} />}
-                  <UserEffectiveAccessSection userProfileId={user.id} authContext={authContext} />
+                  <UserEffectiveAccessSection userProfileId={user.id} authContext={authContext} assignments={user.roles} />
                 </div>
               ) : (
                 <p className="text-sm text-muted-foreground">Effective access unavailable.</p>

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { getAuthContext } from "@/lib/rbac/check";
 import { canUseApplication } from "@/lib/rbac/scope";
 import { approvalPolicyVersionSchema, validateApprovalPublication, type ApprovalPolicyVersion } from "@/lib/global-approvals/policy";
-import { approvalActions } from "@/lib/global-approvals/registry";
+import { approvalActions, filingRequirements } from "@/lib/global-approvals/registry";
 import { createClient } from "@/lib/supabase/server";
 
 const id = z.number().int().positive().safe();
@@ -57,6 +57,7 @@ export async function saveGlobalApprovalPolicy(
     const entry = approvalActions.find(a => a.action === d.action);
     if (!entry || !entry.modes.includes(d.mode)) return {ok:false, error:"Select an eligible registered action and mode."};
     const problems = validateApprovalPublication({...d, status:"published"}, context.policies, new Date().toISOString());
+    problems.push(...filingRequirements(d));
     if (problems.length) return { ok: false, error: problems.join(". ") };
   }
   const client = await createClient();

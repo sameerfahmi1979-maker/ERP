@@ -6,6 +6,13 @@ import type { Permission, Role } from "@/types/domain";
 
 const state = vi.hoisted(() => ({ draft: "[]", clear: vi.fn(), write: vi.fn() }));
 
+vi.mock("@/components/erp/combobox", () => ({
+  ERPCombobox: ({ariaLabel, value, onValueChange, options}: import("@/components/erp/combobox").ERPComboboxProps) =>
+    <select aria-label={ariaLabel} value={value ?? ""} onChange={e => onValueChange(e.target.value)}>
+      <option value="">Choose</option>
+      {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+    </select>,
+}));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("@/server/actions/permissions", () => ({ saveRolePermissionDraftChanges: vi.fn() }));
 vi.mock("@/components/workspace/workspace-provider", () => ({ useWorkspaceContext: () => null }));
@@ -75,6 +82,7 @@ function showAssignment(assigned: boolean) {
       heldRoleIds={[]}
     />,
   );
+  fireEvent.click(screen.getByText("Individual permissions"));
   fireEvent.click(screen.getByRole("button", { name: "Select permission" }));
   return screen.getByRole("switch");
 }
@@ -104,6 +112,7 @@ function showRole(code: string, options: { assigned?: boolean; system?: boolean;
     rolePermissions={options.assigned ? [{ role_id: role.id, permission_id: permission.id }] : []}
     canManage={options.manage ?? true} isGlobalAdmin={options.admin ?? false} heldRoleIds={options.held ? [role.id] : []}
   />);
+  fireEvent.click(screen.getByText("Individual permissions"));
   fireEvent.click(screen.getByRole("button", { name: "Select permission" }));
   return screen.getByRole("switch");
 }
@@ -151,6 +160,7 @@ it.each(["hr.payroll.run.manage", "hr.payroll.run.approve", "hr.payroll.wps.issu
   render(<PermissionCommandCenter permissions={[{ ...permission, permission_code: code }]}
     roles={[{ ...role, role_code: "system_admin", role_name: "Global administrator" }, { ...role, id: 7 }]}
     rolePermissions={[]} canManage isGlobalAdmin heldRoleIds={[]} />);
+  fireEvent.click(screen.getByText("Individual permissions"));
   fireEvent.click(screen.getByText("Select permission"));
   expect(screen.getByText("Business role required")).toBeDefined();
   expect(screen.getByText(/company or branch role/i)).toBeDefined();
@@ -180,3 +190,51 @@ it("allows revocation of an inactive permission from an ordinary role", () => {
   fireEvent.click(toggle);
   expect(screen.getByText("Pending Revoke")).toBeDefined();
 });
+
+function showModule(code = "dms_manager", admin = true) {
+  const rights = [
+    ["dms.view", "View documents", "view"],
+    ["dms.documents.upload", "Upload files", "create"],
+    ["dms.documents.edit", "Edit files", "edit"],
+    ["dms.approvals.act", "Act on approvals", "approve"],
+    ["dms.confidential.read", "Sensitive access", "read"],
+  ].map(([permission_code, permission_name, action_code], i) => ({
+    ...permission, id:i+1, permission_code, permission_name, action_code, module_code:"dms", administrator_scope:"branch",
+  }));
+  render(<PermissionCommandCenter permissions={rights} roles={[{ ...role, role_code:code }]}
+    rolePermissions={[{role_id:role.id,permission_id:3},{role_id:role.id,permission_id:5}]}
+    canManage={admin} isGlobalAdmin={admin} heldRoleIds={[]} />);
+  fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:String(role.id)}});
+  fireEvent.change(screen.getByLabelText("Choose module"), {target:{value:"dms"}});
+}
+
+it("stages exact changes in the shared draft and keeps approval separate across views", () => {
+  showModule();
+  fireEvent.click(screen.getByText("Create"));
+  expect(screen.getByText(/2 to add · 1 to remove · 2 outside preset/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Add to draft"));
+  expect(screen.getByText("3 pending changes")).toBeTruthy();
+  fireEvent.click(screen.getByText("Individual permissions"));
+  fireEvent.click(screen.getByText("Module access"));
+  fireEvent.click(screen.getByText("Approve"));
+  fireEvent.click(screen.getByText("Stage grant"));
+  expect(screen.getByText("4 pending changes")).toBeTruthy();
+  const changes = JSON.parse(state.write.mock.calls.at(-1)![1]);
+  expect(changes.map((v:typeof draft) => [v.permissionId, v.action])).toEqual([
+    [1,"grant"], [2,"grant"], [3,"revoke"], [4,"grant"],
+  ]);
+  fireEvent.click(screen.getByText("Undo change"));
+  expect(screen.getByText("3 pending changes")).toBeTruthy();
+  fireEvent.click(screen.getByText("Full Control"));
+  expect(screen.queryByText("Add to draft")).toBeNull();
+});
+
+it.each([["dms_four_pilot_review",true],["dms_manager",false]] as const)(
+  "prevents preset writes for protected or read-only role %s", (code,admin) => {
+    showModule(code,admin);
+    fireEvent.click(screen.getByText("Full Control"));
+    expect(screen.queryByText("Add to draft")).toBeNull();
+    fireEvent.click(screen.getByText("Approve"));
+    expect(screen.queryByText("Stage grant")).toBeNull();
+    expect(state.write).not.toHaveBeenCalled();
+  });

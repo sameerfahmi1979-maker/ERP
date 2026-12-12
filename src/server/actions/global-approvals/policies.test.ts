@@ -17,7 +17,7 @@ function draft(action: string, mode: ApprovalMode): ApprovalPolicyVersion {
   return {
     policyId: "da917b2d-b82e-414d-a7ea-a8d68cc39b62", version: 1, status: "draft",
     companyId: 1, branchId: 10, inheritGlobal: false, module: action.split(".")[0],
-    action, subtype: "example", mode, conditions: { revision: "a".repeat(64) },
+    action, subtype: action === "dms.document.file" ? "EMIRATES_ID" : "example", mode, conditions: { revision: "a".repeat(64) },
     steps: mode === "single" ? [reviewer] : mode === "multiple" ? [reviewer, { ...reviewer, roleId: 5 }] : [],
     ...(mode === "exception_only" ? { fallback: [reviewer] } : {}),
     effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null,
@@ -29,7 +29,10 @@ beforeEach(() => {
     if (name === "global_approval_settings") return { data: {
       policies: [], policyOwners: {}, ownDraftKeys: [], roleOptions: [], companyOptions: [], branchOptions: [], history: [],
     } };
-    if (name === "global_approval_save") return { data: { ...input.p_definition, status: "published" } };
+    if (name === "global_approval_save") {
+      const status = input.p_intent === "publish" ? "published" : input.p_intent === "save" ? "draft" : "revoked";
+      return { data: { ...input.p_definition, status } };
+    }
     throw new Error("Unexpected RPC");
   });
 });
@@ -54,5 +57,26 @@ it.each(approvalActions)("matches the editor and server registry limits for $act
     expect(result.ok).toBe(allowed);
     expect(rpc.mock.calls.map(([name]) => name)).toEqual(allowed
       ? ["global_approval_settings", "global_approval_save"] : ["global_approval_settings"]);
+  }
+});
+
+it.each(["automatic", "exception_only"] as const)("refuses unsupported %s filing proposals before publication", async mode => {
+  const valid = draft("dms.document.file", mode);
+  for (const revision of [undefined, "a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64)]) {
+    const definition = { ...valid, conditions: { revision } };
+    expect(await saveGlobalApprovalPolicy(definition, "publish", "Check profile", definition))
+      .toMatchObject({ ok: false, error: expect.stringContaining("64 lowercase hexadecimal") });
+  }
+  const unsupported = { ...valid, subtype: "PASSPORT" };
+  expect(await saveGlobalApprovalPolicy(unsupported, "publish", "Check type", unsupported))
+    .toMatchObject({ ok: false, error: expect.stringContaining("EMIRATES_ID") });
+  expect(rpc.mock.calls.every(([name]) => name === "global_approval_settings")).toBe(true);
+});
+
+it("keeps manual filing, incomplete drafts and revocation available", async () => {
+  for (const intent of ["publish", "save", "revoke"] as const) {
+    const definition = { ...draft("dms.document.file", intent === "publish" ? "single" : "automatic"),
+      subtype: "PASSPORT", conditions: {}, status: intent === "revoke" ? "published" as const : "draft" as const };
+    expect(await saveGlobalApprovalPolicy(definition, intent, "Preserve existing route", definition)).toEqual({ ok: true });
   }
 });

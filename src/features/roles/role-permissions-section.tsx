@@ -20,6 +20,7 @@ import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { permissionEditReason } from "@/features/permissions/permission-access";
 import { needsBusinessRole } from "@/features/permissions/operational-scope";
 import { RolePresetPreview } from "./role-preset-preview";
+import { bulkRoleRestriction, moduleAccessPreview } from "@/lib/rbac/module-access";
 
 type Props = {
   roleCode?: string;
@@ -79,16 +80,37 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
     return !row || !!row.lock || row.assigned !== change.expectedAssigned;
   });
   const canReview = canEdit && !draftConflict && !saveError && !isLoading && toggling === null;
+  const restriction = bulkRoleRestriction(role.role_code, role.is_system_role, access.isGlobalAdmin);
+  const canStage = canReview && !restriction && !heldRoleIds.includes(roleId) && byId.size === rows.length;
+  const updateDraft = (next: PermissionDraft) => {
+    setReviewing(false);
+    writeDraftField("permission_changes", JSON.stringify(next));
+    setDraft(next);
+  };
+
+  const stageModule = (moduleCode: string, level: string) => {
+    if (!canStage || saving.current) return;
+    const preview = moduleAccessPreview(level, rows.filter(row => row.module_code === moduleCode));
+    if (preview.reason || !preview.changes.length ||
+        preview.items.some(item => typeof item.proposed === "boolean" && draft[item.id])) return;
+    const next = { ...draft };
+    for (const change of preview.changes) {
+      const row = byId.get(change.id);
+      if (!row || row.module_code !== moduleCode || row.lock !== null || row.inherited || !row.is_active ||
+          row.assigned !== change.expectedAssigned || row.assigned === change.assigned ||
+          !preview.items.some(item => item.id === row.id && item.proposed === change.assigned)) return;
+      next[row.id] = { assigned: change.assigned, expectedAssigned: row.assigned };
+    }
+    updateDraft(next);
+  };
 
   const handleToggle = (permId: number, originallyAssigned: boolean) => {
     if (!canEdit || byId.get(permId)?.lock !== null || toggling !== null || saveError) return;
-    setReviewing(false);
     const next = { ...draft };
     const expectedAssigned = draft[permId]?.expectedAssigned ?? originallyAssigned;
     const assigned = !(draft[permId]?.assigned ?? originallyAssigned);
     if (assigned === expectedAssigned) delete next[permId]; else next[permId] = { assigned, expectedAssigned };
-    writeDraftField("permission_changes", JSON.stringify(next));
-    setDraft(next);
+    updateDraft(next);
   };
   const handleApply = async () => {
     if (!canReview || saving.current || !reviewing || !Object.keys(draft).length) return;
@@ -182,14 +204,20 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
       )}
 
       {!error && !saveError && data && rows.length > 0 && (
-        <RolePresetPreview rows={rows} dirty={dirty} />
+        <RolePresetPreview rows={rows} draft={draft} restriction={restriction}
+          onStage={canStage ? stageModule : undefined} />
       )}
 
       {/* Permission groups */}
       {canDraft && dirty && <div className="rounded-md border p-3 space-y-3">
         <p role="status">{Object.keys(draft).length} unsaved permission changes. Nothing is applied until you review and confirm.</p>
         {!error && draftConflict && <p>Some draft changes no longer match the current grants. Discard the draft and review the current permissions.</p>}
-        {reviewing && !error && <ul className="list-disc pl-5">{Object.entries(draft).map(([id,change]) => <li key={id}>{change.assigned ? "Grant" : "Revoke"}: {groups.flatMap(g => g.permissions).find(p => p.id === Number(id))?.permission_name ?? id}</li>)}</ul>}
+        {reviewing && !error && <ul className="list-disc pl-5">{Object.entries(draft).map(([id, change]) => {
+          const row = byId.get(Number(id));
+          return <li key={id}>{change.assigned ? "Grant" : "Revoke"}: {row?.permission_name ?? id}
+            {row && <code className="ml-2 break-all text-xs text-muted-foreground">{row.permission_code}</code>}
+          </li>;
+        })}</ul>}
         <div className="flex gap-2"><Button type="button" variant="outline" disabled={toggling !== null} onClick={() => { clearDraft(); setDraft({}); setReviewing(false); }}>Discard changes</Button>
           {reviewing ? <Button type="button" disabled={!canReview} onClick={handleApply}>Apply reviewed changes</Button> : <Button type="button" disabled={!canReview} onClick={() => setReviewing(true)}>Review changes</Button>}
         </div>

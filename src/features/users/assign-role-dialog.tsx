@@ -11,6 +11,7 @@ import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-opti
 import { assignRoleToUser } from "@/server/actions/users";
 import { administratorScope, administratorRoleLabel, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
 import { RequiredLabel } from "@/components/erp/required-label";
+import { assignmentLocation } from "./assignment-summary";
 
 // High-privilege role codes that warrant a warning
 const HIGH_PRIVILEGE_ROLE_CODES = new Set([
@@ -88,6 +89,10 @@ function AssignRoleDialogFields({
   // Detect high-privilege role selection
   const selectedRole = assignableRoles.find((r) => String(r.id) === roleId);
   const isHighPrivilege = selectedRole && HIGH_PRIVILEGE_ROLE_CODES.has(selectedRole.role_code);
+  const location = assignmentLocation(selectedScope,
+    companyOptions.find(company => company.value === ownerCompanyId)?.label,
+    branchOptions.find(branch => branch.value === branchId)?.label,
+  );
 
   const handleFormSubmit = async () => {
     if (isSubmitting) return;
@@ -121,10 +126,7 @@ function AssignRoleDialogFields({
         toast.info("Role request submitted for independent review. Access has not changed.");
         onOpenChange(false);
       } else if (result.success) {
-        const companyLabel = companyOptions.find(company => company.value === ownerCompanyId)?.label;
-        const branchLabel = branchOptions.find(branch => branch.value === branchId)?.label;
-        const scope = selectedScope === "global" ? "Global System" : [companyLabel, branchLabel].filter(Boolean).join(" / ");
-        toast.success(`Assigned ${administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)} · ${scope}`);
+        toast.success(`Assigned ${administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)} · ${location}`);
         if (result.warning) toast.warning(result.warning);
         onSaved?.();
         if (addAnotherScope && selectedScope !== 'global') { setOwnerCompanyId(''); setBranchId(''); }
@@ -149,7 +151,7 @@ function AssignRoleDialogFields({
       open={open}
       onOpenChange={onOpenChange}
       title={`Assign Role to ${user.full_name || user.display_name || "User"}`}
-      subtitle="Add one assignment per company or branch. A user can have several assignments."
+      subtitle="Choose the role and where it applies."
       icon={<ShieldCheck className="h-5 w-5" />}
       mode="add"
       size="sm"
@@ -158,7 +160,6 @@ function AssignRoleDialogFields({
       submitLabel="Assign Role"
     >
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">Routine assignments save immediately. Privileged grants and wider access require independent approval.</p>
         {selectedScope !== 'global' && <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={addAnotherScope} onChange={event => setAddAnotherScope(event.target.checked)} />
           Keep open to add another company or branch
@@ -209,9 +210,6 @@ function AssignRoleDialogFields({
           />
         </div>
 
-        {selectedRole && administratorAccessSummary(selectedRole.role_code) && (
-          <p className="text-sm text-muted-foreground" role="note">{administratorAccessSummary(selectedRole.role_code)}</p>
-        )}
         {selectedScope !== "global" && (
           <div>
             <RequiredLabel required>Organization</RequiredLabel>
@@ -245,6 +243,16 @@ function AssignRoleDialogFields({
                 No branches found for the selected organization.
               </p>
             )}
+          </div>
+        )}
+        {selectedRole && (
+          <div role="status" className="rounded-md border bg-muted/30 p-3 text-sm space-y-1 wrap-anywhere">
+            <p><strong>What</strong> · {administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)}</p>
+            <p><strong>Where</strong> · {location}</p>
+            <p className="text-muted-foreground">
+              {administratorAccessSummary(selectedRole.role_code) ??
+                "Check sensitive permissions before assigning. Wider access may require independent approval."}
+            </p>
           </div>
         )}
       </div>

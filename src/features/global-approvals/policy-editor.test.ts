@@ -81,10 +81,11 @@ it.each([
 
 it("detects overlapping policies and prevents publishing a replaced review", () => {
   const conflict = { ...draft, policyId: "other", status: "published" as const };
-  const { rerender } = render(editor({ policies: [draft, conflict] }));
+  const { rerender } = render(editor({ policies: [draft, conflict], policyOwners: { "other:1": "Review manager" } }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(true);
   expect(screen.getByText(/overlaps this scope/)).toBeTruthy();
+  expect(screen.getByText(/conflicting policy.*other.*Version 1.*Review manager/)).toBeTruthy();
   rerender(editor({ policies: [{ ...draft, conditions: { risk: "low" } }] }));
   expect(screen.getByText(/policy or your access changed/)).toBeTruthy();
   expect(screen.queryByText("Publish policy")).toBeNull();
@@ -134,15 +135,30 @@ it("keeps draft edits separate from the prior version and removes an emptied fal
 });
 
 it("permits a complete scoped DMS automation proposal and rejects other automated actions", () => {
-  const automatic = { ...draft, mode: "automatic" as const, subtype: "invoice", steps: [] };
+  const automatic = { ...draft, mode: "automatic" as const, subtype: "EMIRATES_ID", steps: [],
+    conditions: { revision: "a".repeat(64) } };
   const { unmount } = render(editor({ policies: [automatic] }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(false);
+  expect(screen.getByText("No approval for qualified files")).toBeTruthy();
+  expect(screen.getByText(/independent AI Quality approval and duplicate clearance/)).toBeTruthy();
   unmount();
   render(editor({ policies: [{ ...automatic, module: "hr", action: "hr.leave.decide" }], actionOptions: ["hr.leave.decide"] }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(true);
+  expect(screen.queryByText("No approval for qualified files")).toBeNull();
+  expect(screen.getByText("Unsupported mode")).toBeTruthy();
   expect(screen.getByText(/No registered action supports/)).toBeTruthy();
+});
+
+it.each(["automatic", "exception_only"] as const)("requires a pinned profile before publishing %s", mode => {
+  render(editor({ policies: [{ ...draft, mode, subtype: "invoice", steps: [], fallback: draft.steps }] }));
+  fireEvent.click(button("Publish"));
+  expect(screen.getByText(/Set the document type code to EMIRATES_ID/)).toBeTruthy();
+  expect(screen.getByText(/64 lowercase hexadecimal characters/)).toBeTruthy();
+  expect(screen.getByText(/L3-scan-unlinked/)).toBeTruthy();
+  expect(button("Publish policy").disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
 });
 
 it.each(["Clear Action", "Clear Module"])("resets unattended approval when the target changes via %s", clear => {
@@ -150,10 +166,41 @@ it.each(["Clear Action", "Clear Module"])("resets unattended approval when the t
   render(editor({ policies: [automatic], ownDraftKeys: [draft.policyId + ":1"] }));
   fireEvent.click(button("Edit draft"));
   const mode = screen.getByRole("combobox", { name: "Approval mode" });
-  expect(mode.textContent).toBe("Automatic");
+  expect(mode.textContent).toBe("No approval for qualified files");
   fireEvent.click(button(clear));
   expect(mode.textContent).toBe("Single approval");
   expect(button("Save draft").disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("shows the selected branch, owner and exception route before saving a draft", () => {
+  const selected = { ...draft, mode: "exception_only" as const, subtype: "EMIRATES_ID", steps: [], fallback: draft.steps };
+  render(editor({ policies: [selected], ownDraftKeys: [draft.policyId + ":1"],
+    policyOwners: { [draft.policyId + ":1"]: "Policy owner A" } }));
+  fireEvent.click(button("Edit draft"));
+  const summary = screen.getByRole("region", { name: "Policy summary" });
+  expect(summary.textContent).toContain("North · Branch A");
+  expect(summary.textContent).toContain("Policy owner A");
+  expect(summary.textContent).toContain("Review exceptions only");
+  expect(summary.textContent).toContain("Records reviewer (one assignee)");
+  expect(summary.textContent).toContain("No overlap found");
+  expect(screen.getByText(/64 lowercase hexadecimal characters/)).toBeTruthy();
+  expect(button("Save draft").disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText(/Active AI Fill profile hash/), { target: { value: "a".repeat(64) } });
+  expect(screen.queryByText(/64 lowercase hexadecimal characters/)).toBeNull();
+  expect(summary.textContent).toContain("a".repeat(64));
+  fireEvent.change(screen.getByLabelText("Effective from (UTC) *"), { target: { value: "" } });
+  expect(summary.textContent).toContain("Choose a date");
+  expect(button("Save draft").disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("warns about a conflict while the draft can still be saved for correction", () => {
+  const conflict = { ...draft, policyId: "other", status: "published" as const };
+  render(editor({ policies: [draft, conflict], ownDraftKeys: [draft.policyId + ":1"] }));
+  fireEvent.click(button("Edit draft"));
+  expect(screen.getByText(/conflicting policy.*other/)).toBeTruthy();
+  expect(button("Save draft").disabled).toBe(false);
   expect(save).not.toHaveBeenCalled();
 });
 

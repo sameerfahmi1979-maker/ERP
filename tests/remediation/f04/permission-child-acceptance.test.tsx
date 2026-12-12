@@ -17,8 +17,8 @@ beforeEach(()=>{ctx.store=createWorkspaceDraftStore();ctx.save.mockReset().mockR
 afterEach(cleanup);
 const mount=()=>render(<RolePermissionsSection roleId={99001} isSystemRole={false} canManage isGlobalAdmin={false}/>);
 it("resets the preset on a module change and never includes another module's rows", () => {
-  const base = { assigned: true, is_active: true, inherited: false, lock: null, administrator_scope: "held" };
-  const ui = render(<RolePresetPreview dirty={false} rows={[
+  const base = { assigned: true, is_active: true, inherited: false, lock: null, administrator_scope: "held", action_code: "view" };
+  const ui = render(<RolePresetPreview draft={{}} rows={[
     { ...base, id: 10, module_code: "hr", permission_code: "hr.payroll.view", permission_name: "Read payroll" },
     { ...base, id: 11, module_code: "dms", permission_code: "dms.documents.download", permission_name: "Get document" },
   ]} />);
@@ -32,7 +32,7 @@ it("resets the preset on a module change and never includes another module's row
   expect(ui.getByText(/0 proposed removals/).textContent).toContain("1 excluded");
   fireEvent.change(moduleSelect, { target: { value: "dms" } });
   expect(ui.queryByRole("list", { name: "Permission comparison" })).toBeNull();
-  fireEvent.change(level, { target: { value: "admin" } });
+  fireEvent.change(level, { target: { value: "full" } });
   expect(ui.getByText("dms.documents.download")).toBeTruthy();
   expect(ui.queryByText("hr.payroll.view")).toBeNull();
   expect(ui.queryByRole("button")).toBeNull();
@@ -43,7 +43,7 @@ it("keeps preview changes out of the role draft and the save operation", () => {
   const level = ui.getByRole("combobox", { name: "Permission preset" });
   expect(level.hasAttribute("disabled")).toBe(true);
   fireEvent.change(ui.getByRole("combobox", { name: "Module to compare" }), { target: { value: "hr" } });
-  for (const value of ["none", "viewer", "user", "manager", "admin"]) {
+  for (const value of ["none", "view", "create", "edit", "approve", "full"]) {
     fireEvent.change(level, { target: { value } });
     expect(ui.getByRole("list", { name: "Permission comparison" }).children.length).toBe(2);
     expect(ui.getByText(/0 proposed additions/).textContent).toContain("2 excluded");

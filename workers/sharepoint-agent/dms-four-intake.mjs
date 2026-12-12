@@ -55,6 +55,38 @@ function readCheckpoint(checkpoint) {
   return checkpoint;
 }
 
+// One-time cutover from a completed drive delta. Pin the reviewed source,
+// checkpoint version, lastReconciledAt and SHA-256 of the exact opaque cursor.
+// Never submit that cursor to Graph. A successful scan_commit advances the
+// existing version and makes this pin inert for later folder checkpoints.
+function readReanchor(raw, graph, binding) {
+  if (raw === undefined) return null;
+  const match = /^([a-f0-9]{64}):([1-9][0-9]{0,15}):([1-9][0-9]{0,14}):([a-f0-9]{64})$/.exec(raw);
+  if (!match || graph.intakeScope !== 'hr_root' || !graph.scopedDelta ||
+      match[1] !== binding?.intakeScopeSha256 || !validId(Number(match[2]))) {
+    throw new ConnectionError('dms_intake_reanchor_invalid');
+  }
+  return { version: Number(match[2]), reconciled: Number(match[3]), digest: match[4], drive: graph.driveId };
+}
+
+function verifyLegacyCheckpoint(current, pin) {
+  const cursor = current.deltaCursor;
+  const prefix = 'https://graph.microsoft.com/v1.0/drives/' + pin.drive + '/root/delta?';
+  if (current.mode !== 'delta' || current.fullInventory !== false || current.fullInventoryIncomplete !== false ||
+      current.lastReconciledAt !== pin.reconciled || Object.keys(current).length !== 6 ||
+      !cursor.startsWith(prefix) || /[#\u0000-\u0020]/.test(cursor) ||
+      createHash('sha256').update(cursor, 'utf8').digest('hex') !== pin.digest) {
+    throw new ConnectionError('dms_intake_reanchor_mismatch');
+  }
+  const params = new URLSearchParams(cursor.slice(prefix.length));
+  const token = params.get('token');
+  const keys = [...params.keys()];
+  if (!token?.trim() || /^'?latest'?$/i.test(token.trim()) || new Set(keys).size !== keys.length ||
+      keys.some(key => !['token', '$top', '$select'].includes(key))) {
+    throw new ConnectionError('dms_intake_reanchor_mismatch');
+  }
+}
+
 function nextCheckpoint(deltaCursor, folders, lastReconciledAt, fullInventory = false, fullInventoryIncomplete = false) {
   return readCheckpoint({ mode: folders.length ? 'inventory' : 'delta', deltaCursor, folders,
     lastReconciledAt, fullInventory, fullInventoryIncomplete });
@@ -130,9 +162,19 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
   // until this adapter sees a compatible checkpoint or obtains a fresh anchor.
   let checkpointRejected = false;
 
-  async function scan({ checkpoint, fence, reconcile = false }) {
+  async function scan({ checkpoint, checkpointVersion, fence, reconcile = false }) {
     let current = null;
-    if (checkpoint != null) {
+    const pin = config.reanchor;
+    const cutover = pin && checkpointVersion === pin.version;
+    if (pin && (!validId(checkpointVersion) || checkpointVersion < pin.version || checkpoint == null)) {
+      checkpointRejected = true;
+      throw new ConnectionError('dms_intake_reanchor_mismatch');
+    }
+    if (cutover) {
+      checkpointRejected = true;
+      current = readCheckpoint(checkpoint);
+      verifyLegacyCheckpoint(current, pin);
+    } else if (checkpoint != null) {
       checkpointRejected = true;
       current = readCheckpoint(checkpoint);
       if (graph.isDeltaCursor?.(current.deltaCursor) !== true) throw new ConnectionError('delta_cursor_invalid');
@@ -158,10 +200,12 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       return startInventory(initial.cursor);
     }
 
-    if (current === null) {
+    if (current === null || cutover) {
       current = await anchorInventory();
       await ensureCurrent(fence);
-      checkpointRejected = false;
+      // During a cutover keep uploads blocked until we observe the new,
+      // committed checkpoint on the next lease or continuation.
+      checkpointRejected = Boolean(cutover);
       // Commit the opening change token before a potentially expensive first
       // listing. A lost reply can then resume the same generation after restart.
       if (config.scopedDelta) return { checkpoint: current, changes: [], more: true };
@@ -470,7 +514,7 @@ function watchIntakeScope(env, intakeScopeSha256) {
     'DMS_FOUR_WORKER_SOURCE_EXCLUSIONS', 'DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256',
     'DMS_FOUR_INTAKE_MAX_BYTES', 'DMS_FOUR_INTAKE_TRANSPORT', 'DMS_FOUR_INTAKE_CHECKPOINT_DIR',
     'DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256', 'DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256',
-    'DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256', 'DMS_FOUR_WORKER_SCOPED_DELTA',
+    'DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256', 'DMS_FOUR_WORKER_SCOPED_DELTA', 'DMS_FOUR_INTAKE_REANCHOR',
     'DMS_HR_INVENTORY_ENABLED', 'DMS_FOUR_WORKER_GRAPH_ORIGIN', 'DMS_FOUR_WORKER_LIVE_ORIGINS',
     'AGENT_MODE', 'DMS_FOUR_WORKER_BUILD_REVISION', 'GRAPH_CLIENT_SECRET',
     'DMS_FOUR_WORKER_COMPANY_ID', 'DMS_FOUR_WORKER_BRANCH_ID', 'GRAPH_TENANT_ID', 'GRAPH_CLIENT_ID',
@@ -490,6 +534,7 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
 }) {
   const graphConfig = readConnectionConfig(env, { intakeOnly: true });
   const binding = bindIntakeScope(env, graphConfig, companyId, branchId);
+  const reanchor = readReanchor(env.DMS_FOUR_INTAKE_REANCHOR, graphConfig, binding);
   const pilot = readDmsIntakePilotPolicy(env, graphConfig, companyId, branchId);
   const graphOrigin = env.DMS_FOUR_WORKER_GRAPH_ORIGIN;
   if (allowCanonicalLiveOrigins ? graphOrigin && graphOrigin !== 'https://graph.microsoft.com' : !graphOrigin) {
@@ -498,7 +543,7 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
-      companyId, branchId, authUserId, pilot, scopedDelta: graphConfig.scopedDelta === true } });
+      companyId, branchId, authUserId, pilot, reanchor, scopedDelta: graphConfig.scopedDelta === true } });
   function guarded(action) {
     if (!binding || typeof action !== 'function') return action;
     return async (...args) => {
@@ -525,7 +570,8 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
         throw new ConnectionError('dms_intake_scoped_delta_required');
       }
       return adapter.scan({
-        checkpoint: job.checkpoint, fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
+        checkpoint: job.checkpoint, checkpointVersion: job.checkpointVersion,
+        fence: fence(assertCurrent), reconcile: job.kind === 'reconcile',
       });
     }),
     intake: guarded(({ job, assertCurrent, beginEffect, recoverIntake, admitIntake, ackIntake }) => {

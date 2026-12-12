@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { assemble, combine, resolveConflict, safeName } from './assemble-private-web.mjs';
+import { assemble, baseline, combine, packageBaseline, packagePin, resolveConflict, safeName } from './assemble-private-web.mjs';
+
+test('each reviewed package selects only its own Git baseline', () => {
+  assert.equal(packageBaseline(packagePin), baseline);
+  const pin = 'dc08c441b9e323283c6527d68f375c4c82ff5f2aa2343f38a219c8ee8b4d3114';
+  assert.equal(packageBaseline(pin), '4ab5278a3f6322253e2cc9213339f47b3264184b');
+  assert.throws(() => packageBaseline(pin.slice(0, -1) + '0'), /digest mismatch/);
+});
 
 const file = 'src/server/check.ts';
 const b = value => Buffer.from(value);

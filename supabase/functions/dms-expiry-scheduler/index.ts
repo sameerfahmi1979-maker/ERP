@@ -40,16 +40,10 @@ Deno.serve(async (req: Request) => {
     return Response.json({ ok: true, mode: "health", processed: 0, sent: 0 });
   }
 
-  const runId = crypto.randomUUID();
-  const startedAt = new Date().toISOString();
-  const log: string[] = [];
-
-  function record(msg: string) {
-    log.push(`[${new Date().toISOString()}] ${msg}`);
-    console.log(msg);
+  const runId = req.headers.get("x-dms-scheduler-run");
+  if (!runId || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(runId)) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
-
-  record(`DMS Expiry Scheduler started. runId=${runId}`);
 
   const producerDeadline=AbortSignal.timeout(25000);
   const durableNotifications=Deno.env.get('F10_DURABLE_NOTIFICATIONS')==='true';
@@ -59,6 +53,26 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false },
     global:{fetch:(input,init)=>fetch(input,{...init,signal:AbortSignal.any([producerDeadline,AbortSignal.timeout(5000),...(init?.signal?[init.signal]:[])])})},
   });
+
+  // Only cron can issue a run. A lost RPC response can mean the claim committed.
+  // Never release or replace the run on failure, including a partial delivery.
+  try {
+    const claim = await supabase.rpc("dms_expiry_claim_run", { p_run_id: runId });
+    if (claim.error !== null || typeof claim.data !== "boolean") throw Error("Unconfirmed claim");
+    if (!claim.data) {
+      return Response.json({ error: "Run unavailable", processed: 0, sent: 0 }, { status: 409 });
+    }
+  } catch {
+    return Response.json({ error: "Run claim unconfirmed" }, { status: 503 });
+  }
+
+  const startedAt = new Date().toISOString();
+  const log: string[] = [];
+  function record(msg: string) {
+    log.push(`[${new Date().toISOString()}] ${msg}`);
+    console.log(msg);
+  }
+  record(`DMS Expiry Scheduler started. runId=${runId}`);
 
   const result = {
     runId,
@@ -488,7 +502,9 @@ Deno.serve(async (req: Request) => {
  * Set DMS_SCHEDULER_SECRET through the approved secret store; the same value is
  * held in Vault as algt_dms_scheduler_secret. Cron sends it only in the
  * x-dms-scheduler-secret header. Never embed it in cron SQL or shell arguments.
- * Update existing cron job 1 in place; do not create a second daily producer.
+ * Before deploying, install the claim RPC and update cron job 1 in place to
+ * send its freshly issued UUID in x-dms-scheduler-run. Do not add a second job.
+ * Reconcile an uncertain claim or partial result before any recovery action.
  * Coordinate INTERNAL_API_SECRET with Railway and the separate email cron job.
  * Authorized POST ?mode=health returns zero work; it cannot send mail or certify
  * business-delivery idempotency. F10_DURABLE_NOTIFICATIONS=true bypasses the

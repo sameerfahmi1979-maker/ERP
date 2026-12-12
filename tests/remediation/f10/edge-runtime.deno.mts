@@ -8,7 +8,8 @@ Object.defineProperty(Deno,'serve',{configurable:true,value:(fn:typeof handler)=
 globalThis.fetch=()=>{throw Error('Unadmitted network in F10 Edge acceptance');};
 await import('../../../supabase/functions/dms-expiry-scheduler/index.ts');
 function eq(a:unknown,b:unknown){if(JSON.stringify(a)!==JSON.stringify(b))throw Error('F10 Edge assertion failed: '+JSON.stringify({a,b}));}
-const request=()=>new Request('http://127.0.0.1/scheduler?mode=run',{method:'POST',headers:{'x-dms-scheduler-secret':secret}});
+const runId='c0a50b87-437b-43ba-940f-c29e74539654';
+const request=()=>new Request('http://127.0.0.1/scheduler?mode=run',{method:'POST',headers:{'x-dms-scheduler-secret':secret,'x-dms-scheduler-run':runId}});
 const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Dubai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const settings={is_enabled:true,in_app_enabled:true,email_enabled:false,include_document_owner:false,include_document_creator:true,recipient_roles:['reviewer'],recipient_user_ids:[4,3]};
 const reminder={id:1,document_id:2,reminder_days_before:0,reminder_date:today,document:{id:2,document_no:'SYNTHETIC',title:'Synthetic',status:'active',owner_user_id:3,created_by:3,expiry_date:today}};
@@ -17,6 +18,10 @@ function arrange(overrides:{settings?:unknown;rolesError?:boolean;insertFailure?
  const receipt:Receipt={writes:[],markers:0,unexpected:0};
  globalThis.fetch=async(input,init)=>{
   const url=String(input),method=init?.method??'GET';
+  if(url.includes('/rpc/dms_expiry_claim_run')&&method==='POST'){
+   eq(JSON.parse(String(init?.body)),{p_run_id:runId});
+   return Response.json(true);
+  }
   if(url.includes('/dms_notification_settings'))return Response.json(overrides.settings??settings);
   if(url.includes('/dms_expiry_reminders')&&method==='GET')return Response.json([reminder]);
   if(url.includes('/dms_expiry_reminders')&&method==='PATCH'){receipt.markers++;return Response.json(null);}
@@ -31,6 +36,18 @@ function arrange(overrides:{settings?:unknown;rolesError?:boolean;insertFailure?
   receipt.unexpected++;throw Error('Unexpected F10 Edge transport request');
  };return receipt;
 }
+Deno.test('denied claim never reads settings, emits notifications or exposes the run ID',async()=>{
+ let claims=0,other=0;
+ globalThis.fetch=async(input,init)=>{
+  if(String(input).includes('/rpc/dms_expiry_claim_run')&&init?.method==='POST'){
+   claims++;eq(JSON.parse(String(init.body)),{p_run_id:runId});return Response.json(false);
+  }
+  other++;throw Error('No work after denied claim');
+ };
+ const response=await handler!(request());
+ eq(response.status,409);eq(await response.json(),{error:'Run unavailable',processed:0,sent:0});
+ eq(claims,1);eq(other,0);
+});
 Deno.test('durable mode honors creator independently of owner, deduplicates active configured users/roles, never bridges or sends',async()=>{
  const r=arrange();const response=await handler!(request());eq(response.status,200);eq(r.writes.map(x=>x.recipient_user_id).sort(),[3,4]);eq(r.markers,1);eq(r.unexpected,0);
  const result=await response.json();eq(result.steps.durableAdmission,{queuedForCurrentRecipientAuthorization:true,deliveryConfirmed:false});

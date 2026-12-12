@@ -38,6 +38,21 @@ it('actual handler rejects missing internal worker config', async () => expect((
 it('actual handler rejects unknown mode before touching DB', async () => expect((await (await handler())(request(key,'typo'))).status).toBe(400));
 
 describe('scheduler run authentication before business processing', () => {
+  it.each([undefined, '', 'bad', 'c0a50b87-437b-13ba-940f-c29e74539654', 'c0a50b87-437b-43ba-740f-c29e74539654',
+    'C0A50B87-437B-43BA-940F-C29E74539654'])('rejects missing or noncanonical run ID %s before DB access', async id => {
+    const req = request(key, 'run');
+    if (id !== undefined) req.headers.set('x-dms-scheduler-run', id);
+    const response = await (await handler())(req);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+  });
+
+  it('rejects duplicate run headers before DB access', async () => {
+    const req = request(key, 'run');
+    for (let i = 0; i < 2; i++) req.headers.append('x-dms-scheduler-run', 'c0a50b87-437b-43ba-940f-c29e74539654');
+    expect((await (await handler())(req)).status).toBe(401);
+  });
+
   it.each(['', '?mode=run', '?mode=health', '?mode=unknown'])('rejects alternate credentials before routing %s', async suffix => {
     const dispatch = await handler();
     const url = new URL('https://synthetic.invalid/' + suffix);

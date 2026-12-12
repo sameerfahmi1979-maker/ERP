@@ -1,6 +1,6 @@
 /**
  * Rebuild the Railway web bundle without putting private reader sources in Git.
- * Run from the repository root, with full history and an authenticated RC03
+ * Run from the repository root, with full history and an authenticated RC03 or PR83
  * package kept outside the checkout. Does not install, deploy or call services.
  *
  * node tooling/release/assemble-private-web.mjs <full-commit> <package-dir> [new-external-dir]
@@ -19,6 +19,15 @@ import { pathToFileURL } from 'node:url';
 
 export const baseline = '43ccf863f50f2027fb866ee8ccbff8393a9c59d4';
 export const packagePin = '964c71095c92a97db93c8638bff0fc3ba809e3ffa685d509a3374fbde670de57';
+// Keep the exact private manifest tied to its public merge base. A newer
+// private build already includes earlier Git changes and reviewed resolutions.
+export function packageBaseline(digest) {
+  if (digest === packagePin) return baseline;
+  if (digest === 'dc08c441b9e323283c6527d68f375c4c82ff5f2aa2343f38a219c8ee8b4d3114') {
+    return '4ab5278a3f6322253e2cc9213339f47b3264184b';
+  }
+  throw new Error('Private manifest digest mismatch');
+}
 // Reviewed resolutions stay in restricted storage with the private source.
 // Only a pinned, exact candidate and its reviewed result may resolve a conflict.
 const reader = 'tooling/dms/mixed18/';
@@ -40,7 +49,8 @@ export function safeName(name) {
 
 function readPackage(root) {
   const manifest = readFileSync(root + '.json');
-  check(hash(manifest) === packagePin, 'Private manifest digest mismatch');
+  const digest = hash(manifest);
+  const baseCommit = packageBaseline(digest);
   const inputs = new Map(Object.entries(JSON.parse(manifest)));
   const files = new Map();
   function walk(directory, prefix) {
@@ -60,7 +70,7 @@ function readPackage(root) {
   walk(root, '');
   check(files.size === inputs.size && [...files.keys()].filter(f => f.startsWith(reader)).length === 37,
     'Incomplete private package');
-  return files;
+  return { files, baseCommit, digest };
 }
 
 // Read pinned Git blobs, never ignored, untracked or concurrent worktree edits.
@@ -151,14 +161,14 @@ export function assemble(commit, packageDir, output, resolutionFile, resolutionS
   }
   check(/^[a-f0-9]{40}$/.test(commit), 'Supply a full Git commit');
   check(git('rev-parse', '--show-prefix').toString().trim() === '', 'Run from repository root');
-  git('merge-base', '--is-ancestor', baseline, commit);
   check(!lstatSync(packageDir).isSymbolicLink(), 'Refusing a linked package');
   const root = realpathSync(packageDir);
   const repo = realpathSync('.');
   check(!within(repo, root), 'Private source must be outside Git checkout');
   const parent = output ? realpathSync(dirname(resolve(output))) : dirname(root);
   check(!within(repo, parent) && !within(root, parent), 'Output must be outside source trees');
-  const production = readPackage(root);
+  const { files: production, baseCommit: baseline, digest: packagePin } = readPackage(root);
+  git('merge-base', '--is-ancestor', baseline, commit);
   const base = source(baseline, production);
   const current = source(commit, production);
   const keys = [...new Set([...base.keys(), ...production.keys(), ...current.keys()])].sort();
@@ -168,6 +178,17 @@ export function assemble(commit, packageDir, output, resolutionFile, resolutionS
   const errors = [];
   for (const name of keys) {
     try {
+      // The pinned PR83 package omitted a few public-only files. Preserve
+      // those omissions for unchanged files and the two reviewed test-only
+      // edits. A runtime change or deletion still requires reconciliation.
+      if (baseline === '4ab5278a3f6322253e2cc9213339f47b3264184b' &&
+          !production.has(name) && current.has(name) && base.has(name) &&
+          (base.get(name).equals(current.get(name)) ||
+           name === 'src/features/global-approvals/approval-inbox-table.test.ts' ||
+           name === 'src/lib/global-approvals/decisions.test.ts')) {
+        (decisions.omitted ??= []).push(name);
+        continue;
+      }
       let selection;
       try {
         selection = combine(name, base.get(name), production.get(name), current.get(name), parent);

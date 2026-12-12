@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { permissions } from "../../../docs/security/administrator-capabilities.json";
-import { bulkRoleRestriction, moduleAccessLevels, moduleAccessPreview, type ModuleAccessRow } from "./module-access";
+import { bulkRoleRestriction, moduleAccessLevels, moduleAccessPreview, type ModuleAccessRow } from "@/lib/rbac/module-access";
 
 const row = (id: number, code: string, action = "view", patch: Partial<ModuleAccessRow> = {}): ModuleAccessRow =>
   Object.freeze({

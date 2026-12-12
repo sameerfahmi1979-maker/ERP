@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import { createElement, type ComponentProps, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApprovalInboxTable } from "./approval-inbox-table";
 import type { ApprovalItem } from "@/lib/global-approvals/inbox";
 import type { AuthContext } from "@/lib/rbac/check";
 
 const mocks = vi.hoisted(() => ({
-  admits: vi.fn(), refresh: vi.fn(), read: vi.fn(), saved: vi.fn(), hr: vi.fn(), time: vi.fn(),
+  firstVote: vi.fn(), admits: vi.fn(), refresh: vi.fn(), read: vi.fn(), saved: vi.fn(), hr: vi.fn(), time: vi.fn(),
 }));
+vi.mock("@/server/actions/global-approvals/leave-review", () => ({ recordFirstLeaveReview: mocks.firstVote }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
 vi.mock("@/components/layout/read-cache-boundary", () => ({ useReadCacheOwner: () => ({ admits: mocks.admits, generation: 1 }) }));
 vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({}) }));
@@ -160,4 +161,33 @@ it("links only to native Fleet reviews backed by one scoped assignment and no in
   expect(screen.getByRole("link", {name: "Rental revisions"}).getAttribute("href")).toBe("/modules/fleet/operations?kind=rental");
   expect(screen.getByRole("link", {name: "Asset custody and loans"}).getAttribute("href")).toBe("/modules/fleet");
   expect(screen.queryByRole("button", {name: "Approve"})).toBeNull();
+});
+
+const firstItem: ApprovalItem = { ...documentItem, id: "first-leave/8", title: "2 days", target: {
+  kind: "first-leave", requestId: 8, employeeId: 45, revision: 4, token: "a".repeat(64),
+} };
+
+it("presents a separate first vote and preserves the operation on a lost response", async () => {
+  mocks.firstVote.mockRejectedValueOnce(new Error("network")).mockResolvedValueOnce({ ok: true });
+  render(inbox([firstItem]));
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  click("First review");
+  expect(screen.getByText(/different reviewer must make the final decision/)).toBeTruthy();
+  click("Record first vote");
+  await screen.findByText(/first vote is unconfirmed/);
+  click("Retry same vote");
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+  expect(mocks.firstVote.mock.calls[0][0]).toEqual({ ...firstItem.target, operation: expect.any(String) });
+  expect(mocks.firstVote.mock.calls[1]).toEqual(mocks.firstVote.mock.calls[0]);
+  expect(mocks.time).not.toHaveBeenCalled();
+});
+
+it("requires a fresh review if the leave route changes while open", () => {
+  const { rerender } = render(inbox([firstItem]));
+  click("First review");
+  if (firstItem.target.kind !== "first-leave") throw Error("fixture");
+  rerender(inbox([{ ...firstItem, target: { ...firstItem.target, token: "b".repeat(64) } }]));
+  expect(screen.queryByText("Record first vote")).toBeNull();
+  expect(screen.getByText(/leave request changed/)).toBeTruthy();
+  expect(mocks.firstVote).not.toHaveBeenCalled();
 });

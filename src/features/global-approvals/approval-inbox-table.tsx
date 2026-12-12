@@ -1,11 +1,12 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { toast } from "sonner";
+import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
 import { hasAssignmentInScope } from "@/lib/rbac/scope";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { ApprovalInboxResult, ApprovalItem } from "@/lib/global-approvals/inbox";
@@ -107,6 +108,48 @@ function FleetReviews({ auth }: { auth: AuthContext }) {
   </nav>;
 }
 
+function FirstLeaveReview({ target, title, current, close, complete }: {
+  target: Extract<ApprovalItem["target"], { kind: "first-leave" }>;
+  title: string; current: () => boolean; close: () => void; complete: () => void;
+}) {
+  const [state, setState] = useState<"ready" | "posting" | "unknown" | "stale" | "saved">("ready");
+  const operation = useRef<string | null>(null);
+  const posting = useRef(false);
+  async function record() {
+    if (posting.current || !current() || (state !== "ready" && state !== "unknown")) return;
+    posting.current = true;
+    operation.current ??= crypto.randomUUID();
+    setState("posting");
+    try {
+      const result = await recordFirstLeaveReview({ ...target, operation: operation.current });
+      if (!result.ok) {
+        setState(result.uncertain ? "unknown" : "stale");
+        return;
+      }
+      setState("saved");
+      complete();
+    } catch {
+      setState("unknown");
+    } finally {
+      posting.current = false;
+    }
+  }
+  return <section aria-label="First leave review" className="space-y-2 rounded-md border p-4 text-sm">
+    <h3 className="font-semibold">Leave #{target.requestId} · Employee #{target.employeeId}</h3>
+    <p>{title}</p>
+    <p>The request stays pending. A different reviewer must make the final decision before any balance changes.</p>
+    {state === "unknown" && <p role="alert">The first vote is unconfirmed. Retry the same vote or refresh the inbox.</p>}
+    {state === "stale" && <p role="alert">This request or your authority changed. Close the review and refresh the inbox.</p>}
+    {state === "saved" && <p role="status">First vote recorded. Awaiting independent review.</p>}
+    <div className="flex flex-wrap gap-2">
+      <Button type="button" size="sm" disabled={state !== "ready" && state !== "unknown"} onClick={record}>
+        {state === "unknown" ? "Retry same vote" : "Record first vote"}
+      </Button>
+      <Button type="button" size="sm" variant="outline" disabled={state === "posting"} onClick={close}>Close review</Button>
+    </div>
+  </section>;
+}
+
 function InboxSession({ auth, identity, result }: Props) {
   const owner = useReadCacheOwner();
   const router = useRouter();
@@ -114,8 +157,9 @@ function InboxSession({ auth, identity, result }: Props) {
   const [pending, start] = useTransition();
   const [deniedResult, setDeniedResult] = useState<ApprovalInboxResult | null>(null);
   const denied = deniedResult === result;
-  const [opened, setOpened] = useState<{ id: string; action?: Decision; revision?: number; employeeId?: number } | null>(null);
-  const target = result.items.find(item => item.id === opened?.id)?.target;
+  const [opened, setOpened] = useState<{ id: string; action?: Decision; revision?: number; employeeId?: number; token?: string } | null>(null);
+  const item = result.items.find(entry => entry.id === opened?.id);
+  const target = item?.target;
   const selected = target && "employeeId" in target && target.employeeId !== opened?.employeeId ? undefined : target;
   const stale = selected && "revision" in selected && selected.revision !== opened?.revision;
   const onDenied = () => { setOpened(null); setDeniedResult(result); };
@@ -139,6 +183,10 @@ function InboxSession({ auth, identity, result }: Props) {
       cell: ({ row }) => {
         const { target, id } = row.original;
         if (target.kind === "workflow") return <Link prefetch={false} className={link} href={target.href}>Open workflow</Link>;
+        if (target.kind === "first-leave") return <Button disabled={!!opened || pending} type="button" variant="outline" size="sm"
+          onClick={() => { if (current()) setOpened({ id, revision: target.revision, employeeId: target.employeeId, token: target.token }); }}>
+          First review
+        </Button>;
         if (target.kind === "document") return <Button disabled={!!opened || pending} type="button" variant="outline" size="sm"
           onClick={() => { if (current()) setOpened({ id }); }}>Review document</Button>;
         return <div className="flex flex-wrap gap-1">{(["approve", "reject"] as const).map(action => target[action] && (
@@ -162,6 +210,10 @@ function InboxSession({ auth, identity, result }: Props) {
         {warningText[warning.reason]}
       </p>)}
     </div>}
+    {selected?.kind === "first-leave" && (stale || opened?.token !== selected.token
+      ? <p role="alert">The leave request changed. <Button type="button" onClick={close}>Return to inbox</Button></p>
+      : <FirstLeaveReview key={selected.token} target={selected} title={item?.title ?? ""} current={current}
+          close={close} complete={() => { toast.success("First vote recorded. Awaiting independent review."); refresh(); }} />)}
     {selected?.kind === "document" && <DocumentReview key={opened?.id} target={selected} auth={auth} close={close}
       completed={() => { invalidateDmsApprovalOutcome(client, selected.documentId); close(); refresh(); }} />}
     {selected?.kind === "employee" && opened?.action && <HrRecordEditor kind="approval" employeeId={selected.employeeId}

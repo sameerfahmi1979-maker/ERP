@@ -154,6 +154,24 @@ async function timeRows(ctx: AuthContext, kind: "attendance" | "leave" | "overti
   return { rows, totalCount: result.count };
 }
 
+const firstReview = z.strictObject({
+  id: positive, revision: positive, review_token: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+async function firstLeaveReviews(ids: number[]) {
+  const reviews = new Map<number, z.infer<typeof firstReview>>();
+  if (!ids.length) return reviews;
+  const db = await createClient();
+  const { data, error } = await db.rpc("global_hr_leave_first_reviews", { p_ids: ids });
+  if (error?.code === "42501") throw new QueueIssue("denied");
+  if (error) throw Error("Leave review unavailable");
+  for (const item of z.array(firstReview).max(100).parse(data)) {
+    if (!ids.includes(item.id) || reviews.has(item.id)) throw new QueueIssue("stale");
+    reviews.set(item.id, item);
+  }
+  return reviews;
+}
+
 function timeSource(ctx: AuthContext, kind: "attendance" | "leave" | "overtime"): Source {
   const pageSize = 100;
   const recordKind = kind === "attendance" ? "attendance-summary" : kind === "leave" ? "leave-request" : "overtime";
@@ -162,9 +180,31 @@ function timeSource(ctx: AuthContext, kind: "attendance" | "leave" | "overtime")
   return { label, href, pageSize, async read(page) {
     const { rows, totalCount } = await timeRows(ctx, kind, page, pageSize);
     const grants = await hrAuthority(recordKind, rows.map(row => row.id));
+    // Keep the ordinary final-decision queue usable if a staged rollout has
+    // not yet installed the first-review endpoint. Never infer a first vote.
+    let incomplete = false;
+    const first = kind === "leave" && hasPermission(ctx, "hr.leave.approve")
+      ? await firstLeaveReviews(rows.filter(row => !grants.has(row.id)).map(row => row.id)).catch(error => {
+        if (error instanceof QueueIssue) throw error;
+        incomplete = true;
+        return null;
+      }) : null;
     const items: ApprovalItem[] = [];
     for (const row of rows) {
       const grant = grants.get(row.id);
+      const recommendation = first?.get(row.id);
+      if (recommendation) {
+        if (!("start_date" in row) || row.approval_status !== "pending" ||
+            row.workspace_revision !== recommendation.revision) throw new QueueIssue("stale");
+        items.push({
+          id: "first-leave/" + row.id, area: "Leave", reference: "Leave #" + row.id,
+          title: row.start_date + " – " + row.end_date + " · " + (row.total_days ?? "—") + " days",
+          opened: null, due: null, overdue: false, evidence: "First review · Employee #" + row.employee_id,
+          target: { kind: "first-leave", employeeId: row.employee_id, requestId: row.id,
+            revision: recommendation.revision, token: recommendation.review_token },
+        });
+        continue;
+      }
       if (!grant || row.approval_status !== "pending") continue;
       if ("workspace_revision" in row && grant.revision !== row.workspace_revision) throw new QueueIssue("stale");
       const reject = kind !== "attendance" && grant.can_reject;
@@ -179,7 +219,7 @@ function timeSource(ctx: AuthContext, kind: "attendance" | "leave" | "overtime")
           approve: grant.can_approve, reject },
       });
     }
-    return { items, total: totalCount, keys: rows.map(row => row.id) };
+    return { items, total: totalCount, keys: rows.map(row => row.id), incomplete };
   } };
 }
 

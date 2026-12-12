@@ -94,5 +94,41 @@ begin
   perform pg_temp.expect_hold('stricter_parent','{"exception":true}');
   perform pg_temp.expect_hold('stricter_parent','{"exception":false}');
 end $$;
+-- T10. Synthetic adapter only, rolled back with this fixture. Neither an
+-- absent rule nor an automatic decision classifies an operation as routine.
+insert into erp_private.global_approval_registry(action,modes) values
+ ('fixture.label.rename',array['routine','no_approval']),
+ ('fixture.bank.change',array['single','multiple']),
+ ('fixture.label.unclassified',array['no_approval']);
+create temporary table fixture_rights(actor int, company int, branch int, action text);
+insert into fixture_rights select 7,1,10,action from erp_private.global_approval_registry
+ where action like 'fixture.%';
+create temporary table fixture_receipts(operation uuid primary key,actor int,company int,branch int,action text);
+create function pg_temp.routine_commit(op uuid, who int, c int, b int, act text)
+returns boolean language plpgsql as $fixture$
+begin
+  if not exists(select from fixture_rights g join erp_private.global_approval_registry r using(action)
+    where g.actor=who and g.company=c and g.branch=b and g.action=act and r.modes=array['routine','no_approval'])
+    then return false; end if;
+  if erp_private.global_approval_policy(act,c,b,null,'{}') is not null then return false; end if;
+  insert into fixture_receipts values(op,who,c,b,act) on conflict do nothing;
+  return exists(select from fixture_receipts where operation=op and actor=who and company=c and branch=b and action=act);
+end $fixture$;
+do $test$
+declare op uuid:=gen_random_uuid();
+begin
+  assert pg_temp.routine_commit(op,7,1,10,'fixture.label.rename');
+  assert pg_temp.routine_commit(op,7,1,10,'fixture.label.rename');
+  assert not pg_temp.routine_commit(op,7,1,11,'fixture.label.rename');
+  assert not pg_temp.routine_commit(op,7,2,10,'fixture.label.rename');
+  assert not pg_temp.routine_commit(op,8,1,10,'fixture.label.rename');
+  assert not pg_temp.routine_commit(gen_random_uuid(),7,1,10,'fixture.bank.change');
+  assert not pg_temp.routine_commit(gen_random_uuid(),7,1,10,'fixture.label.unclassified');
+  assert not pg_temp.routine_commit(gen_random_uuid(),7,1,10,'fixture.unknown');
+  delete from fixture_rights where actor=7;
+  assert not pg_temp.routine_commit(op,7,1,10,'fixture.label.rename');
+  assert (select count(*)=1 from fixture_receipts);
+end $test$;
+\echo 'T10 explicit routine-only synthetic adapter, scoped access, refusal and replay passed'
 rollback;
 \echo 'Approval policy isolation, precedence, facts, conflict, inheritance and grants passed'

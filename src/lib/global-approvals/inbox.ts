@@ -33,6 +33,7 @@ export type ApprovalItem = {
   evidence: string;
   target:
     | { kind: "document"; documentId: number; approvalId: number; href: string | null }
+    | { kind: "first-leave"; employeeId: number; requestId: number; revision: number; token: string }
     | { kind: "employee"; employeeId: number; requestId: number; revision: number; approve: boolean; reject: boolean }
     | { kind: "time"; recordKind: "leave-request" | "attendance-summary" | "overtime"; employeeId: number; requestId: number; revision: number; approve: boolean; reject: boolean }
     | { kind: "workflow"; href: string };

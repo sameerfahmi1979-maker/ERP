@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { WorkQueuePage, WorkQueueScope } from "@/lib/operations/work-queue-contract";
 import { canViewApprovalInbox, orderApprovals, type ApprovalItem } from "@/lib/global-approvals/inbox";
+import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
 import { readApprovalInbox } from "./global-approval-inbox";
 import { eligibleKinds, readWorkflowItem } from "./global-approval-workflows";
 
@@ -101,6 +102,43 @@ describe("current user's consolidated approvals", () => {
     expect(mocks.rpc).toHaveBeenCalledTimes(3);
     expect(mocks.from).toHaveBeenCalledWith("employee_overtime_records");
     expect(JSON.stringify(result)).not.toMatch(/Private subject|Medical absence/);
+  });
+
+  it("requires an exact first-review token and current revision before showing a pending vote", async () => {
+    const context = actor("hr.leave.view", "hr.leave.manage", "hr.leave.approve");
+    mocks.auth.mockResolvedValue(context);
+    mocks.time.mockResolvedValue({ success: true, data: { kind: "leave", totalCount: 1,
+      rows: [{id: 7, employee_id: 45, approval_status: "pending", workspace_revision: 4,
+        start_date: "2026-11-01", end_date: "2026-11-02", total_days: 2 }] } });
+    for (const revision of [4, 3]) {
+      mocks.rpc.mockResolvedValueOnce({ data: [] }).mockResolvedValueOnce({ data: [
+        { id: 7, revision, review_token: "a".repeat(64) },
+      ] });
+      const result = await readApprovalInbox(context);
+      if (revision === 4) expect(result?.items[0].target).toEqual({
+        kind: "first-leave", requestId: 7, employeeId: 45, revision, token: "a".repeat(64),
+      });
+      else expect(result).toMatchObject({ items: [], warnings: [{ reason: "stale" }] });
+    }
+  });
+
+  it("requires current admissions, an exact receipt and no user-supplied final approval", async () => {
+    const command = { kind: "first-leave", employeeId: 45, requestId: 7, revision: 4,
+      operation: reviewId, token: "a".repeat(64) };
+    mocks.auth.mockResolvedValueOnce(actor("hr.leave.view", "hr.leave.manage"))
+      .mockResolvedValue(actor("hr.leave.view", "hr.leave.manage", "hr.leave.approve"));
+    expect(await recordFirstLeaveReview({ ...command, decision: "approve" })).toEqual({ok: false, uncertain: false});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: false});
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    const receipt = { id: 7, revision: 4, operation: reviewId, replayed: true, status: "awaiting_second_review" };
+    mocks.rpc.mockResolvedValueOnce({data: {...receipt, status: "approved"}})
+      .mockResolvedValueOnce({data: {...receipt, id: 8}}).mockResolvedValueOnce({data: receipt});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: true});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: false, uncertain: true});
+    expect(await recordFirstLeaveReview(command)).toEqual({ok: true});
+    expect(mocks.rpc).toHaveBeenCalledWith("global_hr_record_leave_first", {
+      p_id: 7, p_employee: 45, p_revision: 4, p_operation: reviewId, p_token: command.token,
+    });
   });
 
   it("rejects duplicate and foreign authority claims without exposing their native records", async () => {

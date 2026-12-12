@@ -152,6 +152,21 @@ it("retires a prior branch detail when scope changes, even if its response arriv
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it("counts only distinct events on the selected worker's visible activity page", () => {
+  const { initial, event } = monitoredSnapshot();
+  const filled = { ...event, id: "42", kind: "completed", outcome: "filled" } as const;
+  initial.monitor.events = [
+    filled, filled, { ...filled, id: "43", outcome: "failed" }, { ...filled, id: "44", stage: "review" },
+  ];
+  initial.monitor.runtimes[1].queue = { waiting: 4, running: 1, held: 2, retryScheduled: 1 };
+  renderPage(initial);
+  const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
+  fireEvent.click(workflow.getByRole("button", { name: /^AI Fill/ }));
+  const stats = within(workflow.getByRole("group", { name: "AI Fill statistics" }));
+  expect(stats.getByText("Activity on this page · 1 completed · 1 failed")).toBeTruthy();
+  expect(stats.getByText("Processing 1 · Pending 4 · Exceptions 2")).toBeTruthy();
+});
+
 it("marks old worker telemetry stale while retaining its confirmed counts and activity", () => {
   const { initial } = monitoredSnapshot();
   const oldMonitor = { ...initial.monitor, confirmedAt: new Date(Date.parse(initial.confirmedAt) - 60_000).toISOString() };
@@ -199,6 +214,8 @@ it("shows partial authorized telemetry in All branches and switches to the exact
   expect(screen.getByText("Heartbeat recorded in 1 of 2 authorized scopes")).toBeTruthy();
   const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
   expect(workflow.getByText("1 scope running")).toBeTruthy();
+  const stats = within(workflow.getByRole("group", { name: /statistics/ }));
+  expect(stats.queryByText(/Processing|Pending|Exceptions/)).toBeNull();
   expect(workflow.queryByRole("progressbar")).toBeNull();
   expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
   expect(screen.queryByRole("switch")).toBeNull();
@@ -342,6 +359,10 @@ it.each([
   const { initial } = monitoredSnapshot();
   Object.assign(initial.monitor.runtimes[1], runtime);
   renderPage(initial);
+  const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
+  fireEvent.click(workflow.getByRole("button", { name: /^AI Fill/ }));
+  const stats = within(workflow.getByRole("group", { name: "AI Fill statistics" }));
+  expect(stats.queryByText(/Processing 1/)).toBeNull();
   expect(screen.getByRole("progressbar", { name: "Current AI Fill results in this scope" })).toBeTruthy();
   expect(screen.queryByRole("progressbar", { name: "Worker processing" })).toBeNull();
 });

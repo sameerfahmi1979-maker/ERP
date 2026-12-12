@@ -10,7 +10,7 @@ const eventDateTime = new Intl.DateTimeFormat("en-GB", {
 });
 const stageLabels = { intake: "Intake", ai_fill: "AI Fill", review: "Review & Approval", lifecycle: "Duplicates & Renewals" };
 const eventLabels = {
-  discovered: "Discovered", pending: "Queued", processing: "Started", retry: "Retry scheduled",
+  discovered: "Discovered", pending: "Queued", processing: "Started", retry: "Retry queued",
   blocked: "Held", completed: "Completed", superseded: "Superseded",
 };
 const confirmedOutcomes: Readonly<Record<string, string>> = {
@@ -37,8 +37,25 @@ export function isMonitorDuplicateSkip(event: AgentCenterMonitorEvent) {
 
 function eventLabel(event: AgentCenterMonitorEvent) {
   if (isMonitorDuplicateSkip(event)) return preUploadDuplicateLabel;
+  if (event.kind === "retry") return eventLabels.retry;
   return (event.outcome && Object.hasOwn(confirmedOutcomes, event.outcome) ? confirmedOutcomes[event.outcome] : null)
     ?? eventLabels[event.kind];
+}
+
+const holdChecks = {
+  intake: "Check source access, file format and whether the original is already in DMS.",
+  ai_fill: "Check the retained original, document type and required fields before rerunning AI Fill.",
+  review: "Compare required fields and dates with the original pages and check the approval policy.",
+  lifecycle: "Compare identifiers and expiry dates with existing documents before filing or renewing.",
+};
+
+function guidance(event: AgentCenterMonitorEvent) {
+  if (event.kind === "retry") return "The worker queued a retry. No exact retry time is shown.";
+  if (event.outcome === "reconcile") return "Check the last recorded operation before retrying to avoid duplicate work.";
+  if (event.kind === "blocked" || event.outcome === "held" || event.outcome === "correction_needed" || event.outcome === "failed") {
+    return holdChecks[event.stage] + " No retry is confirmed by this event.";
+  }
+  return null;
 }
 
 function distinctEvents(events: readonly AgentCenterMonitorEvent[]) {
@@ -83,10 +100,18 @@ export function AgentCenterMonitorInspector({ monitor, selectedCase, selectedEve
   const attention = distinctEvents(monitor?.attention ?? []).filter(event => !resolved ||
     (event.caseId !== chosenId && event.legacyCaseId !== chosenId));
 
-  function rows(events: AgentCenterMonitorEvent[]) {
+  const latest = timeline.filter(event => !item || !("state" in item) || event.stage === item.stage)
+    .reduce<AgentCenterMonitorEvent | null>((last, event) =>
+    !last || Date.parse(event.occurredAt) >= Date.parse(last.occurredAt) ? event : last, null);
+  const nextCheck = !caseLoading && latest && !resolved &&
+    (outcome === "held" || outcome === "failed" || outcome === "exception" || (outcome === "waiting" && latest.kind === "retry"))
+    ? guidance(latest) : null;
+
+  function rows(events: AgentCenterMonitorEvent[], showGuidance = false) {
     return <ul className="ac-case-list ac-monitor-event-list">
       {events.map(event => {
         const link = nativeLink(event);
+        const hint = showGuidance && guidance(event);
         return <li key={event.id}>
           <button type="button" className="ac-list-row"
             onClick={() => onSelect({ id: event.legacyCaseId ?? event.caseId, title: event.title })}>
@@ -94,6 +119,7 @@ export function AgentCenterMonitorInspector({ monitor, selectedCase, selectedEve
             <span><strong>{event.title}</strong><small>{stageLabels[event.stage]} · {eventLabel(event)}</small></span>
             <time dateTime={event.occurredAt}>{eventDateTime.format(new Date(event.occurredAt))} GST</time>
           </button>
+          {hint && <p className="ms-8 text-xs leading-5">{hint}</p>}
           {link && <Link className="ac-monitor-event-link" href={link.href}>{link.label}<ArrowUpRight size={14} aria-hidden="true" /></Link>}
         </li>;
       })}
@@ -123,7 +149,8 @@ export function AgentCenterMonitorInspector({ monitor, selectedCase, selectedEve
       </ol>}
       <p className="ac-status" role="status">{details ?? (caseLoading ? "Loading case timeline…" : caseReference
         ? "Case timeline is unavailable." : "Select a case to view its timeline.")}</p>
-      {onRetryCase && <div className="ac-control-actions"><button type="button" onClick={onRetryCase}>Retry timeline</button></div>}
+      {nextCheck && <p className="text-sm">{nextCheck}</p>}
+      {onRetryCase && <div className="ac-control-actions"><button type="button" onClick={onRetryCase}>Reload timeline only</button></div>}
     </div> : <>
       <div className="ac-activity-detail">
         <div className="ac-case-heading"><h3>{listLabel}</h3>
@@ -137,7 +164,7 @@ export function AgentCenterMonitorInspector({ monitor, selectedCase, selectedEve
       </div>
       {attention.length > 0 && <section className="ac-attention" aria-label="Needs attention">
         <h3><AlertTriangle size={17} aria-hidden="true" />Needs attention</h3>
-        {rows(attention)}
+        {rows(attention, true)}
       </section>}
     </>}
   </aside>;

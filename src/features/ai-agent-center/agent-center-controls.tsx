@@ -28,12 +28,12 @@ const actions = {
 } satisfies Record<ControlAction, string>;
 
 const actionDetails = {
-  on: "Enables this worker in its current mode. Automatic filing requires a separate released policy.",
-  off: "Stops new claims and preserves the schedule and queued work.",
-  pause: "Stops new claims and preserves queued work. Already dispatched operations may still return.",
+  on: "This worker follows its saved schedule even when you sign out. Filing still requires an active policy.",
+  off: "This worker stays off until you turn it on. Queued work and schedules are saved. Work already sent may still finish.",
+  pause: "Only this worker pauses. Work already sent may still finish. New jobs wait until you resume.",
   resume: "Resumes eligible work using the current schedule and policy.",
   run_now: "Checks the queue once. Automatic filing runs only on the scheduled Review cycle.",
-  configure: "Applies to future scheduled runs and eligible work in the selected scope.",
+  configure: "Saving changes the schedule only for this worker. It does not turn on or resume the worker.",
 } satisfies Record<ControlAction, string>;
 
 const modeLabels = { observe: "Observe", recommend: "Recommend" };
@@ -160,8 +160,8 @@ function ScheduleFields({ value, disabled, onChange }: {
         Always On
       </button>
       <span className="ac-status" aria-live="polite">{alwaysOn
-        ? "The interval applies all day. Worker mode and activation stay unchanged."
-        : "Clear the daily time and working window while keeping the interval."}</span>
+        ? "24/7 schedule. The worker keeps its current mode and on/off setting."
+        : "Use the interval around the clock instead of a daily time or working window."}</span>
     </div>
     <label>Daily run time
       <input type="time" value={value.dailyTime} onChange={event => onChange({ ...value, dailyTime: event.target.value })} />
@@ -225,10 +225,13 @@ function WorkerControlCard({
     || projection?.acknowledgedVersion === state?.revision;
   const acknowledgedAt = state?.acknowledgedRevision === state?.revision
     ? state?.acknowledgedAt : projection?.acknowledgedAt;
-  const displayedAck = displayed === state ? acknowledged : projectedState?.acknowledgedVersion === projectedRevision;
-  const resuming = receipt?.action === "resume" && receipt.acceptedRevision === state?.revision && !acknowledged;
-  const controlLabel = displayed?.enabled == null ? null : !displayed.enabled ? "Off"
-    : displayed.paused ? displayedAck ? "Paused" : "Pausing" : resuming ? "Resuming" : "On";
+  // Show the saved switch independently of the runtime heartbeat and queue activity.
+  const displayedAck = displayed === state ? acknowledged
+    : projectedRevision != null && projectedState?.acknowledgedVersion === projectedRevision;
+  const controlLabel = displayed?.enabled == null ? null : !displayed.enabled ? "OFF"
+    : displayed.paused ? "ON · Paused" : "ON";
+  const runtimeIsControl = runtimeLabel === "Off" || runtimeLabel === "Paused"
+    || runtimeLabel === "Control acknowledgment pending" || runtimeLabel === "Stopping" || runtimeLabel === "Pausing";
   const draftId = draft?.requestId;
 
   useEffect(() => {
@@ -333,18 +336,18 @@ function WorkerControlCard({
       {onSelect ? <button type="button" className="ac-worker-select" aria-pressed={selected} onClick={onSelect}>
         <strong>{label}</strong>
       </button> : <strong>{label}</strong>}
-      <span className="ac-status">{runtimeLabel}</span>
-      {controlLabel && controlLabel !== runtimeLabel && <span>{controlLabel}</span>}
+      {controlLabel && <strong aria-live="polite">{controlLabel}{!displayedAck && " · Pending"}</strong>}
+      {(!controlLabel || !runtimeIsControl) && <span className="ac-status">{runtimeLabel}</span>}
     </div>
     {children}
     {selected && <div className="ac-worker-control-detail">
       {eligible && state?.workerBound ? <>
         {available && <div className="ac-control-actions">
           {state.canOperate && <>
-            <button type="button" role="switch" aria-checked={state.enabled} aria-label={`${label} enabled`}
+            <button type="button" role="switch" aria-checked={state.enabled} aria-label={`${label} enabled`} title={state.enabled ? "Turn off" : "Turn on"}
               onClick={event => prepare(state.enabled ? "off" : "on", event.currentTarget)}
               disabled={pending || !!draft || !settingsCurrent}>
-              {state.enabled ? "On" : "Off"}
+              {state.enabled ? "ON" : "OFF"}
             </button>
             <button type="button" onClick={event => prepare(state.paused ? "resume" : "pause", event.currentTarget)}
               disabled={!state.enabled || pending || !!draft || !settingsCurrent}>
@@ -366,15 +369,14 @@ function WorkerControlCard({
         <dl className="ac-worker-settings">
           <div><dt>Mode</dt><dd>{modeLabels[state.mode]}{state.mode === "observe" && " · heartbeat only"}</dd></div>
           {agent === "dms.review" && <div><dt>Filing</dt><dd>Requires an active policy and a scheduled run</dd></div>}
-          <div><dt>Schedule</dt><dd>{!state.dailyTime && !state.windowStart ? "Always On" : "Scheduled"}
-            {" · "}{workerScheduleLabel(state)}
+          <div><dt>Schedule</dt><dd>{!state.dailyTime && !state.windowStart && !state.windowEnd && "24/7 · "}{workerScheduleLabel(state)}
             {" · "}{state.timeZone}</dd></div>
           {state.windowStart && state.windowEnd && <div><dt>Working window</dt><dd>{state.windowStart} to {state.windowEnd}</dd></div>}
           {!children && <div><dt>Next run</dt><dd>{nextRunAt ? <GulfTime value={nextRunAt} /> : "No run scheduled"}</dd></div>}
           {runRequestedAt && <div><dt>Manual run requested</dt><dd><GulfTime value={runRequestedAt} /></dd></div>}
           {!children && lastRun.at && <div><dt>Last cycle</dt><dd><GulfTime value={lastRun.at} />
             {lastRun.status === "completed" ? " · Completed" : lastRun.status === "failed" ? " · Failed" : ""}</dd></div>}
-          {!acknowledged && <div><dt>Control</dt><dd role="status">Waiting for the worker to apply this change</dd></div>}
+          {!acknowledged && <div><dt>Control</dt><dd role="status">Waiting for worker confirmation</dd></div>}
         </dl>
         <details className="ac-worker-receipt">
           <summary>Worker details</summary>

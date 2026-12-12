@@ -25,7 +25,8 @@ export async function AccessReviews() {
   if (!parsed.data.length) return null;
   return <section aria-label="Pending access requests" className="space-y-3 rounded-md border p-4">
     <h2 className="font-semibold">Pending access requests ({parsed.data.length})</h2>
-    {parsed.data.map(row => <article key={row.id} className="space-y-2 border-t pt-3 text-sm">
+    {parsed.data.map(row => <article key={row.id} id={"access-review-" + row.id}
+      className="scroll-mt-24 space-y-2 border-t pt-3 text-sm target:ring-2 target:ring-primary">
       <p><strong>User #{row.target}</strong> · {row.role ? `Grant ${row.role}` : `Move from ${scope(row.sourceCompany, row.sourceBranch)}`} to {scope(row.company, row.branch)}</p>
       <p className="text-muted-foreground">Requested by user #{row.requester} · <time dateTime={row.submittedAt}>{new Date(row.submittedAt).toISOString().slice(0, 16).replace("T", " ")} UTC</time></p>
       <AccessReviewForm id={row.id} />

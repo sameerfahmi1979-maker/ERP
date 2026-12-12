@@ -203,6 +203,7 @@ for (const pilot of ["candidate","employee"] as const) {
       fireEvent.change(screen.getByLabelText("Pilot name"),{target:{value:"Newer edit"}});
       await act(async()=>{resolve({success:true,data:{id:7001,revision:"1",replayed:false}});await first;});
       expect(mock.closeTab).not.toHaveBeenCalled();expect(mock.shell?.isDirty).toBe(true);
+      expect(mock.replace).not.toHaveBeenCalled();
       expect((screen.getByLabelText("Pilot name") as HTMLInputElement).value).toBe("Newer edit");
     });
     it("does not redirect or refresh a destination when its earlier save finishes",async()=>{
@@ -211,7 +212,22 @@ for (const pilot of ["candidate","employee"] as const) {
       expect(mock.replace).not.toHaveBeenCalled();expect(mock.refresh).not.toHaveBeenCalled();
       expect(mock.updateTabRoute.mock.calls[0]?.[0]).toBe("owner");
     });
-    it("failed transport keeps a dirty draft and never closes",async()=>{mock.create.mockRejectedValueOnce(new Error("offline"));mount();fill();await save(true);expect(mock.shell?.isDirty).toBe(true);expect(mock.closeTab).not.toHaveBeenCalled();expect(mock.error).toHaveBeenCalledWith("offline");});
+    it("failed transport keeps a dirty draft and original request through a denied retry",async()=>{
+      mock.create.mockRejectedValueOnce(new Error("PRIVATE_DATABASE_ERROR"))
+        .mockResolvedValueOnce({success:false,uncertain:false,error:"Permission denied"});
+      mount();fill();await save(true);
+      expect(mock.shell?.isDirty).toBe(true);
+      expect(mock.closeTab).not.toHaveBeenCalled();
+      expect(mock.error).toHaveBeenCalledWith(expect.stringContaining("original details"));
+      expect(JSON.stringify(mock.error.mock.calls)).not.toContain("PRIVATE_DATABASE_ERROR");
+      await save(true);
+      expect(mock.shell?.isDirty).toBe(true);
+      expect(mock.closeTab).not.toHaveBeenCalled();
+      await save();
+      expect(mock.create).toHaveBeenCalledTimes(3);
+      expect(mock.create.mock.calls[1]).toEqual(mock.create.mock.calls[0]);
+      expect(mock.create.mock.calls[2]).toEqual(mock.create.mock.calls[0]);
+    });
     it("view mode exposes no save callbacks and ignores old draft values",()=>{mock.store?.writeField("draft:tab:owner:"+pilot+"-workspace-form","full_name_en","Private draft");mount("view");expect(mock.shell?.onSave).toBeUndefined();expect(mock.shell?.isDirty).toBe(false);expect((screen.getByLabelText("Pilot name") as HTMLInputElement).value).toBe("Saved");});
     it("unchanged Save and Close closes its captured owner only",async()=>{mount();fill();await save(true);expect(mock.closeTab).toHaveBeenCalledWith("owner",{force:true});expect(mock.replace).not.toHaveBeenCalled();});
   });

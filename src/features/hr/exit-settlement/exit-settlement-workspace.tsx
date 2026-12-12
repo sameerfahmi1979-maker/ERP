@@ -239,7 +239,7 @@ export async function ExitSettlementWorkspace({ params }: { params: ExitSearchPa
 
   return <div className="space-y-5">
     <ERPPageHeader title="Final settlement" />
-    {scopes && scopes.length > 0 && <ScopeSelector scopes={scopes} scope={scope} />}
+    {scopes && scopes.length > 0 && <ScopeSelector key={scope ? scopeKey(scope) : ""} scopes={scopes} scope={scope} />}
     {!scopes && <p role="alert" className={section + " text-sm"}>Payroll scopes could not be loaded. Reload the page to try again.</p>}
     {scopes?.length === 0 && <OperationalScopeHelp area="exit" />}
     {scopes && scopes.length > 0 && !scope && <p className={quiet}>Choose an employer and branch from your available scopes.</p>}

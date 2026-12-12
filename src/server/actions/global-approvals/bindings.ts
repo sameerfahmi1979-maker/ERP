@@ -9,7 +9,8 @@ export async function getApprovalBindingDirectory() {
   try {
     const ctx = await getAuthContext();
     if (!canUseApplication(ctx) || !ctx.roleAssignments?.some(role =>
-      role.roleCode === "system_admin" && role.ownerCompanyId === null && role.branchId === null)) return null;
+      role.roleCode === "system_admin" && Number.isSafeInteger(role.roleId) && role.roleId > 0 &&
+      role.ownerCompanyId === null && role.branchId === null)) return null;
     const client = await createClient();
     const { data, error } = await client.rpc("global_approval_binding_options");
     if (error) return null;

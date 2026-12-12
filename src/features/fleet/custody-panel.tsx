@@ -145,11 +145,11 @@ function WindowFields({planned}:{planned:boolean}) {
   </>;
 }
 
-function CustodyActionForm({workspace,choices,action}:{
-  workspace:CustodyWorkspace;choices:CustodyChoices;action:CustodyAction;
+function CustodyActionForm({workspace,choices,action,reviewLoan}:{
+  workspace:CustodyWorkspace;choices:CustodyChoices;action:CustodyAction;reviewLoan?:string;
 }) {
   const [reference,setReference]=useState("");
-  const [approval,setApproval]=useState("");
+  const [approval,setApproval]=useState(reviewLoan??"");
   const [holdKind,setHoldKind]=useState(workspace.can_workshop?"workshop":"hse");
   const loan=workspace.loans.find(item=>item.id===Number(approval));
   const selected=workspace.commitments.find(item=>item.id===Number(reference||loan?.commitment));
@@ -159,7 +159,7 @@ function CustodyActionForm({workspace,choices,action}:{
     action==="confirm"?item.status==="tentative":action==="cancel"?item.status==="tentative"||item.status==="confirmed":item.status==="confirmed"));
   const requireReference=["return","transfer","confirm","cancel"].includes(action);
   const selectable=["return","transfer","request-loan"].includes(action)?activeItems:reservations;
-  const pendingLoans=workspace.loans.filter(item=>item.status==="pending"&&item.can_review);
+  const pendingLoans=workspace.loans.filter(item=>item.status==="pending"&&item.can_review&&(!reviewLoan||String(item.id)===reviewLoan));
   const approvedLoans=workspace.loans.filter(item=>item.status==="approved"&&(
     action==="transfer"?item.commitment!==null:item.commitment===null));
   const eligibleHolds=workspace.holds.filter(h=>h.released_at===null&&(h.kind==="workshop"?workspace.can_workshop:workspace.can_hse));
@@ -345,7 +345,7 @@ function FleetPolicies({workspace}:{workspace:CustodyWorkspace}) {
   </details>;
 }
 
-export function FleetCustodyPanel({workspace,choices}:{workspace:CustodyWorkspace;choices:CustodyChoices}) {
+export function FleetCustodyPanel({workspace,choices,loan}:{workspace:CustodyWorkspace;choices:CustodyChoices;loan?:string}) {
   const [action,setAction]=useState<CustodyAction|null>(null);
   const router=useRouter();
   const visibleActions:CustodyAction[]=[];
@@ -364,12 +364,17 @@ export function FleetCustodyPanel({workspace,choices}:{workspace:CustodyWorkspac
     </ul>}
     {(workspace.can_manage||workspace.can_plan)&&<AvailabilityForm asset={workspace.asset} choices={choices} />}
     <CustodyOccurrenceLookup asset={workspace.asset} />
-    {visibleActions.length>0&&<FleetField label="Fleet action"><select className={fleetSelectClass}
+    {loan!==undefined?<div className="space-y-2">
+      {workspace.can_approve&&workspace.loans.some(item=>String(item.id)===loan&&item.status==="pending"&&item.can_review)?
+        <CustodyActionForm key={loan} workspace={workspace} choices={choices} action="approve-loan" reviewLoan={loan} />:
+        <p role="status">This review is no longer pending or available. Refresh the approvals inbox.</p>}
+      <Link className="text-sm text-primary underline" href="/admin/global-approvals?tab=inbox">Return to approvals</Link>
+    </div>:visibleActions.length>0&&<FleetField label="Fleet action"><select className={fleetSelectClass}
       value={action??""} onChange={e=>setAction((e.target.value||null) as CustodyAction|null)}>
       <option value="">Choose an action</option>
       {visibleActions.map(value=><option key={value} value={value}>{labels[value]}</option>)}
     </select></FleetField>}
-    {action&&<CustodyActionForm key={action} workspace={workspace} choices={choices} action={action} />}
+    {loan===undefined&&action&&<CustodyActionForm key={action} workspace={workspace} choices={choices} action={action} />}
     {workspace.loans.length>0&&<ul className="divide-y rounded-lg border px-4 text-sm" aria-label="Loan requests">
       {workspace.loans.map(loan=><li key={loan.id} className="py-2">
         <strong className="capitalize">{loan.status}</strong> · {loan.employee_name} · {loan.site_name}<br />

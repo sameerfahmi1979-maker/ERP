@@ -176,6 +176,7 @@ it('requires global registry visibility and run authority for analytical report 
   expect(canAccessRoute(path, ['reports.run'], false)).toBe(false);
   expect(canAccessRoute(path, ['reports.view'], false, ['reports.view'])).toBe(false);
   expect(canAccessRoute(path, ['reports.view', 'reports.run'], false)).toBe(false);
-  expect(canAccessRoute(path, ['reports.view', 'reports.run'], false, ['reports.view'])).toBe(true);
+  expect(canAccessRoute(path, ['reports.view', 'reports.run'], false, ['reports.view'])).toBe(false);
+  expect(canAccessRoute(path, ['reports.view', 'reports.run', 'hr.payroll.view', 'hr.banking.view'], false, ['reports.view'])).toBe(true);
   expect(canAccessRoute(path, [], true)).toBe(true);
 });

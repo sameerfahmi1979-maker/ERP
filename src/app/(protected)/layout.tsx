@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import { getNavigationRestrictions } from "@/lib/rbac/route-access-registry";
 import { ErpShell } from "@/components/layout/erp-shell";
 import { isGlobalAdmin } from "@/lib/rbac/check";
 import { loadRuntimeAppBranding } from "@/lib/branding/load-runtime-app-branding";
@@ -48,6 +49,7 @@ export default async function ProtectedLayout({
           email={ctx.email}
           permissionCodes={ctx.permissionCodes}
           globalPermissionCodes={ctx.globalPermissionCodes}
+          restrictedRoutes={getNavigationRestrictions(ctx)}
           approvalInboxAllowed={canViewApprovalInbox(ctx)}
           isGlobalAdmin={globalAdmin}
           appBranding={appBranding}

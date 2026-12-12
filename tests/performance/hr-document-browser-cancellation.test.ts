@@ -20,7 +20,7 @@ import {hrBrowserDocumentsPage} from "@/lib/reads/hr-document-browser-schema";
 // the failing regression can supply the intended optional signal without @ts-ignore.
 const read: (input: unknown, context?: AuthContext, signal?: AbortSignal) => ReturnType<typeof readHrDocumentBrowser> = readHrDocumentBrowser;
 const auth = {profile: {id: 1, auth_user_id: "synthetic", must_change_password: false}, isAccountActive: true, accountStatus: "active", email: null,
-  roleCodes: [], roleAssignments: [], permissionCodes: ["hr.employees.view", "dms.documents.view"]} as unknown as AuthContext;
+  roleCodes: [], roleAssignments: [{roleId: 1, roleCode: "hr_documents", ownerCompanyId: 1, branchId: null, permissionCodes: ["hr.employees.view", "dms.documents.view"]}], permissionCodes: ["hr.employees.view", "dms.documents.view"]} as unknown as AuthContext;
 const employees = {operation: "employees"};
 const documents = {operation: "documents", entityType: "employee", entityId: 1};
 const files = {operation: "files", entityType: "employee", entityId: 1, documentId: 2};

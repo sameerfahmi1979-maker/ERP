@@ -16,7 +16,11 @@ const label=(value:string)=>value.replaceAll("-"," ");
 const retainedEvidence = (document: number, file: number | null) =>
   file === null ? `/dms/documents/record/${document}` : `/api/dms/file?fileId=${file}`;
 
-export default async function FleetOperationPage({params}:{params:Promise<{id:string}>}) {
+export default async function FleetOperationPage({params,searchParams}:{
+  params:Promise<{id:string}>; searchParams?:Promise<{review?:string|string[]}>;
+}) {
+  const requested=(await searchParams)?.review;
+  const review=Array.isArray(requested)?"":requested;
   const id=fleetId.safeParse(Number((await params).id));
   if (!id.success) notFound();
   const [data, actor] = await Promise.all([getFleetOperation(id.data), getAuthContext()]);
@@ -42,7 +46,7 @@ export default async function FleetOperationPage({params}:{params:Promise<{id:st
         <dt className="text-sm text-muted-foreground">{name}</dt><dd className="font-medium">{value??"Pending"}</dd>
       </div>)}
     </dl>
-    <FleetOperationControls data={data} choices={choices??{scopes:[],sites:[],parties:[],assets:[],workers:[]}} />
+    <FleetOperationControls key={review} review={review} data={data} choices={choices??{scopes:[],sites:[],parties:[],assets:[],workers:[]}} />
     <section className="space-y-2">
       <h2 className="text-lg font-semibold">Resource assignments</h2>
       {data.assignments.length===0?<p className="text-sm text-muted-foreground">No assignment has been confirmed.</p>:

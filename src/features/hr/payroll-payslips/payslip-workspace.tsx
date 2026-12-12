@@ -1,6 +1,7 @@
-import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
+import { workspacePeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
+import { payrollApprovalLink } from "@/features/hr/payroll-approvals/payroll-approval-link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -206,7 +207,7 @@ export async function PayslipWorkspace({ params }: { params: Params }) {
   const scopeResult = await listPayslipScopes();
   const scopes = scopeResult.ok ? scopeResult.data : undefined;
   const { scope } = payrollScope(scopes, params, scopeKey);
-  const { month, invalidMonth } = payrollPeriod(params.month);
+  const { month, invalidMonth } = workspacePeriod(params);
   const staffCode = typeof params.employee === "string" ? params.employee.trim() : "";
   const invalidEmployee = Array.isArray(params.employee) || staffCode.length > 100 || /[\u0000-\u001f\u007f]/.test(staffCode);
   const cursor = typeof params.after === "string" && /^[1-9]\d*$/.test(params.after) ? Number(params.after) : undefined;
@@ -216,7 +217,8 @@ export async function PayslipWorkspace({ params }: { params: Params }) {
         ...(staffCode ? { employee: staffCode } : {}), ...(after ? { after } : {}) }
     : undefined;
   const result = search ? await readPayslipWorkspace(search) : undefined;
-  const data = result?.ok && result.data.access.view ? result.data : undefined;
+  const data = result?.ok && result.data.access.view &&
+    result.data.rows.every(row => row.month === search?.month) ? result.data : undefined;
   const requestedSlip = typeof params.delivery_history === "string" && /^[1-9]\d*$/.test(params.delivery_history)
     ? Number(params.delivery_history) : undefined;
   const selectedSlip = data?.rows.find(row => row.slip?.id === requestedSlip && row.slip?.issued_at && row.slip.checksum)?.slip;
@@ -232,7 +234,7 @@ export async function PayslipWorkspace({ params }: { params: Params }) {
 
   return <div className="space-y-5">
     <ERPPageHeader title="Payslips" description="Find an employee’s original payslip by employer and payroll month." />
-    {scopes && scopes.length > 0 && <ScopeForm scopes={scopes} scope={scope} month={month} staffCode={staffCode.slice(0, 100)} />}
+    {scopes && scopes.length > 0 && <ScopeForm key={(scope ? scopeKey(scope) : "") + ":" + month + ":" + staffCode} scopes={scopes} scope={scope} month={month} staffCode={staffCode.slice(0, 100)} />}
     {!scopeResult.ok && <p role="alert" className="rounded-md border border-destructive/30 p-3 text-sm">Payslip scopes could not be loaded. Reload the page to try again.</p>}
     {scopes?.length === 0 && <OperationalScopeHelp area="payslips" />}
     {scopes && scopes.length > 0 && !scope && <p className="text-sm text-muted-foreground">Choose an employer and branch from your available scopes.</p>}
@@ -242,6 +244,7 @@ export async function PayslipWorkspace({ params }: { params: Params }) {
     {data && search && <section aria-label="Payslip results" className="space-y-3">
       {data.rows.length === 0 ? <p className="rounded-md border bg-card p-3 text-sm">
         {search.employee ? "No payroll result matches this employee and month." : "There are no approved payroll results for this month."}
+        {scope && !search.employee && !search.after && <>{" "}{await payrollApprovalLink(scope, month)}</>}
       </p> : <div className="overflow-x-auto rounded-lg border bg-card">
         <table className="w-full divide-y text-sm" aria-label="Employee payslips">
           <thead className="bg-muted/50 text-left text-muted-foreground">

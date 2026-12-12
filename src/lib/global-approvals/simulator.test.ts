@@ -135,6 +135,16 @@ describe("T07 scope and catalog integrity", () => {
     expect(run({ evidenceQuality: 85 })[1].current).toContain("role 7");
     expect(run({ evidenceQuality: 85 })[1].native).toBeNull();
   });
+
+  it("compares only company-level reports and branch-level treasury transactions", () => {
+    const compare = (action: string) => compareRoutes(snapshot, [], approvalActions,
+      { ...scenario, action, draft: null }).rows.map(row => row.scope);
+    expect(compare("reports.email.send")).toEqual(["A / No branch"]);
+    for (const action of ["hr.wps.release", "hr.settlement.release"]) {
+      expect(compare(action)).toEqual(["A / SITE", "A / SECOND", "B / SITE"]);
+    }
+    expect(compare("admin.access.grant")).toHaveLength(scopes.length);
+  });
 });
 
 describe("authenticated coverage and export", () => {

@@ -146,6 +146,42 @@ describe("mobile contracts",()=>{
  it("rejects incomplete record and longer offline leases",()=>{expect(mobileDocumentCriteria.safeParse({search:"",page:1,entityId:4}).success).toBe(false);expect(offlinePermitCriteria.safeParse({documentId:1,fileId:2,days:8}).success).toBe(false);});
  it("rejects malformed IDs, pages and unknown fields",()=>{expect(offlinePermitCriteria.safeParse({documentId:1,fileId:0,days:7}).success).toBe(false);expect(mobileDocumentCriteria.safeParse({search:"",page:0}).success).toBe(false);expect(mobileDocumentCriteria.safeParse({search:"",page:1,companyId:8}).success).toBe(false);});
 });
+describe("renewal task actions",()=>{
+ const manage="dms.renewals.manage", edit="dms.documents.edit";
+ const original={id:30,owning_company_id:2,owning_branch_id:3};
+ const row={id:20,document_id:30,document:{id:30,title:"Permit"},status:"requested",completed_at:null,cancelled_at:null};
+ const role=(roleId:number,permissionCodes:string[],branchId:number|null=3,ownerCompanyId=2)=>({
+  roleId,roleCode:"renewal_officer",ownerCompanyId,branchId,permissionCodes,
+ });
+ function load(rows:unknown[],assignments:NonNullable<AuthContext["roleAssignments"]>,count=1){
+  mocks.renewals.mockResolvedValue({success:true,data:{rows,totalCount:rows.length}});
+  mocks.createClient.mockResolvedValue({from:vi.fn(()=>query({data:[original],count,error:null}))});
+  const actor=ctx(assignments.flatMap(role=>role.permissionCodes));
+  actor.roleAssignments=assignments;
+  return readMobileTasks({kind:"renewals",page:1},actor);
+ }
+ it("only enables visible, current requests with a single protected scope lookup",async()=>{
+  const rows=[row,{...row,id:21,status:"in_progress"},{...row,id:22,status:"waiting_for_document"},
+   {...row,id:23,status:"draft"},{...row,id:24,document:null},{...row,id:25,status:"renewed"},
+   {...row,id:26,cancelled_at:"2026-12-12"},{...row,id:27,completed_at:"2026-12-12"}];
+  const result=await load(rows,[role(1,[manage,edit])]);
+  expect(result.rows.map(item=>item.canAct)).toEqual([true,true,true,false,false,false,false,false]);
+  expect(mocks.createClient).toHaveBeenCalledTimes(1);
+ });
+ it("requires both grants on one assignment in the original's scope",async()=>{
+  for(const assignments of [[role(1,[manage,edit],4)],[role(1,[manage,edit],3,9)],
+    [role(1,[manage]),role(2,[edit])],[role(1,[manage])],[role(1,["dms.renewals.view"])]]) {
+   expect((await load([row],assignments)).rows[0].canAct).toBe(false);
+  }
+  expect((await load([row],[role(1,[manage,edit],null)])).rows[0].canAct).toBe(true);
+  expect((await load([row],[role(1,["dms.admin"])])).rows[0].canAct).toBe(true);
+ });
+ it("skips hidden originals and refuses a truncated scope response",async()=>{
+  expect((await load([{...row,document:null}],[role(1,[manage,edit])])).rows[0].canAct).toBe(false);
+  expect(mocks.createClient).not.toHaveBeenCalled();
+  await expect(load([row],[role(1,[manage,edit])],2)).rejects.toThrow("Renewal access could not be checked");
+ });
+});
 describe("permission admission",()=>{
  it("does not expose staff selectors for self employee permission",()=>expect(mobileCapabilities(ctx(["dms.documents.view","hr.employees.view.self"])).records).toBe(false));
  it("rejects task reads before invoking authoritative readers",async()=>{await expect(readMobileTasks({kind:"approvals",page:1},ctx())).rejects.toMatchObject({status:403});expect(mocks.approvals).not.toHaveBeenCalled();});

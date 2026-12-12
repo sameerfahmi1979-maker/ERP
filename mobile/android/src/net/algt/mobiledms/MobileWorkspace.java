@@ -502,46 +502,53 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
 
     private void chooseReplacement(long requestId, long oldId, String query, Runnable parent) {
-        chooseReplacement(requestId, oldId, query, null, parent);
+        chooseReplacement(requestId, oldId, query, null, parent, new RenewalReview.Attempt());
     }
 
-    private void chooseReplacement(long requestId, long oldId, String query, Long before, Runnable parent) {
-        a.dms.onlinePage(TASK,parent,()->chooseReplacement(requestId,oldId,query,before,parent));
+    private void chooseReplacement(long requestId, long oldId, String query, Long before, Runnable parent,
+                                   RenewalReview.Attempt attempt) {
+        a.dms.onlinePage(TASK,parent,()->chooseReplacement(requestId,oldId,query,before,parent,attempt));
         DmsWorkspace.Ticket owner=a.dms.current;
         a.title("Choose renewed document");
         EditText search = a.field(a.content, "Search replacement", query, 100, InputType.TYPE_CLASS_TEXT);
-        a.action("Search", () -> chooseReplacement(requestId, oldId, a.value(search), parent), true);
+        a.action("Search", () -> chooseReplacement(requestId, oldId, a.value(search), null, parent, attempt), true);
+        a.action("Refresh renewal tasks", () -> tasks("renewals",1), false);
         if (query.trim().isEmpty()) { a.subtitle("Search for the replacement already saved in DMS."); return; }
-        a.run("Finding replacements", () -> owner.api.dmsOnce(object("op","renewalCandidates",
-            "requestId",requestId,"query",query,"before",before),owner::visible), result -> {
+        a.run("Finding replacements", () -> owner.api.dmsOnce(object(RenewalReview.search(requestId, query, before)),owner::visible), result -> {
             JSONArray rows = result.getJSONArray("rows");
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject doc = rows.getJSONObject(i);
                 long replacement=doc.getLong("id");
-                if (replacement==oldId || doc.getLong("original_document_id")!=oldId)
-                    throw new java.io.IOException("The renewal changed. Refresh your tasks.");
-                // Freeze the exact reviewed pair before confirmation, including a null expiry.
-                JSONObject completion=object("op","renewalComplete","requestId",requestId,
-                    "replacementDocumentId",replacement,"replacementVersionId",doc.getLong("current_version_id"),
-                    "originalDocumentId",oldId,"originalVersionId",doc.getLong("original_version_id"),
-                    "reviewDigest",doc.getString("review_digest"),"expiryDate",doc.get("expiry_date"),
-                    "notes","Completed in ALGT ERP System");
+                // Bind the visible selection to the original and both document versions.
+                Object selectedExpiry = doc.get("expiry_date");
+                RenewalReview review = new RenewalReview(requestId, oldId, doc.getLong("original_document_id"),
+                    doc.getLong("original_version_id"), replacement, doc.getLong("current_version_id"),
+                    doc.getString("review_digest"), selectedExpiry == JSONObject.NULL ? null : doc.getString("expiry_date"));
                 String details=join(str(doc,"document_no"),"Version ID "+doc.getLong("current_version_id"),expiry(str(doc,"expiry_date")));
                 a.card(str(doc,"title"),details,()->a.dialogBuilder()
                     .setTitle("Complete renewal with this document?").setMessage(join(str(doc,"title"),details))
                     .setNegativeButton("Cancel",null).setPositiveButton("Complete renewal",(d,w)->{
-                        if (!owner.visible() || a.busy) return;
-                        a.run("Completing renewal",()->owner.api.dmsOnce(completion,owner::visible),receipt->{
-                            if (receipt.optLong("renewalId")!=requestId || receipt.optLong("documentId")!=oldId
-                                || receipt.optLong("replacementDocumentId")!=replacement || !"renewed".equals(str(receipt,"status")))
-                                throw new java.io.IOException("The renewal was not confirmed. Refresh your tasks before trying again.");
+                        if (!owner.visible() || owner.working || a.busy) return;
+                        a.dms.<JSONObject>work("Completing renewal",
+                            ticket -> attempt.once(review, command -> owner.api.dmsOnce(object(command),owner::visible)), receipt -> {
+                            review.verify(receipt.optLong("renewalId"), receipt.optLong("documentId"),
+                                receipt.optLong("replacementDocumentId"), str(receipt, "status"));
                             tasks("renewals",1);
+                        }, failure -> {
+                            if (failure instanceof DmsTransfer.NotSent) {
+                                a.message("Renewal was not sent. Refresh renewal tasks and select the replacement again.", true);
+                            } else if (failure instanceof ErpApi.Rejected && ((ErpApi.Rejected)failure).response != null
+                                    && Boolean.FALSE.equals(((ErpApi.Rejected)failure).response.opt("uncertain"))) {
+                                a.dms.error(failure);
+                            } else {
+                                a.message("Renewal was not confirmed. Refresh renewal tasks and check its status before trying again.", true);
+                            }
                         });
                     }).show());
             }
             if (rows.length()==0) a.subtitle("No eligible documents found.");
             long next=result.optLong("nextBefore");
-            if (next>0) a.action("More replacements",()->chooseReplacement(requestId,oldId,query,next,parent),false);
+            if (next>0) a.action("More replacements",()->chooseReplacement(requestId,oldId,query,next,parent,attempt),false);
         });
     }
 

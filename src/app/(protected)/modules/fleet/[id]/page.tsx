@@ -90,11 +90,11 @@ async function FleetEditor({ asset, choices, today }: { asset: FleetAssetSummary
   return <FleetAssetEditor asset={asset} scopes={(await choices)?.scopes ?? []} today={today} />;
 }
 
-async function FleetCustody({ asset, read }: { asset: number; read: ReturnType<typeof getFleetCustody> }) {
+async function FleetCustody({ asset, read, loan }: { asset: number; loan?: string; read: ReturnType<typeof getFleetCustody> }) {
   const custody = await read;
-  if (!custody) return null;
+  if (!custody) return loan === undefined ? null : <p id="custody" role="alert">This review could not be loaded. Refresh the approvals inbox.</p>;
   const choices = custody.can_manage || custody.can_plan ? await getCustodyChoices(asset, "").catch(() => null) : null;
-  return <FleetCustodyPanel workspace={custody} choices={choices ?? { workers: [], sites: [] }} />;
+  return <FleetCustodyPanel key={loan} loan={loan} workspace={custody} choices={choices ?? { workers: [], sites: [] }} />;
 }
 
 const fleetPanels = {
@@ -157,7 +157,7 @@ async function AssetHistoryPage({ asset, section, page, today, href }: {
 
 export default async function FleetAssetPage({ params,searchParams }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ custodyBefore?:string; f10_open?:string; assetPanel?: string; assetPage?: string }>;
+  searchParams: Promise<{ loan?:string|string[]; custodyBefore?:string; f10_open?:string; assetPanel?: string; assetPage?: string }>;
 }) {
   const actor = await getAuthContext();
   const id = fleetId.safeParse(Number((await params).id));
@@ -177,7 +177,7 @@ export default async function FleetAssetPage({ params,searchParams }: {
   const fuelLink = ROUTE_ACCESS_REGISTRY["/modules/fleet/fuel"].requiredAnyPermissions?.some(code => actor.permissionCodes.includes(code)) &&
     <Link href={`/modules/fleet/fuel?asset=${id.data}`} className="text-sm font-medium text-primary hover:underline">Manual fuel vouchers</Link>;
   const custodyPanel = <Suspense fallback={<p role="status" className="text-sm">Loading custody…</p>}>
-    <FleetCustody asset={id.data} read={custodyRead} />
+    <FleetCustody asset={id.data} read={custodyRead} loan={Array.isArray(query.loan)?"":query.loan} />
   </Suspense>;
   if (!asset || asset === "failed") {
     const custody = await custodyRead;

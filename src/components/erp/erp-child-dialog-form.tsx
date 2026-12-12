@@ -113,16 +113,24 @@ function ChildDialogSession({
   const busy = isSubmitting || pending;
   useInlineFieldFeedback(issues);
   useWorkspaceNavigationLock(mode !== "view");
-  useEffect(() => {
-    const element = body.current;
+  // The dialog portal may mount after the first effect. Bind custom field
+  // changes to the actual body so a first edit also triggers discard protection.
+  const attachBody = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    body.current = element;
     const customChange = (event: Event) => {
       const target = event.target;
       if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) return;
       setEdited(true);
-      if (issues.length) queueMicrotask(() => { if (body.current) setIssues(collectWorkspaceFieldIssues(body.current)); });
+      if (issues.length) queueMicrotask(() => {
+        if (body.current === element) setIssues(collectWorkspaceFieldIssues(element));
+      });
     };
-    element?.addEventListener("change", customChange);
-    return () => element?.removeEventListener("change", customChange);
+    element.addEventListener("change", customChange);
+    return () => {
+      element.removeEventListener("change", customChange);
+      body.current = null;
+    };
   }, [issues.length]);
 
   useEffect(() => {
@@ -222,8 +230,12 @@ function ChildDialogSession({
         </div>
 
         {/* ── Body (scrollable) ───────────────────────────────────────── */}
-        <div ref={body} className={cn("flex-1 overflow-y-auto p-6 min-h-0", bodyClassName)} inert={busy || undefined}
+        <div ref={attachBody} className={cn("flex-1 overflow-y-auto p-6 min-h-0", bodyClassName)} inert={busy || undefined}
           onChangeCapture={event => {
+            // React also bubbles searches from portalled pickers. Only an
+            // actual selection signals a change inside the dialog body.
+            if (event.target instanceof HTMLInputElement && event.target.hasAttribute("cmdk-input")
+              && !event.currentTarget.contains(event.target)) return;
             setEdited(true);
             if (!issues.length || !body.current) return;
             const target = event.target;

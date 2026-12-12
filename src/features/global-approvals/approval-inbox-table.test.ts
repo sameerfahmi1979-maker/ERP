@@ -160,28 +160,78 @@ it("retires a denied review until a new server result is available", () => {
   expect(screen.getByRole("status").textContent).toContain("0 pending reviews");
 });
 
-it("links only to native Fleet reviews backed by one scoped assignment and no inferred decisions", () => {
-  const grant = (branchId: number, ...permissionCodes: string[]) =>
-    ({ roleId: 5, roleCode: "operator", ownerCompanyId: 2, branchId, permissionCodes });
-  const view = (...roleAssignments: NonNullable<AuthContext["roleAssignments"]>) => createElement(ApprovalInboxTable, {
-    auth: { isAccountActive: true, profile: {}, roleAssignments } as AuthContext,
-    identity: { authUserId: "actor", scopeVersion: "scope" }, result: { items: [], warnings: [] },
-  });
-  const { rerender } = render(view(grant(1, "fleet.operations.view"), grant(2, "fleet.operations.approve")));
+it("links to an exact Fleet transaction and never infers a decision or generic shortcut", () => {
+  const href = "/modules/fleet/operations/27?review=terms.12.2#fleet-review";
+  render(inbox([{ ...documentItem, id: "fleet-terms/12", target: { kind: "workflow", href } }]));
+  expect(screen.getByRole("link", { name: "Open workflow" }).getAttribute("href")).toBe(href);
   expect(screen.queryByRole("navigation")).toBeNull();
-  rerender(view(grant(1, "fleet.operations.view", "fleet.operations.approve"), grant(2, "fleet.operations.commercial")));
-  expect(screen.getByRole("link", {name: "Trip dispatch"}).getAttribute("href")).toBe("/modules/fleet/operations?kind=trip");
-  expect(screen.queryByText("Rental revisions")).toBeNull();
-  rerender(view(grant(1, "fleet.operations.view", "fleet.operations.approve", "fleet.operations.commercial"),
-    grant(2, "fleet.assets.view", "fleet.custody.approve")));
-  expect(screen.getByRole("link", {name: "Rental revisions"}).getAttribute("href")).toBe("/modules/fleet/operations?kind=rental");
-  expect(screen.getByRole("link", {name: "Asset custody and loans"}).getAttribute("href")).toBe("/modules/fleet");
-  expect(screen.queryByRole("button", {name: "Approve"})).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 });
 
 const firstItem: ApprovalItem = { ...documentItem, id: "first-leave/8", title: "2 days", target: {
   kind: "first-leave", requestId: 8, employeeId: 45, revision: 4, token: "a".repeat(64),
 } };
+
+it("retires a confirmed first vote before refresh and leaves the next review available", async () => {
+  mocks.firstVote.mockResolvedValueOnce({ ok: true });
+  const { rerender } = render(inbox([firstItem, documentItem]));
+  click("First review");
+  click("Record first vote");
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("region", { name: "First leave review" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "First review" })).toBeNull();
+  expect(screen.getByRole("status").textContent).toMatch(/^1 pending review/);
+  rerender(inbox([documentItem]));
+  expect(screen.queryByText(/The request changed/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Refresh inbox" })).toHaveProperty("disabled", false);
+  click("Review document");
+  expect(screen.getByRole("region", { name: "Document review" })).toBeTruthy();
+});
+
+it("keeps a new revision open if the previous vote is confirmed late", async () => {
+  if (firstItem.target.kind !== "first-leave") throw Error("fixture");
+  let confirm!: () => void;
+  mocks.firstVote.mockImplementationOnce(() => new Promise(resolve => {
+    confirm = () => resolve({ ok: true });
+  }));
+  const { rerender } = render(inbox([firstItem]));
+  click("First review");
+  click("Record first vote");
+  click("Record first vote");
+  expect(mocks.firstVote).toHaveBeenCalledOnce();
+  rerender(inbox([{ ...firstItem, title: "3 days", target: {
+    ...firstItem.target, revision: 5, token: "b".repeat(64),
+  } }]));
+  click("Return to inbox");
+  click("First review");
+  await act(async () => confirm());
+  expect(mocks.refresh).toHaveBeenCalledOnce();
+  expect(screen.getByText("3 days")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Record first vote" })).toHaveProperty("disabled", false);
+});
+
+it("ignores a leave receipt that arrives after the reviewer's session ended", async () => {
+  mocks.firstVote.mockImplementationOnce(async () => {
+    mocks.admits.mockReturnValue(false);
+    return { ok: true };
+  });
+  render(inbox([firstItem]));
+  click("First review");
+  await act(async () => { click("Record first vote"); });
+  expect(mocks.firstVote).toHaveBeenCalledOnce();
+  expect(mocks.refresh).not.toHaveBeenCalled();
+});
+
+it("does not retire a refused vote as saved or submit it again", async () => {
+  mocks.firstVote.mockResolvedValueOnce({ ok: false, uncertain: false });
+  render(inbox([firstItem]));
+  click("First review");
+  click("Record first vote");
+  expect((await screen.findByRole("alert")).textContent).toContain("authority changed");
+  expect(screen.getByRole("button", { name: "Record first vote" })).toHaveProperty("disabled", true);
+  expect(mocks.refresh).not.toHaveBeenCalled();
+  expect(mocks.firstVote).toHaveBeenCalledOnce();
+});
 
 it("presents a separate first vote and preserves the operation on a lost response", async () => {
   mocks.firstVote.mockRejectedValueOnce(new Error("network")).mockResolvedValueOnce({ ok: true });
@@ -195,6 +245,7 @@ it("presents a separate first vote and preserves the operation on a lost respons
   await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
   expect(mocks.firstVote.mock.calls[0][0]).toEqual({ ...firstItem.target, operation: expect.any(String) });
   expect(mocks.firstVote.mock.calls[1]).toEqual(mocks.firstVote.mock.calls[0]);
+  expect(screen.queryByRole("region", { name: "First leave review" })).toBeNull();
   expect(mocks.time).not.toHaveBeenCalled();
 });
 

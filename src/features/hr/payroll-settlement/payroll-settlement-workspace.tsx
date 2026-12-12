@@ -1,6 +1,7 @@
-import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
+import { workspacePeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
+import { payrollApprovalLink } from "@/features/hr/payroll-approvals/payroll-approval-link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -324,7 +325,7 @@ function EmployeeDetail({ selection, batch, result, reconcile }: {
 export async function PayrollSettlementWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollSettlementScopes();
   const { scope } = payrollScope(scopes, params, scopeKey);
-  const { month, invalidMonth } = payrollPeriod(params.month);
+  const { month, invalidMonth } = workspacePeriod(params);
   const cursor = one(params.after);
   const after = params.after === undefined ? undefined : cursor && /^[1-9]\d*$/.test(cursor) ? Number(cursor) : NaN;
   const query = payrollSettlementQuery.safeParse({
@@ -332,7 +333,10 @@ export async function PayrollSettlementWorkspace({ params }: { params: Params })
     review: params.review === undefined ? undefined : one(params.review) ?? "",
   });
   const loaded = query.success && !invalidMonth ? await readPayrollSettlement(query.data) : null;
-  const workspace = query.success && loaded && (query.data.review === undefined || loaded.selected_review === query.data.review) ? loaded : null;
+  const workspace = query.success && loaded &&
+    loaded.reviews.every(item => item.month === query.data.month) &&
+    (query.data.review === undefined || loaded.selected_review === query.data.review &&
+      loaded.reviews.some(item => item.review === query.data.review)) ? loaded : null;
   const reviews = workspace?.reviews ?? [];
   const review = reviews.find(item => item.review === workspace?.selected_review);
   const batch = review?.batch;
@@ -354,7 +358,7 @@ export async function PayrollSettlementWorkspace({ params }: { params: Params })
     <ERPPageHeader title="WPS and payment reconciliation" breadcrumbs={[
       { label: "Payroll & WPS", href: "/admin/hr/payroll" }, { label: "WPS and payment reconciliation" },
     ]} />
-    {scopes && scopes.length > 0 && <ScopeSelector scopes={scopes} scope={scope} month={month} />}
+    {scopes && scopes.length > 0 && <ScopeSelector key={(scope ? scopeKey(scope) : "") + ":" + month} scopes={scopes} scope={scope} month={month} />}
     {scopes?.length === 0 && <OperationalScopeHelp area="settlement" />}
     {loadIssue && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-4 text-sm">
       Payroll settlement could not be loaded. Check your access or reload the workspace.
@@ -362,7 +366,8 @@ export async function PayrollSettlementWorkspace({ params }: { params: Params })
     {!scope && scopes && scopes.length > 0 && <p className="text-sm text-muted-foreground">Choose an employer and branch from the available list.</p>}
     {invalidMonth && <p role="alert" className="text-sm text-destructive">Choose a valid payroll month.</p>}
     {hasAccess && reviews.length === 0 && <p className="rounded-lg border bg-card p-4 text-sm">
-      No GM-approved payroll is available for {monthFormat.format(new Date(month + "-01T00:00:00Z"))}.
+      No GM-approved payroll is available for {monthFormat.format(new Date(month + "-01T00:00:00Z"))}.{" "}
+      {scope && await payrollApprovalLink(scope, month)}
     </p>}
     {hasAccess && scope && reviews.length > 1 && <nav aria-label="Approved payroll versions" className="flex flex-wrap gap-2">
       {reviews.map(item => <Link key={item.review} href={href({ scope, month, review: item.review })}

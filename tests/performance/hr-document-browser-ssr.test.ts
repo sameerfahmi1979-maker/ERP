@@ -9,7 +9,7 @@ vi.mock("@/components/erp/load-error", () => ({LoadError: () => null}));
 import Page from "@/app/(protected)/admin/hr/document-browser/page";
 import {hrDocumentBrowserIdentity, hrBrowserEmployeesCriteria} from "@/lib/reads/hr-document-browser-schema";
 import type {AuthContext} from "@/lib/rbac/check";
-const ctx = {profile: {id: 1, auth_user_id: "synthetic"}, isAccountActive: true, accountStatus: "active", permissionCodes: ["hr.employees.view", "dms.documents.view"], roleCodes: [], roleAssignments: []} as unknown as AuthContext;
+const ctx = {profile: {id: 1, auth_user_id: "synthetic"}, isAccountActive: true, accountStatus: "active", permissionCodes: ["hr.employees.view", "dms.documents.view"], roleCodes: [], roleAssignments: [{roleId: 1, roleCode: "hr_documents", ownerCompanyId: 1, branchId: null, permissionCodes: ["hr.employees.view", "dms.documents.view"]}]} as unknown as AuthContext;
 afterEach(() => {vi.clearAllMocks();});
 it("SSR passes the existing request context directly to the first native page and seeds only its exact identity", async () => {
   const data = {criteria: hrBrowserEmployeesCriteria.parse({operation: "employees"}), asOf: new Date().toISOString(), totalCount: 0, rows: []}; state.auth.mockResolvedValue(ctx); state.read.mockResolvedValue({success: true, data});

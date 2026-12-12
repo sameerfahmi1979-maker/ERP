@@ -7,7 +7,7 @@
  */
 
 import * as React from "react";
-import { Check, ChevronsUpDown, X, Loader2, Search } from "lucide-react";
+import { Check, ChevronsUpDown, X, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -56,25 +56,23 @@ export function MultiSelectCombobox({
   className,
 }: MultiSelectComboboxProps) {
   const [open, setOpen] = React.useState(false);
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const locked = disabled || loading;
 
   function getLabel(v: string | number): string {
     return options.find((o) => o.value === v)?.label ?? String(v);
   }
 
   function toggle(v: string | number) {
-    if (values.includes(v)) {
-      onValuesChange(values.filter((x) => x !== v));
-    } else {
-      onValuesChange([...values, v]);
-    }
-  }
-
-  function remove(v: string | number) {
-    onValuesChange(values.filter((x) => x !== v));
+    if (locked) return;
+    onValuesChange(values.includes(v) ? values.filter((x) => x !== v) : [...values, v]);
+    // Options live in a portal. Signal the owning form here, as ERPCombobox
+    // does, so it rechecks required fields and protects unsaved edits.
+    containerRef.current?.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   return (
-    <div className={cn("space-y-2", className)}>
+    <div ref={containerRef} className={cn("space-y-2", className)}>
       {/* Selected badges — outside the trigger to avoid nested <button> */}
       {values.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
@@ -85,31 +83,29 @@ export function MultiSelectCombobox({
               className="gap-1 pl-2 pr-1 py-0.5 text-xs font-normal"
             >
               {getLabel(v)}
-              {/* span with role=button avoids nested <button> issue */}
-              <span
-                role="button"
-                tabIndex={0}
+              <button
+                type="button"
+                disabled={locked}
                 aria-label={`Remove ${getLabel(v)}`}
-                onClick={() => remove(v)}
-                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && remove(v)}
-                className="ml-0.5 cursor-pointer rounded p-0.5 hover:bg-muted-foreground/20"
+                onClick={() => toggle(v)}
+                className="ml-0.5 cursor-pointer rounded p-0.5 hover:bg-muted-foreground/20 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <X className="h-3 w-3" />
-              </span>
+              </button>
             </Badge>
           ))}
         </div>
       )}
 
       {/* Trigger */}
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open && !locked} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <button
             type="button"
             aria-label={ariaLabel}
             data-workspace-required={required}
             data-workspace-empty={required ? values.length === 0 : undefined}
-            disabled={disabled || loading}
+            disabled={locked}
             className={cn(
               "inline-flex h-9 w-full items-center justify-between rounded-lg border bg-background px-3 text-sm",
               "hover:bg-muted/50 transition-colors",
@@ -139,13 +135,11 @@ export function MultiSelectCombobox({
           sideOffset={4}
         >
           <Command>
-            <div className="flex items-center border-b px-3">
-              <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              <CommandInput
-                placeholder={searchPlaceholder}
-                className="h-9 flex-1 border-0 bg-transparent text-sm shadow-none focus:outline-none focus:ring-0"
-              />
-            </div>
+            <CommandInput
+              placeholder={searchPlaceholder}
+              aria-label={searchPlaceholder}
+              className="h-9 flex-1 border-0 bg-transparent text-sm shadow-none focus:outline-none focus:ring-0"
+            />
             <CommandList>
               <CommandEmpty className="py-4 text-center text-sm text-muted-foreground">
                 No results found.

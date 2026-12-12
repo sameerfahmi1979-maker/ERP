@@ -34,7 +34,7 @@ const snapshot: BindingDirectory = {
   items: [],
 };
 const receipt = (status: string) => ({ data: { bindingId, status }, error: null });
-const admin = { roleCode: "system_admin", ownerCompanyId: null, branchId: null };
+const admin = { roleId: 1, roleCode: "system_admin", ownerCompanyId: null, branchId: null };
 
 beforeEach(() => {
   auth.mockReset().mockResolvedValue({ roleAssignments: [admin] });
@@ -56,8 +56,10 @@ it("loads valid policy settings for a global system assignment and fails closed 
   const data = { policies: [], policyOwners: {}, ownDraftKeys: [], roleOptions: [], companyOptions: [], branchOptions: [], history: [] };
   rpc.mockResolvedValueOnce({ data });
   await expect(getGlobalApprovalSettings()).resolves.toEqual(data);
-  auth.mockResolvedValueOnce({ roleAssignments: [{ ...admin, ownerCompanyId: 1 }] });
-  await expect(getGlobalApprovalSettings()).resolves.toBeNull();
+  for (const assignment of [{ ...admin, ownerCompanyId: 1 }, { ...admin, roleId: 0 }, { ...admin, roleId: NaN }]) {
+    auth.mockResolvedValueOnce({ roleAssignments: [assignment] });
+    await expect(getGlobalApprovalSettings()).resolves.toBeNull();
+  }
   expect(rpc).toHaveBeenCalledExactlyOnceWith("global_approval_settings");
 });
 

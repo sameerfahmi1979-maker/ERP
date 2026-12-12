@@ -14,9 +14,9 @@ export default function ApplicationError({ error, retry }: { error: unknown; ret
     return()=>{active=false;};
   }, [error]);
   return <section className="rounded-lg border bg-card p-6 space-y-3" role="alert">
-    <h1 className="text-lg font-semibold">{stalePage ? "This page may need the current application version" : "This page could not be shown"}</h1>
-    {stalePage ? <p>Keep this tab open if it contains unsaved work. Open the current version in a new tab. If a save was in progress, check its retained request before submitting again.</p> :
-      <p>Try loading it again. If a save was in progress, check its retained status before submitting again.</p>}
+    <h1 className="text-lg font-semibold">{stalePage ? "This page may be out of date" : "This page could not be shown"}</h1>
+    {stalePage ? <p>Keep this tab open if it contains unsaved work. Open the current version in a new tab. If a save was in progress, check its retained request and the record before submitting again.</p> :
+      <p>Try loading the page again. If you were saving, check the record before submitting again. Your changes may already be saved.</p>}
     {reference && <p className="text-sm text-muted-foreground">Support reference: {reference}</p>}
     {stalePage ? currentUrl && <a href={currentUrl} target="_blank" rel="noopener noreferrer" className="inline-block rounded-md border px-4 py-2 font-medium">Open current version in a new tab</a> :
       <button type="button" onClick={retry} className="rounded-md border px-4 py-2 font-medium">Try again</button>}

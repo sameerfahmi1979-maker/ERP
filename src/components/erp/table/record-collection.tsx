@@ -34,6 +34,8 @@ export function RecordCollection<T>({ id, rows, fields, renderRecord, serverRead
   return <RecordRenderer.Provider value={(row,index)=>renderRecord(row as T,index)}><div className="min-w-0">{message && <p role="alert" className="mb-2 text-sm text-destructive">{message}</p>}<ERPDataTable tableId={id} columnPreferenceId={columnPreferenceId} data={rows} columns={columns} enableRowSelection={false}
     serverRead={serverRead} isLoading={isLoading} userProfileId={userProfileId} resultsLabel={`${id} results`}
     searchPlaceholder={serverRead ? "Search all permitted records…" : "Search loaded records…"} emptyMessage={serverRead ? "No permitted records match this view." : "No loaded records match this view."} initialPageSize={serverRead ? 25 : 10} />
-    <p className="px-4 py-2 text-xs text-muted-foreground">{serverRead ? `${serverRead.totalCount === null ? "Records unavailable or loading" : `${serverRead.totalCount} permitted records`}. Search, filters and sorting cover the full permitted result; details retain their existing access rules.` : "Columns, search and filters apply only to permitted records loaded in this section. Details retain their existing access rules."}</p>
+    <p className="px-4 py-2 text-xs text-muted-foreground">{serverRead
+      ? "Search, filters and sorting cover all records you can view."
+      : "Search and filters apply only to records loaded in this section."}</p>
   </div></RecordRenderer.Provider>;
 }

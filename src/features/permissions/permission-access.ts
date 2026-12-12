@@ -1,4 +1,5 @@
 import { administratorScope } from "@/lib/rbac/administrator-policy";
+import { permissionModuleGroup } from "@/lib/rbac/permission-taxonomy";
 import { requiresExplicitRecordGrant } from "@/lib/rbac/scope";
 import type { Permission, Role } from "@/types/domain";
 
@@ -22,7 +23,7 @@ export function matrixAssigned(role: Role, permission: Permission, assigned: boo
 }
 
 export function permissionEditReason(
-  role: Pick<Role, "id" | "role_code" | "is_system_role">,
+  role: Pick<Role, "id" | "role_code" | "is_system_role"> & Partial<Pick<Role, "is_active">>,
   permission: Pick<Permission, "is_active">,
   assigned: boolean,
   access: PermissionEditor,
@@ -32,9 +33,33 @@ export function permissionEditReason(
   if (scope === "company" || scope === "branch") {
     return assigned ? `Inherited within the assigned ${scope}` : `Outside the ${scope} administrator policy`;
   }
-  if (!access.canManage) return "Requires global roles.manage";
+  if (!access.canManage) return "Ask a Global System administrator with Manage roles access (roles.manage)";
   if (role.is_system_role && !access.isGlobalAdmin) return "Requires a global administrator";
+  if (!assigned && role.is_active === false) return "Activate the role before granting access";
   if (!assigned && !permission.is_active) return "Inactive permission";
   if (!assigned && access.heldRoleIds.includes(role.id)) return "Another administrator must grant access to a role you hold";
   return null;
+}
+
+/** Keep original module identity for the reviewed catalog and display aliases only for navigation. */
+export function roleModuleRows(
+  permissions: readonly Permission[],
+  role: Role,
+  group: string,
+  saved: ReadonlyMap<string, boolean>,
+  pending: ReadonlyMap<string, { action: "grant" | "revoke" }>,
+  access: PermissionEditor,
+) {
+  return permissions.filter(p => permissionModuleGroup(p.module_code) === group).map(p => {
+    const key = `${p.id}:${role.id}`;
+    const assigned = saved.get(key) === true;
+    const draft = pending.get(key);
+    return {
+      ...p, permission_name: p.display_name ?? p.permission_name,
+      source_module_code: p.module_code, module_code: group,
+      assigned, inherited: Boolean(administratorScope(role.role_code)),
+      lock: permissionEditReason(role, p, assigned, access),
+      pending: Boolean(draft), afterDraft: draft ? draft.action === "grant" : assigned,
+    };
+  });
 }

@@ -1,6 +1,6 @@
 import { ShieldOff, LogOut, LayoutDashboard } from "lucide-react";
 import { getAuthContext, isGlobalAdmin } from "@/lib/rbac/check";
-import { getFirstPermittedRoute } from "@/lib/rbac/route-access-registry";
+import { getFirstPermittedRoute, getNavigationRestrictions } from "@/lib/rbac/route-access-registry";
 import { redirect } from "next/navigation";
 import Link from "next/link";
 
@@ -12,7 +12,7 @@ import Link from "next/link";
 export default async function NoAccessPage() {
   const ctx = await getAuthContext();
   if (ctx.isAccountActive && ctx.permissionCodes.length > 0) {
-    const firstRoute = getFirstPermittedRoute(ctx.permissionCodes, isGlobalAdmin(ctx), ctx.globalPermissionCodes);
+    const firstRoute = getFirstPermittedRoute(ctx.permissionCodes, isGlobalAdmin(ctx), ctx.globalPermissionCodes, getNavigationRestrictions(ctx));
     redirect(firstRoute);
   }
 

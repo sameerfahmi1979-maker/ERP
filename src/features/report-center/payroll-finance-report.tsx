@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { payrollApprovalLink } from "@/features/hr/payroll-approvals/payroll-approval-link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -159,7 +160,7 @@ export async function PayrollFinanceReport({ actor, params }: {
         breadcrumbs={[{ label: "Report Center", href: "/admin/reports" }, { label: "Payroll Reconciliation" }]}
       />
       {scopes.length > 0 && (
-        <form method="get" className="flex flex-wrap items-end gap-3 rounded-md border bg-card p-3">
+        <form key={requestedScope + ":" + (params.month ?? params.payroll_month ?? "")} method="get" className="flex flex-wrap items-end gap-3 rounded-md border bg-card p-3">
           <label className="grid gap-1.5 text-sm font-medium">
             Employer and branch
             <select
@@ -184,6 +185,8 @@ export async function PayrollFinanceReport({ actor, params }: {
         </form>
       )}
       {outputMessage && <p role={scopeError || ran && !report?.success ? "alert" : "status"} className="rounded-md border p-3 text-sm">{outputMessage}</p>}
+      {report?.success && !rows.length && requested.success && selection?.branch_id &&
+        await payrollApprovalLink({ company_id: selection.company_id, branch_id: selection.branch_id }, requested.data.payroll_month)}
       {scopeError && <Link className="text-sm font-medium underline" href={"/admin/reports/run/" + PAYROLL_FINANCE_REPORT}>Reload scopes</Link>}
       {report?.success && selection && requested.success && (
         <p className="text-sm font-medium">{selection.company} · {selection.branch} · {requested.data.payroll_month}</p>

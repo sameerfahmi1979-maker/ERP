@@ -1,6 +1,7 @@
 "use client";
 
 import { type FormEvent, type ReactNode, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -244,8 +245,10 @@ function allowedCommands(data:OperationDetail):Kind[] {
   return result;
 }
 
-function OperationActionForm({data,choices,action}:{data:OperationDetail;choices:OperationChoices;action:Kind}) {
-  const [assignment,setAssignment]=useState("");
+function OperationActionForm({data,choices,action,reviewId}:{
+  data:OperationDetail;choices:OperationChoices;action:Kind;reviewId?:number;
+}) {
+  const [assignment,setAssignment]=useState(action==="approve-handover"&&reviewId?String(reviewId):"");
   const [rows,setRows]=useState([1]);
   const [rowNext,setRowNext]=useState(2);
   const [milestone,setMilestone]=useState("");
@@ -257,7 +260,7 @@ function OperationActionForm({data,choices,action}:{data:OperationDetail;choices
   const approvedReturn=action==="return"||(action==="substitute"&&row?.state==="active");
   const snapshotNeeded=action==="start"||approvedReturn;
   const availableAssignments=data.assignments.filter(item=>{
-    if (action==="approve-handover") return item.state==="planned"&&!item.handover_approved;
+    if (action==="approve-handover") return item.state==="planned"&&!item.handover_approved&&(!reviewId||item.id===reviewId);
     if (["start","inspect","cancel-assignment"].includes(action)) return item.state==="planned";
     if (["substitute"].includes(action)) return ["planned","active"].includes(item.state);
     if (["return","extend-rental"].includes(action)) return item.state==="active";
@@ -396,8 +399,8 @@ function OperationActionForm({data,choices,action}:{data:OperationDetail;choices
       <Field name="rate" label="Unit rate" type="number" /><Field name="ceiling" label="Approved LPO ceiling" type="number" />
       <Field name="from" label="Effective from" type="date" /><Field name="until" label="Effective through" type="date" />
     </>}
-    {action==="approve-terms"&&<Select name="id" label="Terms to approve"
-      options={data.terms.filter(item=>!item.approved).map(item=>({id:item.id,label:`${item.lpo} · ${item.currency} ${item.rate} per ${item.unit}`}))} />}
+    {action==="approve-terms"&&<Select name="id" label="Terms to approve" defaultValue={reviewId}
+      options={data.terms.filter(item=>!item.approved&&(!reviewId||item.id===reviewId)).map(item=>({id:item.id,label:`${item.lpo} · ${item.currency} ${item.rate} per ${item.unit}`}))} />}
     {action==="prepare-statement"&&<>
       <Select name="terms" label="Approved hourly terms" options={data.terms.filter(item=>item.approved&&item.unit==="hour")
         .map(item=>({id:item.id,label:`${item.lpo} · ${item.currency} ${item.rate} per hour`}))} />
@@ -411,15 +414,37 @@ function OperationActionForm({data,choices,action}:{data:OperationDetail;choices
         </label>)}
       </fieldset>
     </>}
-    {action==="approve-statement"&&<Select name="id" label="Statement to approve"
-      options={data.statements.filter(item=>!item.approved).map(item=>({id:item.id,label:`Statement ${item.id} · ${item.quantity} hours · ${item.amount}`}))} />}
+    {action==="approve-statement"&&<Select name="id" label="Statement to approve" defaultValue={reviewId}
+      options={data.statements.filter(item=>!item.approved&&(!reviewId||item.id===reviewId)).map(item=>({id:item.id,label:`Statement ${item.id} · ${item.quantity} hours · ${item.amount}`}))} />}
     <Field name="reason" label="Reason or verification note" max={500} />
   </CommandForm>;
 }
 
-export function FleetOperationControls({data,choices}:{data:OperationDetail;choices:OperationChoices}) {
+function reviewAction(data:OperationDetail,review:string):Kind|null {
+  const match=/^(trip|rental|handover|terms|statement)\.([1-9]\d*)\.([1-9]\d*)$/.exec(review);
+  if (!match||match[3]!==String(data.revision)) return null;
+  const id=Number(match[2]);
+  if (!Number.isSafeInteger(id)) return null;
+  if (match[1]===data.kind&&id===data.id) return "authorize";
+  if (match[1]==="terms"&&data.terms.some(item=>item.id===id&&!item.approved)) return "approve-terms";
+  if (match[1]==="statement"&&data.statements.some(item=>item.id===id&&!item.approved)) return "approve-statement";
+  if (match[1]==="handover"&&data.assignments.some(item=>item.id===id&&item.state==="planned"&&!item.handover_approved)) return "approve-handover";
+  return null;
+}
+
+export function FleetOperationControls({data,choices,review}:{data:OperationDetail;choices:OperationChoices;review?:string}) {
   const [action,setAction]=useState("");
   const allowed=allowedCommands(data);
+  if (review!==undefined) {
+    const requested=reviewAction(data,review);
+    return <section id="fleet-review" className="space-y-3">
+      {requested&&allowed.includes(requested)?<>
+        <h2 className="font-semibold">{actions[requested]}</h2>
+        <OperationActionForm key={review} data={data} choices={choices} action={requested} reviewId={Number(review.split(".")[1])} />
+      </>:<p role="status">This review is no longer pending or available. Refresh the approvals inbox.</p>}
+      <Link className="text-sm text-primary underline" href="/admin/global-approvals?tab=inbox">Return to approvals</Link>
+    </section>;
+  }
   if (!allowed.length) return null;
   return <div className="space-y-3">
     <Select name="action" label="Operation action" options={allowed.map(id=>({id,label:actions[id]}))}

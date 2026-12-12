@@ -26,6 +26,8 @@ import {NotificationTaskContextCard} from '@/features/notifications/notification
  */
 
 import { DraftRestoredNotice } from "@/components/workspace/draft-restored-notice";
+import { Button } from "@/components/ui/button";
+import type { WorkspaceSaveReceipt } from "@/lib/workspace/save-contract";
 import type { ERPRecordStatusVariant } from "@/components/workspace/erp-record-header";
 import type { ERPRecordSection } from "@/components/workspace/erp-record-section-nav";
 import { ERPRecordSectionPanel, ERPRecordWorkspaceForm } from "@/components/workspace/erp-record-workspace-form";
@@ -73,6 +75,13 @@ function checkPermission(ctx: AuthContext, code: string): boolean {
 }
 
 const FORM_ID = "employee-workspace-form";
+
+function validEmployeeReceipt(receipt: WorkspaceSaveReceipt | undefined, expected: number | null): receipt is WorkspaceSaveReceipt {
+  return !!receipt && Number.isSafeInteger(receipt.id) && receipt.id > 0
+    && (expected === null || receipt.id === expected)
+    && typeof receipt.revision === "string" && /^[1-9]\d*$/.test(receipt.revision)
+    && typeof receipt.replayed === "boolean";
+}
 
 type Props = {
   employee?: EmployeeListRow | null;
@@ -199,6 +208,8 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
   const router = useRouter();
   const queryClient = useQueryClient();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [photoCleanupPending, setPhotoCleanupPending] = useState(false);
+  const cleanupRequired = useRef(false);
   const sectionHint=employee?employeeRecordSection(initialSection):undefined;
   const [activeSection, setActiveSection] = useWorkspaceFormSection(FORM_ID, employee ? "overview" : "profile", SECTION_IDS,sectionHint);
   const [childDialogOpen, setChildDialogOpen] = useState(false);
@@ -235,7 +246,7 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
     ? hasHrReadCapability(authContext, 'hr.employees.view') || hasHrReadCapability(authContext, 'hr.employee_profile.view')
     : checkPermission(authContext, 'hr.employees.create'));
   const canEdit = canRead && (employee
-    ? checkPermission(authContext, 'hr.employees.update') || checkPermission(authContext, 'hr.employee_profile.manage')
+    ? checkPermission(authContext, 'hr.employees.update')
     : checkPermission(authContext, 'hr.employees.create'));
   const recordId = useRef(saveSession.id);
   const [savedId, setSavedId] = useState(saveSession.id);
@@ -279,7 +290,30 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
   };
   const handleRequestClose = () => requestClose();
 
+  // The employee save has a receipt. Only close the photo journal.
+  const retryPhotoCleanup = async () => {
+    if (!cleanupRequired.current || !canEdit || !lifetime.active || saveSession.isRetired || !admission.enter()) return;
+    const beforeRetry = getCurrent();
+    setIsSubmitting(true);
+    try {
+      await photoDraft.confirmed();
+      if (!lifetime.active || saveSession.isRetired) return;
+      cleanupRequired.current = false;
+      setPhotoCleanupPending(false);
+      toast.success("Photo recovery completed.");
+      if (!owner || !isTabActive(owner.id) || isDirty || getCurrent() !== beforeRetry) return;
+      if (!employee) router.replace("/admin/hr/employees/record/" + recordId.current + "?mode=edit");
+      else router.refresh();
+    } catch {
+      if (lifetime.active && !saveSession.isRetired) toast.error("Employee saved. Reopen the record to check the photo.");
+    } finally {
+      admission.leave();
+      if (mounted.current) setIsSubmitting(false);
+    }
+  };
+
   const handleSave = async (closeAfter = false): Promise<boolean> => {
+    if (cleanupRequired.current) return false;
     if(photoDraft.recovered&&isAdding&&(photoDraft.recovered.employee||photoDraft.recovered.savePending)){toast.error('Resume the original photo save and open its saved employee before another entry.');return false;}
     if (isViewing || !canEdit || !lifetime.active || saveSession.isRetired || saveSession.requiresReconciliation || !admission.enter()) return false;
     setIsSubmitting(true);
@@ -307,7 +341,15 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
       }
       const photoPending=photoDraft.pending||!!submitted.photo_pending;
       if(photoPending)photoDraft.validate({photo_dms_document_id:submitted.photo_dms_document_id??null,photo_framing:submitted.photo_framing,photo_pending:submitted.photo_pending});
-      if(photoPending&&recordId.current!==null){const photo=await photoDraft.resolve(recordId.current,null,{photo_dms_document_id:submitted.photo_dms_document_id??null,photo_framing:submitted.photo_framing,photo_pending:submitted.photo_pending});submitted={...submitted,...photo};setForm(previous=>({...previous,...photo}));}
+      if (photoPending && recordId.current !== null) {
+        const photo = await photoDraft.resolve(recordId.current, null, {
+          photo_dms_document_id: submitted.photo_dms_document_id ?? null,
+          photo_framing: submitted.photo_framing, photo_pending: submitted.photo_pending,
+        });
+        if (!lifetime.active || saveSession.isRetired) return false;
+        submitted = {...submitted, ...photo};
+        setForm(previous => ({...previous, ...photo}));
+      }
       const {photo_pending:photoDraftMarker,...savedFields}=submitted;
       void photoDraftMarker;
       const data = {
@@ -341,24 +383,34 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
         : wasNew?await createEmployee(data as EmployeeCreateInput,contract):await updateEmployee(recordId.current!,data as EmployeeUpdateInput,contract);
       if (!lifetime.active || saveSession.isRetired) return false;
       if (!result.success) { if (!wasPending && !result.uncertain) saveSession.rejected(); reportWorkspaceFieldErrors(formElement, result.fieldErrors); toast.error(result.error ?? "Failed to save employee"); return false; }
-      if (!result.data || !Number.isSafeInteger(result.data.id) || result.data.id <= 0 || (recordId.current !== null && result.data.id !== recordId.current) || !/^[1-9]\d*$/.test(result.data.revision) || typeof result.data.replayed !== 'boolean') { toast.error("Save response incomplete. Retry the same values to reconcile it."); return false; }
+      if (!validEmployeeReceipt(result.data, recordId.current)) { toast.error("Save response incomplete. Retry the same values to reconcile it."); return false; }
       saveSession.accept(result.data);
       if (wasNew) {
-        const id = (result as {data?: {id: number}}).data?.id;
-        if (!id) { toast.error("The save response is incomplete. Check the employee list before retrying."); return false; }
-        recordId.current = id;
-        setSavedId(id);
+        recordId.current = result.data.id;
+        setSavedId(result.data.id);
       }
       if(wasNew&&photoPending){
         const photo=await photoDraft.resolve(recordId.current!,null,{photo_dms_document_id:submitted.photo_dms_document_id??null,photo_framing:submitted.photo_framing,photo_pending:submitted.photo_pending});
+        if (!lifetime.active || saveSession.isRetired) return false;
         const photoData={...data,photo_dms_document_id:photo.photo_dms_document_id,photo_framing:parsePhotoFraming(photo.photo_framing)};
         const attached=await photoDraft.save({kind:'employee-update',id:recordId.current!,input:photoData as EmployeeUpdateInput,contract:saveSession.begin(photoData)},submitted);
         if(!lifetime.active||saveSession.isRetired)return false;
         if(!attached.success){if(!attached.uncertain)saveSession.rejected();throw Error(attached.error??'Employee created; photo update remains pending. Retry Save.');}
-        if(!attached.data||attached.data.id!==recordId.current)throw Error('Photo save response incomplete. Retry the retained request.');
+        if (!validEmployeeReceipt(attached.data, recordId.current)) {
+          toast.error("Employee created. Retry Save with the same details to check the photo update.");
+          return false;
+        }
         saveSession.accept(attached.data);submitted={...submitted,...photo};setForm(previous=>({...previous,...photo}));
       }
-      await photoDraft.confirmed();confirmed=true;
+      confirmed = true;
+      let cleanupFailed = false;
+      try { await photoDraft.confirmed(); }
+      catch { cleanupFailed = true; }
+      if (!lifetime.active || saveSession.isRetired) return false;
+      if (cleanupFailed) {
+        cleanupRequired.current = true;
+        setPhotoCleanupPending(true);
+      }
       try {
         invalidateHrEmployees(queryClient);
         invalidateHrEmployee(queryClient, recordId.current!);
@@ -367,16 +419,30 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
       const unchanged = acceptSaved(submitted);
       const route = `/admin/hr/employees/record/${recordId.current}?mode=edit`;
       if (owner) { markDirty(owner.id, !unchanged); updateTabRoute(owner.id, route, recordId.current!, "edit"); }
+      if (cleanupFailed) return true;
       toast.success(wasNew ? "Employee created" : "Employee updated");
       if (closeAfter && unchanged && owner) closeTab(owner.id, {force:true});
-      else if (wasNew && owner && isTabActive(owner.id)) router.replace(route);
+      else if (wasNew && unchanged && owner && isTabActive(owner.id)) router.replace(route);
       // Refresh only the owning, unchanged record. Never refresh a destination form.
       else if (unchanged && owner && isTabActive(owner.id)) router.refresh();
       return true;
     } catch (error) {
       if (!lifetime.active || saveSession.isRetired) return false;
       if (confirmed) {toast.error('Employee saved, but this workspace could not finish refreshing. Reopen the latest record before another change.'); return true;}
-      toast.error(error instanceof Error ? error.message : "The save could not be confirmed. Your input is retained; check the employee list before retrying.");
+      if (saveSession.hasPending) {
+        toast.error("The save could not be confirmed. Retry Save with the original details to check its result.");
+      } else if (error instanceof Error && [
+        "Employee recovery storage could not be verified. No request was sent.",
+        "Reselect the staged photo before saving.",
+        "Checking photo recovery. Try Save when it is ready.",
+        "Choose the photo again so its Employee Photo settings can be verified.",
+        "Resume the original saved request before editing its fields.",
+        "Reselect the original photo to finish its upload.",
+      ].includes(error.message)) {
+        toast.error(error.message);
+      } else {
+        toast.error("Check the employee details and any staged photo before retrying. Your changes are still here.");
+      }
       return false;
     } finally { admission.leave(); if (mounted.current) setIsSubmitting(false); }
   };
@@ -390,7 +456,7 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
     mode: canEdit ? mode : 'view' as const,
     form,
     setForm,
-    photoDraft,photoEmployeeId:savedId,photoDisabled:isSubmitting||saveSession.hasPending,
+    photoDraft,photoEmployeeId:savedId,photoDisabled:isSubmitting||saveSession.hasPending||photoCleanupPending,
   };
 
   if (!canRead) return <p role="alert">Employee access is no longer available. Private drafts have been retired; reopen with current authorization.</p>;
@@ -418,8 +484,8 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
       activeSection={activeSection}
       onSectionChange={setActiveSection}
       isDirty={isDirty}
-      onSave={isViewing || !canEdit ? undefined : () => handleSave()}
-      onSaveAndClose={isViewing || !canEdit ? undefined : () => handleSave(true)}
+      onSave={isViewing || !canEdit || photoCleanupPending ? undefined : () => handleSave()}
+      onSaveAndClose={isViewing || !canEdit || photoCleanupPending ? undefined : () => handleSave(true)}
       onRequestClose={handleRequestClose}
       onCancel={() => requestClose(true)}
       isSubmitting={isSubmitting}
@@ -436,6 +502,14 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
         {/* WS.3: visible signal that unsaved values from a previous visit were restored */}
         <DraftRestoredNotice visible={!isViewing && restoredFromDraft} className="mb-3" />
         {!isViewing&&<PhotoRecoveryNotice draft={photoDraft}/>}
+        {photoCleanupPending && canEdit && (
+          <div role="alert" className="mb-3 space-y-2 rounded border border-border p-3 text-sm">
+            <p>Employee saved. Finish photo recovery before making another save.</p>
+            <Button type="button" variant="outline" disabled={isSubmitting} onClick={() => void retryPhotoCleanup()}>
+              Retry photo recovery
+            </Button>
+          </div>
+        )}
         <EmployeeSaveRecovery key={identity} session={saveSession} scope={saveSession.id === null ? recoveryScope : `f11-employee:${actor}:record:${saveSession.id}`}/>
         {notificationTask&&<NotificationTaskContextCard task={notificationTask} onSection={setActiveSection} blocked={isSubmitting||childDialogOpen||complianceChildLeases.size>0}/>}
 

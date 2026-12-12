@@ -4,7 +4,8 @@ import React from "react";
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {act,cleanup,fireEvent,render,screen,waitFor} from "@testing-library/react";
 import type {ERPSendEmailDialogProps} from "@/components/erp/email/email-types-ui";
-const m=vi.hoisted(()=>({read:vi.fn(),csv:vi.fn(),excel:vi.fn(),pdf:vi.fn(),print:vi.fn(),send:vi.fn(),legacySend:vi.fn(),legacyAccess:vi.fn(),attachment:vi.fn(),dialog:null as ERPSendEmailDialogProps|null,allowed:true}));
+const m=vi.hoisted(()=>({success:vi.fn(),error:vi.fn(),read:vi.fn(),csv:vi.fn(),excel:vi.fn(),pdf:vi.fn(),print:vi.fn(),send:vi.fn(),legacySend:vi.fn(),legacyAccess:vi.fn(),attachment:vi.fn(),dialog:null as ERPSendEmailDialogProps|null,allowed:true}));
+vi.mock("sonner",()=>({toast:{success:m.success,error:m.error}}));
 vi.mock("@/hooks/use-legacy-email-access",()=>({useLegacyEmailAccess:()=>m.allowed}));
 vi.mock("@/lib/reads/client",()=>({readJson:m.read}));
 vi.mock("@/lib/export",()=>({exportToCSV:m.csv,exportToExcel:m.excel,exportToPDF:m.pdf,exportToPrint:m.print,generateCSVAttachment:vi.fn(),generateExcelAttachment:vi.fn(),generatePDFAttachment:m.attachment}));
@@ -17,7 +18,7 @@ vi.mock("@/components/ui/dropdown-menu",()=>({
  DropdownMenu:({children}:{children:React.ReactNode})=><div>{children}</div>,DropdownMenuContent:({children}:{children:React.ReactNode})=><div>{children}</div>,
  DropdownMenuGroup:({children}:{children:React.ReactNode})=><div>{children}</div>,DropdownMenuLabel:({children}:{children:React.ReactNode})=><div>{children}</div>,DropdownMenuSeparator:()=>null,
  DropdownMenuTrigger:({children,disabled}:{children:React.ReactNode;disabled?:boolean})=><button disabled={disabled}>{children}</button>,
- DropdownMenuItem:({children,onClick,disabled}:{children:React.ReactNode;onClick?:()=>void;disabled?:boolean})=><button disabled={disabled} onClick={onClick}>{children}</button>,
+ DropdownMenuItem:({children,onClick,disabled,render}:{children:React.ReactNode;onClick?:()=>void;disabled?:boolean;render?:React.ReactElement})=>render?React.cloneElement(render,{},children):<button disabled={disabled} onClick={onClick}>{children}</button>,
 }));
 vi.mock("@/components/erp/erp-child-dialog-form",()=>({ERPChildDialogForm:({children,open,onSubmit,submitLabel,isDirty}:{children:React.ReactNode;open:boolean;onSubmit:()=>void;submitLabel:string;isDirty?:boolean})=>open?<div role="dialog" data-dirty={isDirty}>{children}<button onClick={onSubmit}>{submitLabel}</button></div>:null}));
 import {DmsExpiryOutputs} from "@/features/dms/expiry/dms-expiry-outputs";
@@ -33,25 +34,53 @@ it.each([["Export to CSV","csv"],["Export to Excel","excel"],["Export to PDF","p
  expect(m.read).toHaveBeenCalledWith("dms-expiry-output",criteria,expect.any(AbortSignal));expect(m.read.mock.calls[0][1]).not.toHaveProperty("page");
 });
 it("ordinary export callers retain their supplied data behavior",async()=>{render(<ERPExportMenu title="Existing" filename="existing" data={[{id:7}]} columns={[]}/>);fireEvent.click(screen.getByRole("button",{name:"Export to CSV"}));await waitFor(()=>expect(m.csv).toHaveBeenCalledOnce());expect(m.csv.mock.calls[0][0].data).toEqual([{id:7}]);expect(m.read).not.toHaveBeenCalled();});
-it("permits an opted-in complete legacy attachment only after fresh global sending authority and verifies again before dispatch",async()=>{
- const load=vi.fn().mockResolvedValue(docs),attachment={filename:"party.pdf",contentType:"application/pdf",base64Content:"YQ==",sizeBytes:1};
- m.legacyAccess.mockResolvedValue(true);m.attachment.mockResolvedValue(attachment);
- render(<ERPExportMenu title="Party" filename="party" columns={[]} loadData={load} allowCompleteLegacyEmail/>);
- fireEvent.click(screen.getByRole("button",{name:"Send by Email"}));await waitFor(()=>expect(m.dialog?.recordCount).toBe(docs.length));
- expect(load).toHaveBeenCalledOnce();expect(m.legacySend).not.toHaveBeenCalled();
- await m.dialog?.attachmentOptions[0].generateAttachment();expect(m.attachment.mock.calls[0][0].data).toEqual(docs);
- const payload={to:"synthetic@example.invalid",cc:"",bcc:"",subject:"Synthetic",body:"Synthetic",attachment,attachmentType:"pdf" as const};
- load.mockResolvedValueOnce(docs.slice(1));
- expect(await m.dialog?.onPreparedSend?.(payload)).toMatchObject({success:false});expect(m.legacySend).not.toHaveBeenCalled();
- expect(load).toHaveBeenCalledTimes(2);
+it("routes authorized opted-in lists to Report Center without reading rows, composing or sending",()=>{
+ const load=vi.fn().mockResolvedValue(docs);
+ render(<ERPExportMenu title="Private Party" filename="party" columns={[]} loadData={load} allowCompleteLegacyEmail/>);
+ expect(screen.queryByRole("button",{name:"Send by Email"})).toBeNull();
+ expect(screen.getByRole("link",{name:"Open Report Center",description:/checks your access. No email is sent automatically/}).getAttribute("href")).toBe("/admin/reports");
+ expect(load).not.toHaveBeenCalled();
+ expect(m.dialog).toBeNull();
+ expect(m.attachment).not.toHaveBeenCalled();
+ expect(m.legacySend).not.toHaveBeenCalled();
 });
-it("leaves complete-data legacy email closed by default, and avoids a load when the opted-in principal lost permission",async()=>{
+it("keeps the shortcut hidden by default for complete results and removes it on revocation",()=>{
  const load=vi.fn(),view=render(<ERPExportMenu title="Other" filename="other" columns={[]} loadData={load}/>);
- expect(screen.getByRole("button",{name:"Use module email action"})).toHaveProperty("disabled",true);
- m.legacyAccess.mockResolvedValue(false);
- view.rerender(<ERPExportMenu title="Party" filename="party" columns={[]} loadData={load} allowCompleteLegacyEmail/>);
- fireEvent.click(screen.getByRole("button",{name:"Send by Email"}));await waitFor(()=>expect(m.legacyAccess).toHaveBeenCalledOnce());
- expect(load).not.toHaveBeenCalled();expect(m.dialog).toBeNull();
+ expect(screen.queryByRole("link")).toBeNull();
+ const menu=<ERPExportMenu title="Party" filename="party" columns={[]} loadData={load} allowCompleteLegacyEmail/>;
+ view.rerender(menu);
+ expect(screen.getByRole("link")).toBeTruthy();
+ m.allowed=false;
+ view.rerender(React.cloneElement(menu));
+ expect(screen.queryByRole("link")).toBeNull();
+ expect(load).not.toHaveBeenCalled();
+ expect(m.dialog).toBeNull();
+ expect(m.legacySend).not.toHaveBeenCalled();
+});
+it("never reads local rows for the email shortcut and honors template selection for branded exports",()=>{
+ const load=vi.fn(),select=vi.fn();
+ const props={title:"Local",filename:"local",columns:[],localRows:{count:1,load}};
+ const view=render(<ERPExportMenu {...props}/>);
+ expect(screen.getByRole("link").getAttribute("href")).toBe("/admin/reports");
+ view.rerender(<ERPExportMenu {...props} requiresTemplateSelection onRequireTemplateSelection={select}/>);
+ expect(screen.queryByRole("link")).toBeNull();
+ fireEvent.click(screen.getByRole("button",{name:"Export to PDF"}));
+ expect(select).toHaveBeenCalledOnce();
+ expect(load).not.toHaveBeenCalled();
+ expect(m.pdf).not.toHaveBeenCalled();
+ expect(m.legacySend).not.toHaveBeenCalled();
+});
+it("shows safe export failures and confirms only the start of a successful download",()=>{
+ m.csv.mockReturnValueOnce({success:false,error:"secret database trace"})
+  .mockImplementationOnce(()=>{throw Error("secret service detail");})
+  .mockReturnValueOnce({success:true,filename:"private.csv"});
+ render(<ERPExportMenu title="Local" filename="local" data={[{id:7}]} columns={[]}/>);
+ const download=()=>fireEvent.click(screen.getByRole("button",{name:"Export to CSV"}));
+ download();download();
+ expect(m.error.mock.calls).toEqual(Array(2).fill(["Could not prepare the export. Refresh the list and try again."]));
+ expect(m.success).not.toHaveBeenCalled();
+ download();
+ expect(m.success).toHaveBeenCalledWith("CSV download started");
 });
 it("failed and partial complete results cannot produce a file",async()=>{
  m.read.mockResolvedValueOnce({success:true,data:{rows:docs.slice(0,25),totalCount:1107,fingerprint:"a".repeat(64)}}).mockRejectedValueOnce(Error("Unavailable"));

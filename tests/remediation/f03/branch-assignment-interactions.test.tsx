@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({ one: vi.fn(), batch: vi.fn(), refresh: vi.fn() }
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: api.refresh }) }));
 vi.mock("@/server/actions/users", () => ({ assignRoleToUser: api.one }));
 vi.mock("@/server/actions/users/branch-assignments", () => ({ assignRoleToBranches: api.batch }));
+vi.mock("@/server/actions/users/assignment-preview", () => import("./assignment-preview-fixture"));
 vi.mock("@/features/users/users-list-toolbar", () => ({ UsersListToolbar: () => null }));
 
 // Place a single synthetic record in the worklist. Exercise the actual row menu,
@@ -78,6 +79,7 @@ it("assigns two explicit branches within 15 interactions from the directory, inc
   const preview = screen.getByRole("status").textContent;
   for (const label of ["Example viewer", "Example company", "North", "South"]) expect(preview).toContain(label);
   expect(preview).not.toContain("West");
+  await waitFor(() => expect(screen.getAllByText(/Before · 0 → After · 1/)).toHaveLength(2));
   expect(api.batch).not.toHaveBeenCalled();
   click(screen.getByRole("button", { name: "Assign to 2 branches" }));
   expect(interactions).toBeLessThanOrEqual(15);

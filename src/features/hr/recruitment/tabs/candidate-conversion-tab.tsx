@@ -77,18 +77,23 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
   const session=useNumberedRecruitmentSession('conversion',authContext.profile?.id,candidate.id);
   const isPending=session.saving;
   const [reviewedRevision,setReviewedRevision]=useState<string|null>(null);
-  const [conversionResult, setConversionResult] = useState<{ employee_id: number; employee_code: string } | null>(null);
+  const identity = candidateRecordIdentity(authContext);
+  const [receiptResult, setConversionResult] = useState<{ candidate_id: number; employee_id: number; employee_code: string; identity: string } | null>(null);
+  const conversionResult = receiptResult?.candidate_id === candidate.id && receiptResult.identity === identity ? receiptResult : null;
 
   const uiRead2 = useQuery({
-    queryKey: ["recruitment", "conversion-prep", candidate.id],
+    queryKey: ["recruitment", "conversion-prep", candidate.id, identity],
     queryFn: () => prepareCandidateEmployeeConversion(candidate.id),
     staleTime: 30_000,
   });
   const { data: prepRes, isLoading: prepLoading } = uiRead2;
 
-  const alreadyConverted = prepRes?.data?.already_converted ?? false;
+  const alreadyConverted = !!conversionResult || prepRes?.data?.already_converted === true;
+  const employeeId = canManage && mutationAdmitted && uiRead2.isSuccess && !uiRead2.isFetching &&
+    prepRes?.success && prepRes.data?.already_converted && prepRes.data.candidate.id === candidate.id
+    ? prepRes.data.convertedEmployeeId
+    : null;
   const latestOffer = prepRes?.data?.latest_offer;
-  // The disabled legacy link placeholder is not an active prerequisite read.
   const mutation = useCandidateChildReadAdmission({canManage: canManage && canCreateEmployee, mutationAdmitted,
     prerequisitesMet: !alreadyConverted && !conversionResult && !!latestOffer, reads: [uiRead2], onRetryMutationAdmission});
 
@@ -146,7 +151,7 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
     if(!payload)return;
     const receipt=await session.submit(payload,reviewedRevision);
     if(!receipt||!session.isCurrent()||!('employee_id' in receipt))return;
-    toast.success(`Candidate converted to employee ${receipt.employee_code}`);setConversionResult(receipt);closeDialog();
+    toast.success(`Candidate converted to employee ${receipt.employee_code}`);setConversionResult({...receipt, identity});closeDialog();
     try{await Promise.all([queryClient.invalidateQueries({queryKey:['recruitment','conversion-prep',candidate.id]}),queryClient.invalidateQueries({queryKey:queryKeys.recruitment.candidates()})]);}catch{toast.message('Saved. Refresh the candidate to see its updated status.');}
   }
 
@@ -158,7 +163,7 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
     <QueryReadBoundary queries={session.pending?[]:[uiRead2]}><div className="p-6 space-y-6">
       {session.error&&!dialogOpen&&<p role="alert" className="text-sm text-destructive">{session.error}</p>}
       {session.pending&&<Button onClick={openDialog} disabled={isPending||session.blocked}>Recover Original Conversion</Button>}
-      {prepRes?.success&&String(prepRes.data?.candidate.workspace_revision)!==String(candidate.workspace_revision)&&!session.pending&&<p role="alert">The candidate changed. Reopen its record before reviewing conversion.</p>}
+      {!alreadyConverted&&prepRes?.success&&String(prepRes.data?.candidate.workspace_revision)!==String(candidate.workspace_revision)&&!session.pending&&<p role="alert">The candidate changed. Reopen its record before reviewing conversion.</p>}
       <div>
         {!latestOffer&&!alreadyConverted&&<p role="status">Conversion is held until a current, independently approved offer has explicitly recorded candidate acceptance. No direct-hire exception is available.</p>}
         <h3 className="text-sm font-semibold text-foreground uppercase tracking-wide mb-4">Candidate Conversion</h3>
@@ -169,7 +174,15 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
               <CheckCircle className="h-5 w-5 text-green-600 mt-0.5 flex-shrink-0 dark:text-green-300" />
               <div>
                 <p className="text-sm font-medium text-green-800 dark:text-green-200">Candidate has been converted to an employee.</p>
-                <p className="text-xs text-green-700 mt-0.5 dark:text-green-200">This candidate has already been converted. To view the employee profile, search for this candidate&apos;s name in the Employees module.</p>
+                {employeeId ? (
+                  <Link href={`/admin/hr/employees/record/${employeeId}`} prefetch={false}
+                    className="mt-1 inline-flex items-center gap-1 text-sm text-primary hover:underline">
+                    View Employee {conversionResult?.employee_id === employeeId && conversionResult.employee_code}
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Link>
+                ) : <p className="mt-1 text-xs text-muted-foreground">
+                  {uiRead2.isFetching ? "Checking employee access…" : "The employee record is unavailable with your current access."}
+                </p>}
               </div>
             </CardContent>
           </Card>
@@ -213,19 +226,6 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
           </>
         )}
 
-        {conversionResult && (
-          <Card className="shadow-none border border-blue-200 bg-blue-50 mt-4 dark:border-blue-800 dark:bg-blue-950">
-            <CardContent className="p-4 flex items-center gap-3">
-              <CheckCircle className="h-5 w-5 text-blue-600 flex-shrink-0 dark:text-blue-300" />
-              <div className="flex-1">
-                <p className="text-sm font-medium text-blue-800 dark:text-blue-200">Employee created: {conversionResult.employee_code}</p>
-              </div>
-              <Link href={`/admin/hr/employees/record/${conversionResult.employee_id}`} className="text-blue-600 hover:underline text-sm flex items-center gap-1 dark:text-blue-300">
-                View Employee <ExternalLink className="h-3.5 w-3.5" />
-              </Link>
-            </CardContent>
-          </Card>
-        )}
       </div>
 
       {canManage&&<CandidateJoiningControls candidate={candidate}authContext={authContext}admitted={mutationAdmitted&&!dialogOpen}/>}

@@ -203,17 +203,17 @@ it("allows revocation of an inactive permission from an ordinary role", () => {
 
 function showModule(code = "dms_manager", admin = true, review = false) {
   const rights = [
-    ["dms.view", "View documents", "view"],
+    ["dms.documents.view", "View documents", "view"],
     ["dms.documents.upload", "Upload files", "create"],
     ["dms.documents.edit", "Edit files", "edit"],
     ["dms.approvals.act", "Act on approvals", "approve"],
     ["dms.confidential.read", "Sensitive access", "read"],
-    ...(review ? [["dms.validation.review", "Review validation", "review"]] : []),
+    ...(review ? [["dms.validation.review", "Review validation", "review"], ["dms.validation.view", "View validation", "view"]] : []),
   ].map(([permission_code, permission_name, action_code], i) => ({
     ...permission, id:i+1, permission_code, permission_name, action_code, module_code:"dms", administrator_scope:"branch",
   }));
   render(<PermissionCommandCenter permissions={rights} roles={[{ ...role, role_code:code }]}
-    rolePermissions={[{role_id:role.id,permission_id:3},{role_id:role.id,permission_id:5}]}
+    rolePermissions={[{role_id:role.id,permission_id:3},{role_id:role.id,permission_id:5}, ...(review ? [{role_id:role.id,permission_id:7}] : [])]}
     canManage={admin} isGlobalAdmin={admin} heldRoleIds={[]} />);
   fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:String(role.id)}});
   fireEvent.change(screen.getByLabelText("Choose module"), {target:{value:"dms"}});
@@ -224,12 +224,101 @@ it("shows custom rights retained by None and limits Manager staging to standard 
   expect(screen.getByText(/Saved level: Custom/)).toBeTruthy();
   fireEvent.click(screen.getByText("None"));
   expect(screen.getByText("1 assigned outside this preset")).toBeTruthy();
+  expect(screen.getByText(/None and lower levels keep explicit Manager/)).toBeTruthy();
   expect(screen.getByText(/Sensitive access · dms.confidential.read/)).toBeTruthy();
   fireEvent.click(screen.getByText("Manager"));
   expect(screen.getByText("Review separately before saving")).toBeTruthy();
   fireEvent.click(screen.getByText("Add standard rights to draft"));
   const changes = JSON.parse(state.write.mock.calls.at(-1)![1]);
   expect(changes.map((v:typeof draft) => [v.permissionId, v.action])).toEqual([[1,"grant"], [2,"grant"]]);
+});
+
+it("offers five levels and explicitly stages the reviewed Manager rights, preserving approval and sensitive access", () => {
+  showModule("dms_manager", true, true);
+  const levels = within(screen.getByRole("group", {name:"Access level"}));
+  expect(levels.getAllByRole("button").map(button => button.textContent))
+    .toEqual(["None", "Viewer", "User", "Manager", "Administrator"]);
+  fireEvent.click(levels.getByText("Manager"));
+  expect(state.write).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name:"Add Manager with reviewed rights"}));
+  const staged = JSON.parse(state.write.mock.calls.at(-1)![1]);
+  expect(staged.map((v:typeof draft) => [v.permissionId, v.action])).toEqual([[1,"grant"], [2,"grant"], [6,"grant"]]);
+  expect(screen.getByText(/Draft level: Custom · 6 of 7 assigned after saving/)).toBeTruthy();
+});
+
+it("checks missing permissions against the selected role and allows returning to all roles", () => {
+  render(<PermissionCommandCenter permissions={[{ ...permission, permission_code:"hr.banking.view", module_code:"hr" }]}
+    roles={[role,{...role, id:7, role_code:"hr_manager", role_name:"HR Manager"}]} rolePermissions={[]}
+    canManage isGlobalAdmin heldRoleIds={[]} />);
+  fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:"7"}});
+  fireEvent.change(screen.getByLabelText("Find a missing permission"), {target:{value:String(permission.id)}});
+  expect(screen.getByText(/Checking HR Manager/)).toBeTruthy();
+  expect(screen.getByText(/requires an explicit grant/)).toBeTruthy();
+  expect(screen.getAllByRole("switch")).toHaveLength(1);
+  fireEvent.click(screen.getByText("Show all roles"));
+  expect(screen.getAllByRole("switch")).toHaveLength(2);
+  expect(state.write).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("requires a global administrator to stage broader scope settings (global=%s)", isGlobalAdmin => {
+  const rights = ["view", "manage"].map((action_code, i) => ({
+    ...permission, id:i+1, permission_code:`branding.app.${action_code}`, permission_name:`Branding ${action_code}`,
+    module_code:"branding", action_code, administrator_scope:"global",
+  }));
+  render(<PermissionCommandCenter permissions={rights} roles={[{...role,role_code:"custom",is_system_role:false}]}
+    rolePermissions={[]} canManage isGlobalAdmin={isGlobalAdmin} heldRoleIds={[]} />);
+  fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:String(role.id)}});
+  fireEvent.change(screen.getByLabelText("Choose module"), {target:{value:"branding"}});
+  fireEvent.click(screen.getByText("Administrator"));
+  expect(screen.getByText(/Global System scope. Confirm/)).toBeTruthy();
+  const action = screen.queryByRole("button", {name:"Add Administrator with reviewed rights"});
+  if (isGlobalAdmin) {
+    fireEvent.click(action!);
+    expect(JSON.parse(state.write.mock.calls.at(-1)![1])).toMatchObject([
+      {permissionId:1, action:"grant"}, {permissionId:2, action:"grant"},
+    ]);
+  } else {
+    expect(action).toBeNull();
+    expect(state.write).not.toHaveBeenCalled();
+  }
+});
+
+it("adds only a required read to the individual upload draft and removes it on undo", () => {
+  showModule();
+  fireEvent.change(screen.getByLabelText("Find a missing permission"), {target:{value:"2"}});
+  fireEvent.click(screen.getByRole("switch"));
+  const staged = JSON.parse(state.write.mock.calls.at(-1)![1]);
+  expect(staged).toMatchObject([
+    {permissionId:2, action:"grant", roleId:role.id},
+    {permissionId:1, action:"grant", roleId:role.id, routineDependency:true},
+  ]);
+  fireEvent.click(screen.getByRole("switch"));
+  expect(screen.queryByText("Review & Save")).toBeNull();
+});
+
+it("retains a separately staged read when the upload exception is undone", () => {
+  showModule();
+  fireEvent.change(screen.getByLabelText("Find a missing permission"), {target:{value:"1"}});
+  fireEvent.click(screen.getByRole("switch"));
+  fireEvent.click(screen.getByText("Module access"));
+  fireEvent.change(screen.getByLabelText("Find a missing permission"), {target:{value:"2"}});
+  fireEvent.click(screen.getByRole("switch"));
+  fireEvent.click(screen.getByRole("switch"));
+  const staged = JSON.parse(state.write.mock.calls.at(-1)![1]);
+  expect(staged).toMatchObject([{permissionId:1, action:"grant", roleId:role.id}]);
+});
+
+it("explains unavailable dependencies and leaves the draft untouched", () => {
+  render(<PermissionCommandCenter permissions={[{ ...permission, permission_code:"dms.documents.upload", module_code:"dms",
+    action_code:"create", administrator_scope:"branch" }, { ...permission, id:57, permission_code:"dms.view",
+    module_code:"dms", action_code:"view", administrator_scope:"branch" }]}
+    roles={[role]} rolePermissions={[]} canManage isGlobalAdmin heldRoleIds={[]} />);
+  fireEvent.change(screen.getByLabelText("Choose role"), {target:{value:String(role.id)}});
+  fireEvent.change(screen.getByLabelText("Choose module"), {target:{value:"dms"}});
+  fireEvent.click(screen.getByText("Create"));
+  expect(screen.getByText(/Required permission dms.documents.view is unavailable/)).toBeTruthy();
+  expect(screen.queryByText("Add to draft")).toBeNull();
+  expect(state.write).not.toHaveBeenCalled();
 });
 
 it("stages exact changes in the shared draft and keeps approval separate across views", () => {

@@ -28,7 +28,15 @@ export function EmbeddedRecordCollection<T>({ id, rows, renderRecord, serverRead
       const key = typeof identity === "string" || typeof identity === "number" ? identity : offset + index;
       return <li key={key} className="min-w-0 [overflow-wrap:anywhere] [&>*]:max-w-full [&>.flex]:flex-wrap [&>.flex]:gap-2">{renderRecord(row, offset + index)}</li>;
     })}</ul>}
-    {verified && !isLoading && displayed.length === 0 && <p className="py-3 text-sm text-muted-foreground">{hasCriteria ? "No records match the current criteria." : total === 0 ? "No related records yet." : "No records on this page. Return to the first page."}</p>}
+    {verified && !isLoading && !message && displayed.length === 0 && (
+      <p role="status" className="py-3 text-sm text-muted-foreground">
+        {pagination.pageIndex >= Math.max(1, Math.ceil(total / pagination.pageSize))
+          ? "No records on this page. Return to the first page."
+          : total > 0
+            ? "The matching records could not be loaded. Try again."
+            : hasCriteria ? "No records match the current criteria." : "No related records yet."}
+      </p>
+    )}
     <EmbeddedListNavigation label="Related records" total={total} pagination={pagination} busy={isLoading}
       onPaginationChange={serverRead?.onPaginationChange ?? (update => setLocalPage(previous => {
         const current = { ...previous, pageIndex: Math.min(previous.pageIndex, Math.max(0, Math.ceil(rows.length / previous.pageSize) - 1)) };

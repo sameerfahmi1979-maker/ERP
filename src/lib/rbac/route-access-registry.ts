@@ -23,6 +23,7 @@
  */
 
 import { canUseApplication, isGlobalAdmin } from "./scope";
+import { assignmentScopeError } from "./administrator-policy";
 import { workQueuePermissions } from "@/lib/operations/work-queue-contract";
 import type { AuthContext } from "./check";
 import { getOperationalAccessPath } from "@/lib/workspace/operational-workspace-routes";
@@ -235,6 +236,7 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
   // â”€â”€ Administration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   "/admin/global-approvals": {
     anyOf: [
+      { requiredPermission: "users.view", requiredAnyPermissions: ["users.roles.assign", "users.update"] },
       { requiredAnyPermissions: dmsApprovalPermissions },
       { requiredAllPermissions: ["hr.actions.view", "hr.actions.manage"] },
       { requiredAllPermissions: ["hr.leave.view", "hr.leave.manage"] },
@@ -279,6 +281,14 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
 
 const reportRunAccess: RouteAccess = { requiredAllPermissions: ["reports.view", "reports.run"], requiredAnyGlobalPermissions: ["reports.view"] };
 
+// Mirror the fixed sensitive checks in canOpenReport. The live report entry
+// and the caller's exact subject scope are still verified by the runner.
+const sensitiveReportRules: Record<string, RouteAccess> = {
+  HR_WPS_READINESS: { requiredPermission: "hr.payroll.view", requiredAnyPermissions: bankingViewPermissions },
+  HR_DISCIPLINARY_SUMMARY: ROUTE_ACCESS_REGISTRY["/admin/hr/actions/disciplinary"],
+  ADMIN_PERMISSION_MATRIX: { requiredAnyGlobalPermissions: ["permissions.view", "roles.view"] },
+};
+
 function findRouteAccess(pathname: string): RouteAccess | undefined {
   const exact = ROUTE_ACCESS_REGISTRY[pathname];
   if (exact) return exact;
@@ -299,8 +309,6 @@ function findRouteAccess(pathname: string): RouteAccess | undefined {
   const operationalPath = getOperationalAccessPath(pathname);
   if (operationalPath) return ROUTE_ACCESS_REGISTRY[operationalPath];
 
-  const reportCode = reportRunWorkspacePattern.exec(pathname)?.[1];
-  if (reportCode) return reportCode.toUpperCase() === PAYROLL_FINANCE_REPORT ? payrollFinanceAccess : reportRunAccess;
   return undefined;
 }
 
@@ -311,13 +319,17 @@ export function canAccessRoute(
   isGlobalAdmin: boolean,
   globalPermissionCodes: string[] = [],
   approvalInboxAllowed?: boolean,
+  restrictedRoutes: readonly string[] = [],
 ): boolean {
   const pathname = path.split(/[?#]/)[0].replace(/\/+$/, "");
   // The union of sidebar permission codes can combine unrelated Fleet assignments.
   if (pathname === "/admin/global-approvals" && approvalInboxAllowed === false) return false;
-  const access = findRouteAccess(pathname);
-  if (!access || access.publicToAllActive || isGlobalAdmin) return true;
-  return matchesAccess(access, permissionCodes, globalPermissionCodes);
+  if (isGlobalAdmin) return true;
+  const report = reportRunWorkspacePattern.exec(pathname)?.[1].toUpperCase();
+  if (report && report !== PAYROLL_FINANCE_REPORT && !matchesAccess(reportRunAccess, permissionCodes, globalPermissionCodes)) return false;
+  const key = report ? "/admin/reports/run/" + report : pathname;
+  const access = report ? reportRules[report] : findRouteAccess(pathname);
+  return !restrictedRoutes.includes(key) && (!access || !!access.publicToAllActive || matchesAccess(access, permissionCodes, globalPermissionCodes));
 }
 
 function matchesAccess(access: RouteAccess, permissionCodes: string[], globalPermissionCodes: string[]): boolean {
@@ -330,8 +342,42 @@ function matchesAccess(access: RouteAccess, permissionCodes: string[], globalPer
     && (!access.requiredAnyGlobalPermissions || access.requiredAnyGlobalPermissions.some(code => globalPermissionCodes.includes(code)));
 }
 
+// Project only denials into the shell. No assignment IDs or company/branch
+// relationships need to be serialized for navigation or workspace restoration.
+const reportRules: Record<string, RouteAccess> = {
+  ...sensitiveReportRules,
+  [PAYROLL_FINANCE_REPORT]: payrollFinanceAccess,
+};
+function needsCombinedGrant(rule: RouteAccess): boolean {
+  return !!(rule.requiredAllPermissions?.length || rule.requiredAllGlobalPermissions?.length ||
+    (rule.requiredPermission && rule.requiredAnyPermissions) || rule.anyOf?.some(needsCombinedGrant));
+}
+
+const combinedRoutes = Object.entries({
+  ...ROUTE_ACCESS_REGISTRY,
+  ...Object.fromEntries(Object.entries(reportRules).map(([code, rule]) => ["/admin/reports/run/" + code, rule])),
+})
+  .filter(([, rule]) => needsCombinedGrant(rule));
+
+function hasCompleteAssignment(ctx: AuthContext, rule: RouteAccess): boolean {
+  return !!ctx.roleAssignments?.some(a =>
+    Number.isSafeInteger(a.roleId) && a.roleId > 0 && a.roleCode?.trim() &&
+    !assignmentScopeError(a.roleCode, a.ownerCompanyId, a.branchId) &&
+    matchesAccess(rule, a.permissionCodes, a.ownerCompanyId === null ? a.permissionCodes : []));
+}
+
+export function getNavigationRestrictions(ctx: AuthContext): string[] {
+  if (isGlobalAdmin(ctx)) return [];
+  return combinedRoutes.filter(([, rule]) =>
+    matchesAccess(rule, ctx.permissionCodes, ctx.globalPermissionCodes ?? []) &&
+    !hasCompleteAssignment(ctx, rule)
+  ).map(([path]) => path);
+}
+
 export function canOpenHrDocumentBrowser(ctx: AuthContext): boolean {
-  return canUseApplication(ctx) && canAccessRoute("/admin/hr/document-browser", ctx.permissionCodes, isGlobalAdmin(ctx));
+  const path = "/admin/hr/document-browser";
+  return canUseApplication(ctx) && (isGlobalAdmin(ctx) ||
+    (canAccessRoute(path, ctx.permissionCodes, false) && hasCompleteAssignment(ctx, ROUTE_ACCESS_REGISTRY[path])));
 }
 
 /** Priority-ordered list of routes to try for post-login redirect */
@@ -357,9 +403,10 @@ export function getFirstPermittedRoute(
   permissionCodes: string[],
   isGlobalAdmin: boolean,
   globalPermissionCodes: string[] = [],
+  restrictedRoutes: readonly string[] = [],
 ): string {
   for (const route of FIRST_ROUTE_PRIORITY) {
-    if (canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes)) return route;
+    if (canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes, undefined, restrictedRoutes)) return route;
   }
   return "/no-access";
 }

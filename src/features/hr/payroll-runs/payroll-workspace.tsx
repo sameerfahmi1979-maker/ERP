@@ -1,6 +1,7 @@
-import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
+import { workspacePeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
+import { payrollApprovalLink } from "@/features/hr/payroll-approvals/payroll-approval-link";
 import type { ReactNode } from "react";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
@@ -383,7 +384,7 @@ function PayrollRules({ scope, workspace }: { scope: PayrollScope; workspace: Pa
 export async function PayrollRunWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollRunScopes();
   const { scope, requested: selectionRequested } = payrollScope(scopes, params, scopeValue);
-  const { month, invalidMonth } = payrollPeriod(params.month);
+  const { month, invalidMonth } = workspacePeriod(params);
   const query = payrollQuery.safeParse({
     company: scope?.company_id,
     branch: scope?.branch_id,
@@ -392,21 +393,25 @@ export async function PayrollRunWorkspace({ params }: { params: Params }) {
     employee: requestedId(params.employee),
     before: requestedId(params.before),
   });
-  const workspace = query.success ? await readPayrollRun(query.data) : null;
+  const loaded = query.success ? await readPayrollRun(query.data) : null;
+  const workspace = query.success && loaded &&
+    (!loaded.version || loaded.version.month === query.data.month) &&
+    (!query.data.version || loaded.version?.id === query.data.version) &&
+    loaded.detail?.id === query.data.employee ? loaded : null;
   const version = workspace?.version;
   const latest = !version || !workspace?.versions.some(item => item.number > version.number);
 
   return <main className="mx-auto w-full max-w-7xl space-y-5 pb-8">
     <ERPPageHeader title="Payroll runs" breadcrumbs={[
       { label: "Payroll & WPS", href: "/admin/hr/payroll" }, { label: "Payroll runs" },
-    ]} />
+    ]} actions={scope && version && latest ? await payrollApprovalLink(scope, month, version.id) : undefined} />
     {scopes === null && <p role="alert" className="rounded-lg border p-4 text-sm">Payroll access could not be loaded. Refresh the page or sign in again.</p>}
     {scopes?.length === 0 && <OperationalScopeHelp area="runs" />}
-    {scopes && scopes.length > 0 && <ScopeSelector choices={scopes} scope={scope} month={month} />}
+    {scopes && scopes.length > 0 && <ScopeSelector key={(scope ? scopeValue(scope) : "") + ":" + month} choices={scopes} scope={scope} month={month} />}
     {scopes && scopes.length > 0 && selectionRequested && !scope && <p role="alert" className="rounded-lg border p-4 text-sm">
       Choose an employer and branch from the available list.
     </p>}
-    {scope && invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">Choose a valid payroll month.</p>}
+    {invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">Choose a valid payroll month.</p>}
     {scope && !workspace && !invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">
       The selected payroll could not be loaded. <Link href={routeHref(scope, month)} className="text-primary underline">Reload this month</Link>.
     </p>}

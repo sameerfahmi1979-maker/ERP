@@ -1,17 +1,6 @@
-/**
- * ERP Export Menu Component
- * Phase 002E.2  - Export Engine Foundation
- * Phase 002E.3D - Email Integration
- * Phase REPORT.3 - Template / Branding / Output Adapter Engine
- *
- * Reusable dropdown menu for Print, PDF, Excel, CSV, and Email exports.
- * REPORT.3 adds optional branding/template props — all existing callers remain unaffected.
- */
-
 "use client";
 
-import type { PreparedEmailInput } from "@/components/erp/email/email-types-ui";
-import { ERPSendEmailDialog } from "@/components/erp/email/erp-send-email-dialog";
+import Link from "next/link";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -26,18 +15,13 @@ import {
   exportToExcel,
   exportToPDF,
   exportToPrint,
-  generateCSVAttachment,
-  generateExcelAttachment,
-  generatePDFAttachment,
   type ERPExportColumn,
   type ERPExportOptions,
   type ExportBrandingContext,
 } from "@/lib/export";
-import { getLegacyEmailExportAccess, sendExportEmail } from "@/server/actions/email";
 import { useLegacyEmailAccess } from "@/hooks/use-legacy-email-access";
-import { format } from "date-fns";
 import { Download, FileDown, FileSpreadsheet, FileText, Loader2, MailPlus, Printer } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 
 export interface ERPExportMenuProps<T = unknown> {
@@ -51,7 +35,7 @@ export interface ERPExportMenuProps<T = unknown> {
   localRows?: { count: number; load: () => T[] };
   /** Complete authorized output on demand. Callers fence obsolete results. */
   loadData?: () => Promise<T[]>;
-  /** Preserve an existing legacy email action with fresh complete reads and global sending authority. */
+  /** Show the Report Center shortcut for eligible on-demand lists. No rows are forwarded. */
   allowCompleteLegacyEmail?: boolean;
   /** Column definitions */
   columns: ERPExportColumn<T>[];
@@ -71,7 +55,7 @@ export interface ERPExportMenuProps<T = unknown> {
   showText?: boolean;
   /** Page orientation */
   orientation?: "portrait" | "landscape";
-  /** Module code for permission checks and audit logging (Phase 002E.3D) */
+  /** Optional module identifier retained for existing callers. */
   moduleCode?: string;
   /** Export mode for tracking (Phase 002E.3D) */
   exportMode?: "selected" | "filtered" | "all";
@@ -83,7 +67,7 @@ export interface ERPExportMenuProps<T = unknown> {
   /** Owner company IDs present in the data set */
   ownerCompanyIds?: number[];
   /**
-   * When true, PDF/Print/Excel/Email export is blocked until the caller
+   * When true, PDF/Print/Excel export is blocked until the caller
    * provides a template selection. Call `onRequireTemplateSelection` before proceeding.
    */
   requiresTemplateSelection?: boolean;
@@ -109,79 +93,31 @@ export function ERPExportMenu<T = unknown>({
   size = "sm",
   showText = true,
   orientation = "portrait",
-  moduleCode,
   exportMode = "all",
   reportCode,
   resolvedTemplate,
   requiresTemplateSelection = false,
   onRequireTemplateSelection,
-  selectedTemplateId,
 }: ERPExportMenuProps<T>) {
   const [isExporting, setIsExporting] = useState(false);
   const [exportType, setExportType] = useState<string | null>(null);
   const exportFlight = useRef(false);
-  
-  // Email dialog state (Phase 002E.3D)
-  const [isEmailDialogOpen, setIsEmailDialogOpen] = useState(false);
-  const [isSendingEmail, setIsSendingEmail] = useState(false);
-  const [emailRows, setEmailRows] = useState<T[]>();
-  const emailFlight = useRef(false);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
     return () => { active.current = false; };
   }, []);
-  const legacyEmailAllowed = useLegacyEmailAccess();
-  const completeLegacyEmail = !!loadData && allowCompleteLegacyEmail;
-  const canEmail = legacyEmailAllowed && (!loadData || completeLegacyEmail);
-  const emailAllowed = useRef(canEmail);
-  useEffect(() => { emailAllowed.current = canEmail; }, [canEmail]);
-  if (completeLegacyEmail && !canEmail && emailRows) {
-    setEmailRows(undefined);
-    setIsEmailDialogOpen(false);
-  }
+  // Only Report Center can bind a server-rendered attachment to a release.
+  // Preserve the existing eligibility hint and module-specific opt-in.
+  const showReportLink = useLegacyEmailAccess() && (!loadData || allowCompleteLegacyEmail);
+  const reportHintId = useId();
 
   // Check if data is available
   const rowCount = localRows?.count ?? data?.length ?? 0;
   const resolveLocalRows = () => localRows?.load() ?? data ?? [];
-  const currentEmailRows = () => emailRows ?? resolveLocalRows();
-  const emailCount = emailRows?.length ?? rowCount;
   const hasData = !!loadData || rowCount > 0;
-  const isDisabled = disabled || !hasData || isExporting || isSendingEmail;
+  const isDisabled = disabled || !hasData || isExporting;
 
-  function changeEmailOpen(open: boolean) {
-    setIsEmailDialogOpen(open);
-    if (!open) setEmailRows(undefined);
-  }
-
-  async function openEmail() {
-    if (!canEmail || disabled || exportFlight.current) return;
-    if (requiresTemplateSelection) { onRequireTemplateSelection?.(); return; }
-    if (!completeLegacyEmail || !loadData) { changeEmailOpen(true); return; }
-
-    exportFlight.current = true;
-    setIsExporting(true);
-    setExportType("email");
-    try {
-      if (!await getLegacyEmailExportAccess()) throw Error("Legacy email access changed.");
-      const rows = await loadData();
-      if (!active.current || !emailAllowed.current) return;
-      if (!rows.length) throw Error("No matching rows are available.");
-      setEmailRows(rows);
-      changeEmailOpen(true);
-    } catch {
-      if (active.current) toast.error("The complete email attachment could not be verified.");
-    } finally {
-      exportFlight.current = false;
-      if (active.current) { setIsExporting(false); setExportType(null); }
-    }
-  }
-
-  /**
-   * Handle export action.
-   * If requiresTemplateSelection=true and the export format requires branding
-   * (pdf / print / excel / email), we block and call onRequireTemplateSelection instead.
-   */
   const handleExport = async (type: "csv" | "excel" | "pdf" | "print") => {
     if (isDisabled || exportFlight.current) return;
 
@@ -202,13 +138,20 @@ export function ERPExportMenu<T = unknown>({
       // loses browser user activation. Failed/retired reads close the blank tab.
       if (loadData && type === "print") {
         printWindow = window.open("", "_blank", "width=900,height=700");
-        if (!printWindow) throw Error("Please allow popups for this site.");
+        if (!printWindow) {
+          toast.error("Allow pop-ups for this site and try printing again.");
+          return;
+        }
         printWindow.opener = null;
         printWindow.document.title = "Preparing complete report…";
       }
       const completeData = loadData ? await loadData() : resolveLocalRows();
       if (loadData && !active.current) { printWindow?.close(); return; }
-      if (!completeData.length) throw Error("No matching documents to export.");
+      if (!completeData.length) {
+        printWindow?.close();
+        toast.error("No rows match the current filters.");
+        return;
+      }
       // Prepare export options (branding forwarded if present)
       const options: ERPExportOptions<T> = {
         title,
@@ -242,268 +185,86 @@ export function ERPExportMenu<T = unknown>({
           break;
       }
 
-      // Show result toast
-      if (result.success) {
-        if (type === "print") {
-          toast.success("Print dialog opened");
-        } else {
-          toast.success(`${type.toUpperCase()} file downloaded: ${result.filename}`);
-        }
-      } else {
+      if (!result.success) {
         printWindow?.close();
-        toast.error(result.error || `Failed to export ${type.toUpperCase()}`);
+        if (active.current) toast.error("Could not prepare the export. Refresh the list and try again.");
+      } else if (active.current) {
+        toast.success(type === "print" ? "Print window opened" : `${type.toUpperCase()} download started`);
       }
-    } catch (error) {
+    } catch {
       printWindow?.close();
-      console.error(`Export error (${type}):`, error);
-      toast.error(`An error occurred during ${type.toUpperCase()} export`);
+      if (active.current) toast.error("Could not prepare the export. Refresh the list and try again.");
     } finally {
       exportFlight.current = false;
-      setIsExporting(false);
-      setExportType(null);
-    }
-  };
-  
-  /**
-   * Handle send email (Phase 002E.3D)
-   * 
-   * Calls server action to send email via Microsoft Graph
-   */
-  const handleSendEmail = async (input: PreparedEmailInput): Promise<{ success: boolean; error?: string }> => {
-    if (!input.attachment) {
-      toast.error("No attachment generated");
-      return { success: false, error: "No attachment" };
-    }
-    
-    if (completeLegacyEmail && emailFlight.current) return { success: false, error: "Email verification is already in progress." };
-    emailFlight.current = true;
-    setIsSendingEmail(true);
-    
-    try {
-      if (completeLegacyEmail && loadData) {
-        if (!canEmail || !emailRows || !await getLegacyEmailExportAccess()) {
-          return { success: false, error: "Legacy email access changed." };
-        }
-        const verified = await loadData();
-        if (!active.current || !emailAllowed.current || JSON.stringify(verified) !== JSON.stringify(emailRows)) {
-          return { success: false, error: "The export result changed. Reopen the email to prepare its current attachment." };
-        }
-      }
-      // Parse email strings to arrays
-      const toEmails = input.to
-        .split(/[,;\n]/)
-        .map((e) => e.trim())
-        .filter((e) => e);
-      
-      const ccEmails = input.cc
-        ? input.cc
-            .split(/[,;\n]/)
-            .map((e) => e.trim())
-            .filter((e) => e)
-        : undefined;
-      
-      const bccEmails = input.bcc
-        ? input.bcc
-            .split(/[,;\n]/)
-            .map((e) => e.trim())
-            .filter((e) => e)
-        : undefined;
-      
-      // Call server action
-      const result = await sendExportEmail({
-        to: toEmails,
-        cc: ccEmails,
-        bcc: bccEmails,
-        subject: input.subject,
-        body: input.body,
-        attachment: input.attachment,
-        context: {
-          moduleCode,
-          recordCount: emailCount,
-          exportMode,
-        },
-      });
-      
-      if (result.success) {
-        toast.success("Email sent successfully!");
-        changeEmailOpen(false);
-      } else {
-        toast.error(result.error || "Failed to send email");
-      }
-      
-      return result;
-    } catch (error) {
-      console.error("[ERPExportMenu] Send email error:", error);
-      const errorMessage = error instanceof Error ? error.message : "Failed to send email. Please try again.";
-      toast.error(errorMessage);
-      return { success: false, error: errorMessage };
-    } finally {
-      emailFlight.current = false;
-      setIsSendingEmail(false);
+      if (active.current) { setIsExporting(false); setExportType(null); }
     }
   };
 
   return (
-    <>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          disabled={isDisabled}
-          className={`inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 ${variant === "outline" ? "border border-input bg-background hover:bg-accent hover:text-accent-foreground" : ""} ${size === "sm" ? "h-9 px-3 text-xs gap-1.5" : "h-10 px-4 py-2 gap-2"}`}
-        >
-          {isExporting || isSendingEmail ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Download className="h-3.5 w-3.5" />
-          )}
-          {showText && (
-            <span>
-              {isSendingEmail 
-                ? "Sending..." 
-                : isExporting 
-                  ? `Exporting ${exportType}...` 
-                  : "Export"}
-            </span>
-          )}
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-48">
-          <DropdownMenuGroup>
-            <DropdownMenuLabel className="text-xs font-semibold text-muted-foreground">
-              Export Options
-            </DropdownMenuLabel>
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        disabled={isDisabled}
+        aria-label={showText ? undefined : "Export"}
+        className={`inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 ${variant === "outline" ? "border border-input bg-background hover:bg-accent hover:text-accent-foreground" : ""} ${size === "sm" ? "h-9 px-3 text-xs gap-1.5" : "h-10 px-4 py-2 gap-2"}`}
+      >
+        {isExporting ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <Download className="h-3.5 w-3.5" />
+        )}
+        {showText && <span>{isExporting ? `Exporting ${exportType}...` : "Export"}</span>}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-48">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel className="text-xs font-semibold text-muted-foreground">
+            Export Options
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem
+            onClick={() => handleExport("print")}
+            disabled={isDisabled}
+            className="cursor-pointer"
+          >
+            <Printer className="mr-2 h-4 w-4" />
+            <span>Print</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onClick={() => handleExport("pdf")}
+            disabled={isDisabled}
+            className="cursor-pointer"
+          >
+            <FileText className="mr-2 h-4 w-4" />
+            <span>Export to PDF</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onClick={() => handleExport("excel")}
+            disabled={isDisabled}
+            className="cursor-pointer"
+          >
+            <FileSpreadsheet className="mr-2 h-4 w-4" />
+            <span>Export to Excel</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onClick={() => handleExport("csv")}
+            disabled={isDisabled}
+            className="cursor-pointer"
+          >
+            <FileDown className="mr-2 h-4 w-4" />
+            <span>Export to CSV</span>
+          </DropdownMenuItem>
+          {showReportLink && !isDisabled && !requiresTemplateSelection && <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onClick={() => handleExport("print")}
-              disabled={isExporting || isSendingEmail}
-              className="cursor-pointer"
-            >
-              <Printer className="mr-2 h-4 w-4" />
-              <span>Print</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onClick={() => handleExport("pdf")}
-              disabled={isExporting || isSendingEmail}
-              className="cursor-pointer"
-            >
-              <FileText className="mr-2 h-4 w-4" />
-              <span>Export to PDF</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onClick={() => handleExport("excel")}
-              disabled={isExporting || isSendingEmail}
-              className="cursor-pointer"
-            >
-              <FileSpreadsheet className="mr-2 h-4 w-4" />
-              <span>Export to Excel</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onClick={() => handleExport("csv")}
-              disabled={isExporting || isSendingEmail}
-              className="cursor-pointer"
-            >
-              <FileDown className="mr-2 h-4 w-4" />
-              <span>Export to CSV</span>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onClick={() => void openEmail()}
-              disabled={isExporting || isSendingEmail || !canEmail}
-              title={loadData && !completeLegacyEmail ? "Use the module's Send by Email action to verify all matching documents" : !canEmail ? "Legacy Email Export temporarily requires global sending authority" : undefined}
-              className="cursor-pointer"
-            >
+            <DropdownMenuItem className="cursor-pointer" render={<Link href="/admin/reports" prefetch={false} aria-describedby={reportHintId} />}>
               <MailPlus className="mr-2 h-4 w-4" />
-              <span>{loadData && !completeLegacyEmail ? "Use module email action" : canEmail ? "Send by Email" : "Email — global senders only"}</span>
+              <span>Open Report Center</span>
             </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      {/* Email Dialog (Phase 002E.3D) */}
-      {(!completeLegacyEmail || (isEmailDialogOpen && canEmail)) && <ERPSendEmailDialog
-        open={isEmailDialogOpen}
-        onOpenChange={changeEmailOpen}
-        title={title}
-        subtitle={subtitle}
-        defaultSubject={`${title} - ${format(new Date(), "yyyy-MM-dd")}`}
-        defaultBody={`Dear Sir/Madam,
-
-Please find attached the ${title.toLowerCase()} report.
-
-${subtitle ? `${subtitle}\n` : ""}
-Total Records: ${emailCount}
-Export Mode: ${exportMode === "selected" ? "Selected Rows" : exportMode === "filtered" ? "Filtered Rows" : "All Rows"}
-Generated: ${format(new Date(), "yyyy-MM-dd HH:mm")}
-${generatedBy ? `Generated By: ${generatedBy}` : ""}
-
-Best Regards`}
-        attachmentOptions={[
-          {
-            type: "pdf",
-            label: "PDF",
-            filename,
-            generateAttachment: () =>
-              generatePDFAttachment({
-                title,
-                subtitle,
-                filename,
-                columns,
-                data: currentEmailRows(),
-                generatedBy,
-                generatedAt: new Date(),
-                filters,
-                orientation,
-                exportMode,
-                rowCount: emailCount,
-                branding: resolvedTemplate ? { ...resolvedTemplate, reportCode } : undefined,
-              }),
-          },
-          {
-            type: "excel",
-            label: "Excel",
-            filename,
-            generateAttachment: () =>
-              generateExcelAttachment({
-                title,
-                subtitle,
-                filename,
-                columns,
-                data: currentEmailRows(),
-                generatedBy,
-                generatedAt: new Date(),
-                filters,
-                orientation,
-                exportMode,
-                rowCount: emailCount,
-                branding: resolvedTemplate ? { ...resolvedTemplate, reportCode } : undefined,
-              }),
-          },
-          {
-            type: "csv",
-            label: "CSV",
-            filename,
-            generateAttachment: () =>
-              generateCSVAttachment({
-                title,
-                subtitle,
-                filename,
-                columns,
-                data: currentEmailRows(),
-                generatedBy,
-                generatedAt: new Date(),
-                filters,
-                orientation,
-                exportMode,
-                rowCount: emailCount,
-              }),
-          },
-        ]}
-        defaultAttachmentType="pdf"
-        generatedBy={generatedBy}
-        recordCount={emailCount}
-        exportMode={exportMode}
-        moduleCode={moduleCode}
-        onPreparedSend={handleSendEmail}
-      />}
-    </>
+            <p id={reportHintId} className="px-2 pb-1 text-xs text-muted-foreground">
+              Report Center checks your access. No email is sent automatically.
+            </p>
+          </>}
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 

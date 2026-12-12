@@ -13,13 +13,13 @@ export default function AccessDeniedPage() {
         <ShieldX className="h-8 w-8 text-destructive" />
       </div>
 
-      <div className="space-y-2 max-w-md">
+      <div role="alert" className="space-y-2 max-w-md">
         <h1 className="text-2xl font-bold tracking-tight">Access Denied</h1>
         <p className="text-muted-foreground text-sm leading-relaxed">
           You don&apos;t have permission to access this page.
         </p>
         <p className="text-muted-foreground text-sm">
-          Contact your ERP administrator if you believe this is an error.
+          Check the company and branch you selected. If you need access, ask your ERP administrator to review your permissions for this task.
         </p>
       </div>
 

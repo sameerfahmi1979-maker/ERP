@@ -270,6 +270,7 @@ function CandidateWorkspaceFormInstance({ candidate: openingCandidate, mode, aut
     const isCurrent = () => lifetime.current === submittedLease && submittedLease.active && !submittedLease.accessRetired && !saveSession.isRetired;
     const originalId = savedId.current;
     const originalRecordKey = originalId === null ? null : candidateRecordKey(originalId, read.identity);
+    let confirmed = false;
     setIsPending(true);
     const submittedForm = document.getElementById(FORM_ID);
     try {
@@ -306,17 +307,19 @@ function CandidateWorkspaceFormInstance({ candidate: openingCandidate, mode, aut
       };
 
       const wasNew = originalId === null;
+      const wasPending = saveSession.hasPending;
       const{candidate_status,pipeline_stage,...profilePayload}=payload;void candidate_status;void pipeline_stage;
       const contract = saveSession.begin(wasNew?payload:profilePayload);
       const result = wasNew ? await createCandidate(payload, contract) : await updateCandidate(originalId, profilePayload, contract);
       const receipt = result.success && result.data && Number.isSafeInteger(result.data.id) && result.data.id > 0 &&
-        (wasNew || result.data.id === originalId) && /^[1-9]\d*$/.test(result.data.revision) && typeof result.data.replayed === "boolean" ? result.data : undefined;
+        (wasNew || result.data.id === originalId) && typeof result.data.revision === "string" && /^[1-9]\d*$/.test(result.data.revision) && typeof result.data.replayed === "boolean" ? result.data : undefined;
       if (saveSession.isRetired || submittedLease.accessRetired) {
         saveSession.retireForAccessLoss();
         if (receipt) saveSession.settleRetired(contract.operationId, {receipt});
-        else if (!result.success && !result.uncertain) saveSession.settleRetired(contract.operationId, {rolledBack: true});
+        else if (!wasPending && !result.success && !result.uncertain) saveSession.settleRetired(contract.operationId, {rolledBack: true});
       } else if (receipt) saveSession.accept(receipt);
-      else if (!result.success && !result.uncertain) saveSession.rejected();
+      else if (!wasPending && !result.success && !result.uncertain) saveSession.rejected();
+      confirmed = !!receipt;
       // A confirmed write belongs to its original client/key even after this
       // form retires. Notify before the UI fence, without refetching a successor.
       if (receipt && originalRecordKey) void qc.invalidateQueries({queryKey: originalRecordKey, exact: true, ...(!isCurrent() ? {refetchType: "none" as const} : {})});
@@ -334,10 +337,17 @@ function CandidateWorkspaceFormInstance({ candidate: openingCandidate, mode, aut
       }
       toast.success(wasNew ? "Candidate created" : "Candidate updated");
       if (closeAfter && unchanged && owner) closeTab(owner.id, {force:true});
-      else if (wasNew && owner && isTabActive(owner.id)) router.replace(route);
+      else if (wasNew && unchanged && owner && isTabActive(owner.id)) router.replace(route);
       return true;
-    } catch (error) {
-      if (isCurrent()) toast.error(error instanceof Error ? error.message : "The save could not be confirmed. Your input is retained; check the candidate list before retrying.");
+    } catch {
+      if (!isCurrent()) return false;
+      if (confirmed) {
+        toast.error("Candidate saved. Reopen the record to see the latest details.");
+        return true;
+      }
+      toast.error(saveSession.hasPending
+        ? "The save could not be confirmed. Retry Save with the original details to check its result."
+        : "Check the candidate record before retrying. Your changes are still here.");
       return false;
     } finally { admission.leave(); if (isCurrent()) setIsPending(false); }
   }

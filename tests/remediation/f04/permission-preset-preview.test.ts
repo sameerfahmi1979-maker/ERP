@@ -12,7 +12,7 @@ const get = (code: string) => rows.find(row => row.permission_code === code)!;
 
 describe("display-only permission presets", () => {
   it("uses the five levels and never silently rounds up a custom subset", () => {
-    expect(permissionPresets.map(p => p.label)).toEqual(["None", "Viewer", "User", "Manager", "Admin"]);
+    expect(permissionPresets.map(p => p.label)).toEqual(["None", "Viewer", "User", "Manager", "Administrator"]);
     const fixture = Object.freeze([Object.freeze({ ...get("dms.documents.upload"), assigned: true }),
       Object.freeze(get("dms.view")), Object.freeze(get("dms.documents.edit"))]);
     expect(previewPermissionPreset("viewer", fixture).counts).toEqual({added:1, removed:1, unchanged:1, excluded:0});

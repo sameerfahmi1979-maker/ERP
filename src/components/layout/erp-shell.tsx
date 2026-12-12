@@ -21,6 +21,7 @@ type ErpShellProps = {
   permissionCodes?: string[];
   globalPermissionCodes?: string[];
   approvalInboxAllowed?: boolean;
+  restrictedRoutes?: readonly string[];
   /** ERP USERS.4 — true for system_admin and group_admin (bypass all sidebar permission checks) */
   isGlobalAdmin?: boolean;
   /** BRANDING.2 — tenant-global app shell branding */
@@ -35,6 +36,7 @@ export function ErpShell({
   permissionCodes = [],
   globalPermissionCodes = [],
   approvalInboxAllowed,
+  restrictedRoutes,
   isGlobalAdmin = false,
   appBranding,
 }: ErpShellProps) {
@@ -43,13 +45,13 @@ export function ErpShell({
 
   // Compute the workspace home tab route based on the user's permissions.
   // This is client-side but uses the permissionCodes passed from the server (layout.tsx).
-  const defaultRoute = getFirstPermittedRoute(permissionCodes, isGlobalAdmin, globalPermissionCodes);
+  const defaultRoute = getFirstPermittedRoute(permissionCodes, isGlobalAdmin, globalPermissionCodes, restrictedRoutes);
 
   return (
     // WorkspaceDraftProvider must wrap WorkspaceProvider so it can consume the draft
     // store context to clear drafts on tab close.
     <WorkspaceUiMemoryProvider key={principalId} principalId={principalId}><WorkspaceDraftProvider key={principalId}>
-      <WorkspaceProvider defaultRoute={defaultRoute} principalId={principalId} canRestoreRoute={route => canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed)}>
+      <WorkspaceProvider defaultRoute={defaultRoute} principalId={principalId} canRestoreRoute={route => canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed, restrictedRoutes)}>
         <RealtimeProvider>
           <div className="algt-shell">
             <a className="algt-skip-link" href="#erp-main-content">Skip to content</a>
@@ -64,7 +66,7 @@ export function ErpShell({
               email={email}
               permissionCodes={permissionCodes}
               globalPermissionCodes={globalPermissionCodes}
-              approvalInboxAllowed={approvalInboxAllowed}
+              restrictedRoutes={restrictedRoutes} approvalInboxAllowed={approvalInboxAllowed}
               isGlobalAdmin={isGlobalAdmin}
               appBranding={appBranding}
             />
@@ -73,7 +75,7 @@ export function ErpShell({
               <DialogContent className="algt-mobile-nav max-w-none w-full p-0 gap-0 rounded-none translate-x-0 translate-y-0 left-0 top-0 h-dvh">
                 <DialogTitle className="p-4 border-b">Navigation</DialogTitle>
                 <AppSidebar collapsed={false} onToggle={() => setMobileNavigation(false)}
-                  approvalInboxAllowed={approvalInboxAllowed}
+                  restrictedRoutes={restrictedRoutes} approvalInboxAllowed={approvalInboxAllowed}
                   onNavigate={() => setMobileNavigation(false)} displayName={displayName} email={email}
                   permissionCodes={permissionCodes} globalPermissionCodes={globalPermissionCodes} isGlobalAdmin={isGlobalAdmin} appBranding={appBranding} />
               </DialogContent>

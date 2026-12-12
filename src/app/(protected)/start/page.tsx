@@ -7,7 +7,7 @@
  */
 import { redirect } from "next/navigation";
 import { getAuthContext, isGlobalAdmin } from "@/lib/rbac/check";
-import { getFirstPermittedRoute } from "@/lib/rbac/route-access-registry";
+import { getFirstPermittedRoute, getNavigationRestrictions } from "@/lib/rbac/route-access-registry";
 
 export default async function StartPage() {
   const ctx = await getAuthContext();
@@ -16,6 +16,6 @@ export default async function StartPage() {
   if (!ctx.isAccountActive) redirect("/account-disabled");
   if (ctx.profile.must_change_password) redirect("/change-password-required");
 
-  const firstRoute = getFirstPermittedRoute(ctx.permissionCodes, isGlobalAdmin(ctx), ctx.globalPermissionCodes);
+  const firstRoute = getFirstPermittedRoute(ctx.permissionCodes, isGlobalAdmin(ctx), ctx.globalPermissionCodes, getNavigationRestrictions(ctx));
   redirect(firstRoute);
 }

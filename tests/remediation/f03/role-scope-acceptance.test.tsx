@@ -8,6 +8,7 @@ import { RoleAssignedUsersSection } from "@/features/roles/role-assigned-users-s
 import type { AssignedUserRow } from "@/server/actions/roles";
 import type { UserDirectoryRecord } from "@/server/queries/users";
 
+vi.mock("@/server/actions/users/assignment-preview", () => import("../f03/assignment-preview-fixture"));
 const api = vi.hoisted(() => ({
   assign: vi.fn(), batch: vi.fn(), read: vi.fn(), remove: vi.fn(), refresh: vi.fn(),
   close: vi.fn(), saved: vi.fn(),
@@ -66,6 +67,8 @@ it("previews the company and sensitive scope, then distinguishes a review reques
   expect(summary).toContain("Company A (CA) · All branches");
   expect(summary).toContain("sensitive records");
   expect(api.assign).not.toHaveBeenCalled();
+  await screen.findByText(/Before · 0 → After · 1/);
+  expect(screen.getByText(/Medical/)).toBeTruthy();
   submit();
   await waitFor(() => expect(api.toast.info).toHaveBeenCalledWith(expect.stringMatching(/independent review.*access has not changed/i)));
   expect(api.assign).toHaveBeenCalledExactlyOnceWith({
@@ -90,6 +93,7 @@ it("withholds submission when administrator authority is withdrawn after preview
 it("retains a company draft after transport failure without exposing the cause or retrying", async () => {
   api.assign.mockRejectedValue(new Error("Synthetic internal diagnostic"));
   preview();
+  await screen.findByText(/Before · 0 → After · 1/);
   submit();
   await waitFor(() => expect(api.toast.error).toHaveBeenCalledWith(expect.stringMatching(/unconfirmed.*reload/i)));
   expect(JSON.stringify(api.toast.error.mock.calls)).not.toContain("Synthetic internal diagnostic");
@@ -122,6 +126,9 @@ async function confirmFirst() {
   const confirmation = screen.getByRole("alertdialog");
   expect(confirmation.textContent).toContain(first.scope_label);
   expect(confirmation.textContent).not.toContain(sibling.scope_label);
+  await within(confirmation).findByText(/Before · 2 → After · 1/);
+  expect(confirmation.textContent).toContain("Payroll");
+  expect(confirmation.textContent).toContain("Also granted by another assignment");
   return {client, confirmation};
 }
 

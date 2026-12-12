@@ -92,7 +92,6 @@ interface NavItem {
   label: string;
   icon: LucideIcon;
   path: string;
-  disabled?: boolean;
 }
 
 interface NavSubSection {
@@ -140,6 +139,7 @@ const navSections: NavSection[] = [
     iconColor: "text-blue-400 dark:text-blue-500",
     children: [
       { label: "Dashboard",     icon: LayoutDashboard, path: "/dashboard" },
+      { label: "Global Approval Center", icon: CheckCircle2, path: "/admin/global-approvals" },
       { label: "Messages",      icon: MessageSquare,   path: "/messages" },
       { label: "Notifications", icon: Bell,            path: "/notifications" },
       { label: "AI Agent Center", icon: Sparkles, path: "/ai-agent-center" },
@@ -155,10 +155,10 @@ const navSections: NavSection[] = [
       {
         kind: "subsection", label: "HR", icon: UsersRound,
         items: [
-          { label: "Dashboard", icon: LayoutDashboard, path: "/admin/hr/dashboard" },
+          { label: "HR Dashboard", icon: LayoutDashboard, path: "/admin/hr/dashboard" },
           { label: "Search",    icon: Search,          path: "/admin/hr/search" },
           { label: "Employees", icon: UsersRound,      path: "/admin/hr/employees" },
-          { label: "Document Browser", icon: FolderSearch, path: "/admin/hr/document-browser" },
+          { label: "HR Document Browser", icon: FolderSearch, path: "/admin/hr/document-browser" },
         ],
       },
       {
@@ -211,12 +211,7 @@ const navSections: NavSection[] = [
           { label: "Operational Blocks", icon: Ban,                path: "/admin/hr/operations/blocks" },
         ],
       },
-      {
-        kind: "subsection", label: "HR Admin", icon: Settings,
-        items: [
-          { label: "HR Settings", icon: Settings, path: "/admin/hr/settings" },
-        ],
-      },
+      { label: "HR Settings", icon: Settings, path: "/admin/hr/settings" },
     ],
   },
   {
@@ -234,9 +229,9 @@ const navSections: NavSection[] = [
       { label: "Approval Queue",    icon: ClipboardCheck,  path: "/dms/approvals" },
       { label: "Expiry & Renewals", icon: RefreshCcw,      path: "/dms/expiring" },
       { label: "Renewal Requests", icon: ClipboardList,   path: "/dms/renewals" },
-      { label: "Document Browser",  icon: FolderSearch,    path: "/admin/dms/browser" },
+      { label: "DMS Document Browser", icon: FolderSearch,    path: "/admin/dms/browser" },
       { label: "Archive",           icon: Archive,         path: "/dms/archive" },
-      { label: "Notifications",     icon: Bell,            path: "/dms/notifications" },
+      { label: "DMS Notifications", icon: Bell, path: "/dms/notifications" },
       {
         kind: "subsection", label: "DMS Admin", icon: Settings,
         items: [
@@ -270,7 +265,6 @@ const navSections: NavSection[] = [
       { label: "Manual Fuel", icon: Truck, path: "/modules/fleet/fuel" },
       { label: "Workshop Job Work", icon: Wrench, path: "/modules/workshop/job-work" },
       { label: "Workshop",         icon: Wrench,      path: "/modules/workshop" },
-      { label: "HSE",              icon: ShieldCheck, path: "/modules/hse", disabled: true },
     ],
   },
   {
@@ -280,7 +274,6 @@ const navSections: NavSection[] = [
     textColor: "text-yellow-700 dark:text-yellow-400",
     iconColor: "text-yellow-600/70 dark:text-yellow-400/60",
     children: [
-      { label: "Finance",     icon: DollarSign,   path: "/modules/finance", disabled: true },
       { label: "Inventory",   icon: Boxes,        path: "/modules/inventory" },
       { label: "Procurement", icon: ShoppingCart, path: "/modules/procurement" },
     ],
@@ -379,7 +372,6 @@ const navSections: NavSection[] = [
       {
         kind: "subsection", label: "Security & Access", icon: Shield,
         items: [
-          { label: "Global Approval Center", icon: CheckCircle2, path: "/admin/global-approvals" },
           { label: "Users",       icon: UsersRound,    path: "/admin/users" },
           { label: "Roles",       icon: Shield,        path: "/admin/roles" },
           { label: "New Role",    icon: Shield,        path: "/admin/roles/record/new" },
@@ -392,7 +384,7 @@ const navSections: NavSection[] = [
       { label: "Numbering Rules",      icon: Hash,           path: "/admin/settings/numbering" },
       { label: "Email Settings",       icon: Mail,           path: "/admin/settings/email" },
       { label: "App Branding",         icon: Palette,        path: "/admin/settings/branding" },
-      { label: "Notifications",        icon: Bell,           path: "/admin/notifications" },
+      { label: "Admin Notifications", icon: Bell, path: "/admin/notifications" },
       { label: "Email Queue",          icon: Send,           path: "/admin/notifications/email-queue" },
       { label: "Notif. Templates",     icon: FileText,       path: "/admin/notifications/templates" },
       { label: "Delivery Logs",        icon: History,        path: "/admin/notifications/logs" },
@@ -430,16 +422,21 @@ function getInitials(name?: string | null, email?: string | null): string {
 }
 // ERP USERS.4 ? Permission-based visibility helpers
 
-/** Returns true if the current user should see this nav item. */
-function canUserSeeItem(
-  item: NavItem,
-  permissionCodes: string[],
-  isGlobalAdmin: boolean,
-  globalPermissionCodes: string[] = [],
-  approvalInboxAllowed?: boolean,
-): boolean {
-  if (item.disabled) return isGlobalAdmin;
-  return canAccessRoute(item.path, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed);
+/** Resolve permitted destinations before matching search terms against their hierarchy. */
+function visibleSections(query: string, allowed: (path: string) => boolean) {
+  const terms = query.toLowerCase().trim().split(/\s+/);
+  return navSections.flatMap(section => {
+    const matches = (item: NavItem, group = "") => {
+      if (!allowed(item.path)) return false;
+      const title = [section.label, group, item.label].join(" ").toLowerCase();
+      return terms.every(term => title.includes(term));
+    };
+    const direct = section.children.filter((child): child is NavItem => !isSubSection(child)).filter(item => matches(item));
+    const groups = section.children.filter(isSubSection)
+      .map(group => ({ ...group, items: group.items.filter(item => matches(item, group.label)) }))
+      .filter(group => group.items.length > 0);
+    return direct.length || groups.length ? [{ section, direct, groups }] : [];
+  });
 }
 
 // ??? Animated collapse wrapper ????????????????????????????????????????????????
@@ -466,6 +463,7 @@ interface AppSidebarProps {
   permissionCodes?: string[];
   globalPermissionCodes?: string[];
   approvalInboxAllowed?: boolean;
+  restrictedRoutes?: readonly string[];
   /** ERP USERS.4 ? true for system_admin / group_admin (bypass all checks) */
   isGlobalAdmin?: boolean;
   /** BRANDING.2 â€” tenant-global app shell branding */
@@ -481,6 +479,7 @@ export function AppSidebar({
   permissionCodes = [],
   globalPermissionCodes = [],
   approvalInboxAllowed,
+  restrictedRoutes,
   isGlobalAdmin = false,
   appBranding,
 }: AppSidebarProps) {
@@ -525,7 +524,7 @@ export function AppSidebar({
   const toggleSubSection = (key: string) =>
     setExpandedSubSections((prev) => prev.includes(key) ? prev.filter((s) => s !== key) : [...prev, key]);
 
-  const activeRoute = isHydrated ? (activeTab?.route ?? pathname) : pathname;
+  const activeRoute = (isHydrated ? (activeTab?.route ?? pathname) : pathname).split(/[?#]/)[0].replace(/\/+$/, "");
   const isActive = (path: string) => activeRoute === path;
 
   // Compute which section contains the active route
@@ -535,34 +534,25 @@ export function AppSidebar({
   );
 
   const handleNavClick = (item: NavItem) => {
-    if (item.disabled) return;
     openTab({ route: item.path, title: item.label, icon: item.icon.displayName ?? item.icon.name });
     onNavigate?.();
   };
 
   // Filter items by search query
-  const q = searchQuery.toLowerCase().trim();
-  const isFiltering = q.length > 0;
+  // A hidden search field must never filter the collapsed icon list.
+  const query = collapsed ? "" : searchQuery.trim();
+  const isFiltering = query.length > 0;
+  const sections = useMemo(() => visibleSections(query, path => {
+    // A template manager without catalogue access is redirected to Templates.
+    // Show the destination once, without a second shortcut to the redirect.
+    const codes = path === "/admin/reports" ? permissionCodes.filter(code => code !== "reports.manage") : permissionCodes;
+    return canAccessRoute(path, codes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed, restrictedRoutes);
+  }), [query, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed, restrictedRoutes]);
 
   // ?? Nav item ??????????????????????????????????????????????????????????????
   const renderNavItem = (item: NavItem, iconColor: string) => {
     const active = isActive(item.path);
-    if (isFiltering && !item.label.toLowerCase().includes(q)) return null;
-
-    const btn = item.disabled ? (
-      <div
-        key={item.path}
-        aria-disabled="true"
-        className={cn(
-          "flex items-center gap-2 w-full rounded-md text-[13px] font-medium cursor-not-allowed select-none",
-          collapsed ? "justify-center p-2.5" : "px-2.5 py-[5px]",
-          "text-muted-foreground/30"
-        )}
-      >
-        <item.icon className="h-[14px] w-[14px] shrink-0 opacity-40" strokeWidth={1.75} />
-        {!collapsed && <span className="truncate">{item.label}</span>}
-      </div>
-    ) : (
+    const btn = (
       <button
         key={item.path}
         type="button"
@@ -597,7 +587,7 @@ export function AppSidebar({
         <Tooltip key={item.path}>
           <TooltipTrigger render={btn} />
           <TooltipContent side="right" className="text-xs">
-            {item.disabled ? `${item.label} (not available)` : item.label}
+            {item.label}
           </TooltipContent>
         </Tooltip>
       );
@@ -609,8 +599,7 @@ export function AppSidebar({
   const renderSubSection = (sub: NavSubSection, sectionLabel: string, iconColor: string) => {
     const key = `${sectionLabel}::${sub.label}`;
     const isExpanded = expandedSubSections.includes(key);
-    const visibleItems = sub.items.filter((item) => !isFiltering || item.label.toLowerCase().includes(q));
-    if (isFiltering && visibleItems.length === 0) return null;
+    if (sub.items.length === 1) return renderNavItem(sub.items[0], iconColor);
 
     if (collapsed) {
       return (
@@ -624,7 +613,8 @@ export function AppSidebar({
       <div key={key} className="mt-0.5">
         <button
           type="button"
-          onClick={() => !isFiltering && toggleSubSection(key)}
+          disabled={isFiltering}
+          onClick={() => toggleSubSection(key)}
           aria-expanded={isExpanded || isFiltering}
           className={cn(
             "flex items-center justify-between w-full px-2 py-1.5 rounded-md",
@@ -646,7 +636,7 @@ export function AppSidebar({
         </button>
         <Collapsible open={isExpanded || isFiltering}>
           <div className="mt-0.5 space-y-0.5 border-l-2 border-amber-400/30 ml-3 pl-1.5 pb-0.5">
-            {(isFiltering ? visibleItems : sub.items).map((item) => renderNavItem(item, iconColor))}
+            {sub.items.map((item) => renderNavItem(item, iconColor))}
           </div>
         </Collapsible>
       </div>
@@ -731,6 +721,7 @@ export function AppSidebar({
               <Input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Escape" && searchQuery) { e.stopPropagation(); setSearchQuery(""); } }}
                 placeholder="Find a page"
                 aria-label="Find a page in navigation"
                 className="h-7 pl-7 pr-7 text-xs bg-muted/40 border-0 focus-visible:ring-1 focus-visible:ring-primary/40 placeholder:text-muted-foreground/40"
@@ -762,27 +753,15 @@ export function AppSidebar({
             className="flex-1 overflow-y-auto overscroll-contain py-2 scrollbar-none"
             style={{ scrollbarWidth: "none" }}>
             <nav aria-label="ERP navigation" className="px-2 space-y-0.5">
-              {navSections.map((section) => {
+              {isFiltering && !sections.length && (
+                <p role="status" className="px-2 py-3 text-xs text-muted-foreground">No matching pages. Try another search.</p>
+              )}
+              {sections.map(({ section, direct: visibleDirectItems, groups: visibleSubSections }) => {
                 const isSectionExpanded = expandedSections.includes(section.label);
                 const isSectionActive = activeSectionLabel === section.label;
 
-                // In filter mode: only show sections that have matching items
-                 // ERP USERS.4 - Apply permission filter first, then search filter
-                 const visibleDirectItems = section.children
-                   .filter((c) => !isSubSection(c))
-                   .filter((c) => canUserSeeItem(c as NavItem, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed))
-                   .filter((c) => !isFiltering || (c as NavItem).label.toLowerCase().includes(q)) as NavItem[];
-                 const visibleSubSections = section.children
-                   .filter(isSubSection)
-                   .map((s) => ({ ...s, items: s.items.filter((item) => canUserSeeItem(item, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed)) }))
-                   .filter((s) => s.items.length > 0)
-                   .filter((s) => !isFiltering || s.items.some((i) => i.label.toLowerCase().includes(q)));
-
-                 // Skip entire section if no visible items after filtering
-                 if (visibleDirectItems.length === 0 && visibleSubSections.length === 0) return null;
-
-                 const hasDirectItems = visibleDirectItems.length > 0;
-                 const hasSubSections = visibleSubSections.length > 0;
+                const hasDirectItems = visibleDirectItems.length > 0;
+                const hasSubSections = visibleSubSections.length > 0;
 
                 return (
                   <div key={section.label} className="mb-1">
@@ -790,7 +769,8 @@ export function AppSidebar({
                     {!collapsed ? (
                       <button
                         type="button"
-                        onClick={() => !isFiltering && toggleSection(section.label)}
+                        disabled={isFiltering}
+                        onClick={() => toggleSection(section.label)}
                         aria-expanded={isSectionExpanded || isFiltering}
                         className={cn(
                           "flex items-center justify-between w-full px-2 py-1.5 rounded-md",
@@ -823,9 +803,11 @@ export function AppSidebar({
                         <TooltipTrigger render={
                           <button
                             type="button"
-                            onClick={() => toggleSection(section.label)}
-                            aria-label={section.label}
-                            aria-expanded={true}
+                            onClick={() => {
+                              if (!isSectionExpanded) toggleSection(section.label);
+                              onToggle();
+                            }}
+                            aria-label={`Expand ${section.label} navigation`}
                             className={cn(
                               "flex items-center justify-center w-full p-2 rounded-md transition-colors",
                               isSectionActive ? "bg-primary/10" : "hover:bg-muted/40"
@@ -860,7 +842,7 @@ export function AppSidebar({
                         )}
                         {/* Subsections */}
                         {visibleSubSections
-                          .map((c) => renderSubSection(c as NavSubSection, section.label, section.iconColor))}
+                          .map((c) => renderSubSection(c, section.label, section.iconColor))}
                       </div>
                     </Collapsible>
                   </div>

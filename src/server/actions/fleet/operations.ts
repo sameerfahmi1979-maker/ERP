@@ -100,7 +100,8 @@ export async function saveFleetOperation(input:unknown) {
       return {error:"The Trip Order PDF is pending. Retry the original request.",uncertain:true} as const;
     }
     let refreshFailed=false;
-    for (const path of ["/modules/fleet/operations",`/modules/fleet/operations/${saved.data.id}`,"/modules/fleet"]) {
+    for (const path of ["/modules/fleet/operations",`/modules/fleet/operations/${saved.data.id}`,"/modules/fleet",
+      ...(["authorize","approve-handover","approve-terms","approve-statement"].includes(cmd.action)?["/admin/global-approvals"]:[])]) {
       try { revalidatePath(path); }
       catch { refreshFailed=true; }
     }

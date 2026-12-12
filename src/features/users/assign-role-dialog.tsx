@@ -13,6 +13,7 @@ import { assignRoleToUser } from "@/server/actions/users";
 import { assignRoleToBranches } from "@/server/actions/users/branch-assignments";
 import { administratorScope, administratorRoleLabel, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
 import { RequiredLabel } from "@/components/erp/required-label";
+import { AssignmentAccessPreview, useAssignmentPreview } from "./assignment-access-preview";
 import { assignmentLocation } from "./assignment-summary";
 
 // High-privilege role codes that warrant a warning
@@ -119,6 +120,28 @@ function AssignRoleDialogFields({
     ? `${company?.label} · ${branchIds.length} branches`
     : preview[0]?.location ?? assignmentLocation(selectedScope, company?.label);
 
+  const selectedBranches = selectedScope === "branch" ? branchIds.map(Number) : [null];
+  const alreadyAssigned = selectedScope !== "branch" && user.roles?.some(row =>
+    row.role_id === selectedRole?.id && row.owner_company_id === companyId && row.branch_id === null);
+  const access = useAssignmentPreview(
+    selectedRole && selectedScope && (selectedScope === "global" ? canAssignGlobal : company) &&
+      selectedBranches.length && selectedBranches.length <= 50 && !alreadyAssigned &&
+      !(batch && individualReview) && !preview.some(row => row.issue) &&
+      selectedBranches.every(branch => !assignmentScopeError(selectedRole.role_code, companyId, branch))
+      ? {
+          kind: "assign", user_profile_id: user.id, role_id: selectedRole.id,
+          owner_company_id: companyId, branch_ids: selectedBranches,
+        }
+      : null, undefined, JSON.stringify([user.updated_at, user.roles?.map(row => row.user_role_id)]),
+  );
+
+  function resetScope(nextScope: typeof selectedScope) {
+    setSelectedScope(nextScope);
+    setOwnerCompanyId("");
+    setBranchIds([]);
+    setAddAnotherScope(false);
+  }
+
   const handleFormSubmit = async () => {
     if (isSubmitting || unconfirmed) return;
     if (!selectedRole) {
@@ -147,15 +170,15 @@ function AssignRoleDialogFields({
       toast.error("Remove unavailable or already assigned branches before saving.");
       return;
     }
-    for (const branch of selectedScope === "branch" ? branchIds.map(Number) : [null]) {
+    for (const branch of selectedBranches) {
       const shapeError = assignmentScopeError(selectedRole.role_code, companyId, branch);
       if (shapeError) { toast.error(shapeError); return; }
     }
-    if (selectedScope !== "branch" && user.roles?.some(row => row.role_id === selectedRole.id &&
-        row.owner_company_id === companyId && row.branch_id === null)) {
+    if (alreadyAssigned) {
       toast.error("This role is already assigned at the selected scope.");
       return;
     }
+    if (!access.ready) return;
     setIsSubmitting(true);
     try {
       const target = { user_profile_id: user.id, role_id: selectedRole.id };
@@ -167,7 +190,8 @@ function AssignRoleDialogFields({
           });
       if (result.pendingReview) {
         toast.info("Role request submitted for independent review. Access has not changed.");
-        onOpenChange(false);
+        if (addAnotherScope && selectedScope !== "global") { setOwnerCompanyId(""); setBranchIds([]); }
+        else onOpenChange(false);
       } else if (result.success) {
         toast.success(`Assigned ${administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)} · ${location}`);
         if (result.warning) toast.warning(result.warning);
@@ -185,7 +209,7 @@ function AssignRoleDialogFields({
         toast.error(result.error || "Failed to assign role");
       }
     } catch {
-      if (batch) setUnconfirmed(true);
+      setUnconfirmed(true);
       toast.error("Assignment unconfirmed. Reload this user before retrying.");
     } finally {
       setIsSubmitting(false);
@@ -203,7 +227,7 @@ function AssignRoleDialogFields({
       size="sm"
       isSubmitting={isSubmitting}
       onSubmit={handleFormSubmit}
-      submitDisabled={unconfirmed || (batch && individualReview)}
+      submitDisabled={unconfirmed || (batch && individualReview) || (access.enabled && !access.ready)}
       submitLabel={batch ? `Assign to ${branchIds.length} branches` : "Assign Role"}
     >
       <div className="space-y-4">
@@ -231,10 +255,7 @@ function AssignRoleDialogFields({
               setRoleId(nextRoleId);
               // A role may mandate a scope type, never a home company or branch.
               const nextRole = assignableRoles.find(r => String(r.id) === nextRoleId);
-              setSelectedScope(administratorScope(nextRole?.role_code ?? "") ?? "");
-              setOwnerCompanyId("");
-              setBranchIds([]);
-              setAddAnotherScope(false);
+              resetScope(administratorScope(nextRole?.role_code ?? "") ?? "");
             }}
             options={roleOptions}
             placeholder="Select role..."
@@ -253,10 +274,7 @@ function AssignRoleDialogFields({
               // Clearing a required selector must never widen the assignment.
               if (v !== "global" && v !== "company" && v !== "branch") return;
               if (v === selectedScope || (v === "global" && !canAssignGlobal)) return;
-              setSelectedScope(v);
-              setOwnerCompanyId("");
-              setBranchIds([]);
-              setAddAnotherScope(false);
+              resetScope(v);
             }}
             options={[
               { value: "global", label: "Global System — all companies and branches" },
@@ -340,13 +358,15 @@ function AssignRoleDialogFields({
             <p>Other assignments remain unchanged.</p>
             <p className="text-muted-foreground">
               {administratorAccessSummary(selectedRole.role_code) ??
-                "Check sensitive permissions before assigning. Wider access may require independent approval."}
+                "Wider access may require independent approval."}
             </p>
           </div>
         )}
+        {alreadyAssigned && <p role="alert" className="text-sm text-destructive">Already assigned at this scope.</p>}
+        <AssignmentAccessPreview preview={access} locations={batch ? preview.map(row => row.location) : undefined} />
         {unconfirmed && (
           <p role="alert" className="text-sm text-destructive">
-            The branch assignments could not be confirmed. Close this dialog and reload the user to check the saved roles before retrying.
+            The assignment could not be confirmed. Close this dialog and reload the user to check the saved roles before retrying.
           </p>
         )}
       </div>

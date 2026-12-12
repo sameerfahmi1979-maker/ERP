@@ -22,29 +22,30 @@ it("resets the preset on a module change and never includes another module's row
     { ...base, id: 10, module_code: "hr", permission_code: "hr.payroll.view", permission_name: "Read payroll" },
     { ...base, id: 11, module_code: "dms", permission_code: "dms.documents.download", permission_name: "Get document" },
   ]} />);
-  fireEvent.click(ui.getByText("Compare permission presets"));
   const moduleSelect = ui.getByRole("combobox", { name: "Module to compare" });
-  const level = ui.getByRole("combobox", { name: "Permission preset" });
-  fireEvent.change(moduleSelect, { target: { value: "hr" } });
-  fireEvent.change(level, { target: { value: "none" } });
+  fireEvent.click(moduleSelect);
+  fireEvent.click(ui.getByRole("option", { name: "Human Resources" }));
+  fireEvent.click(ui.getByRole("button", { name: "None" }));
   expect(ui.getByText("hr.payroll.view")).toBeTruthy();
   expect(ui.queryByText("dms.documents.download")).toBeNull();
   expect(ui.getByText(/0 proposed removals/).textContent).toContain("1 excluded");
-  fireEvent.change(moduleSelect, { target: { value: "dms" } });
+  fireEvent.click(moduleSelect);
+  fireEvent.click(ui.getByRole("option", { name: "Document Management" }));
   expect(ui.queryByRole("list", { name: "Permission comparison" })).toBeNull();
-  fireEvent.change(level, { target: { value: "full" } });
+  fireEvent.click(ui.getByText("Individual actions and approvals"));
+  fireEvent.click(ui.getByRole("button", { name: "Full Control" }));
   expect(ui.getByText("dms.documents.download")).toBeTruthy();
   expect(ui.queryByText("hr.payroll.view")).toBeNull();
-  expect(ui.queryByRole("button")).toBeNull();
+  expect(ui.queryByRole("button", { name: /to .*draft/ })).toBeNull();
 });
 it("keeps preview changes out of the role draft and the save operation", () => {
   const ui = mount();
-  fireEvent.click(ui.getByText("Compare permission presets"));
-  const level = ui.getByRole("combobox", { name: "Permission preset" });
-  expect(level.hasAttribute("disabled")).toBe(true);
-  fireEvent.change(ui.getByRole("combobox", { name: "Module to compare" }), { target: { value: "hr" } });
-  for (const value of ["none", "view", "create", "edit", "approve", "full"]) {
-    fireEvent.change(level, { target: { value } });
+  expect(ui.getByRole("button", { name: "Viewer" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(ui.getByRole("combobox", { name: "Module to compare" }));
+  fireEvent.click(ui.getByRole("option", { name: "Human Resources" }));
+  fireEvent.click(ui.getByText("Individual actions and approvals"));
+  for (const name of ["None", "Viewer", "User", "Manager", "Administrator", "View", "Create", "Edit", "Approve", "Full Control"]) {
+    fireEvent.click(ui.getByRole("button", { name }));
     expect(ui.getByRole("list", { name: "Permission comparison" }).children.length).toBe(2);
     expect(ui.getByText(/0 proposed additions/).textContent).toContain("2 excluded");
     expect(ui.queryByText("Review changes")).toBeNull();
@@ -54,7 +55,7 @@ it("keeps preview changes out of the role draft and the save operation", () => {
   expect(revoke.getAttribute("aria-checked")).toBe("true");
   fireEvent.click(grant);
   expect(ui.getByText(/Unsaved edits are excluded/)).toBeTruthy();
-  fireEvent.change(level, { target: { value: "none" } });
+  fireEvent.click(ui.getByRole("button", { name: "None" }));
   expect(ui.getByRole("checkbox", { name: "Assign Synthetic self view" }).getAttribute("aria-checked")).toBe("true");
   expect(ui.getByRole("status").textContent).toContain("1 unsaved");
   expect(ctx.save).not.toHaveBeenCalled();

@@ -149,12 +149,12 @@ describe("simplified module presets", () => {
   const assigned = (...ids: number[]) => catalog.map(item => ({ ...item, assigned: ids.includes(item.id) }));
 
   it("recognizes only exact saved levels and preserves custom exceptions", () => {
-    expect(modulePresetLevels.map(item => item.label)).toEqual(["None","Viewer","User","Manager","Admin"]);
+    expect(modulePresetLevels.map(item => item.label)).toEqual(["None","Viewer","User","Manager","Administrator"]);
     expect(currentModulePreset(catalog)).toBe("None");
     expect(currentModulePreset(assigned(1))).toBe("Viewer");
     expect(currentModulePreset(assigned(1,2,3))).toBe("User");
     expect(currentModulePreset(assigned(1,2,3,5,6))).toBe("Manager");
-    expect(currentModulePreset(assigned(1,2,3,7))).toBe("Admin");
+    expect(currentModulePreset(assigned(1,2,3,7))).toBe("Administrator");
     for (const ids of [[1,2], [2,3], [1,2,3,5], [1,2,3,5,6,7], [8], [1,9], [1,2,3,4], [1,10]]) {
       expect(currentModulePreset(assigned(...ids))).toBe("Custom");
     }

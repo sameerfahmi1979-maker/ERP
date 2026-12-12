@@ -95,4 +95,29 @@ describe("T13 Android renewal compatibility and web parity", () => {
     expect(db.rpc).toHaveBeenCalledTimes(1);
     expect(db.invalidate).not.toHaveBeenCalled();
   });
+
+  it("keeps a lost response uncertain until a caller-initiated replay is confirmed", async () => {
+    const replay = { ...receipt, replayed: true };
+    db.rpc.mockRejectedValueOnce(new Error("Response interrupted after dispatch"))
+      .mockResolvedValueOnce({ data: replay, error: null });
+    expect(await (await post(reviewed)).json()).toMatchObject({ success: false, uncertain: true });
+    expect(db.rpc).toHaveBeenCalledTimes(1);
+    expect(db.invalidate).not.toHaveBeenCalled();
+    expect(mobileAccessToken()).toBeUndefined();
+
+    expect(await (await post(reviewed)).json()).toEqual({ success: true, data: replay });
+    expect(db.rpc).toHaveBeenCalledTimes(2);
+    expect(db.rpc.mock.calls[1]).toEqual(db.rpc.mock.calls[0]);
+    expect(mobileAccessToken()).toBeUndefined();
+  });
+
+  it("rechecks access on a new request after an interrupted completion", async () => {
+    db.rpc.mockRejectedValueOnce(new Error("Response interrupted after dispatch"));
+    expect(await (await post(reviewed)).json()).toMatchObject({ success: false, uncertain: true });
+    db.auth.mockResolvedValue({ ...actor, permissionCodes: ["dms.renewals.view"] });
+    expect((await post(reviewed)).status).toBe(403);
+    expect(db.rpc).toHaveBeenCalledTimes(1);
+    expect(db.invalidate).not.toHaveBeenCalled();
+    expect(mobileAccessToken()).toBeUndefined();
+  });
 });

@@ -48,7 +48,7 @@ import { useWorklistViewport } from "@/hooks/use-worklist-viewport";
 import { EditFilters, type ListFilter } from "./list-controls";
 import { ERPColumnMenu, erpColumnLayoutDefinitions } from "./erp-column-menu";
 import { WorklistColgroup, WorklistFitControl, WorklistScrollRegion } from "./worklist-fit-control";
-import { EmbeddedListNavigation } from "./embedded-list-navigation";
+import { EmbeddedListNavigation, isVerifiedListTotal } from "./embedded-list-navigation";
 import { ERPExportMenu } from "../export/erp-export-menu";
 import type { ERPExportColumn } from "@/lib/export";
 import { cn } from "@/lib/utils";
@@ -158,7 +158,7 @@ export function ERPDataTable<TData>({
   const [columnFilters, setColumnFilters] = usePersistentUiState<ColumnFiltersState>(key ? key+":filters" : undefined, []);
   const [mounted, setMounted] = useState(false);
   const remote = serverPaged || !!serverRead;
-  const unavailable = !!serverRead && (serverRead.totalCount === null || !Number.isSafeInteger(serverRead.totalCount) || serverRead.totalCount < 0);
+  const unavailable = !!serverRead && !isVerifiedListTotal(serverRead.totalCount);
   const activeSearch = serverRead?.globalFilter ?? (embedded ? "" : globalFilter);
   const activeFilters = serverRead?.columnFilters ?? (embedded ? EMPTY_FILTERS : columnFilters);
 
@@ -300,6 +300,19 @@ export function ERPDataTable<TData>({
     });
   }, [filterColumns, filterRows, serverFilters]);
   const filteredCount = table.getFilteredRowModel().rows.length;
+  const matchedCount = serverRead?.totalCount ?? filteredCount;
+  const pageIndex = table.getState().pagination.pageIndex;
+  const outOfRange = !!serverRead && !unavailable && pageIndex >= Math.max(1, table.getPageCount());
+  // A valid positive total with an empty page must never be described as zero matches.
+  const emptyPageMessage = unavailable
+    ? "Records could not yet be verified. Check the read status or retry."
+    : outOfRange
+      ? "This page is no longer available. Return to the first page."
+      : matchedCount > 0
+        ? "The matching records could not be loaded. Try again."
+        : activeSearch || activeFilters.length > 0
+          ? "No records match your search and filters. Clear them to see the available records."
+          : emptyMessage;
   useEffect(() => {
     if (!remote) setPagination(previous => {
       const pageIndex = Math.min(previous.pageIndex, Math.max(0, Math.ceil(filteredCount / previous.pageSize) - 1));
@@ -482,13 +495,13 @@ export function ERPDataTable<TData>({
                   ))}
                 </TableRow>
               ))
-            ) : (
+            ) : isLoading || (embedded && unavailable) ? null : (
               <TableRow>
                 <TableCell
                   colSpan={table.getVisibleLeafColumns().length}
                   className="h-32 text-center text-sm text-muted-foreground"
                 >
-                  {unavailable ? "Records could not yet be verified. Check the read status or retry." : isLoading ? "Loading records…" : activeSearch || activeFilters.length > 0 ? "No records match your search and filters. Clear them to see the available records." : emptyMessage}
+                  <span role="status">{emptyPageMessage}</span>
                 </TableCell>
               </TableRow>
             )}
@@ -502,9 +515,9 @@ export function ERPDataTable<TData>({
         hasCriteria={!!activeSearch || activeFilters.length > 0} onClearCriteria={() => { table.setGlobalFilter(""); table.setColumnFilters([]); table.setPageIndex(0); }} />}
       {!embedded && (!serverPaged || !!serverRead) && <div className="flex items-center justify-between px-4 py-3 border-t border-border/40 flex-wrap gap-3">
         <div className="flex items-center gap-4 text-xs text-muted-foreground">
-          <span>
-            {unavailable ? "Matching total is not yet available" : `Showing ${table.getRowModel().rows.length} of ${serverRead?.totalCount ?? filteredCount} matching records (${unavailable ? 0 : data.length} loaded)`}
-          </span>
+          {!isLoading && <span>
+            {unavailable ? "Matching total is not yet available" : `Showing ${table.getRowModel().rows.length} of ${matchedCount} matching records (${data.length} loaded)`}
+          </span>}
           {selectedRowCount > 0 && (
             <span className="text-primary font-medium">
               {selectedRowCount} selected
@@ -540,9 +553,11 @@ export function ERPDataTable<TData>({
             >
               Previous
             </button>
-            <span className="mx-2 text-xs text-muted-foreground">
-              {unavailable ? "Page total unavailable" : `Page ${table.getState().pagination.pageIndex + 1} of ${Math.max(1, table.getPageCount())}`}
-            </span>
+            {!isLoading && (outOfRange
+              ? <button type="button" className="mx-2 text-xs text-primary underline" onClick={() => table.setPageIndex(0)}>Return to first page</button>
+              : <span className="mx-2 text-xs text-muted-foreground">
+                {unavailable ? "Page total unavailable" : `Page ${pageIndex + 1} of ${Math.max(1, table.getPageCount())}`}
+              </span>)}
             <button type="button"
               onClick={() => table.nextPage()}
               disabled={!table.getCanNextPage() || (!!serverRead && (unavailable || isLoading))}

@@ -197,20 +197,76 @@ describe("native worklist authorization", () => {
     expect(mocks.payroll).toHaveBeenCalledWith({ company: 11, branch: 22, month: "2026-11-01", review: reviewId });
   });
 
+  it("requires a branch business assignment and current case authority even for a Global Admin", async () => {
+    const ctx = actor("hr.recovery.review");
+    const ordinary = ctx.roleAssignments![0];
+    const admin = { ...ordinary, roleId: 2, roleCode: "system_admin", ownerCompanyId: null, branchId: null };
+    ctx.roleCodes.push("system_admin");
+    const row = { ...payroll, source_id: "42", kind: "recovery", source_type: "recovery-case", state: "hr-review",
+      href: "/admin/hr/operations/recoveries?branch=22&month=2026-11&case=42" } as const;
+    for (const roles of [[admin], [admin, { ...ordinary, branchId: 23 }], [admin, { ...ordinary, ownerCompanyId: 12 }]]) {
+      expect(await readWorkflowItem({ ...ctx, roleAssignments: roles }, scope, row)).toBeNull();
+    }
+    expect(mocks.recovery).not.toHaveBeenCalled();
+    ctx.roleAssignments = [admin, ordinary];
+    expect(await readWorkflowItem(ctx, scope, { ...row, href: row.href + "&case=43" })).toBeNull();
+    expect(mocks.recovery).not.toHaveBeenCalled();
+    mocks.recovery.mockResolvedValue({ can_review: true, case: { id: 42, hr_basis: "current" } });
+    mocks.rpc.mockResolvedValueOnce({ data: false }).mockResolvedValueOnce({ data: true })
+      .mockResolvedValueOnce({ data: true, error: { code: "42501" } }).mockResolvedValueOnce({ data: "true" });
+    expect(await readWorkflowItem(ctx, scope, row)).toBeNull();
+    expect(await readWorkflowItem(ctx, scope, row)).toMatchObject({ area: "Recoveries" });
+    expect(mocks.rpc).toHaveBeenCalledWith("global_recovery_inbox_authority", {
+      p_company: 11, p_branch: 22, p_case: 42, p_step: "hr-review", p_basis: "current",
+    });
+    await expect(readWorkflowItem(ctx, scope, row)).rejects.toThrow("eligibility unavailable");
+    await expect(readWorkflowItem(ctx, scope, row)).rejects.toThrow("eligibility unavailable");
+  });
+
+  it("does not join accounts authority to payroll visibility from a second grant", async () => {
+    const ctx = actor("hr.recovery.accounts", "hr.payroll.view");
+    const grant = ctx.roleAssignments![0];
+    const row = { ...payroll, source_id: "42", kind: "recovery", source_type: "recovery-case", state: "financial-review",
+      href: "/admin/hr/operations/recoveries?branch=22&month=2026-11&case=42" } as const;
+    expect(await readWorkflowItem({ ...ctx, roleAssignments: [
+      { ...grant, permissionCodes: ["hr.recovery.accounts"] },
+      { ...grant, roleId: 2, permissionCodes: ["hr.payroll.view"] },
+    ] }, scope, row)).toBeNull();
+    expect(mocks.recovery).not.toHaveBeenCalled();
+    mocks.recovery.mockResolvedValue({ can_reconcile: true, case: { id: 42, accounts_basis: "financial" } });
+    mocks.rpc.mockResolvedValueOnce({ data: true });
+    expect(await readWorkflowItem(ctx, scope, row)).toMatchObject({ area: "Recoveries" });
+    expect(mocks.rpc).toHaveBeenCalledWith("global_recovery_inbox_authority", {
+      p_company: 11, p_branch: 22, p_case: 42, p_step: "financial-review", p_basis: "financial",
+    });
+  });
+
   it("checks the actual Fleet exception, independent QC, recovery case and exit action", async () => {
     const context = actor("fleet.allowance.approve", "workshop.jobs.release", "hr.recovery.review", "hr.exit.settlement.view", "hr.exit.settlement.approve");
     const base = { ...payroll, source_id: "42" };
     const proof = { ...base, kind: "proof", source_type: "trip-leg", state: "pending-exception-review",
       href: "/modules/fleet/allowances?order=9", evidence: "available" } as const;
     mocks.fleet.mockResolvedValue({ id: 9, can_approve: true, legs: [{ id: 42, exceptions: [{ state: "pending", can_decide: true }] }] });
-    expect(await readWorkflowItem(context, scope, proof)).toMatchObject({ area: "Fleet proof" });
+    expect(await readWorkflowItem(context, scope, proof)).toMatchObject({ area: "Fleet proof",
+      target: { kind: "workflow", href: "/modules/fleet/allowances?order=9#trip-leg-42" } });
+    expect(await readWorkflowItem(context, scope, { ...proof, source_id: "43" })).toBeNull();
+    expect(await readWorkflowItem(context, scope, { ...proof, href: proof.href + "#trip-leg-43" })).toBeNull();
     expect(await readWorkflowItem(context, scope, { ...proof, evidence: "restricted" })).toBeNull();
     const job = { ...base, kind: "workshop", source_type: "workshop-job", state: "qc", href: "/modules/workshop?asset=9&before=6" } as const;
     mocks.workshop.mockResolvedValue({ asset: 9, cases: [{ id: 5, release: true, jobs: [{ id: 42, state: "qc", independent_qc: false }] }] });
     expect(await readWorkflowItem(context, scope, job)).toBeNull();
+    const current = { id: 42, state: "qc", independent_qc: true };
+    mocks.workshop.mockResolvedValue({ asset: 9, cases: [{ id: 5, release: true, jobs: [current] }] });
+    expect(await readWorkflowItem(context, scope, job)).toMatchObject({
+      target: { kind: "workflow", href: "/modules/workshop?asset=9&before=6#workshop-job-42" },
+    });
+    expect(await readWorkflowItem(context, scope, { ...job, href: job.href + "&asset=10" })).toBeNull();
+    mocks.workshop.mockResolvedValue({ asset: 9, cases: [{ id: 5, release: true, jobs: [{ ...current, id: 43 }, current] }] });
+    expect(await readWorkflowItem(context, scope, job)).toBeNull();
     const recovery = { ...base, kind: "recovery", source_type: "recovery-case", state: "hr-review",
       href: "/admin/hr/operations/recoveries?branch=22&month=2026-11&case=42" } as const;
     mocks.recovery.mockResolvedValue({ can_review: true, case: { id: 42, hr_basis: "allowed" } });
+    mocks.rpc.mockResolvedValueOnce({ data: true });
     expect(await readWorkflowItem(context, scope, recovery)).toMatchObject({ area: "Recoveries" });
     const exit = { ...base, kind: "exit", source_type: "exit-case", state: "submitted", href: "/admin/hr/actions/final-settlement?scope=11.22&eos=42" } as const;
     mocks.exit.mockResolvedValue({ access: { approve: true }, selected: { id: 42, actions: ["withdraw"], cases: [], approval: null, draft: null } });

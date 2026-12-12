@@ -222,3 +222,14 @@ describe("monthly payroll workspace", () => {
     expect(html).not.toContain("PRIVATE_MEMO_SENTINEL");
   });
 });
+
+it.each([
+  { month: "2026-13" }, { month: "0000-01" }, { month: "" }, { month: ["2026-01"] },
+  { branch: "0" }, { branch: ["2"] }, { branch: "2.0" }, { case: "NaN" }, { before: "-3" },
+])("does not substitute another recovery selection for %j", async query => {
+  mock.rpc.mockResolvedValueOnce({ data: [{ id: 2, branch: "Test branch", company: "Test company" }], error: null });
+  const html = renderToStaticMarkup(await RecoveryWorkspace({ query }));
+  expect(mock.rpc).toHaveBeenCalledTimes(1);
+  expect(html).toContain('role="alert"');
+  expect(html).not.toContain("No cases in this branch.");
+});

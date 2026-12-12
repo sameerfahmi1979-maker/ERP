@@ -12,9 +12,53 @@ vi.mock('@tanstack/react-query',()=>({useQuery:()=>({data:{can_manage:true,group
 vi.mock('@/server/actions/permissions',()=>({saveRolePermissionDraftChanges:(input:unknown)=>ctx.save(input)}));
 vi.mock('@/server/actions/roles',()=>({getRolePermissionsAction:vi.fn()}));
 import { RolePermissionsSection } from '@/features/roles/role-permissions-section';
+import { RolePresetPreview } from '@/features/roles/role-preset-preview';
 beforeEach(()=>{ctx.store=createWorkspaceDraftStore();ctx.save.mockReset().mockResolvedValue({success:false,error:'Synthetic conflict'});});
 afterEach(cleanup);
 const mount=()=>render(<RolePermissionsSection roleId={99001} isSystemRole={false} canManage isGlobalAdmin={false}/>);
+it("resets the preset on a module change and never includes another module's rows", () => {
+  const base = { assigned: true, is_active: true, inherited: false, lock: null, administrator_scope: "held" };
+  const ui = render(<RolePresetPreview dirty={false} rows={[
+    { ...base, id: 10, module_code: "hr", permission_code: "hr.payroll.view", permission_name: "Read payroll" },
+    { ...base, id: 11, module_code: "dms", permission_code: "dms.documents.download", permission_name: "Get document" },
+  ]} />);
+  fireEvent.click(ui.getByText("Compare permission presets"));
+  const moduleSelect = ui.getByRole("combobox", { name: "Module to compare" });
+  const level = ui.getByRole("combobox", { name: "Permission preset" });
+  fireEvent.change(moduleSelect, { target: { value: "hr" } });
+  fireEvent.change(level, { target: { value: "none" } });
+  expect(ui.getByText("hr.payroll.view")).toBeTruthy();
+  expect(ui.queryByText("dms.documents.download")).toBeNull();
+  expect(ui.getByText(/0 proposed removals/).textContent).toContain("1 excluded");
+  fireEvent.change(moduleSelect, { target: { value: "dms" } });
+  expect(ui.queryByRole("list", { name: "Permission comparison" })).toBeNull();
+  fireEvent.change(level, { target: { value: "admin" } });
+  expect(ui.getByText("dms.documents.download")).toBeTruthy();
+  expect(ui.queryByText("hr.payroll.view")).toBeNull();
+  expect(ui.queryByRole("button")).toBeNull();
+});
+it("keeps preview changes out of the role draft and the save operation", () => {
+  const ui = mount();
+  fireEvent.click(ui.getByText("Compare permission presets"));
+  const level = ui.getByRole("combobox", { name: "Permission preset" });
+  expect(level.hasAttribute("disabled")).toBe(true);
+  fireEvent.change(ui.getByRole("combobox", { name: "Module to compare" }), { target: { value: "hr" } });
+  for (const value of ["none", "viewer", "user", "manager", "admin"]) {
+    fireEvent.change(level, { target: { value } });
+    expect(ui.getByRole("list", { name: "Permission comparison" }).children.length).toBe(2);
+    expect(ui.getByText(/0 proposed additions/).textContent).toContain("2 excluded");
+    expect(ui.queryByText("Review changes")).toBeNull();
+  }
+  const [grant, revoke] = ui.getAllByRole("checkbox");
+  expect(grant.getAttribute("aria-checked")).toBe("false");
+  expect(revoke.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(grant);
+  expect(ui.getByText(/Unsaved edits are excluded/)).toBeTruthy();
+  fireEvent.change(level, { target: { value: "none" } });
+  expect(ui.getByRole("checkbox", { name: "Assign Synthetic self view" }).getAttribute("aria-checked")).toBe("true");
+  expect(ui.getByRole("status").textContent).toContain("1 unsaved");
+  expect(ctx.save).not.toHaveBeenCalled();
+});
 it('multi-select grant/revoke drafts survive remount but require a fresh review before apply',async()=>{
  const a=mount();fireEvent.click(a.getAllByRole('checkbox')[0]);fireEvent.click(a.getAllByRole('checkbox')[1]);fireEvent.click(a.getByText('Review changes'));a.unmount();const b=mount();expect(b.getAllByRole('checkbox')[0].getAttribute('aria-checked')).toBe('true');expect(b.getAllByRole('checkbox')[1].getAttribute('aria-checked')).toBe('false');expect(b.queryByText('Apply reviewed changes')).toBeNull();expect(ctx.save).not.toHaveBeenCalled();fireEvent.click(b.getByText('Review changes'));fireEvent.click(b.getByText('Apply reviewed changes'));await waitFor(()=>expect(ctx.save).toHaveBeenCalledTimes(1));expect(ctx.save.mock.calls[0][0]).toEqual(expect.arrayContaining([expect.objectContaining({permissionId:1,roleId:99001,action:'grant',expectedAssigned:false}),expect.objectContaining({permissionId:2,action:'revoke',expectedAssigned:true})]));expect(b.getByRole('status').textContent).toContain('2 unsaved');
 });

@@ -587,6 +587,7 @@ export type PermissionGroupRow = {
   module_code: string;
   permissions: Array<{
     id: number;
+    administrator_scope: string | null;
     permission_code: string;
     permission_name: string;
     action_code: string;
@@ -648,6 +649,7 @@ export async function getRolePermissionsAction(
       if (!groupMap.has(moduleGroup)) groupMap.set(moduleGroup, []);
       groupMap.get(moduleGroup)!.push({
         id: perm.id,
+        administrator_scope: scope ?? null,
         permission_code: perm.permission_code,
         permission_name: perm.permission_name,
         action_code: perm.action_code,

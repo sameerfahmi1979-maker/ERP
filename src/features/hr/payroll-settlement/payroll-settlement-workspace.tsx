@@ -1,9 +1,9 @@
+import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { dubaiBusinessDate } from "@/lib/dubai-calendar";
 import {
   payrollSettlementPath, payrollSettlementQuery, type PayrollSettlementResult,
   type PayrollSettlementReview, type PayrollSettlementScope, type PayrollSettlementWorkspaceData,
@@ -323,15 +323,8 @@ function EmployeeDetail({ selection, batch, result, reconcile }: {
 
 export async function PayrollSettlementWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollSettlementScopes();
-  const requestedScope = params.scope !== undefined ? one(params.scope)
-    : params.company !== undefined || params.branch !== undefined ? one(params.company) + "." + one(params.branch) : undefined;
-  const explicitScope = params.scope !== undefined || params.company !== undefined || params.branch !== undefined;
-  const scope = explicitScope ? scopes?.find(item => scopeKey(item) === requestedScope)
-    : scopes?.length === 1 ? scopes[0] : undefined;
-  const requestedMonth = one(params.month)?.replace(/-01$/, "");
-  const parsedMonth = requestedMonth && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(requestedMonth) ? requestedMonth : undefined;
-  const month = parsedMonth ?? dubaiBusinessDate().slice(0, 7);
-  const invalidMonth = params.month !== undefined && parsedMonth === undefined;
+  const { scope } = payrollScope(scopes, params, scopeKey);
+  const { month, invalidMonth } = payrollPeriod(params.month);
   const cursor = one(params.after);
   const after = params.after === undefined ? undefined : cursor && /^[1-9]\d*$/.test(cursor) ? Number(cursor) : NaN;
   const query = payrollSettlementQuery.safeParse({

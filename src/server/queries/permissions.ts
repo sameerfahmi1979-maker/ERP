@@ -2,6 +2,7 @@ import { createClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { getAuthContext, hasGlobalPermission, type AuthContext } from "@/lib/rbac/check";
 import { readAllPages } from "@/server/reads/all-pages";
+import { AdminReadDenied, checkAdminRead } from "@/server/reads/admin-read";
 import type { Permission, Role } from "@/types/domain";
 
 /** The permission matrix has its own global read policy. Do not widen the
@@ -11,11 +12,12 @@ export async function listPermissionRoles(ctx: AuthContext): Promise<Role[] | nu
   try {
     const client = await createClient();
     return await readAllPages<Role>(
-      async (from, to) => client.from("roles").select("*", { count: "exact" })
-        .order("role_name").order("id").range(from, to),
+      async (from, to) => checkAdminRead(await client.from("roles").select("*", { count: "exact" })
+        .order("role_name").order("id").range(from, to)),
       { batchSize: 250, identity: row => row.id },
     );
   } catch (error) {
+    if (error instanceof AdminReadDenied) throw error;
     logger.error("listPermissionRoles error", error);
     return null;
   }
@@ -35,16 +37,17 @@ export async function listPermissions(context?: AuthContext): Promise<Permission
   try {
     const supabase = await createClient();
     return await readAllPages<Permission>(
-      async (from, to) => supabase
+      async (from, to) => checkAdminRead(await supabase
         .from("permissions")
         .select("*", { count: "exact" })
         .order("module_code")
         .order("permission_code")
         .order("id")
-        .range(from, to),
+        .range(from, to)),
       { batchSize: 250, identity: (row) => row.id },
     );
   } catch (error) {
+    if (error instanceof AdminReadDenied) throw error;
     logger.error("listPermissions error", error);
     return null;
   }
@@ -82,15 +85,16 @@ export async function getAllRolePermissions(context?: AuthContext): Promise<Arra
   try {
     const supabase = await createClient();
     const rows = await readAllPages<{ id: number; role_id: number; permission_id: number }>(
-      async (from, to) => supabase
+      async (from, to) => checkAdminRead(await supabase
         .from("role_permissions")
         .select("id, role_id, permission_id", { count: "exact" })
         .order("id")
-        .range(from, to),
+        .range(from, to)),
       { batchSize: 250, identity: (row) => row.id },
     );
     return rows.map(({ role_id, permission_id }) => ({ role_id, permission_id }));
   } catch (error) {
+    if (error instanceof AdminReadDenied) throw error;
     logger.error("getAllRolePermissions error", error);
     return null;
   }

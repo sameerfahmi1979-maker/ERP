@@ -60,6 +60,8 @@ const uomAccess: RouteAccess = {
   ],
 };
 
+const payrollFinanceAccess: RouteAccess = { requiredAllPermissions: ["reports.view", "reports.run", "hr.payroll.finance.reconcile"] };
+
 export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
   // â”€â”€ Overview â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   "/dashboard":                                   { requiredPermission: "dashboard.view" },
@@ -163,7 +165,13 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
   "/admin/dms/ai-observability":                  { requiredAnyGlobalPermissions: dmsAiObservabilityViewPermissions },
 
   // â”€â”€ Reports â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  "/admin/reports":                               { requiredAnyPermissions: ["reports.view", "reports.manage"] },
+  "/admin/reports": {
+    anyOf: [
+      { requiredPermission: "reports.view", requiredAnyGlobalPermissions: ["reports.view"] },
+      payrollFinanceAccess,
+      { requiredPermission: "reports.manage" },
+    ],
+  },
   "/dev/auth-debug":                              { requiresGlobalAdmin: true },
   "/admin/reports/templates":                     { requiredAnyPermissions: ["reports.view", "reports.manage"] },
   "/admin/reports/public-links":                  { requiredAnyPermissions: ["reports.view", "reports.publish", "reports.verify.admin", "reports.manage"] },
@@ -268,7 +276,6 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
 };
 
 const reportRunAccess: RouteAccess = { requiredAllPermissions: ["reports.view", "reports.run"], requiredAnyGlobalPermissions: ["reports.view"] };
-const payrollFinanceAccess: RouteAccess = { requiredAllPermissions: ["reports.view", "reports.run", "hr.payroll.finance.reconcile"] };
 
 function findRouteAccess(pathname: string): RouteAccess | undefined {
   const exact = ROUTE_ACCESS_REGISTRY[pathname];

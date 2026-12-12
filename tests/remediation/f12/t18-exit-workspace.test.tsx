@@ -353,3 +353,10 @@ it("validates an exact native payment receipt against the approved settlement ve
   await expect(server.changeExitSettlement(input)).resolves.toMatchObject({ ok: false, uncertain: true });
   await expect(server.changeExitSettlement(input)).resolves.toEqual({ ok: true, receipt });
 });
+
+it("does not default to the first exit branch when several are available", async () => {
+  ports.list.mockResolvedValue([scope, { ...scope, branch: 23 }]);
+  render(await ExitSettlementWorkspace({ params: { eos: "73" } }));
+  expect(ports.read).not.toHaveBeenCalled();
+  expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("");
+});

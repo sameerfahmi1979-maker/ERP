@@ -287,12 +287,20 @@ function EmployeeWorkspaceFormInstance({ employee, mode, authContext,notificatio
     let confirmed = false;
     try {
       const formElement = document.getElementById(formId) as HTMLFormElement | null;
-      const missingSelection = !submitted.gender ? "gender"
-        : !submitted.owner_company_id ? "owner_company_id"
-        : !submitted.employee_category_id && (isAdding || employee?.employee_category_id != null) ? "employee_category_id" : null;
-      if (!formElement || !formElement.checkValidity() || missingSelection) {
+      // The workspace already collects native validity errors. Include every
+      // required selection in the save fallback, even for disabled choosers.
+      const selectionErrors: Record<string, string> = {};
+      if (!submitted.gender) selectionErrors.gender = "Select a gender.";
+      if (!submitted.owner_company_id) selectionErrors.owner_company_id = isAdding
+        ? "Select an employer company."
+        : "Check the employer assignment before saving.";
+      if (!submitted.employee_category_id && (isAdding || employee?.employee_category_id != null)) {
+        selectionErrors.employee_category_id = "Select an employee category.";
+      }
+      const hasSelectionErrors = Object.keys(selectionErrors).length > 0;
+      if (!formElement || !formElement.checkValidity() || hasSelectionErrors) {
         setActiveSection("profile");
-        if (missingSelection) reportWorkspaceFieldErrors(formElement, { [missingSelection]: "Select a value before saving." });
+        if (hasSelectionErrors) reportWorkspaceFieldErrors(formElement, selectionErrors);
         else requestAnimationFrame(() => formElement?.reportValidity());
         toast.error("Check the required employee fields before saving.");
         return false;

@@ -218,3 +218,17 @@ it("keeps a confirmed issue when cache invalidation fails and retries only the r
   expect(mock.issue).toHaveBeenCalledOnce();
   expect(mock.refresh.mock.calls).toEqual([["payslips"]]);
 });
+
+it("requires a branch choice before loading any of multiple payslip scopes", async () => {
+  mock.scopes.mockResolvedValue({ ok: true, data: [scope, { ...scope, branch_id: 23 }] });
+  render(await PayslipWorkspace({ params: { month: "2026-01" } }));
+  expect(mock.read).not.toHaveBeenCalled();
+  expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("");
+});
+
+it.each(["2026-01", "2026-01-01"])("keeps January intact for %s with one eligible branch", async month => {
+  mock.scopes.mockResolvedValue({ ok: true, data: [scope] });
+  mock.read.mockResolvedValue({ ok: true, data: { access, rows: [], next_after: null } });
+  render(await PayslipWorkspace({ params: { month } }));
+  expect(mock.read).toHaveBeenCalledWith({ company: 17, branch: 22, month: "2026-01-01" });
+});

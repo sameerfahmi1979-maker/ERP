@@ -1,3 +1,4 @@
+import { payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
@@ -226,12 +227,7 @@ function ExitDetail({ caseDetails, scope, access }: { caseDetails: ExitCase; sco
 
 export async function ExitSettlementWorkspace({ params }: { params: ExitSearchParams }) {
   const scopes = await listExitScopes();
-  const requested = typeof params.scope === "string" && params.company === undefined && params.branch === undefined
-    ? params.scope
-    : params.scope === undefined && typeof params.company === "string" && typeof params.branch === "string"
-      ? params.company + "." + params.branch : undefined;
-  const explicitScope = params.scope !== undefined || params.company !== undefined || params.branch !== undefined;
-  const scope = explicitScope ? scopes?.find(item => scopeKey(item) === requested) : scopes?.[0];
+  const { scope } = payrollScope(scopes, params, scopeKey);
   const explicitCase = params.eos !== undefined || params.case !== undefined;
   const eos = params.eos !== undefined && params.case !== undefined ? undefined : positiveInteger(params.eos ?? params.case);
   const after = positiveInteger(params.after);

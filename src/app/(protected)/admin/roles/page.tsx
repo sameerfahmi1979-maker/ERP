@@ -1,4 +1,5 @@
-import { LoadError } from "@/components/erp/load-error";
+import { AdminReadError } from "@/components/erp/admin-read-error";
+import { adminReadFailure } from "@/server/reads/admin-read";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { RolesTable } from "@/features/roles/roles-table";
 import { AddRoleButton } from "@/features/roles/add-role-button";
@@ -31,7 +32,7 @@ export default async function AdminRolesPage() {
     );
   }
 
-  const roles = await listRoles(ctx).catch(() => null);
+  const roles = await listRoles(ctx).catch(adminReadFailure);
   const canManage = hasGlobalPermission(ctx, "roles.manage");
   const isAdmin = isGlobalAdmin(ctx);
 
@@ -47,7 +48,7 @@ export default async function AdminRolesPage() {
         ]}
         actions={canManage ? <AddRoleButton /> : null}
       />
-      {roles === null ? <LoadError title="Roles" retryHref="/admin/roles" /> : <RolesTable
+      {!Array.isArray(roles) ? <AdminReadError title="Roles" failure={roles} retryHref="/admin/roles" /> : <RolesTable
         data={roles}
         canManage={canManage}
         isGlobalAdmin={isAdmin}

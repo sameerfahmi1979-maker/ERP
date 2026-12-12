@@ -11,11 +11,12 @@
 
 import { z } from "zod";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getAuthContext, hasPermission, hasGlobalPermission } from "@/lib/rbac/check";
+import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
 import { logAudit } from "@/server/actions/audit";
 import { revalidatePath } from "next/cache";
 import {listReportTemplates as listScopedTemplates,listBrandingProfiles as listScopedBrandingProfiles} from "./templates";
 import { readActiveReportRegistryEntry, REPORT_CONFIGURATION_LOAD_ERROR } from "@/server/reads/report-registry-entry";
+import { reportCatalogueAccess } from "@/server/report-screen-access";
 import type {
   ReportRegistryEntry,
   ReportTemplate,
@@ -37,16 +38,19 @@ export async function listReportRegistry(): Promise<
 > {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "reports.view")) {
+    const access = reportCatalogueAccess(ctx);
+    if (!access) {
       return { success: false, error: "You do not have permission to view reports." };
     }
 
     const db = createAdminClient();
-    const { data, error } = await db
+    const query = db
       .from("erp_report_registry")
       .select("*")
       .eq("is_active", true)
-      .is("deleted_at", null)
+      .is("deleted_at", null);
+    const scoped = access === "global" ? query : query.eq("report_code", access);
+    const { data, error } = await scoped
       .order("sort_order")
       .order("report_name_en");
 
@@ -62,7 +66,8 @@ export async function getReportRegistryDetail(
 ): Promise<ActionResult<ReportRegistryEntry>> {
   try {
     const ctx = await getAuthContext();
-    if (!hasPermission(ctx, "reports.view")) {
+    const access = reportCatalogueAccess(ctx);
+    if (!access || (access !== "global" && access !== reportCode)) {
       return { success: false, error: "You do not have permission to view reports." };
     }
 

@@ -19,6 +19,7 @@ import { permissionModuleLabel } from "@/lib/rbac/permission-taxonomy";
 import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { permissionEditReason } from "@/features/permissions/permission-access";
 import { needsBusinessRole } from "@/features/permissions/operational-scope";
+import { RolePresetPreview } from "./role-preset-preview";
 
 type Props = {
   roleCode?: string;
@@ -69,7 +70,7 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
     (!role.is_system_role || data.is_global_admin));
   const access = { canManage: canEdit, isGlobalAdmin: isGlobalAdmin && !!data?.is_global_admin, heldRoleIds };
   const rows = groups.flatMap(group => group.permissions.map(permission => ({
-    ...permission, moduleLabel: permissionModuleLabel(group.module_code),
+    ...permission, module_code: group.module_code, moduleLabel: permissionModuleLabel(group.module_code),
     lock: permissionEditReason(role, permission, permission.assigned, access),
   })));
   const byId = new Map(rows.map(row => [row.id, row]));
@@ -178,6 +179,10 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
           <span>{reserved ? "Administrator permissions are inherited from the scope policy and are read-only."
             : "Only global administrators can modify permissions for this system role."}</span>
         </div>
+      )}
+
+      {!error && !saveError && data && rows.length > 0 && (
+        <RolePresetPreview rows={rows} dirty={dirty} />
       )}
 
       {/* Permission groups */}

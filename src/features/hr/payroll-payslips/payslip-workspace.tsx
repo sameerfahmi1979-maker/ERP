@@ -1,9 +1,9 @@
+import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { dubaiBusinessDate } from "@/lib/dubai-calendar";
 import { listPayslipScopes, readPayslipDeliveryHistory, readPayslipWorkspace } from "@/server/actions/hr/payslips";
 import { PayslipCommand, type PayslipDeliveryOption } from "./payslip-command";
 
@@ -205,15 +205,8 @@ function PayslipRow({ row, access, search, selected }: {
 export async function PayslipWorkspace({ params }: { params: Params }) {
   const scopeResult = await listPayslipScopes();
   const scopes = scopeResult.ok ? scopeResult.data : undefined;
-  const hasExplicitScope = params.scope !== undefined || params.company !== undefined || params.branch !== undefined;
-  const scopeParam = typeof params.scope === "string" ? params.scope
-    : params.scope === undefined && typeof params.company === "string" && typeof params.branch === "string"
-      ? params.company + "." + params.branch : undefined;
-  const scope = hasExplicitScope ? scopes?.find(candidate => scopeKey(candidate) === scopeParam) : scopes?.[0];
-  const rawMonth = typeof params.month === "string" ? params.month.replace(/-01$/, "") : undefined;
-  const explicitMonth = rawMonth && /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth) ? rawMonth : undefined;
-  const month = explicitMonth ?? dubaiBusinessDate().slice(0, 7);
-  const invalidMonth = params.month !== undefined && explicitMonth === undefined;
+  const { scope } = payrollScope(scopes, params, scopeKey);
+  const { month, invalidMonth } = payrollPeriod(params.month);
   const staffCode = typeof params.employee === "string" ? params.employee.trim() : "";
   const invalidEmployee = Array.isArray(params.employee) || staffCode.length > 100 || /[\u0000-\u001f\u007f]/.test(staffCode);
   const cursor = typeof params.after === "string" && /^[1-9]\d*$/.test(params.after) ? Number(params.after) : undefined;

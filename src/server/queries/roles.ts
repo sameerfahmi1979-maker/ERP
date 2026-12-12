@@ -2,6 +2,7 @@ import { createClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { getAuthContext, hasGlobalPermission, type AuthContext } from "@/lib/rbac/check";
 import { readAllPages } from "@/server/reads/all-pages";
+import { checkAdminRead } from "@/server/reads/admin-read";
 import type { Role } from "@/types/domain";
 
 /**
@@ -18,11 +19,11 @@ export async function listRoles(context?: AuthContext): Promise<Role[]> {
   const supabase = await createClient();
 
   return readAllPages<Role>(
-    async (from, to) => supabase.from("roles")
+    async (from, to) => checkAdminRead(await supabase.from("roles")
       .select("*", { count: "exact" })
       .order("role_name")
       .order("id")
-      .range(from, to),
+      .range(from, to)),
     { identity: row => row.id, allowShortPages: true },
   );
 }

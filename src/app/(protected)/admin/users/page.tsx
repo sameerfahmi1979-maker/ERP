@@ -2,7 +2,8 @@ import { scopeOptionsForOperation } from "@/lib/users/scope-options";
 import { isGlobalAdmin } from "@/lib/rbac/scope";
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
-import { LoadError } from "@/components/erp/load-error";
+import { AdminReadError } from "@/components/erp/admin-read-error";
+import { AdminReadDenied, adminReadFailure } from "@/server/reads/admin-read";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { AccessReviews } from "@/features/users/access-reviews";
 import { directoryActions } from "@/features/users/directory-actions";
@@ -86,11 +87,11 @@ export default async function AdminUsersPage({
       roleId: roleId || undefined,
       mustChangePassword,
       noRoles: noRoleFilter,
-    }, ctx).catch(() => null),
-    listUserRoleOptions(ctx).catch(() => null),
+    }, ctx).catch(adminReadFailure),
+    listUserRoleOptions(ctx).catch(adminReadFailure),
     listUserScopeOptions().catch(() => null),
   ]);
-  if (usersResult) {
+  if (usersResult && !(usersResult instanceof AdminReadDenied)) {
     const lastPage = Math.max(1, Math.ceil(usersResult.totalCount / pageSize));
     if (page > lastPage) {
       retryParams.set("page", String(lastPage));
@@ -101,7 +102,7 @@ export default async function AdminUsersPage({
   const organizations = scopeOptions?.companies ?? [];
   const branches = scopeOptions?.branches ?? [];
   const filters = scopeOptionsForOperation(ctx, organizations, branches, "users.view");
-  const roleChoicesAvailable = roles !== null && scopeOptions !== null;
+  const roleChoicesAvailable = Array.isArray(roles) && scopeOptions !== null;
 
   return (
     <div className="p-6 space-y-4">
@@ -117,8 +118,10 @@ export default async function AdminUsersPage({
       />
       {(hasPermission(ctx, "users.roles.assign") || hasPermission(ctx, "users.update")) &&
         <Suspense fallback={null}><AccessReviews /></Suspense>}
-      {!roleChoicesAvailable && <LoadError title="User filter and role choices" retryHref={retryHref} />}
-      {usersResult === null ? <LoadError title="Users and their role assignments" retryHref={retryHref} /> :
+      {!Array.isArray(roles) && <AdminReadError title="Role choices" failure={roles} retryHref={retryHref} />}
+      {scopeOptions === null && <AdminReadError title="Company and branch choices" failure={null} retryHref={retryHref} />}
+      {usersResult === null || usersResult instanceof AdminReadDenied ?
+        <AdminReadError title="Users and their role assignments" failure={usersResult} retryHref={retryHref} /> :
         <Suspense fallback={<div className="p-4 text-sm text-muted-foreground">Loading users…</div>}>
         <UsersTable
           canAssignGlobal={isGlobalAdmin(ctx)}
@@ -135,7 +138,7 @@ export default async function AdminUsersPage({
           roleFilter={sp.role ?? ""}
           mcpFilter={sp.mcp ?? ""}
           noRoleFilter={noRoleFilter}
-          roles={roles ?? []}
+          roles={Array.isArray(roles) ? roles : []}
           companies={filters.companies}
           branches={filters.branches}
           roleChoicesAvailable={roleChoicesAvailable}

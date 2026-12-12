@@ -5,7 +5,7 @@ import { ReportRunPage } from "@/features/report-center/report-run-page";
 import { PayrollFinanceReport } from "@/features/report-center/payroll-finance-report";
 import { PAYROLL_FINANCE_REPORT } from "@/lib/report-center/payroll-finance-contract";
 import { readActiveReportRegistryEntry } from "@/server/reads/report-registry-entry";
-import { canOpenReport } from "@/server/report-screen-access";
+import { canOpenReport, reportCatalogueAccess } from "@/server/report-screen-access";
 
 type Props = {
   params: Promise<{ reportCode: string }>;
@@ -17,7 +17,8 @@ export default async function ReportRunRoutePage({ params, searchParams }: Props
   const sp = await searchParams;
 
   const ctx = await getAuthContext();
-  if (!hasPermission(ctx, "reports.view") || !hasPermission(ctx, "reports.run")) {
+  const access = reportCatalogueAccess(ctx);
+  if (!access || (access !== "global" && access !== reportCode.toUpperCase()) || !hasPermission(ctx, "reports.run")) {
     redirect("/admin/reports");
   }
 

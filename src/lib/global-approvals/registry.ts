@@ -45,3 +45,8 @@ export const approvalActions: readonly {
   module: action.split(".")[0],
   modes: action === "dms.document.file" ? eligible : review,
 }));
+
+// Only an explicit registered action may opt in to unattended decisions.
+export function approvalModeChoices(action: string | null): readonly ApprovalMode[] {
+  return approvalActions.find(entry => entry.action === action)?.modes ?? review;
+}

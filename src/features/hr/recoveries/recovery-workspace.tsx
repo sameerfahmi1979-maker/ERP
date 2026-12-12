@@ -4,11 +4,11 @@ import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { dubaiBusinessDate } from "@/lib/dubai-calendar";
+import { payrollPeriod } from "@/lib/hr/payroll/workspace-selection";
 import { fleetId } from "@/lib/fleet/asset-contract";
 import { exitPath } from "@/features/hr/exit-settlement/exit-settlement-contract";
 import { payrollSettlementPath } from "@/lib/hr/payroll/settlement-contract";
-import { moneyKinds, recoveryMonth, type RecoveryCase, type RecoveryEvidence, type RecoveryHistoryOwner } from "@/lib/hr/recovery-contract";
+import { moneyKinds, type RecoveryCase, type RecoveryEvidence, type RecoveryHistoryOwner } from "@/lib/hr/recovery-contract";
 import { outputPath } from "@/lib/official-documents/operational-output";
 import { listRecoveryScopes, readRecoveryWorkspace } from "@/server/actions/hr/recoveries";
 import {
@@ -217,17 +217,24 @@ function AccountsCase({ row, branch, month }: { row: RecoveryCase; branch: numbe
   </section>;
 }
 
+function recoveryId(value: string | string[] | undefined) {
+  return typeof value === "string" && /^[1-9]\d*$/.test(value) ? fleetId.safeParse(Number(value)).data : undefined;
+}
+
 export async function RecoveryWorkspace({ query }: {
-  query: { branch?: string; month?: string; case?: string; before?: string };
+  query: Record<string, string | string[] | undefined>;
 }) {
   const scopes = await listRecoveryScopes();
-  const requested = fleetId.safeParse(Number(query.branch)).data;
-  const selected = requested ? scopes?.find(scope => scope.id === requested) : scopes?.length === 1 ? scopes[0] : undefined;
-  const caseId = fleetId.safeParse(Number(query.case)).data;
-  const before = fleetId.safeParse(Number(query.before)).data;
-  const month = recoveryMonth.safeParse(query.month + "-01").data ?? dubaiBusinessDate().slice(0, 7) + "-01";
-  const currentMonth = month.slice(0, 7);
-  const data = selected ? await readRecoveryWorkspace(selected.id, month, caseId, before) : null;
+  const requested = recoveryId(query.branch);
+  const selected = query.branch !== undefined ? scopes?.find(scope => scope.id === requested)
+    : scopes?.length === 1 ? scopes[0] : undefined;
+  const caseId = recoveryId(query.case);
+  const before = recoveryId(query.before);
+  const { month: currentMonth, invalidMonth } = payrollPeriod(query.month);
+  const invalidCase = query.case !== undefined && !caseId;
+  const invalidPage = query.before !== undefined && !before;
+  const shouldRead = selected && !invalidMonth && !invalidCase && !invalidPage;
+  const data = shouldRead ? await readRecoveryWorkspace(selected.id, currentMonth + "-01", caseId, before) : null;
   const row = data?.case;
   function href(branch: number, caseId?: number, cursor?: number) {
     const value = new URLSearchParams({ branch: String(branch), month: currentMonth });
@@ -243,13 +250,20 @@ export async function RecoveryWorkspace({ query }: {
       <nav aria-label="Recovery branch" className="flex flex-wrap gap-2">{scopes.map(scope => <Link key={scope.id}
         className="rounded-md border px-3 py-2 text-sm aria-[current=page]:bg-muted"
         aria-current={scope.id === selected?.id ? "page" : undefined} href={href(scope.id)}>{scope.company} · {scope.branch}</Link>)}</nav>}
-    {selected && !data && <p role="alert">This recovery case or branch could not be loaded.</p>}
-    {selected && data && <>
+    {scopes && scopes.length > 0 && !selected && <p role={query.branch !== undefined ? "alert" : undefined}>
+      Choose an employer and branch from the available list.
+    </p>}
+    {invalidMonth && <p role="alert">Choose a valid payroll month.</p>}
+    {invalidCase && <p role="alert">Choose a valid recovery case.</p>}
+    {invalidPage && <p role="alert">Choose a valid page of recovery cases.</p>}
+    {shouldRead && !data && <p role="alert">This recovery case or branch could not be loaded.</p>}
+    {selected &&
       <form method="get" className="flex flex-wrap items-end gap-2">
         <input type="hidden" name="branch" value={selected.id} />{caseId && <input type="hidden" name="case" value={caseId} />}
         <label className="grid gap-1 text-sm">Payroll review month<Input name="month" type="month" defaultValue={currentMonth} required /></label>
         <Button type="submit" variant="outline">Apply month</Button>
-      </form>
+      </form>}
+    {selected && data && <>
       {(data.can_review || data.can_reconcile) && <section className="space-y-2">
         <h2 className="text-lg font-semibold">Cases</h2>
         {data.cases.length === 0 ? <p className="text-sm text-muted-foreground">No cases in this branch.</p> :

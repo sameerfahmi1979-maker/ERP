@@ -11,12 +11,12 @@ import { ERPPageHeader } from "@/components/erp/page-header";
 import { ReportRegistryTable } from "@/features/report-center/report-registry-table";
 import { Settings } from "lucide-react";
 import { LoadError } from "@/components/erp/load-error";
-import { canOpenReport } from "@/server/report-screen-access";
+import { canOpenReport, reportCatalogueAccess } from "@/server/report-screen-access";
 
 export default async function ReportCenterPage() {
   const ctx = await getAuthContext();
   const canManage = hasPermission(ctx, "reports.manage");
-  if (!hasPermission(ctx, "reports.view")) {
+  if (!reportCatalogueAccess(ctx)) {
     if (canManage) redirect("/admin/reports/templates");
     redirect("/access-denied");
   }

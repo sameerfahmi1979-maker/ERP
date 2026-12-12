@@ -145,6 +145,18 @@ it("permits a complete scoped DMS automation proposal and rejects other automate
   expect(screen.getByText(/No registered action supports/)).toBeTruthy();
 });
 
+it.each(["Clear Action", "Clear Module"])("resets unattended approval when the target changes via %s", clear => {
+  const automatic = { ...draft, mode: "automatic" as const, subtype: "invoice", steps: [] };
+  render(editor({ policies: [automatic], ownDraftKeys: [draft.policyId + ":1"] }));
+  fireEvent.click(button("Edit draft"));
+  const mode = screen.getByRole("combobox", { name: "Approval mode" });
+  expect(mode.textContent).toBe("Automatic");
+  fireEvent.click(button(clear));
+  expect(mode.textContent).toBe("Single approval");
+  expect(button("Save draft").disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
+});
+
 it("does not retain authority to save after access is revoked", () => {
   const { rerender } = render(editor());
   fireEvent.click(button("New policy"));

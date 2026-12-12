@@ -175,12 +175,54 @@ it("marks old worker telemetry stale while retaining its confirmed counts and ac
   expect(screen.getByText("Stale")).toBeTruthy();
   const workflow = within(screen.getByRole("region", { name: "Live workflow" }));
   expect(workflow.getByText("Last confirmed state")).toBeTruthy();
-  expect(workflow.getByText("Running")).toBeTruthy();
+  expect(workflow.queryByText("Running")).toBeNull();
+  expect(workflow.getAllByText("Last confirmed").length).toBeGreaterThan(0);
   expect(workflow.queryByRole("progressbar", { name: "Worker processing" })).toBeNull();
   expect(workflow.getByRole("progressbar", { name: "Current AI Fill results in this scope" }).getAttribute("value")).toBe("0");
   expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
   expect(inspector().getByText(oldCase.title)).toBeTruthy();
   expect(readJson).not.toHaveBeenCalled();
+});
+
+it("keeps cached counts but waits for a fresh scoped read before resuming motion", async () => {
+  const { initial } = monitoredSnapshot();
+  let finish!: (result: { data: AgentCenterSnapshot }) => void;
+  vi.mocked(readJson).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  try {
+    renderPage(initial);
+    const network = screen.getByRole("region", { name: "Live workflow" });
+    expect(network.getAttribute("data-live")).toBe("true");
+    visibility.mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    expect(network.getAttribute("data-live")).toBe("false");
+    expect(readJson).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    fireEvent(document, new Event("visibilitychange"));
+    expect(readJson).toHaveBeenCalledOnce();
+    expect(network.getAttribute("data-live")).toBe("false");
+    expect(screen.getByRole("button", { name: "1 Uploaded" })).toBeTruthy();
+    await act(async () => finish({ data: initial }));
+    await waitFor(() => expect(network.getAttribute("data-live")).toBe("true"));
+    expect(readJson).toHaveBeenCalledOnce();
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+it("refreshes the selected case and activity after a persisted page restore without dispatching commands", async () => {
+  const { initial } = monitoredSnapshot();
+  vi.mocked(readJson).mockResolvedValue({ data: { ...initial, selectedCase: oldCase } });
+  renderPage(initial);
+  selectCase();
+  await inspector().findByRole("heading", { name: oldCase.title });
+  vi.mocked(readJson).mockClear();
+  fireEvent(window, new PageTransitionEvent("pageshow", { persisted: false }));
+  expect(readJson).not.toHaveBeenCalled();
+  fireEvent(window, new PageTransitionEvent("pageshow", { persisted: true }));
+  await waitFor(() => expect(readJson).toHaveBeenCalledTimes(2));
+  expect(readJson).toHaveBeenCalledWith("ai-agent-center", { companyId: 1, branchId: 10, caseId: oldCase.id }, expect.any(AbortSignal));
+  expect(changeAgentControl).not.toHaveBeenCalled();
 });
 
 it("shows partial authorized telemetry in All branches and switches to the exact branch for controls", async () => {

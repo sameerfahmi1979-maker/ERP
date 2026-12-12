@@ -38,6 +38,7 @@ const monitorWorkers = [
 type MonitorHandoff = { caseId: string; eventId: string; from: MonitorLaneKey; to: MonitorLaneKey };
 type MonitorCase = ComponentProps<typeof AgentCenterLiveMonitor>["selectedCase"];
 type ScopeSelection = number | "company" | null;
+type ActivityReadData = AgentCenterSnapshot & { resumeVersion?: number };
 type CaseReadData = CaseReadSnapshot & {
   handoff: ReturnType<typeof getConfirmedHandoff>;
   monitor: Pick<Monitor, "selectedCase" | "selectedEvents"> | null;
@@ -172,6 +173,8 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   const [tab, setTab] = useState<InspectorTab>("activity");
   const [now, setNow] = useState(Date.parse(initial.confirmedAt));
   const [foreground, setForeground] = useState(true);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
+  const resumeVersion = useRef(0);
   const [motionEpoch, setMotionEpoch] = useState(0);
   const motionVersion = useRef(0);
   const branchPicker = useRef<HTMLSelectElement>(null);
@@ -210,10 +213,11 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
     staleTime: 0,
     refetchInterval: (current: { state: { error: unknown } }) => deniedRead(current.state.error) ? false as const : SAFE_REFRESH_MS,
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: "always" as const,
-    refetchOnReconnect: "always" as const,
+    // The restore handler also covers bfcache and fences pre-suspension responses.
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   };
-  const activityQuery = useQuery<AgentCenterSnapshot>({
+  const activityQuery = useQuery<ActivityReadData>({
     ...refresh,
     queryKey: activityKey,
     enabled: ownerMatches,
@@ -221,8 +225,9 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
     initialDataUpdatedAt: Date.parse(initial.confirmedAt),
     refetchOnMount: false,
     queryFn: async ({ signal }) => {
+      const atRequest = resumeVersion.current;
       const incoming = await readSnapshot({ search, outcome, monitorOutcome, offset }, signal);
-      return retainNewest(currentRead<AgentCenterSnapshot>(activityKey), incoming);
+      return retainNewest(currentRead<ActivityReadData>(activityKey), { ...incoming, resumeVersion: atRequest });
     },
   });
   const caseQuery = useQuery<CaseReadData>({
@@ -261,7 +266,8 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
     ? monitor?.canControl === true
     : !aggregate && monitor?.canControl !== false);
   const confirmedAt = view === "monitor" && monitor ? monitor.confirmedAt : snapshot?.confirmedAt;
-  const feed = classifyFeed(confirmedAt ?? null, now, activityQuery.isError);
+  const awaitingRefresh = !foreground || (snapshot?.resumeVersion ?? 0) !== resumeEpoch;
+  const feed = classifyFeed(confirmedAt ?? null, now, activityQuery.isError || awaitingRefresh);
   const branches = choices.find(choice => choice.id === companyId)?.branches ?? [];
   const companyRuntime = monitor?.scopeRuntimes?.find(scope => scope.branchId === null);
   const canSelectCompanyOnly = companyOnly || !!companyRuntime || snapshot?.canViewCompanyScope === true;
@@ -282,7 +288,7 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
   } : selectedCase ? { ...selectedCase, title: caseReference ?? selectedCase.title } : null;
   const activeAgent = selectedCase?.stage ?? agent;
   const lane = AGENTS.find(item => item.key === activeAgent)!;
-  const states = snapshot ? agentStates(snapshot) : {};
+  const states = snapshot && feed === "live" ? agentStates(snapshot) : {};
   const moduleAgents = agentsInModule(module, AGENTS);
   const runtimeLanes = monitorWorkers.map(worker => {
     const runtime = monitor?.runtimes.find(item => item.stage === worker.stage);
@@ -292,7 +298,9 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
     });
     const lane: MonitorLane = {
       key: worker.key,
-      ...(aggregate && monitor?.scopeRuntimes
+      ...(monitor && (awaitingRefresh || classifyFeed(monitor.confirmedAt, now, activityQuery.isError) !== "live")
+        ? { label: "Last confirmed", status: "stale" as const }
+        : aggregate && monitor?.scopeRuntimes
         ? aggregateMonitorState(scopedRuntimes.map(scope => scope.runtime))
         : monitorState(runtime)),
     };
@@ -308,20 +316,32 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
 
   useEffect(() => {
     const clock = window.setInterval(() => setNow(Date.now()), 1000);
-    function resynchronize() {
+    function resynchronize(event: Event) {
+      if (event.type === "pageshow" && !(event as PageTransitionEvent).persisted) return;
+      const visible = document.visibilityState === "visible" && event.type !== "offline" && navigator.onLine;
       motionVersion.current += 1;
       setMotionEpoch(motionVersion.current);
       setNow(Date.now());
-      setForeground(document.visibilityState === "visible");
+      setForeground(visible);
+      if (!visible || !ownerMatches || denied || !cache?.admits(seedOwner)) return;
+      setResumeEpoch(++resumeVersion.current);
+      void queryClient.refetchQueries({
+        type: "active", queryKey: [NAMESPACE, cache.generation, companyId, scopeSelection],
+        predicate: query => !deniedRead(query.state.error),
+      });
     }
     document.addEventListener("visibilitychange", resynchronize);
     window.addEventListener("online", resynchronize);
+    window.addEventListener("offline", resynchronize);
+    window.addEventListener("pageshow", resynchronize);
     return () => {
       window.clearInterval(clock);
       document.removeEventListener("visibilitychange", resynchronize);
       window.removeEventListener("online", resynchronize);
+      window.removeEventListener("offline", resynchronize);
+      window.removeEventListener("pageshow", resynchronize);
     };
-  }, []);
+  }, [cache, companyId, denied, ownerMatches, queryClient, scopeSelection, seedOwner]);
 
   function clearScopeSelection() {
     clearCaseSelection();

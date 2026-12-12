@@ -29,6 +29,8 @@ type MonitorCase = Pick<AgentCenterCase, "id" | "title" | "updatedAt"> & {
   status: AgentCenterCase["status"] | "duplicate_skipped" | "held" | "renewed" | "closed";
 };
 type Props = {
+  monitor?: Pick<AgentCenterMonitor, "events" | "runtimes"> | null;
+  aggregate?: boolean;
   lanes: readonly MonitorLane[];
   selectedAgent?: MonitorLaneKey;
   selectedCase: MonitorCase | null;
@@ -123,7 +125,57 @@ function isSuspended(status: MonitorLane["status"] | undefined) {
   return status === undefined || ["paused", "off", "offline", "stale", "degraded", "unavailable"].includes(status);
 }
 
+const workerStages = {
+  intake: "intake", extraction: "ai_fill", validation: "review", renewal: "lifecycle",
+} as const;
+const activityNames = {
+  discovered: "Discovered", pending: "Queued", processing: "Started", retry: "Retry queued",
+  blocked: "Held", completed: "Completed", superseded: "Superseded",
+};
+const activityClock = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Dubai", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+function workTime(value: string | null) {
+  return value ? <time dateTime={value}>{activityClock.format(new Date(value))} GST</time> : "Unavailable";
+}
+
+function AgentStats({ route, monitor, isLive, aggregate }: {
+  route: (typeof ROUTES)[number] & { state: MonitorLane | undefined };
+  monitor: NonNullable<Props["monitor"]>;
+  isLive: boolean;
+  aggregate: boolean;
+}) {
+  const stage = workerStages[route.key];
+  // All-branch responses can include partial scope coverage. Never present one worker's
+  // timestamp or queue as a company-wide measurement.
+  const runtime = aggregate ? undefined : monitor.runtimes.find(worker => worker.stage === stage);
+  const bound = runtime && runtime.heartbeatStatus !== "unbound";
+  const current = isLive && runtime?.heartbeatStatus === "online" && runtime.heartbeatAt &&
+    !isSuspended(route.state?.status);
+  const events = Array.from(new Map(monitor.events.filter(event => event.stage === stage)
+    .map(event => [event.id, event])).values());
+  const latest = events.sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))[0];
+  const completed = events.filter(event => event.kind === "completed" && event.outcome !== "failed").length;
+  const failed = events.filter(event => event.outcome === "failed").length;
+  const activity = latest?.outcome === "failed" ? "Failed" : latest && activityNames[latest.kind];
+
+  return <div className="ac-live-monitor-progress" role="group" aria-label={`${route.name} statistics`}>
+    <strong>{route.name} · {isLive ? route.state?.label ?? "Status unavailable" : "Last confirmed"}</strong>
+    {bound && <>
+      <span>Processing {current ? runtime.queue.running : "—"} · Pending {runtime.queue.waiting} · Exceptions {runtime.queue.held}</span>
+      <span>Heartbeat {workTime(runtime.heartbeatAt)} · Last successful cycle {workTime(
+        runtime.lastRunStatus === "completed" ? runtime.lastRunAt : null,
+      )}</span>
+    </>}
+    {aggregate && <span>Select a branch for its queue and heartbeat.</span>}
+    <span>Activity on this page · {completed} completed · {failed} failed</span>
+    {latest && <span>Latest on this page · {activity} · {workTime(latest.occurredAt)}</span>}
+  </div>;
+}
+
 export function AgentCenterLiveMonitor({
+  monitor, aggregate = false,
   lanes, selectedAgent, selectedCase, measurement = null, scopeCounts, handoff, isLive, onSelectLane, onSelectCase,
 }: Props) {
   const instanceId = useId();
@@ -143,6 +195,7 @@ export function AgentCenterLiveMonitor({
     ...route,
     state: lanes.find(lane => lane.key === route.key),
   }));
+  const selectedRoute = orderedLanes.find(lane => lane.key === selectedAgent);
   const running = orderedLanes.reduce((mask, lane, index) =>
     lane.state?.status === "running" ? mask | 1 << index : mask, 0);
   const workingWithoutMeasurement = isLive && scopeCounts && orderedLanes.some(lane =>
@@ -298,6 +351,7 @@ export function AgentCenterLiveMonitor({
         </ul>
       </div>
       <div className="ac-live-monitor-footer">
+        {monitor && selectedRoute && <AgentStats monitor={monitor} route={selectedRoute} isLive={isLive} aggregate={aggregate} />}
         <div className="ac-live-monitor-case">
           <FileText size={18} aria-hidden="true" />
           {selectedCase ? <div>
@@ -305,7 +359,8 @@ export function AgentCenterLiveMonitor({
               ? <button type="button" onClick={() => onSelectCase(selectedCase.id)}>{selectedCase.title}</button>
               : <strong>{selectedCase.title}</strong>}
             <p role="status">
-              {MONITOR_CASE_STATUS[selectedCase.status]} · <time dateTime={selectedCase.updatedAt}>{dubaiTime(selectedCase.updatedAt)} GST</time>
+              {caseStatus === "running" && (!isLive || isSuspended(caseRoute?.state?.status))
+                ? "Last reported running" : MONITOR_CASE_STATUS[selectedCase.status]} · <time dateTime={selectedCase.updatedAt}>{dubaiTime(selectedCase.updatedAt)} GST</time>
             </p>
             {caseRoute && (inProgress || isHeld) && <p>Current step · {caseRoute.name}</p>}
           </div> : <p>Select a case to follow its progress.</p>}

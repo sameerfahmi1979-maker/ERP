@@ -20,6 +20,7 @@ type ErpShellProps = {
   /** ERP USERS.4 — permission codes for sidebar filtering */
   permissionCodes?: string[];
   globalPermissionCodes?: string[];
+  approvalInboxAllowed?: boolean;
   /** ERP USERS.4 — true for system_admin and group_admin (bypass all sidebar permission checks) */
   isGlobalAdmin?: boolean;
   /** BRANDING.2 — tenant-global app shell branding */
@@ -33,6 +34,7 @@ export function ErpShell({
   email,
   permissionCodes = [],
   globalPermissionCodes = [],
+  approvalInboxAllowed,
   isGlobalAdmin = false,
   appBranding,
 }: ErpShellProps) {
@@ -47,7 +49,7 @@ export function ErpShell({
     // WorkspaceDraftProvider must wrap WorkspaceProvider so it can consume the draft
     // store context to clear drafts on tab close.
     <WorkspaceUiMemoryProvider key={principalId} principalId={principalId}><WorkspaceDraftProvider key={principalId}>
-      <WorkspaceProvider defaultRoute={defaultRoute} principalId={principalId} canRestoreRoute={route => canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes)}>
+      <WorkspaceProvider defaultRoute={defaultRoute} principalId={principalId} canRestoreRoute={route => canAccessRoute(route, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed)}>
         <RealtimeProvider>
           <div className="algt-shell">
             <a className="algt-skip-link" href="#erp-main-content">Skip to content</a>
@@ -62,6 +64,7 @@ export function ErpShell({
               email={email}
               permissionCodes={permissionCodes}
               globalPermissionCodes={globalPermissionCodes}
+              approvalInboxAllowed={approvalInboxAllowed}
               isGlobalAdmin={isGlobalAdmin}
               appBranding={appBranding}
             />
@@ -70,6 +73,7 @@ export function ErpShell({
               <DialogContent className="algt-mobile-nav max-w-none w-full p-0 gap-0 rounded-none translate-x-0 translate-y-0 left-0 top-0 h-dvh">
                 <DialogTitle className="p-4 border-b">Navigation</DialogTitle>
                 <AppSidebar collapsed={false} onToggle={() => setMobileNavigation(false)}
+                  approvalInboxAllowed={approvalInboxAllowed}
                   onNavigate={() => setMobileNavigation(false)} displayName={displayName} email={email}
                   permissionCodes={permissionCodes} globalPermissionCodes={globalPermissionCodes} isGlobalAdmin={isGlobalAdmin} appBranding={appBranding} />
               </DialogContent>

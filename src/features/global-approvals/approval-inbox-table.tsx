@@ -1,15 +1,14 @@
 "use client";
 
-import { useRef, useState, useTransition } from "react";
+import { useLayoutEffect, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { toast } from "sonner";
 import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
-import { hasAssignmentInScope } from "@/lib/rbac/scope";
 import type { AuthContext } from "@/lib/rbac/check";
-import type { ApprovalInboxResult, ApprovalItem } from "@/lib/global-approvals/inbox";
+import { fleetReviewAccess, type ApprovalInboxResult, type ApprovalItem } from "@/lib/global-approvals/inbox";
 import { useReadCacheOwner, type ReadCacheIdentity } from "@/components/layout/read-cache-boundary";
 import { ERPDataTable } from "@/components/erp/table/erp-data-table";
 import { Button } from "@/components/ui/button";
@@ -41,13 +40,17 @@ export function InboxRefresh() {
   </Button>;
 }
 
-function DocumentReview({ auth, target, close, completed }: {
+function DocumentReview({ auth, target, close, completed, blocked, onDenied }: {
   auth: AuthContext; target: DocumentTarget; close: () => void; completed: () => void;
+  blocked: boolean; onDenied: () => void;
 }) {
   const [decision, setDecision] = useState<Decision | null>(null);
   const state = useDmsApprovalState(auth, target.documentId);
   const current = state.data?.record;
-  const matches = state.ready && !state.denied && !state.busy && current?.currentApprovalId === target.approvalId
+  const denied = state.denied || blocked;
+  // Retire the worklist before paint while keeping the reviewer's own notes mounted.
+  useLayoutEffect(() => { if (state.denied && !blocked) onDenied(); }, [state.denied, blocked, onDenied]);
+  const matches = state.ready && !denied && !state.busy && current?.currentApprovalId === target.approvalId
     && current.documentId === target.documentId && current.approvalStatus === "pending_approval";
   const allowed = (action: Decision) => matches && current?.selfApprovalBlocked === false
     && (action === "approve" ? current?.canApprove : current?.canReject) === true;
@@ -56,7 +59,7 @@ function DocumentReview({ auth, target, close, completed }: {
       <h3 className="font-medium">Document review</h3>
       <Button type="button" variant="outline" size="sm" disabled={!!decision} onClick={close}>Close review</Button>
     </div>
-    {state.denied ? <p role="alert">You no longer have access to this review. Close it and refresh the inbox.</p>
+    {denied ? <p role="alert">You no longer have access to this review. Close it and refresh the inbox.</p>
       : state.busy ? <p role="status">Checking the current approval step…</p>
       : state.error ? <p role="alert">The review could not be loaded. <Button type="button" size="sm" variant="outline" onClick={state.retry}>Retry review</Button></p>
       : !matches || !current ? (
@@ -80,7 +83,7 @@ function DocumentReview({ auth, target, close, completed }: {
     {decision && <DmsApprovalActionDialog open authContext={auth} mode={decision} documentId={target.documentId}
       approvalId={target.approvalId} canConfirm={allowed(decision)} isActionCurrent={state.isCurrent}
       onOpenChange={open => { if (!open) setDecision(null); }} onSuccess={completed}
-      onRefreshStatus={state.retry} statusRefreshing={state.busy} statusRefreshDisabled={state.denied || state.invalid} />}
+      onRefreshStatus={state.retry} statusRefreshing={state.busy} statusRefreshDisabled={denied || state.invalid} />}
   </section>;
 }
 
@@ -93,12 +96,7 @@ export function ApprovalInboxTable(props: Props) {
 // Fleet decisions stay in the owning transaction. These links expose no
 // records or counts. The native review rechecks both endpoints and revisions.
 function FleetReviews({ auth }: { auth: AuthContext }) {
-  const has = (...codes: string[]) => auth.roleAssignments?.some(a => a.ownerCompanyId !== null &&
-    hasAssignmentInScope(auth, a.ownerCompanyId, a.branchId, grant =>
-      grant === a && codes.every(code => grant.permissionCodes.includes(code))));
-  const loans = has("fleet.assets.view", "fleet.custody.approve") || has("fleet.assets.view", "integrated.custody.transfer");
-  const dispatch = has("fleet.operations.view", "fleet.operations.approve");
-  const rental = has("fleet.operations.view", "fleet.operations.approve", "fleet.operations.commercial");
+  const { loans, dispatch, rental } = fleetReviewAccess(auth);
   if (!loans && !dispatch) return null;
   return <nav aria-label="Fleet reviews" className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
     <span>Review separately in Fleet</span>
@@ -166,7 +164,7 @@ function InboxSession({ auth, identity, result }: Props) {
   const current = () => !denied && !pending && owner?.admits(identity) === true;
   const refresh = () => start(() => router.refresh());
   const close = () => setOpened(null);
-  if (denied) return <div role="alert"><p>Access to this request changed.</p><InboxRefresh /></div>;
+  if (denied && selected?.kind !== "document") return <div role="alert"><p>Access to this request changed.</p><InboxRefresh /></div>;
   const columns: ColumnDef<ApprovalItem>[] = [
     { accessorKey: "area", header: "Workflow", size: 150, meta: { filter: { type: "text" } } },
     { accessorKey: "reference", header: "Reference", size: 170, enableHiding: false },
@@ -196,14 +194,14 @@ function InboxSession({ auth, identity, result }: Props) {
       } },
   ];
   return <div className="space-y-3">
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    {!denied && <div className="flex flex-wrap items-center justify-between gap-2">
       <p role="status" className="text-sm">{result.items.length} {result.warnings.length ? "verified items loaded" : "pending reviews"}</p>
       <Button size="sm" type="button" variant="outline" disabled={!!opened || pending} onClick={refresh}>
         {pending ? "Refreshing…" : "Refresh inbox"}
       </Button>
-    </div>
-    <FleetReviews auth={auth} />
-    {result.warnings.length > 0 && <div role="alert" className="space-y-1 rounded-md border p-3 text-sm">
+    </div>}
+    {!denied && <FleetReviews auth={auth} />}
+    {!denied && result.warnings.length > 0 && <div role="alert" className="space-y-1 rounded-md border p-3 text-sm">
       <p>The inbox is incomplete. Only verified reviews are shown.</p>
       {result.warnings.map(warning => <p key={warning.href}>
         {warning.reason === "denied" ? warning.label : <Link href={warning.href} className={link} prefetch={false}>{warning.label}</Link>}
@@ -215,6 +213,7 @@ function InboxSession({ auth, identity, result }: Props) {
       : <FirstLeaveReview key={selected.token} target={selected} title={item?.title ?? ""} current={current}
           close={close} complete={() => { toast.success("First vote recorded. Awaiting independent review."); refresh(); }} />)}
     {selected?.kind === "document" && <DocumentReview key={opened?.id} target={selected} auth={auth} close={close}
+      blocked={denied} onDenied={() => setDeniedResult(result)}
       completed={() => { invalidateDmsApprovalOutcome(client, selected.documentId); close(); refresh(); }} />}
     {selected?.kind === "employee" && opened?.action && <HrRecordEditor kind="approval" employeeId={selected.employeeId}
       authContext={auth} target={{ id: selected.requestId, action: opened.action }}
@@ -238,9 +237,9 @@ function InboxSession({ auth, identity, result }: Props) {
         refresh();
       }} />}
     {opened && !selected && <p role="status">The request changed. <Button type="button" onClick={close}>Return to inbox</Button></p>}
-    <ERPDataTable presentation="worklist" tableId="global-approvals.inbox" resultsLabel="Approval requests"
+    {!denied && <ERPDataTable presentation="worklist" tableId="global-approvals.inbox" resultsLabel="Approval requests"
       columns={columns} data={result.items} enablePreferences={false} enableRowSelection={false} isLoading={pending}
       searchPlaceholder="Search loaded approvals…" emptyMessage={result.warnings.length
-        ? "No matching items in the verified results." : "No pending approvals match this view."} />
+        ? "No matching items in the verified results." : "No pending approvals match this view."} />}
   </div>;
 }

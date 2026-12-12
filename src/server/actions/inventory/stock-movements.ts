@@ -14,6 +14,27 @@ import { fuelAssetList, fuelWorkspace, stockMovement, supplyActionQueue, supplyA
 const command = { setup: "t11_supply_setup", stock: "t11_stock_command",
   purchase: "t11_purchase_command", fuel: "t11_fuel_command" } as const;
 
+function supplyFailure(family: keyof typeof command, code: string, message: string) {
+  if (family === "purchase" && code === "PT409") {
+    switch (message) {
+      case "missing_material_fact":
+      case "Commitment review requires a priced basis and a completed policy decision":
+        return "This purchase is on hold. Obtain pricing and the required policy decision before making a financial commitment.";
+      case "Independent pending review required":
+        return "Choose a pending purchase line prepared by another person.";
+      case "Choose your uncorrected returned purchase line":
+        return "Select one of your returned lines that still needs correction.";
+      case "This purchase line is closed":
+      case "Purchase line unavailable":
+        return "This purchase line is unavailable. Refresh the queue and select a pending line.";
+    }
+  }
+  if (code === "42501") return "Check your permission for this action in the selected branch.";
+  if (code === "22023") return "Check the selected record, quantities and required references.";
+  if (code === "PT409" || code === "P0409") return "Refresh the workspace and check the current record and previous decisions before saving.";
+  return null;
+}
+
 async function read<T>(rpc: string, args: Record<string, unknown>, contract: z.ZodType<T>) {
   try {
     if (!canUseApplication(await getAuthContext())) return null;
@@ -97,12 +118,10 @@ export async function saveSupplyAction(request: unknown): Promise<OperationsComm
     const { data: raw, error } = await client.rpc(rpc, args);
     if (error) {
       logger.warn("Supply action failed", { family, action, code: error.code });
-      if (family === "purchase" && error.code === "PT409" && error.message === "missing_material_fact") {
-        return { ok: false, uncertain: false, error: "This purchase is on hold. The approval policy requires information unavailable on a quantity-only line." };
-      }
-      const expected = ["42501", "PT409", "P0409", "22023"].includes(error.code);
+      const expected = supplyFailure(family, error.code, error.message);
+      if (expected) return { ok: false, uncertain: false, error: expected };
       const validation = ["23505", "23514", "23502", "22P02", "22003", "22007", "22008"].includes(error.code);
-      return { ok: false, uncertain: !expected && !validation, error: expected ? error.message :
+      return { ok: false, uncertain: !validation, error:
         validation ? "Check for invalid fields or an existing reference." : "The save could not be confirmed. Retry with the same details." };
     }
     const result = supplyActionReceipt.safeParse(raw);

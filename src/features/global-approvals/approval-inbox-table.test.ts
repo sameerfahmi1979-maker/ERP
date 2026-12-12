@@ -90,6 +90,22 @@ it("uses the native assignment change and refreshes only after its confirmation"
   expect(mocks.refresh).toHaveBeenCalledOnce();
 });
 
+it("removes the old document reference on denial while keeping the same disabled draft mounted", () => {
+  const view = inbox();
+  const { rerender } = render(view);
+  click("Review document");
+  click("Approve");
+  const confirm = screen.getByRole("button", { name: "Confirm step 45" }) as HTMLButtonElement;
+  mocks.read.mockReturnValue({ ...state(45), ready: false, denied: true, data: undefined });
+  rerender(createElement(ApprovalInboxTable, view.props));
+  expect(screen.queryByText("DMS-TEST")).toBeNull();
+  expect(screen.queryByText("Native routing 10")).toBeNull();
+  expect(screen.getByRole("button", { name: "Confirm step 45" })).toBe(confirm);
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(mocks.saved).not.toHaveBeenCalled();
+});
+
 it("offers only the authorized HR decision and opens its original request", () => {
   render(inbox([{ ...documentItem, id: "employee/8", target: {
     kind: "employee", employeeId: 24, requestId: 8, revision: 2, approve: false, reject: true,

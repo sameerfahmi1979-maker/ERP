@@ -436,9 +436,10 @@ function canUserSeeItem(
   permissionCodes: string[],
   isGlobalAdmin: boolean,
   globalPermissionCodes: string[] = [],
+  approvalInboxAllowed?: boolean,
 ): boolean {
   if (item.disabled) return isGlobalAdmin;
-  return canAccessRoute(item.path, permissionCodes, isGlobalAdmin, globalPermissionCodes);
+  return canAccessRoute(item.path, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed);
 }
 
 // ??? Animated collapse wrapper ????????????????????????????????????????????????
@@ -464,6 +465,7 @@ interface AppSidebarProps {
   /** ERP USERS.4 ? permission codes for sidebar filtering */
   permissionCodes?: string[];
   globalPermissionCodes?: string[];
+  approvalInboxAllowed?: boolean;
   /** ERP USERS.4 ? true for system_admin / group_admin (bypass all checks) */
   isGlobalAdmin?: boolean;
   /** BRANDING.2 â€” tenant-global app shell branding */
@@ -478,6 +480,7 @@ export function AppSidebar({
   email,
   permissionCodes = [],
   globalPermissionCodes = [],
+  approvalInboxAllowed,
   isGlobalAdmin = false,
   appBranding,
 }: AppSidebarProps) {
@@ -767,11 +770,11 @@ export function AppSidebar({
                  // ERP USERS.4 - Apply permission filter first, then search filter
                  const visibleDirectItems = section.children
                    .filter((c) => !isSubSection(c))
-                   .filter((c) => canUserSeeItem(c as NavItem, permissionCodes, isGlobalAdmin, globalPermissionCodes))
+                   .filter((c) => canUserSeeItem(c as NavItem, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed))
                    .filter((c) => !isFiltering || (c as NavItem).label.toLowerCase().includes(q)) as NavItem[];
                  const visibleSubSections = section.children
                    .filter(isSubSection)
-                   .map((s) => ({ ...s, items: s.items.filter((item) => canUserSeeItem(item, permissionCodes, isGlobalAdmin, globalPermissionCodes)) }))
+                   .map((s) => ({ ...s, items: s.items.filter((item) => canUserSeeItem(item, permissionCodes, isGlobalAdmin, globalPermissionCodes, approvalInboxAllowed)) }))
                    .filter((s) => s.items.length > 0)
                    .filter((s) => !isFiltering || s.items.some((i) => i.label.toLowerCase().includes(q)));
 

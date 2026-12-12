@@ -33,6 +33,8 @@ export interface MultiSelectComboboxProps {
   values: (string | number)[];
   onValuesChange: (values: (string | number)[]) => void;
   options: MultiSelectOption[];
+  ariaLabel?: string;
+  required?: boolean;
   placeholder?: string;
   searchPlaceholder?: string;
   loading?: boolean;
@@ -45,6 +47,8 @@ export function MultiSelectCombobox({
   values,
   onValuesChange,
   options,
+  ariaLabel,
+  required,
   placeholder = "Select...",
   searchPlaceholder = "Search...",
   loading = false,
@@ -102,6 +106,9 @@ export function MultiSelectCombobox({
         <PopoverTrigger asChild>
           <button
             type="button"
+            aria-label={ariaLabel}
+            data-workspace-required={required}
+            data-workspace-empty={required ? values.length === 0 : undefined}
             disabled={disabled || loading}
             className={cn(
               "inline-flex h-9 w-full items-center justify-between rounded-lg border bg-background px-3 text-sm",

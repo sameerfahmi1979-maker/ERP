@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { WorkQueuePage, WorkQueueScope } from "@/lib/operations/work-queue-contract";
 import { canViewApprovalInbox, orderApprovals, type ApprovalItem } from "@/lib/global-approvals/inbox";
+import { canAccessRoute } from "@/lib/rbac/route-access-registry";
 import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
 import { readApprovalInbox } from "./global-approval-inbox";
 import { eligibleKinds, readWorkflowItem } from "./global-approval-workflows";
@@ -53,6 +54,33 @@ const request = { id: 1, employee_id: 45, request_status: "pending", approval_ty
 beforeEach(() => { vi.resetAllMocks(); });
 
 describe("current user's consolidated approvals", () => {
+  it.each([
+    ["fleet.operations.view", "fleet.operations.approve"],
+    ["fleet.assets.view", "fleet.custody.approve"],
+    ["fleet.assets.view", "integrated.custody.transfer"],
+  ])("admits a Fleet-only reviewer with %s and %s together without reading other queues", async (view, approve) => {
+    const ctx = actor(view, approve);
+    const assignment = ctx.roleAssignments![0];
+    expect(canAccessRoute("/admin/global-approvals", [view], false)).toBe(false);
+    expect(canAccessRoute("/admin/global-approvals", ctx.permissionCodes, false)).toBe(true);
+    const split = { ...ctx, roleAssignments: [
+      { ...assignment, permissionCodes: [view] },
+      { ...assignment, permissionCodes: [approve], branchId: 23 },
+    ] };
+    expect(canViewApprovalInbox(split)).toBe(false);
+    expect(canAccessRoute("/admin/global-approvals?tab=inbox", split.permissionCodes, false, [], canViewApprovalInbox(split))).toBe(false);
+    expect(canAccessRoute("/admin/global-approvals", ctx.permissionCodes, false, [], canViewApprovalInbox(ctx))).toBe(true);
+    expect(canViewApprovalInbox({ ...ctx, roleAssignments: [
+      { ...assignment, ownerCompanyId: null, branchId: null },
+    ] })).toBe(false);
+    mocks.auth.mockResolvedValueOnce(ctx).mockResolvedValueOnce(actor(view));
+    expect(await readApprovalInbox(ctx)).toEqual({ items: [], warnings: [] });
+    expect(await readApprovalInbox(ctx)).toBeNull();
+    for (const read of [mocks.documents, mocks.hr, mocks.time, mocks.scopes, mocks.queue, mocks.rpc]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
   it("denies ungranted, inactive and forced-change users before reading queues", async () => {
     const context = actor("dms.approvals.act");
     expect(canViewApprovalInbox(actor("hr.actions.view"))).toBe(false);

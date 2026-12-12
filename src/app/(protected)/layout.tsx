@@ -7,6 +7,7 @@ import { ReadCacheBoundary } from "@/components/layout/read-cache-boundary";
 import { readScopeVersion } from "@/lib/reads/scope-version";
 import { sessionFingerprint } from "@/features/messages/session-fingerprint";
 import { getRenderAuthContext } from "@/server/reads/render-auth-context";
+import { canViewApprovalInbox } from "@/lib/global-approvals/inbox";
 
 export const dynamic = "force-dynamic";
 
@@ -47,6 +48,7 @@ export default async function ProtectedLayout({
           email={ctx.email}
           permissionCodes={ctx.permissionCodes}
           globalPermissionCodes={ctx.globalPermissionCodes}
+          approvalInboxAllowed={canViewApprovalInbox(ctx)}
           isGlobalAdmin={globalAdmin}
           appBranding={appBranding}
         >

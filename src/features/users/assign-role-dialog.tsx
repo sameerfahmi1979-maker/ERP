@@ -3,12 +3,14 @@
 import { useState, useMemo } from "react";
 import { ERPChildDialogForm } from "@/components/erp/erp-child-dialog-form";
 import { ERPCombobox } from "@/components/erp/combobox";
+import { MultiSelectCombobox } from "@/components/erp/multi-select-combobox";
 import { ShieldCheck, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 import type { UserDirectoryRecord, UserRoleOption } from "@/server/queries/users";
 import type { UserCompanyOption, UserBranchOption } from "@/lib/users/scope-options";
 import { assignRoleToUser } from "@/server/actions/users";
+import { assignRoleToBranches } from "@/server/actions/users/branch-assignments";
 import { administratorScope, administratorRoleLabel, administratorAccessSummary, assignmentScopeError } from "@/lib/rbac/administrator-policy";
 import { RequiredLabel } from "@/components/erp/required-label";
 import { assignmentLocation } from "./assignment-summary";
@@ -52,11 +54,13 @@ function AssignRoleDialogFields({
 }: AssignRoleDialogProps) {
   const router = useRouter();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [reviewRoleId, setReviewRoleId] = useState<string>();
   const [addAnotherScope, setAddAnotherScope] = useState(false);
   const [selectedScope, setSelectedScope] = useState<"global" | "company" | "branch" | "">("");
   const [roleId, setRoleId] = useState<string>("");
   const [ownerCompanyId, setOwnerCompanyId] = useState("");
-  const [branchId, setBranchId] = useState("");
+  const [branchIds, setBranchIds] = useState<string[]>([]);
 
   const assignableRoles = useMemo(() => filterAssignableRoles(roles).filter(r => canAssignGlobal || !["system_admin","group_admin","company_admin"].includes(r.role_code)), [roles, canAssignGlobal]);
 
@@ -81,21 +85,42 @@ function AssignRoleDialogFields({
     [companies],
   );
 
-  const branchOptions = useMemo(
-    () => filteredBranches.map((b) => ({ value: String(b.id), label: `${b.branch_name_en}${b.branch_code ? ` (${b.branch_code})` : ""}` })),
-    [filteredBranches],
-  );
+  const branchOptions = useMemo(() => {
+    const labels = filteredBranches.map(b => `${b.branch_name_en}${b.branch_code ? ` (${b.branch_code})` : ""}`);
+    const counts = new Map<string, number>();
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+    return filteredBranches.map(({ id }, index) => ({
+      value: String(id),
+      label: counts.get(labels[index]) === 1 ? labels[index] : `${labels[index]} · #${id}`,
+    }));
+  }, [filteredBranches]);
 
   // Detect high-privilege role selection
   const selectedRole = assignableRoles.find((r) => String(r.id) === roleId);
   const isHighPrivilege = selectedRole && HIGH_PRIVILEGE_ROLE_CODES.has(selectedRole.role_code);
-  const location = !selectedScope ? "Choose a scope" : assignmentLocation(selectedScope,
-    companyOptions.find(company => company.value === ownerCompanyId)?.label,
-    branchOptions.find(branch => branch.value === branchId)?.label,
-  );
+  const company = companyOptions.find(option => option.value === ownerCompanyId);
+  const companyId = selectedScope === "global" ? null : Number(ownerCompanyId);
+  // Preview only. The native grant checks also inspect current role permissions.
+  const individualReview = isHighPrivilege || roleId === reviewRoleId ||
+    user.owner_company_id !== companyId || user.branch_id != null;
+  const batch = selectedScope === "branch" && branchIds.length > 1;
+  const multiSelect = batch || (!!company && !individualReview && branchOptions.length > 1);
+  const preview = branchIds.map(id => {
+    const option = branchOptions.find(branch => branch.value === id);
+    const assigned = user.roles?.some(row => row.role_id === selectedRole?.id &&
+      row.owner_company_id === companyId && row.branch_id === Number(id));
+    return {
+      id,
+      location: assignmentLocation("branch", company?.label, option?.label ?? "Branch unavailable"),
+      issue: !option ? "Select an available branch" : assigned ? "Already assigned" : null,
+    };
+  });
+  const location = !selectedScope ? "Choose a scope" : batch
+    ? `${company?.label} · ${branchIds.length} branches`
+    : preview[0]?.location ?? assignmentLocation(selectedScope, company?.label);
 
   const handleFormSubmit = async () => {
-    if (isSubmitting) return;
+    if (isSubmitting || unconfirmed) return;
     if (!selectedRole) {
       toast.error("Please select a role");
       return;
@@ -108,47 +133,59 @@ function AssignRoleDialogFields({
       toast.error("Please select an organization for the role scope");
       return;
     }
-    if (selectedScope === "branch" && !branchId) {
+    if (selectedScope === "branch" && !branchIds.length) {
       toast.error("Please select a branch for the role scope");
       return;
     }
-    if (selectedScope !== 'global' && !companies.some(c => String(c.id) === ownerCompanyId)) { toast.error('Choose an available company.'); return; }
-    if (selectedScope === 'branch' && !filteredBranches.some(b => String(b.id) === branchId)) { toast.error('Choose a branch belonging to the selected company.'); return; }
-    const shapeError = assignmentScopeError(selectedRole?.role_code ?? '', selectedScope === 'global' ? null : Number(ownerCompanyId), selectedScope === 'branch' ? Number(branchId) : null);
-    if (shapeError) { toast.error(shapeError); return; }
-    const data = {
-      user_profile_id: user.id,
-      role_id: parseInt(roleId, 10),
-      owner_company_id: selectedScope === "global" ? null : parseInt(ownerCompanyId, 10) || null,
-      branch_id: selectedScope === "branch" ? parseInt(branchId, 10) || null : null,
-      is_active: true,
-    };
-    if (user.roles?.some(row => row.role_id === data.role_id &&
-        row.owner_company_id === data.owner_company_id && row.branch_id === data.branch_id)) {
+    if (selectedScope !== "global" && !company) { toast.error("Choose an available company."); return; }
+    if (batch && individualReview) { toast.error("Submit each branch separately for review."); return; }
+    if (branchIds.length > 50 || new Set(branchIds).size !== branchIds.length) {
+      toast.error("Select up to 50 distinct branches.");
+      return;
+    }
+    if (preview.some(row => row.issue)) {
+      toast.error("Remove unavailable or already assigned branches before saving.");
+      return;
+    }
+    for (const branch of selectedScope === "branch" ? branchIds.map(Number) : [null]) {
+      const shapeError = assignmentScopeError(selectedRole.role_code, companyId, branch);
+      if (shapeError) { toast.error(shapeError); return; }
+    }
+    if (selectedScope !== "branch" && user.roles?.some(row => row.role_id === selectedRole.id &&
+        row.owner_company_id === companyId && row.branch_id === null)) {
       toast.error("This role is already assigned at the selected scope.");
       return;
     }
     setIsSubmitting(true);
     try {
-      const result = await assignRoleToUser(data);
+      const target = { user_profile_id: user.id, role_id: selectedRole.id };
+      const result = batch
+        ? await assignRoleToBranches({ ...target, owner_company_id: Number(ownerCompanyId), branch_ids: branchIds.map(Number) })
+        : await assignRoleToUser({
+            ...target, owner_company_id: companyId,
+            branch_id: selectedScope === "branch" ? Number(branchIds[0]) : null, is_active: true,
+          });
       if (result.pendingReview) {
         toast.info("Role request submitted for independent review. Access has not changed.");
         onOpenChange(false);
       } else if (result.success) {
         toast.success(`Assigned ${administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)} · ${location}`);
         if (result.warning) toast.warning(result.warning);
-        onSaved?.();
-        if (addAnotherScope && selectedScope !== 'global') { setOwnerCompanyId(''); setBranchId(''); }
+        if (addAnotherScope && selectedScope !== 'global') { setOwnerCompanyId(''); setBranchIds([]); }
         else onOpenChange(false);
         try {
+          onSaved?.();
           router.refresh();
         } catch {
           toast.warning("Role assigned. Reload this user to see the assignment.");
         }
       } else {
+        if ("reason" in result && result.reason === "unconfirmed") setUnconfirmed(true);
+        if ("reason" in result && result.reason === "review_required") setReviewRoleId(roleId);
         toast.error(result.error || "Failed to assign role");
       }
     } catch {
+      if (batch) setUnconfirmed(true);
       toast.error("Assignment unconfirmed. Reload this user before retrying.");
     } finally {
       setIsSubmitting(false);
@@ -166,7 +203,8 @@ function AssignRoleDialogFields({
       size="sm"
       isSubmitting={isSubmitting}
       onSubmit={handleFormSubmit}
-      submitLabel="Assign Role"
+      submitDisabled={unconfirmed || (batch && individualReview)}
+      submitLabel={batch ? `Assign to ${branchIds.length} branches` : "Assign Role"}
     >
       <div className="space-y-4">
         {selectedScope && selectedScope !== 'global' && <label className="flex items-center gap-2 text-sm">
@@ -195,7 +233,7 @@ function AssignRoleDialogFields({
               const nextRole = assignableRoles.find(r => String(r.id) === nextRoleId);
               setSelectedScope(administratorScope(nextRole?.role_code ?? "") ?? "");
               setOwnerCompanyId("");
-              setBranchId("");
+              setBranchIds([]);
               setAddAnotherScope(false);
             }}
             options={roleOptions}
@@ -217,7 +255,7 @@ function AssignRoleDialogFields({
               if (v === selectedScope || (v === "global" && !canAssignGlobal)) return;
               setSelectedScope(v);
               setOwnerCompanyId("");
-              setBranchId("");
+              setBranchIds([]);
               setAddAnotherScope(false);
             }}
             options={[
@@ -237,7 +275,7 @@ function AssignRoleDialogFields({
               value={ownerCompanyId}
               onValueChange={(v) => {
                 setOwnerCompanyId(v != null ? String(v) : "");
-                setBranchId(""); // reset branch when company changes
+                setBranchIds([]); // reset all branches when company changes
               }}
               options={companyOptions}
               placeholder="Select organization..."
@@ -249,15 +287,33 @@ function AssignRoleDialogFields({
 
         {selectedScope === "branch" && (
           <div>
-            <RequiredLabel required>Branch</RequiredLabel>
-            <ERPCombobox ariaLabel="Branch"
-              value={branchId}
-              onValueChange={(v) => setBranchId(v != null ? String(v) : "")}
+            <RequiredLabel required>{multiSelect ? "Branches" : "Branch"}</RequiredLabel>
+            {multiSelect ? (
+              <MultiSelectCombobox
+                ariaLabel="Branches"
+                values={branchIds}
+                onValuesChange={values => setBranchIds(values.map(String))}
+                options={branchOptions}
+                placeholder="Select branches..."
+                searchPlaceholder="Search branches..."
+                required
+              />
+            ) : <ERPCombobox ariaLabel="Branch"
+              value={branchIds[0] ?? ""}
+              onValueChange={(v) => setBranchIds(v == null || v === "" ? [] : [String(v)])}
               options={branchOptions}
               placeholder={ownerCompanyId ? "Select branch..." : "Select an organization first"}
               searchPlaceholder="Search branches..."
               required
-            />
+            />}
+            {company && individualReview && branchOptions.length > 1 && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Select one branch at a time. {roleId === reviewRoleId
+                  ? "This request needs independent review."
+                  : "Each request outside the user’s home scope or for an administrator role needs independent review."}
+                {batch && " Remove the other branches to continue."}
+              </p>
+            )}
             {ownerCompanyId && filteredBranches.length === 0 && (
               <p className="text-xs text-muted-foreground mt-1">
                 No branches found for the selected organization.
@@ -268,13 +324,30 @@ function AssignRoleDialogFields({
         {selectedRole && (
           <div role="status" className="rounded-md border bg-muted/30 p-3 text-sm space-y-1 wrap-anywhere">
             <p><strong>What</strong> · {administratorRoleLabel(selectedRole.role_code, selectedRole.role_name)}</p>
-            <p><strong>Where</strong> · {location}</p>
+            {batch ? (
+              <>
+                <strong>Where · {preview.length} branches</strong>
+                <ul className="list-disc ps-5">
+                  {preview.map(row => <li key={row.id}>{row.location}
+                    {row.issue && <span className="text-destructive"> · {row.issue}</span>}
+                  </li>)}
+                </ul>
+                <p>All selected branches must pass the access checks before any assignment is saved.</p>
+              </>
+            ) : <p><strong>Where</strong> · {location}
+              {preview[0]?.issue && <span className="text-destructive"> · {preview[0].issue}</span>}
+            </p>}
             <p>Other assignments remain unchanged.</p>
             <p className="text-muted-foreground">
               {administratorAccessSummary(selectedRole.role_code) ??
                 "Check sensitive permissions before assigning. Wider access may require independent approval."}
             </p>
           </div>
+        )}
+        {unconfirmed && (
+          <p role="alert" className="text-sm text-destructive">
+            The branch assignments could not be confirmed. Close this dialog and reload the user to check the saved roles before retrying.
+          </p>
         )}
       </div>
     </ERPChildDialogForm>

@@ -22,8 +22,12 @@ const option = ({ id, name }: Choice) => ({ value: id, label: name });
 
 // The native preview currently identifies blockers by exact messages. They are
 // display hints only. The original blocker list still controls issuance.
-const baselineReason = "Qualify the profile baseline with original evidence, provider execution and independent Quality review.";
-const candidateReason = "Complete an independently reviewed provider evaluation with matching current providers.";
+const baselineReason = "Verify the profile baseline with current original documents and provider evidence.";
+const candidateReason = "Verify the current provider results against both an accepted original and a held original.";
+const previousReasons = new Map([
+  ["Qualify the profile baseline with original evidence, provider execution and independent Quality review.", baselineReason],
+  ["Complete an independently reviewed provider evaluation with matching current providers.", candidateReason],
+]);
 const filingActions = new Map([
   ["Choose a retained intake in the current branch and source checkpoint.",
     "Choose an existing intake from this branch whose original is still available in the monitored folder. Check its source in Agent Center."],
@@ -38,9 +42,9 @@ const filingActions = new Map([
   ["Publish a branch filing policy for this profile with a separate publisher.",
     "In Policies, save a draft for this branch with action dms.document.file, type EMIRATES_ID and the current AI Fill profile hash. A different Global Admin must publish it."],
   [baselineReason,
-    "In AI Quality, verify the baseline against the originals and recorded provider execution. Have a separate reviewer approve the dataset and baseline."],
+    "In AI Quality, check that the approved dataset and baseline match the original documents and recorded provider results."],
   [candidateReason,
-    "In AI Quality, compare a second evaluation against the baseline using the current AI Fill and Review providers. Request independent approval."],
+    "Check the regression tests for the current AI Fill and Review providers. The valid document must pass and the conflicting document must be held."],
   ["Refresh the current branch and Quality evidence.",
     "Recheck the branch, worker assignment and AI Quality evidence against the current profile, then check filing requirements again."],
 ]);
@@ -141,15 +145,15 @@ export default function DmsRecurringAuthorization({ companies, branches }: {
   const policy = request?.intent === "issue" ? request.policy : null;
   return <section className="min-w-0 max-w-3xl space-y-4 rounded-lg border p-4 text-sm">
     <h2 className="text-lg font-semibold">Recurring DMS filing authority</h2>
-    <p>Authorize one Emirates ID layout for a branch. The ERP checks the published policy and both independent Quality evaluations. Manage worker schedules in Agent Center.</p>
+    <p>Authorize one Emirates ID layout for a branch. The ERP checks the published policy, document evidence and regression results. Manage worker schedules in Agent Center.</p>
     {check && receipt === null && <div className="space-y-2 rounded-lg border p-3" role="status">
       {!!check.blockers.length && <>
         <h3 className="font-semibold">Before issuing filing authority</h3>
         <ul className="list-disc space-y-1 pl-5">
-          {Array.from(new Set(check.blockers.map(reason => filingActions.get(reason) ?? unknownAction)))
+          {Array.from(new Set(check.blockers.map(reason => filingActions.get(previousReasons.get(reason) ?? reason) ?? unknownAction)))
             .map(action => <li key={action}>{action}</li>)}
         </ul>
-        {check.blockers.some(reason => reason === baselineReason || reason === candidateReason) &&
+        {check.blockers.some(reason => reason === baselineReason || reason === candidateReason || previousReasons.has(reason)) &&
           <Link className="inline-block underline" href="/admin/ai/data-quality" prefetch={false}>Open AI Quality</Link>}
       </>}
       {check.revision && <p className="break-all">AI Fill profile hash <code>{check.revision}</code></p>}

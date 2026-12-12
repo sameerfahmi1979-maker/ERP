@@ -152,6 +152,23 @@ describe("fenced Review service filing", () => {
     expect(confirm).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId, p_fence: 4, p_request: request });
   });
 
+  it("stops before preparation when authority expires during confirmation", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-01-01T00:00:00Z"));
+    try {
+      take.mockResolvedValue(ok({ ...claim, release: qualified }));
+      confirm.mockImplementationOnce(async () => {
+        clock.mockReturnValue(Date.parse(qualified.expiresAt));
+        return ok(true);
+      });
+      expect(await run()).toEqual({ status: "held" });
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(mock.approve).not.toHaveBeenCalled();
+      expect(ack).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("stops before numbering when qualified authority expires during preparation", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-01-01T00:00:00Z"));
     try {
@@ -309,10 +326,12 @@ describe("fenced Review service filing", () => {
 
   it.each([
     ok({ ...native, operation_id: scope.runId }), ok({ ...native, upload_session_id: 20 }),
+    ok({ ...native, documentNo: "  " }),
     ok({ ...native, completed: false }), { data: null, error: { code: "08006" } },
   ])("never treats an unreadable or mismatched receipt as absent %#", async response => {
     readReceipt.mockReset().mockResolvedValue(response);
     expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(ack).not.toHaveBeenCalled();
     expect(readInput).not.toHaveBeenCalled();
     expect(mock.approve).not.toHaveBeenCalled();
   });
@@ -336,6 +355,16 @@ describe("fenced Review service filing", () => {
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
+  it("stops when the qualified worker loses access between protected reads", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: qualified }));
+    readInput.mockResolvedValueOnce(ok(request)).mockResolvedValueOnce({ data: null, error: { code: "42501" } });
+    expect(await run()).toEqual({ status: "denied" });
+    expect(readInput).toHaveBeenCalledTimes(2);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+    expect(ack).not.toHaveBeenCalled();
+  });
+
   it("requires literal confirmation before preparation", async () => {
     confirm.mockResolvedValue(ok(false));
     expect(await run()).toEqual({ status: "held" });
@@ -347,6 +376,7 @@ describe("fenced Review service filing", () => {
     { snapshot: { ...snapshot, analysis_result_id: 21 } },
     { snapshot: { ...snapshot, type: { ...snapshot.type, id: 22 } } },
     { snapshot: { ...snapshot, type: { ...snapshot.type, type_code: "OTHER" } } },
+    { snapshot: { ...snapshot, type: { ...snapshot.type, default_confidentiality: "internal" } } },
     { snapshot: { ...snapshot, analysis_fingerprint: null } },
     ...[{ id: 20 }, { ai_result_id: 21 }, { owning_company_id: 2 }, { owning_branch_id: 3 },
       { sha256_hash: "0".repeat(64) }].map(patch => ({
@@ -363,6 +393,16 @@ describe("fenced Review service filing", () => {
     expect(await run()).toEqual({ status: "filed" });
     expect(mock.approve).toHaveBeenCalledTimes(2);
     expect(readReceipt).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not acknowledge a receipt for a different reserved number after a lost commit response", async () => {
+    mock.approve.mockResolvedValue({
+      success: false, uncertain: true, retained: { documentId: native.documentId, documentNo: "SYNTHETIC-99" },
+    });
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(mock.approve).toHaveBeenCalledTimes(2);
+    expect(readReceipt).toHaveBeenCalledTimes(2);
+    expect(ack).not.toHaveBeenCalled();
   });
 
   it("still checks the receipt after losing the commit response and caller connection", async () => {

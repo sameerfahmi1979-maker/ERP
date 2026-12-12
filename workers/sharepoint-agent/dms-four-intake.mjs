@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readDmsIntakePilotPolicy } from './dms-pilot.mjs';
-import { ConnectionError, createSharePointConnection, maxDmsIntakeBytes, readConnectionConfig } from './connection.mjs';
+import { ConnectionError, createSharePointConnection, maxDmsIntakeAncestors, maxDmsIntakeBytes, readConnectionConfig } from './connection.mjs';
 
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -29,7 +29,7 @@ function readDiscoveryFile(file, sourceId) {
       !file.etag.trim() || file.etag === '*' || file.etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(file.etag) ||
       typeof file.mime !== 'string' || !file.mime || file.mime.length > 255 ||
       !Number.isSafeInteger(file.size) || file.size < 0 || !Array.isArray(file.ancestors) ||
-      file.ancestors.length > 32 || file.ancestors.at(-1) !== sourceId ||
+      file.ancestors.length > maxDmsIntakeAncestors || file.ancestors.at(-1) !== sourceId ||
       new Set(file.ancestors).size !== file.ancestors.length ||
       file.ancestors.some(id => !itemId.test(id ?? '') || id === file.id)) {
     throw new ConnectionError('dms_intake_discovery_binding_invalid');
@@ -45,9 +45,12 @@ function readCheckpoint(checkpoint) {
       (checkpoint.fullInventory !== undefined && typeof checkpoint.fullInventory !== 'boolean') ||
       (checkpoint.fullInventoryIncomplete !== undefined && typeof checkpoint.fullInventoryIncomplete !== 'boolean') ||
       (checkpoint.fullInventory === true && checkpoint.mode !== 'inventory') ||
+      (checkpoint.retryInventory !== undefined && (checkpoint.retryInventory !== true ||
+        checkpoint.fullInventoryIncomplete !== true || checkpoint.fullInventory === true)) ||
       (checkpoint.lastReconciledAt !== undefined &&
         (!Number.isSafeInteger(checkpoint.lastReconciledAt) || checkpoint.lastReconciledAt < 0)) ||
       checkpoint.folders.some(folder => !itemId.test(folder?.id ?? '') ||
+        (folder.restarted !== undefined && folder.restarted !== true) ||
         folder.cursor !== null && (typeof folder.cursor !== 'string' || !folder.cursor || folder.cursor.length > 8192)) ||
       new Set(checkpoint.folders.map(folder => folder.id)).size !== checkpoint.folders.length) {
     throw new ConnectionError('dms_intake_checkpoint_invalid');
@@ -212,16 +215,20 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     }
     if (current.mode === 'delta') {
       const dailyDue = !current.lastReconciledAt || now() - current.lastReconciledAt >= reconcileIntervalMs;
-      if (reconcile || (dailyDue && !current.fullInventoryIncomplete)) current = startInventory(current.deltaCursor);
+      if (reconcile || current.retryInventory || (dailyDue && !current.fullInventoryIncomplete)) {
+        current = startInventory(current.deltaCursor);
+      }
     }
 
     if (current.mode === 'inventory') {
       const [folder, ...rest] = current.folders;
       function inventoryCheckpoint(pending, incomplete = false) {
         const finishedFullWalk = current.fullInventory && !pending.length;
-        return nextCheckpoint(current.deltaCursor, pending,
+        const next = nextCheckpoint(current.deltaCursor, pending,
           finishedFullWalk ? now() : current.lastReconciledAt ?? 0, Boolean(current.fullInventory && pending.length),
-          Boolean(current.fullInventoryIncomplete || (current.fullInventory && incomplete)));
+          Boolean(current.fullInventoryIncomplete || ((current.fullInventory || config.scopedDelta) && incomplete)));
+        if (current.retryInventory) next.retryInventory = true;
+        return next;
       }
       await ensureCurrent(fence);
       function finish(next, changes) {
@@ -235,18 +242,23 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       try {
         page = await graph.readReconciliationPage(sourceId, folder.id, folder.cursor, signal, { includeUnavailable: true });
       } catch (error) {
-        if (folder.cursor !== null && error instanceof ConnectionError && error.message === 'reconciliation_children_http_410') {
+        if (folder.cursor !== null && !folder.restarted && error instanceof ConnectionError && error.message === 'reconciliation_children_http_410') {
           await ensureCurrent(fence);
           // Re-list this folder after its queued siblings. The original change-feed anchor
           // and the native item/version keys still cover moves and repeated discoveries.
-          return { checkpoint: inventoryCheckpoint([...rest, { id: folder.id, cursor: null }]), changes: [], more: true };
+          const restart = { id: folder.id, cursor: null };
+          if (config.scopedDelta && folder.id !== sourceId) restart.restarted = true;
+          return { checkpoint: inventoryCheckpoint([...rest, restart]), changes: [], more: true };
         }
         if (folder.id === sourceId || !(error instanceof ConnectionError) || ![
           'reconciliation_folder_out_of_scope', 'reconciliation_folder_changed',
           'reconciliation_children_http_404', 'reconciliation_children_http_403',
-          'delta_item_http_403',
+          'delta_item_http_403', 'reconciliation_children_http_410',
         ].includes(error.message)) throw error;
         await ensureCurrent(fence);
+        // A lost page token is not evidence that this subtree disappeared.
+        // Leave existing sources intact and let a fresh generation retry it.
+        if (error.message === 'reconciliation_children_http_410') return finish(inventoryCheckpoint(rest, true), []);
         return finish(inventoryCheckpoint(rest, true), [{ kind: 'unavailable', id: folder.id,
           reason: error.message.endsWith('_403') ? 'access_unconfirmed' : 'source_location_unconfirmed' }]);
       }
@@ -265,7 +277,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
           children.push(entry.folder);
         } else throw new ConnectionError('dms_intake_inventory_entry_invalid');
       }
-      const pending = page.next === null ? rest : [{ id: folder.id, cursor: page.next }, ...rest];
+      const pending = page.next === null ? rest : [{ ...folder, cursor: page.next }, ...rest];
       await ensureCurrent(fence);
       // Inaccessible, malformed or unclassified entries are not evidence
       // that the prior contents of this subtree disappeared.
@@ -313,13 +325,17 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     await ensureCurrent(fence);
     // SQL uses the last walk's finish time and incomplete flag together. Open the
     // next generation only on an empty terminal page, never on a delta change.
-    if (current.fullInventoryIncomplete && !page.more && page.changes.length === 0 &&
-        now() - (current.lastReconciledAt ?? 0) >= incompleteRetryMs) {
+    const due = current.fullInventoryIncomplete && !page.more &&
+      now() - (current.lastReconciledAt ?? 0) >= incompleteRetryMs;
+    if (due && page.changes.length === 0) {
       return { checkpoint: startInventory(page.cursor), changes, more: true };
     }
-    return { checkpoint: nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt,
-      false, current.fullInventoryIncomplete === true),
-      changes, more: page.more || folders.length > 0 };
+    const next = nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt,
+      false, current.fullInventoryIncomplete === true);
+    // A busy feed may never produce an empty terminal page. Commit its changes
+    // under the old generation and drain moved folders before reopening the root.
+    if (due && config.scopedDelta) next.retryInventory = true;
+    return { checkpoint: next, changes, more: page.more || folders.length > 0 || next.retryInventory === true };
   }
 
   async function intake({ item, operationId, fence, beginEffect, reconcile, effectReceipt, recoverIntake,
@@ -390,10 +406,9 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       // Both metadata checks can fail on a temporary Graph 403/404. A held
       // job would strand a pending upload even after the original is readable
       // again. Keep the existing effect and let the queue bound the retries.
-      if (reconcile && (error.message === 'reconciliation_file_unverified' ||
-          error.message === 'reconciliation_file_changed')) {
+      if (error.message === 'reconciliation_file_unverified' || error.message === 'reconciliation_file_changed') {
         await ensureCurrent(fence);
-        return { outcome: 'reconcile', receipt: { reason: error.message } };
+        return { outcome: reconcile ? 'reconcile' : 'retry', receipt: { reason: error.message } };
       }
       return { outcome: 'held', receipt: { reason: error.message } };
     }

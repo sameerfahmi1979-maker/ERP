@@ -187,6 +187,22 @@ describe("Intake inventory observation contract", () => {
     ]) expect(parse({ ...page, items: [{ ...row, ...fields }] })).toBeNull();
   });
 
+  it("round trips bounded deep discoveries and scoped recovery flags on a fenced scan commit", () => {
+    const scan = {
+      ...command, action: "scan_commit", runId: lease, leaseToken: lease, controlVersion: 1,
+      checkpoint: { mode: "inventory", deltaCursor: "opaque", fullInventoryIncomplete: true, retryInventory: true,
+        folders: [{ id: "child", cursor: null, restarted: true }] },
+      checkpointVersion: 1, more: true,
+      changes: [{ kind: "file", id: "fixture", name: "file.pdf", mime: "application/pdf",
+        version: "e:1", etag: "1", size: 42, ancestors: Array.from({ length: 300 }, (_, i) => "folder-" + i) }],
+    };
+    expect(parseDmsFourWorkerCommand(scan)).toEqual(scan);
+    expect(parseDmsFourWorkerCommand({ ...scan, checkpoint: { ...scan.checkpoint, retryInventory: "true" } })).toBeNull();
+    expect(parseDmsFourWorkerCommand({ ...scan, checkpoint: { ...scan.checkpoint,
+      folders: [{ id: "child", cursor: null, restarted: 1 }] } })).toBeNull();
+    expect(parseDmsFourWorkerCommand({ ...scan, changes: [{ ...scan.changes[0], ancestors: Array(301).fill("x") }] })).toBeNull();
+  });
+
   it("keeps control observations on the fenced discovery and completion commands", () => {
     const scan = {
       ...command, action: "scan_commit", runId: lease, leaseToken: lease, controlVersion: 1,

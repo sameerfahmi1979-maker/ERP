@@ -499,6 +499,43 @@ function scopedSettings() {
     DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256: createHash('sha256').update(registry).digest('hex') };
 }
 
+test('scoped HR follows deep ancestors through listing, delta and both download checks, retaining all exclusions', async () => {
+  const f = hrFixture(scopedSettings());
+  const branch = Array.from({ length: 298 }, (_, i) => 'level-' + i);
+  branch.forEach((id, i) => f.items.set(id, {
+    id, folder: {}, parentReference: f.parent(branch[i + 1] ?? f.sourceId),
+  }));
+  f.move(branch[0]);
+  const ancestors = ['nested', ...branch, f.sourceId];
+  f.list = (folder, url) => {
+    assert.equal(url.searchParams.get('$top'), '14');
+    return Response.json({ value: [f.items.get('leaf')] });
+  };
+  const page = await f.page('nested');
+  const file = page.entries[0].file;
+  assert.deepEqual(file.ancestors, ancestors);
+  f.delta = () => Response.json({ value: [{ id: 'leaf' }], '@odata.deltaLink': folderDelta + '?token=end' });
+  const delta = await f.graph.readChangePage(folderDelta + '?token=start', undefined, { includeAllFiles: true });
+  assert.deepEqual(delta.changes[0].ancestors, ancestors);
+  assert.deepEqual(await f.graph.readReconciliationFile(file, f.sourceId), { name: 'leaf.png', bytes: pngBytes });
+  f.items.get(branch.at(-1)).parentReference = f.parent(f.reserved[0]);
+  await assert.rejects(f.graph.readReconciliationFile(file, f.sourceId), /reconciliation_file_unverified/);
+  assert.equal(f.downloads, 1);
+  f.items.get(branch.at(-1)).parentReference = f.parent('sibling');
+  assert.deepEqual((await f.page('nested')).entries, [{ unavailable: 'leaf', reason: 'source_location_unconfirmed' }]);
+});
+
+test('a malformed MIME cannot block healthy siblings or authorize an absence sweep', async () => {
+  const f = hrFixture(scopedSettings());
+  f.items.get('leaf').file.mimeType = '';
+  f.list = () => Response.json({ value: [f.items.get('leaf'), {
+    ...f.items.get('leaf'), id: 'valid', file: { mimeType: 'image/png' },
+  }] });
+  const { entries } = await f.page('nested');
+  assert.deepEqual(entries[0], { unavailable: 'leaf', reason: 'source_metadata_unconfirmed' });
+  assert.equal(entries[1].file.id, 'valid');
+});
+
 test('folder delta requires explicit Intake opt-in, a pinned source and registered HR controls', async () => {
   for (const flag of [undefined, 'false']) {
     const f = hrFixture({ ...hrEnv, DMS_FOUR_WORKER_SCOPED_DELTA: flag });

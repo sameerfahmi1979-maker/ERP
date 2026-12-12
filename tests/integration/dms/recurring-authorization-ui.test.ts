@@ -37,17 +37,26 @@ function check(blockers: string[], active: number | null = null) {
 it("explains the branch policy, baseline and provider review without issuing authority", async () => {
   check([
     "Publish a branch filing policy for this profile with a separate publisher.",
-    "Qualify the profile baseline with original evidence, provider execution and independent Quality review.",
-    "Complete an independently reviewed provider evaluation with matching current providers.",
+    "Verify the profile baseline with current original documents and provider evidence.",
+    "Verify the current provider results against both an accepted original and a held original.",
   ]);
   const link = await screen.findByRole("link", { name: "Open AI Quality" });
   expect(link.getAttribute("href")).toBe("/admin/ai/data-quality");
   expect(screen.getByText(/dms.document.file.*EMIRATES_ID.*different Global Admin/)).toBeTruthy();
-  expect(screen.getByText(/approve the dataset and baseline/)).toBeTruthy();
-  expect(screen.getByText(/second evaluation/)).toBeTruthy();
+  expect(screen.getByText(/approved dataset and baseline/)).toBeTruthy();
+  expect(screen.getByText(/regression tests.*conflicting document must be held/)).toBeTruthy();
+  expect(screen.queryByText(/Request independent approval/)).toBeNull();
   expect(screen.queryByText("Issue filing authority")).toBeNull();
   fireEvent.change(screen.getByLabelText("Source intake ID"), { target: { value: "43" } });
   expect(screen.queryByText("Open AI Quality")).toBeNull();
+  expect(manage).not.toHaveBeenCalled();
+});
+
+it("keeps previous evidence blockers visible during an upgrade", async () => {
+  check(["Complete an independently reviewed provider evaluation with matching current providers."]);
+  await screen.findByRole("link", { name: "Open AI Quality" });
+  expect(screen.getByText(/regression tests/)).toBeTruthy();
+  expect(screen.queryByText("Issue filing authority")).toBeNull();
   expect(manage).not.toHaveBeenCalled();
 });
 

@@ -7,6 +7,9 @@ const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
 const maxApprovedBytes = 3 * 1024 * 1024;
 export const maxDmsIntakeBytes = 50 * 1024 * 1024;
+// Match the gateway's discovery schema only on the release-bound folder feed.
+// Pilot and drive-wide readers keep their smaller out-of-scope search budget.
+export const maxDmsIntakeAncestors = 300;
 const imageSignatures = new Map([
   ['image/jpeg', Buffer.from('ffd8ff', 'hex')],
   ['image/png', Buffer.from('89504e470d0a1a0a', 'hex')],
@@ -233,6 +236,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   // Only a legacy loopback rehearsal may omit an explicit Intake scope.
   checkIntakeScope(config, scopedDelta || (fourWorkerIntake && !fixtureOrigin));
   const hrRoot = config.intakeScope === 'hr_root';
+  const fullTree = scopedDelta && hrRoot;
+  const ancestryLimit = fullTree ? maxDmsIntakeAncestors : 32;
   if (scopedDelta && hrRoot && (typeof config.isRegisteredControlVersion !== 'function' ||
       !Array.isArray(config.registeredControlVersions))) throw new ConnectionError('source_exclusion_registry_required');
   const reserved = new Set([config.indexId, config.catalogId].filter(Boolean));
@@ -335,9 +340,9 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   async function readDeltaPage(cursor, shutdown) {
     if (cursor !== null && !validDeltaCursor(cursor)) throw new ConnectionError('delta_cursor_invalid');
-    const deadline = AbortSignal.timeout(90_000);
+    const deadline = AbortSignal.timeout(fullTree ? 240_000 : 90_000);
     const signal = shutdown ? AbortSignal.any([deadline, shutdown]) : deadline;
-    const initial = new URLSearchParams({ token: 'latest', $top: '50',
+    const initial = new URLSearchParams({ token: 'latest', $top: fullTree ? '12' : '50',
       $select: 'id,parentReference,deleted' + (scopedDelta ? ',folder,remoteItem,package,sharepointIds' : '') });
     const result = await get('delta_page', cursor ?? `${deltaURL}?${initial}`, signal);
     const next = result?.['@odata.nextLink'];
@@ -430,8 +435,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
       const parent = current.parentReference.id;
       if (reserved.has(parent)) return distinguishOutside ? false : null;
       // Unknown drive siblings must not wedge the DMS cursor. Keep cycle checks strict.
-      if (strictPermission && ancestors.length >= 32 && !visited.has(parent)) return null;
-      if (typeof parent !== 'string' || !itemId.test(parent) || visited.has(parent) || ancestors.length >= 32) {
+      if (strictPermission && ancestors.length >= ancestryLimit && !visited.has(parent)) return null;
+      if (typeof parent !== 'string' || !itemId.test(parent) || visited.has(parent) || ancestors.length >= ancestryLimit) {
         throw new ConnectionError('delta_ancestry_invalid');
       }
       ancestors.push(parent);
@@ -568,7 +573,17 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
   function reconciliationChange(item, ancestors) {
     try {
-      return { kind: 'file', ...reconciliationFile(item, ancestors) };
+      const change = { kind: 'file', ...reconciliationFile(item, ancestors) };
+      // One malformed file must not poison a whole page or advance a sweep
+      // as if it were absent. PostgreSQL stores spaces after JSON separators.
+      if (change.name.length > 500 || /[\u0000-\u001f\u007f-\u009f]/u.test(change.name) ||
+          !change.mime.trim() || Buffer.byteLength(change.mime) > 255 || /[\u0000-\u001f\u007f]/u.test(change.mime) ||
+          Buffer.byteLength(change.version) > 512 || !change.etag.trim() || change.etag === '*' || Buffer.byteLength(change.etag) > 512 ||
+          /[\u0000-\u001f\u007f]/u.test(change.version + change.etag) ||
+          Buffer.byteLength(JSON.stringify(change)) + ancestors.length + 24 > 16_384) {
+        return { id: item.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' };
+      }
+      return change;
     } catch (error) {
       if (!(error instanceof ConnectionError) || error.message !== 'reconciliation_file_metadata_invalid') throw error;
       return { id: item.id, kind: 'unavailable', reason: 'source_metadata_unconfirmed' };
@@ -652,7 +667,9 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const ancestors = await folderAncestry(folderId, signal, includeUnavailable);
     if (!ancestors.includes(rootId) || (hrRoot && rootId !== config.sourceId)) throw new ConnectionError('reconciliation_folder_out_of_scope');
     const base = new URL(`${driveURL}/items/${folderId}/children`);
-    const selection = new URLSearchParams({ $top: '25', $select: childFields });
+    // Depth-first checkpoints retain sibling IDs and one continuation per
+    // level. Even with 512 queued delta folders, 300 * 14 + 512 fits 5,000.
+    const selection = new URLSearchParams({ $top: fullTree ? '14' : '25', $select: childFields });
     function verifyCursor(value) {
       if (!isReconciliationCursor(folderId, value)) throw new ConnectionError('reconciliation_children_page_invalid');
     }
@@ -674,7 +691,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_metadata_unconfirmed' });
         continue;
       }
-      if (child.remoteItem || child.package || (includeUnavailable && ancestors.length > 32)) {
+      if (child.remoteItem || child.package || (includeUnavailable && ancestors.length > ancestryLimit)) {
         if (includeUnavailable) entries.push({ unavailable: child.id, reason: 'source_location_unconfirmed' });
         continue;
       }
@@ -793,7 +810,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > reconciliationLimit) {
       throw new ConnectionError('reconciliation_file_binding_invalid');
     }
-    const deadline = AbortSignal.timeout(size > maxApprovedBytes ? 150_000 : 45_000);
+    const deepSource = fullTree && record.ancestors.length > 32;
+    const deadline = AbortSignal.timeout(deepSource ? 240_000 : size > maxApprovedBytes ? 150_000 : 45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
 
     async function readBoundFile() {

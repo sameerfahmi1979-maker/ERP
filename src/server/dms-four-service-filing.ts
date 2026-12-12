@@ -83,6 +83,7 @@ function boundSnapshot(value: unknown, claim: Claim, scope: Scope, typeCode: str
       source.id !== claim.intakeId || source.ai_result_id !== claim.resultId ||
       snapshot.analysis_result_id !== claim.resultId || !snapshot.analysis_fingerprint ||
       snapshot.type.id !== claim.typeId || snapshot.type.type_code !== typeCode ||
+      snapshot.type.default_confidentiality !== "hr" ||
       source.owning_company_id !== scope.companyId || source.owning_branch_id !== scope.branchId) return null;
   return snapshot;
 }
@@ -132,7 +133,8 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
         const parsedReceipt = aiApprovalReceiptSchema.safeParse(value);
         if (!parsedReceipt.success) return unconfirmed;
         const receipt = parsedReceipt.data;
-        if (receipt.operation_id !== operationId || receipt.upload_session_id !== claim.intakeId) return unconfirmed;
+        if (receipt.operation_id !== operationId || receipt.upload_session_id !== claim.intakeId ||
+            !receipt.documentNo.trim()) return unconfirmed;
         if (reported?.success) {
           const acknowledged = aiApprovalReceiptSchema.safeParse(reported.data);
           // A read-back can carry a different replay flag from the first commit.
@@ -167,6 +169,7 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
     try {
       if (await rpc("dms_four_confirm_filing", { ...lease, p_request: request }) !== true) return held;
       signal.throwIfAborted();
+      if (qualifiedType(claim, scope.data, release) !== typeCode) return held;
       let result = await approveDmsFourNumberedIntake(request, operationId, fence);
       // Only an explicit read-only preparation permits the one numbered write.
       if (!result.success && result.prepared && !result.uncertain && !result.retained &&

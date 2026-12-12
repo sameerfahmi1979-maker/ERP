@@ -8,7 +8,6 @@ import type {EmployeeListRow}from '@/server/actions/hr/employees';
 import {syntheticAuthContext}from '../../performance/fixtures/auth-context';
 import {createWorkspaceDraftStore}from '@/lib/workspace/workspace-draft-store';
 import {RecordReadActivity}from '@/hooks/use-record-read-active';
-import {employeeRecoveryIndexKey}from '@/features/hr/employees/use-employee-save-session';
 const m=vi.hoisted(()=>({save:vi.fn(),recover:vi.fn(),cache:vi.fn(),error:vi.fn(),success:vi.fn(),refresh:vi.fn(),close:vi.fn(),route:vi.fn(),store:null as ReturnType<typeof createWorkspaceDraftStore>|null,submit:undefined as undefined|(()=>Promise<boolean>)}));
 const photo=vi.hoisted(()=>({resolve:vi.fn(),confirmed:vi.fn(),validate:vi.fn(),save:vi.fn(),pending:false,busy:false,blocked:false,retained:null as null|{request:{operationId:string}}}));
 vi.mock('@/features/hr/employees/use-subject-photo-draft',()=>({useSubjectPhotoDraft:()=>photo}));
@@ -62,6 +61,60 @@ it('lost initial person creation retains its operation before any photo work',as
  mount(auth,null as never);fireEvent.click(screen.getByText('Stage photo'));await act(async()=>{expect(await m.submit!()).toBe(false);});expect(photo.resolve).not.toHaveBeenCalled();await act(async()=>{expect(await m.submit!()).toBe(true);});expect(m.save.mock.calls[1]).toEqual(m.save.mock.calls[0]);expect(photo.resolve).toHaveBeenCalledOnce();
 });
 
+it('keeps a confirmed employee receipt when journal cleanup fails and retries only the cleanup', async () => {
+  photo.confirmed.mockRejectedValueOnce(Error('PRIVATE_DATABASE_ERROR')).mockResolvedValueOnce(undefined);
+  mount(auth, null as never);
+  fireEvent.click(screen.getByText('Stage photo'));
+  const previousSave = m.submit!;
+  await act(async () => { expect(await m.submit!()).toBe(true); });
+  expect(m.save).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(m.store!.getViewState(namespace)!)).toEqual({id:7,revision:'2'});
+  expect(screen.getByRole('alert').textContent).toContain('Employee saved');
+  expect(m.error).not.toHaveBeenCalled();
+  expect(m.submit).toBeUndefined();
+  await act(async () => { expect(await previousSave()).toBe(false); });
+  fireEvent.change(screen.getByLabelText('Name'), {target:{value:'Later edit'}});
+  fireEvent.click(screen.getByRole('button', {name:'Retry photo recovery'}));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  expect(photo.confirmed).toHaveBeenCalledTimes(2);
+  expect(m.save).toHaveBeenCalledTimes(2);
+  expect(m.refresh).not.toHaveBeenCalled();
+  expect(m.route).toHaveBeenCalledOnce();
+  expect(screen.getByLabelText('Name')).toHaveProperty('value','Later edit');
+  expect(m.submit).toBeDefined();
+});
+it.each([{id:7,revision:'2'}, {id:7,revision:'invalid',replayed:false}, {id:8,revision:'2',replayed:false}])(
+  'keeps the photo operation pending for an incomplete or mismatched final receipt %j',async data=>{
+    m.save.mockResolvedValueOnce({success:true,data:{id:7,revision:'1',replayed:false}})
+      .mockResolvedValueOnce({success:true,data})
+      .mockResolvedValueOnce({success:true,data:{id:7,revision:'2',replayed:true}});
+    mount(auth, null as never);
+    fireEvent.click(screen.getByText('Stage photo'));
+    await act(async()=>{expect(await m.submit!()).toBe(false);});
+    expect(photo.confirmed).not.toHaveBeenCalled();
+    expect(m.success).not.toHaveBeenCalled();
+    expect(JSON.parse(m.store!.getViewState(namespace)!).pending).toBeTruthy();
+    await act(async()=>{expect(await m.submit!()).toBe(true);});
+    expect(m.save.mock.calls[2]).toEqual(m.save.mock.calls[1]);
+    expect(photo.confirmed).toHaveBeenCalledOnce();
+  },
+);
+it('retains the submitted draft and operation without echoing technical transport errors', async () => {
+  m.save.mockRejectedValueOnce(Error('PRIVATE_DATABASE_ERROR'));
+  mount();
+  fireEvent.change(screen.getByLabelText('Name'), {target:{value:'Submitted draft'}});
+  await act(async()=>{expect(await m.submit!()).toBe(false);});
+  expect(m.error).toHaveBeenCalledWith(expect.stringContaining('original details'));
+  expect(JSON.stringify(m.error.mock.calls)).not.toContain('PRIVATE_DATABASE_ERROR');
+  expect(screen.getByLabelText('Name')).toHaveProperty('value','Submitted draft');
+  await act(async()=>{expect(await m.submit!()).toBe(true);});
+  expect(m.save.mock.calls[1]).toEqual(m.save.mock.calls[0]);
+});
+it('uses the employee update grant required by the record page and server action', () => {
+  mount(syntheticAuthContext(['hr.employees.view','hr.employee_profile.manage'], {id:7,auth_user_id:'synthetic-a'}));
+  expect(m.submit).toBeUndefined();
+  expect(m.save).not.toHaveBeenCalled();
+});
 it('Cancel discards ordinary edits and closes without saving',()=>{
  mount();fireEvent.change(screen.getByLabelText('Name'),{target:{value:'Unsaved edit'}});
  fireEvent.click(screen.getByText('Cancel employee'));

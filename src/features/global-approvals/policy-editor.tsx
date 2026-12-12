@@ -7,7 +7,6 @@ import { ERPCombobox, type ERPComboboxProps } from "@/components/erp/combobox";
 import { ERPChildDialogForm } from "@/components/erp/erp-child-dialog-form";
 import { ERPDataTable } from "@/components/erp/table/erp-data-table";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -15,7 +14,7 @@ import {
   type ApprovalPolicyVersion as Policy, type ApprovalStep,
 } from "@/lib/global-approvals/policy";
 import { saveGlobalApprovalPolicy } from "@/server/actions/global-approvals/policies";
-import { approvalAdapter, approvalModeChoices, filingRequirements, unattendedFiling } from "@/lib/global-approvals/registry";
+import { approvalPolicyIssues, approvalPolicySupport, supportsApprovalPolicy } from "@/lib/global-approvals/policy-support";
 
 type Option = { id: number; name: string };
 type Props = {
@@ -32,12 +31,19 @@ type Intent = "save" | "publish" | "revoke" | "view";
 type Selection = { intent: Intent; initial: Policy; source?: Policy };
 
 const modes = {
-  single: "Single approval", multiple: "Multiple approvals",
-  automatic: "Automatic approval for qualified files", exception_only: "Review exceptions only",
+  single: "Manual Approval · Single", multiple: "Manual Approval · Multiple",
+  automatic: "Automatic Approval", exception_only: "Exception Only",
 } satisfies Record<Policy["mode"], string>;
-const modeLabel = (p: Policy) => approvalModeChoices(p.action).includes(p.mode)
-  ? modes[p.mode] : "Unsupported mode";
-const riskOptions = ["low", "medium", "high", "critical"].map(value => ({ value, label: value }));
+const modeLabel = (p: Policy) => modes[p.mode];
+const actionNames: Record<string, string> = {
+  "dms.document.file": "File an Emirates ID",
+  "admin.access.grant": "Grant access",
+  "hr.wps.release": "Release payroll",
+  "hr.settlement.release": "Release final settlement",
+  "reports.email.send": "Send report by email",
+};
+const supportedActions = (options: Props) => options.actionOptions.filter(code =>
+  approvalPolicySupport(code).modes.length > 0);
 const roleRules = [{ value: "one", label: "One assignee" }, { value: "all", label: "All assignees" }];
 const grid = "grid gap-3 sm:grid-cols-2 lg:grid-cols-3";
 const option = (item: Option) => ({ value: item.id, label: item.name });
@@ -113,38 +119,41 @@ const numberConditions = {
   minEvidenceQuality: "Minimum evidence quality (0–100)",
 } as const;
 
-function executionNote(p: Policy): string {
-  if (!p.action) return "Select an action to see the available approval options.";
-  if (!approvalModeChoices(p.action).includes(p.mode)) return "Choose a supported mode before publishing.";
-  switch (approvalAdapter(p.action)) {
-    case "treasury":
-      return "Treasury uses this route in enabled scopes. A separate handoff records the payment outcome.";
-    case "report":
-      return "Report delivery checks the company policy for normal-sensitivity reports only. The attachment and recipient must match the approved request.";
-    case "access":
-      return "The scoped grant workflow checks this policy. Global access retains its own independent review.";
-    case "hold":
-      return "Matching purchase lines will be held. The quantity workflow cannot verify priced commitments.";
-    case "filing":
-      if (p.mode === "automatic" || p.mode === "exception_only") {
-        return "Revision 3 can approve only qualified EMIRATES_ID layouts L3, L3-scan and L3-scan-unlinked. The server checks the active profile hash at worker authorization. Filing also requires independent AI Quality approval and duplicate clearance.";
-      }
-      return "Officer filing stays in the DMS approval workflow. This rule cannot enable unattended filing.";
-    default:
-      return "The module keeps its own approvals. You can simulate this route here. Publishing the policy does not activate it in the module.";
-  }
+const conditionLabels: Record<string, string> = { ...textConditions, ...numberConditions, risk: "Risk" };
+
+function PolicyAvailability({ actions }: { actions: string[] }) {
+  const labels = { central: "Manual Approval", native: "Module workflow", hold: "On hold",
+    paused: "Automatic Approval or Exception Only · Workers paused", unknown: "Unavailable" };
+  return <details className="space-y-3 rounded-md border p-3 text-sm">
+    <summary className="cursor-pointer font-medium">Approval modes and availability by action ({actions.length})</summary>
+    <ul className="list-disc space-y-1 ps-5">
+      <li><strong>Manual Approval</strong> requires one reviewer, all assignees or a sequence of stages.</li>
+      <li><strong>No Approval</strong> applies to ordinary role assignments only when the access check classifies them as routine. Sensitive grants require independent review.</li>
+      <li><strong>Automatic Approval</strong> is limited to qualified Emirates ID files. Publishing a policy does not start DMS workers.</li>
+      <li><strong>Exception Only</strong> uses the same filing checks and requires a named review route for exceptions.</li>
+    </ul>
+    <dl className="divide-y">
+      {actions.map(action => {
+        const support = approvalPolicySupport(action);
+        return <div key={action} className="grid gap-1 py-2 sm:grid-cols-[minmax(0,15rem)_1fr]">
+          <dt className="break-words font-medium">{action}</dt>
+          <dd><strong>{labels[support.kind]}</strong> · {support.reason}</dd>
+        </div>;
+      })}
+    </dl>
+  </details>;
 }
 
 function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy) => void; options: Props }) {
   const fixedTarget = p.version > 1;
   const roles = eligibleRoles(options, p);
   const patch = (change: Partial<Policy>) => set({ ...p, ...change });
-  const modeChoices = approvalModeChoices(p.action);
-  const unattended = unattendedFiling(p);
-  const changeTarget = (module: string | null, action: string | null) => {
-    const reset = !approvalModeChoices(action).includes(p.mode);
-    patch({ module, action, subtype: null, ...(reset ? { mode: "single" as const, steps: [newStep()] } : {}) });
-  };
+  const support = approvalPolicySupport(p.action);
+  const available = supportedActions(options);
+  const modeChoices = support.modes;
+  const filing = p.action === "dms.document.file";
+  const modeSelected = modeChoices.includes(p.mode);
+  const allows = (key: keyof Policy["conditions"]) => support.selectors.includes(key);
   const condition = (key: string, value: string | number | null) => {
     const next = { ...p.conditions };
     if (value === "" || value === null) Reflect.deleteProperty(next, key);
@@ -162,81 +171,102 @@ function Fields({ value: p, set, options }: { value: Policy; set: (value: Policy
   return <>
     <fieldset className="min-w-0 space-y-3">
       <legend className="font-semibold">1. Choose the scope and action</legend>
+      {!fixedTarget && p.action && <p className="text-xs text-muted-foreground">Changing actions clears the subtype. Switching to or from DMS filing also clears the route and conditions.</p>}
       <div className={grid}>
-        <Choice label="Company" disabled={fixedTarget} value={p.companyId} options={options.companyOptions.map(option)}
-          placeholder="Global System" onValueChange={id => {
-            const companyId = id === null ? null : Number(id);
-            const retain = (step: ApprovalStep) => ({ ...step, roleId: 0 });
-            patch({ companyId, branchId: null, inheritGlobal: false, steps: p.steps.map(retain),
-              ...(p.fallback ? { fallback: p.fallback.map(retain) } : {}) });
+        <Choice label="Action" disabled={fixedTarget} required value={p.action} placeholder="Choose an action"
+          options={available.map(value => ({ value, label: actionNames[value] ?? value, code: value }))}
+          onValueChange={action => {
+            if (typeof action !== "string" || !available.includes(action)) return;
+            // Never infer an automatic decision from the action or reuse a treasury revision as a filing profile.
+            const next = { ...p, action, module: action.split(".")[0], subtype: null };
+            if (filing || action === "dms.document.file") {
+              next.conditions = {};
+              next.steps = [newStep()];
+              next.mode = "single";
+              delete next.fallback;
+            }
+            set(next);
           }} />
-        <Choice label="Branch" value={p.branchId} disabled={fixedTarget || p.companyId === null}
+        <Choice label="Company" disabled={fixedTarget} required value={p.companyId} options={options.companyOptions.map(option)}
+          placeholder="Choose a company" onValueChange={id => {
+            const companyId = id === null ? null : Number(id);
+            const clearRole = (step: ApprovalStep) => ({ ...step, roleId: 0 });
+            patch({ companyId, branchId: null, inheritGlobal: false, steps: p.steps.map(clearRole),
+              ...(p.fallback ? { fallback: p.fallback.map(clearRole) } : {}) });
+          }} />
+        {support.branchAllowed && <Choice label="Branch" required={filing} value={p.branchId} disabled={fixedTarget || p.companyId === null}
           options={options.branchOptions.filter(b => b.companyId === p.companyId).map(option)}
-          placeholder={p.companyId === null ? "Global scope" : "All company branches"}
-          onValueChange={id => patch({ branchId: id === null ? null : Number(id) })} />
-        {p.companyId === null && <label className="flex items-center gap-2">
-          <Checkbox checked={p.inheritGlobal} onCheckedChange={checked => patch({ inheritGlobal: checked })} />
-          Allow companies to inherit this global policy
-        </label>}
-      </div>
-      <div className={grid}>
-        <Choice label="Module" value={p.module} disabled={fixedTarget} placeholder="All modules"
-          options={[...new Set(options.actionOptions.map(code => code.split(".")[0]))].map(value => ({ value, label: value }))}
-          onValueChange={module => changeTarget(module ? String(module) : null, null)} />
-        <Choice label="Action" disabled={fixedTarget} value={p.action} placeholder="Default for scope"
-          options={options.actionOptions.filter(code => !p.module || code.startsWith(p.module + "."))
-            .map(value => ({ value, label: value }))}
-          onValueChange={action => changeTarget(action ? String(action).split(".")[0] : p.module,
-            action ? String(action) : null)} />
-        <label>{unattended ? "Document type code *" : "Subtype"}<Input value={p.subtype ?? ""} disabled={fixedTarget || !p.action}
-          onChange={e => patch({ subtype: e.target.value || null })} /></label>
+          placeholder={filing ? "Choose a branch" : "All company branches"}
+          onValueChange={id => patch({ branchId: id === null ? null : Number(id) })} />}
+        {!support.branchAllowed && p.branchId !== null && !fixedTarget &&
+          <Button variant="outline" type="button" onClick={() => patch({ branchId: null })}>Use company scope</Button>}
+        {p.action && (support.subtypes
+          ? <Choice label={filing ? "Document type" : "Subtype"} required={filing} disabled={fixedTarget} value={p.subtype}
+              placeholder={p.subtype ?? (filing ? "Choose a document type" : "All subtypes")}
+              options={support.subtypes.map(value => ({ value, label: value }))}
+              onValueChange={value => patch({ subtype: value ? String(value) : null })} />
+          : <label>Report code<Input value={p.subtype ?? ""} disabled={fixedTarget} placeholder="All reports"
+              onChange={e => patch({ subtype: e.target.value || null })} /></label>)}
         {dateField("effectiveFrom", "Effective from (UTC) *")}
         {dateField("effectiveUntil", "Effective until (UTC)")}
       </div>
     </fieldset>
     <section className="space-y-2" aria-label="Approval route">
-      <h3 className="font-semibold">2. Choose who approves</h3>
-      <Choice label="Approval mode" value={p.mode} required
-        options={modeChoices.map(value => ({ value, label: modes[value] }))}
-        onValueChange={value => {
-          const mode = value as Policy["mode"];
-          if (mode === p.mode || !modeChoices.includes(mode)) return;
-          const steps = mode === "single" ? [newStep()] : mode === "multiple" ? [newStep(), newStep()] : [];
-          patch({ mode, steps, ...(mode === "exception_only" && !p.fallback?.length ? { fallback: [newStep()] } : {}) });
-        }} />
-      <p className="text-xs text-muted-foreground">{executionNote(p)}</p>
-      {unattended && <label className="block">Active AI Fill profile hash (required to publish)
-        <Input value={p.conditions.revision ?? ""} spellCheck={false} autoCapitalize="none"
-          onChange={e => condition("revision", e.target.value)} />
-      </label>}
-      {(p.mode === "single" || p.mode === "multiple") &&
-        <Stages title="Approval stage" steps={p.steps} roles={roles} single={p.mode === "single"}
-          onChange={steps => patch({ steps })} />}
-      <Stages title="Exception stage" steps={p.fallback ?? []} roles={roles}
-        onChange={fallback => {
-          const next = { ...p, fallback };
-          if (!fallback.length) Reflect.deleteProperty(next, "fallback");
+      <h3 className="font-semibold">2. Choose the approval route</h3>
+      <p className="text-sm text-muted-foreground">{p.action ? support.reason : "Choose an action to see its approval route."}</p>
+      {filing && <p className="text-sm">Only qualified Emirates ID layouts L3, L3-scan and L3-scan-unlinked are eligible. Filing also requires independent AI Quality approval and duplicate clearance.</p>}
+      {p.action && <>
+        <Choice label="Approval mode" value={modeSelected ? p.mode : null} required placeholder="Choose an approval mode"
+          options={modeChoices.map(value => ({ value, label: modes[value] }))}
+          onValueChange={value => {
+            const mode = modeChoices.find(choice => choice === value);
+            if (!mode || mode === p.mode) return;
+            const first = p.steps[0] ?? newStep();
+            const steps = mode === "single" ? [{ ...first, rule: "one" as const }] :
+              mode === "multiple" ? [first, newStep()] : [];
+            patch({ mode, steps, ...(mode === "exception_only" && !p.fallback ? { fallback: [newStep()] } : {}) });
+          }} />
+        {filing && <label className="block">Active AI Fill profile hash (required to publish)
+          <Input value={p.conditions.revision ?? ""} spellCheck={false} autoCapitalize="none"
+            onChange={e => condition("revision", e.target.value)} />
+        </label>}
+        {modeSelected && (p.mode === "single" || p.mode === "multiple") &&
+          <Stages title="Approval stage" steps={p.steps} roles={roles} single={p.mode === "single"}
+            onChange={steps => patch({ steps })} />}
+        {modeSelected && p.mode === "exception_only" &&
+          <Stages title="Exception stage" steps={p.fallback ?? []} roles={roles}
+            onChange={fallback => patch({ fallback })} />}
+        {p.fallback && p.mode !== "exception_only" && <Button type="button" variant="outline" onClick={() => {
+          const next = { ...p };
+          delete next.fallback;
           set(next);
-        }} />
-      {p.mode === "exception_only" && <p>Eligible records complete automatically. At least one exception stage is required.</p>}
+        }}>Remove unsupported exception route</Button>}
+      </>}
     </section>
-    <details className="space-y-2" open={Object.keys(p.conditions).some(k => !unattended || k !== "revision")}>
+    {p.action && <details className="space-y-2" open={Object.keys(p.conditions).some(key => !filing || key !== "revision")}>
       <summary className="cursor-pointer font-medium">Optional conditions</summary>
       <p className="text-xs text-muted-foreground">Every specified condition must match. Blank fields leave that fact unrestricted.</p>
       <div className={grid}>
-        <Choice label="Risk" value={p.conditions.risk ?? null} options={riskOptions} placeholder="Any risk"
-          onValueChange={value => condition("risk", value)} />
-        {Object.entries(textConditions).map(([key, label]) => unattended && key === "revision" ? null : <label key={key}>{label}
+        {support.risk && <Choice label="Risk" value={p.conditions.risk ?? null} options={[{ value: support.risk, label: support.risk }]}
+          placeholder={p.conditions.risk ?? "Any risk"} onValueChange={value => condition("risk", value)} />}
+        {filing && <Choice label="Document family" value={p.conditions.documentFamily ?? null}
+          placeholder={p.conditions.documentFamily ?? "No extra condition"} options={[{ value: "EMIRATES_ID", label: "Emirates ID" }]}
+          onValueChange={value => condition("documentFamily", value)} />}
+        {!filing && Object.entries(textConditions).map(([key, label]) => !allows(key as keyof typeof textConditions) ? null : <label key={key}>{label}
           <Input value={p.conditions[key as keyof typeof textConditions] ?? ""}
             onChange={e => condition(key, key === "currency" ? e.target.value.toUpperCase() : e.target.value)} />
         </label>)}
-        {Object.entries(numberConditions).map(([key, label]) => <label key={key}>{label}
-          <Input type="number" min={0} max={key === "minEvidenceQuality" ? 100 : undefined} step={key === "minEvidenceQuality" ? "any" : 1}
+        {Object.entries(numberConditions).map(([key, label]) => !allows(key as keyof typeof numberConditions) ? null : <label key={key}>{label}
+          <Input type="number" min={0} step={1}
             value={p.conditions[key as keyof typeof numberConditions] ?? ""}
             onChange={e => condition(key, e.target.value === "" ? null : e.target.valueAsNumber)} />
         </label>)}
       </div>
-    </details>
+      {Object.keys(p.conditions).map(key => allows(key as keyof Policy["conditions"]) ? null :
+        <Button type="button" variant="outline" key={key} onClick={() => condition(key, null)}>
+          Remove unsupported condition · {conditionLabels[key]}
+        </Button>)}
+    </details>}
   </>;
 }
 
@@ -252,22 +282,26 @@ function branch(p: Policy, options: Props) {
 
 function Review({ p, options, editing = false }: { p: Policy; options: Props; editing?: boolean }) {
   const roles = eligibleRoles(options, p);
+  const pendingMode = editing && !supportsApprovalPolicy(p.action, p.mode);
   const stageName = (s: ApprovalStep) =>
     (roles.find(role => role.id === s.roleId)?.name ?? (s.roleId ? "Unavailable role" : "Select a role")) +
     (s.rule === "all" ? " (all assignees)" : " (one assignee)");
-  const conditionLabels: Record<string, string> = { ...textConditions, ...numberConditions, risk: "Risk",
-    revision: unattendedFiling(p) ? "AI Fill profile hash" : textConditions.revision };
   const facts = [
     ["Policy owner", options.policyOwners[identity(p)] ?? (editing ? "You, when saved" : "Unavailable")],
-    ["Scope", [company(p, options), branch(p, options), p.inheritGlobal ? "Inherited by companies" : null].filter(Boolean).join(" · ")],
-    ["Target", [p.module ?? "All modules", p.action ?? "Default", p.subtype].filter(Boolean).join(" · ")],
+    ["Scope", editing && p.companyId === null ? "Choose a company" :
+      [company(p, options), branch(p, options), p.inheritGlobal ? "Inherited by companies" : null].filter(Boolean).join(" · ")],
+    ["Target", editing && !p.action ? "Choose an action" :
+      [p.module ?? "All modules", p.action ?? "Default", p.subtype].filter(Boolean).join(" · ")],
     ["Effective from", formatDate(p.effectiveFrom)],
     ["Effective until", p.effectiveUntil ? formatDate(p.effectiveUntil) : "No expiry"],
-    ["Mode", modeLabel(p)],
-    ...(!editing ? [["Effect on workflow", executionNote(p)]] : []),
-    ["Approval stages", p.steps.map(stageName).join(" → ") || "No human stages"],
-    ["Exception stages", p.fallback?.map(stageName).join(" → ") || "Hold for review"],
-    ["Conditions", Object.entries(p.conditions).map(([key, value]) => conditionLabels[key] + " = " + value).join(" · ") || "No additional conditions"],
+    ["Mode", pendingMode ? "Choose an approval mode" : modeLabel(p)],
+    ...(!editing ? [["Effect on workflow", approvalPolicySupport(p.action).reason]] : []),
+    ["Approval stages", pendingMode ? "Choose an approval mode" :
+      p.steps.map(stageName).join(" → ") || "No human stages"],
+    ...(p.fallback ? [["Exception stages", p.fallback.map(stageName).join(" → ")]] : []),
+    ["Conditions", Object.entries(p.conditions).map(([key, value]) =>
+      (key === "revision" && p.action === "dms.document.file" ? "AI Fill profile hash" : conditionLabels[key]) + " = " + value
+    ).join(" · ") || "No additional conditions"],
   ];
   return <dl className="grid gap-2 break-words sm:grid-cols-[10rem_minmax(0,1fr)]">
     {facts.map(([field, value]) => <div className="contents" key={field}>
@@ -278,6 +312,8 @@ function Review({ p, options, editing = false }: { p: Policy; options: Props; ed
 
 function problems(p: Policy, intent: Intent, options: Props) {
   if (intent === "revoke" || intent === "view") return [];
+  if (intent === "save" && !p.action) return ["Choose an action and a company to configure the approval route."];
+  if (!supportsApprovalPolicy(p.action, p.mode)) return ["Choose an available approval mode."];
   const errors = intent === "publish"
     ? validateApprovalPublication({ ...p, status: "published" }, options.policies)
     : validateApprovalPolicyVersion(p);
@@ -295,8 +331,8 @@ function problems(p: Policy, intent: Intent, options: Props) {
   if ([...p.steps, ...(p.fallback ?? [])].some(s => !roles.some(role => role.id === s.roleId))) {
     errors.push("Choose an available approval role for every stage.");
   }
-  if (intent === "publish") errors.push(...filingRequirements(p));
-  return errors;
+  return [...new Set([...errors, ...approvalPolicyIssues(p)].map(message =>
+    /^steps\.\d+\.roleId:/.test(message) ? "Choose an available approval role for every stage." : message))];
 }
 
 const submitLabels = { save: "Save draft", publish: "Publish policy", revoke: "Revoke policy", view: "Policy details" };
@@ -372,10 +408,11 @@ function PolicyDialog({ selection, options, close, onSuccess }: {
       </section>
       {saving && <div className="space-y-1 text-sm">
         <p>Saving creates a draft. A different global administrator must publish it.</p>
-        {filingRequirements(value).map(issue => <p key={issue} className="text-destructive">Before publication: {issue}</p>)}
+        <p>Publishing does not assign reviewers, enable treasury review or start DMS workers.</p>
       </div>}
       {intent === "publish" && <p className="font-medium">
         Publication replaces any current version. A different global administrator must publish the saved draft.
+        Publishing does not assign reviewers, enable treasury review or start DMS workers.
       </p>}
       {intent === "revoke" && <p className="font-medium text-destructive">
         This version will stop authorizing work. Pending actions must be checked again.
@@ -405,9 +442,17 @@ export default function PolicyEditor(options: Props) {
     if (intent === "view") return true;
     if (!canManage) return false;
     if (intent === "revoke") return p.status === "published";
-    if (latest.get(p.policyId) !== p.version) return false;
+    if (latest.get(p.policyId) !== p.version || !p.action || !options.actionOptions.includes(p.action) ||
+        !supportsApprovalPolicy(p.action, p.mode)) return false;
     const own = ownDraftKeys.includes(identity(p));
     if (intent === "publish") return p.status === "draft" && !own;
+    // A successor must retain the original target, including company, branch and subtype.
+    if (p.version > 1 || p.status !== "draft") {
+      const support = approvalPolicySupport(p.action);
+      if (!p.companyId || (p.action === "dms.document.file" && (!p.branchId || !p.subtype)) ||
+          (p.branchId !== null && !support.branchAllowed) ||
+          (p.subtype && support.subtypes && !support.subtypes.includes(p.subtype))) return false;
+    }
     return p.status !== "draft" || own;
   }
 
@@ -449,13 +494,14 @@ export default function PolicyEditor(options: Props) {
     ? !current || JSON.stringify(current) !== JSON.stringify(source) || !permitted(current, selection.intent)
     : !canManage || latest.has(selection.initial.policyId));
   return <section aria-label="Policy versions" className="min-w-0 space-y-2">
+    <PolicyAvailability actions={options.actionOptions} />
     {receipt && <p role="status" className="break-all text-sm">{receipt}</p>}
     <ERPDataTable presentation="worklist" tableId="global-approval-policies" resultsLabel="Policy versions" columns={columns}
       data={policies} enableRowSelection={false} columnPreferenceId={null}
       searchPlaceholder="Search policies and versions" emptyMessage="No matching policy versions."
       toolbarSlot={<>
         <Button variant="outline" onClick={() => router.refresh()}>Refresh</Button>
-        {canManage && <Button onClick={() => select({ intent: "save", initial: draft() })}>New policy</Button>}
+        {canManage && supportedActions(options).length > 0 && <Button onClick={() => select({ intent: "save", initial: draft() })}>New policy</Button>}
       </>} />
     {selection && (stale
       ? <ERPChildDialogForm open title="Review the current version" mode="view" size="sm"

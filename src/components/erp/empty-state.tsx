@@ -24,12 +24,14 @@ export function ERPEmptyState({
       <div className="p-4 rounded-full bg-muted/50 mb-4">
         <Icon className="h-8 w-8 text-muted-foreground/60" />
       </div>
-      <h3 className="text-base font-semibold text-foreground mb-1">{title}</h3>
-      {description && (
-        <p className="text-sm text-muted-foreground text-center max-w-sm">{description}</p>
-      )}
+      <div role="status" className="text-center">
+        <h3 className="text-base font-semibold text-foreground mb-1">{title}</h3>
+        {description && (
+          <p className="text-sm text-muted-foreground max-w-sm">{description}</p>
+        )}
+      </div>
       {actionLabel && onAction && (
-        <Button onClick={onAction} className="mt-4" size="sm">
+        <Button type="button" onClick={onAction} className="mt-4" size="sm">
           {actionLabel}
         </Button>
       )}

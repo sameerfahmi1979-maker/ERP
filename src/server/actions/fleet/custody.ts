@@ -95,7 +95,7 @@ export async function saveFleetCustody(input: unknown) {
     const saved=custodyReceipt.safeParse(result.data);
     if (result.error || !saved.success || (!policy && saved.data.asset_id!==cmd.asset))
       return {error:"Save outcome is unconfirmed. Retry the original request.",uncertain:true} as const;
-    try { revalidatePath("/modules/fleet"); revalidatePath(`/modules/fleet/${cmd.asset}`); }
+    try { revalidatePath("/modules/fleet"); revalidatePath(`/modules/fleet/${cmd.asset}`); if (cmd.action==="approve-loan") revalidatePath("/admin/global-approvals"); }
     catch { /* The persisted receipt controls retries. */ }
     return {data:saved.data} as const;
   } catch {

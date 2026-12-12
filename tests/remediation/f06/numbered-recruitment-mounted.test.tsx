@@ -96,6 +96,23 @@ it('mounted conversion collects mandatory contacts and pins reviewed candidate r
   await submit(ui);
   expect(m.convert).toHaveBeenCalledWith(7,expect.objectContaining({emergency_contact_name:'Contact',emergency_contact_mobile:'000'}),expect.objectContaining({revision:'3'}));
   expect(m.success).toHaveBeenCalledWith('Candidate converted to employee SYN-22');
+  expect(ui.queryByRole('link',{name:/View Employee/})).toBeNull();
+  m.prep={success:true,data:{candidate:{id:7,workspace_revision:4,requisition_id:null},latest_offer:null,already_converted:true,convertedEmployeeId:22}};
+  await act(async()=>{await queryClient.invalidateQueries({queryKey:['recruitment','conversion-prep',7]});});
+  expect((await ui.findByRole('link',{name:/View Employee/})).getAttribute('href')).toBe('/admin/hr/employees/record/22');
+  expect(ui.queryByRole('button',{name:'Convert to Employee'})).toBeNull();
+});
+it('opens a persisted conversion after reopening and removes the link when employee access is revoked',async()=>{
+  const converted={candidate:{id:7,workspace_revision:4,requisition_id:null},latest_offer:null,already_converted:true};
+  m.prep={success:true,data:{...converted,convertedEmployeeId:45}};
+  const ui=render(conversion());
+  expect((await ui.findByRole('link',{name:'View Employee'})).getAttribute('href')).toBe('/admin/hr/employees/record/45');
+  m.prep={success:true,data:{...converted,convertedEmployeeId:null}};
+  await act(async()=>{await queryClient.invalidateQueries({queryKey:['recruitment','conversion-prep',7]});});
+  await ui.findByText(/employee record is unavailable/);
+  expect(ui.queryByRole('link',{name:/View Employee/})).toBeNull();
+  expect(ui.queryByRole('button',{name:'Convert to Employee'})).toBeNull();
+  expect(m.convert).not.toHaveBeenCalled();
 });
 it('mounted stale source displays a reload outcome without dispatch',async()=>{
   m.prep={success:true,data:{candidate:{id:7,workspace_revision:4,requisition_id:null},latest_offer:acceptedOffer,already_converted:false}};

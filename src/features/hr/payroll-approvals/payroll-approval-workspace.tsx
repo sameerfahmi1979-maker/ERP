@@ -1,4 +1,4 @@
-import { payrollPeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
+import { workspacePeriod, payrollScope } from "@/lib/hr/payroll/workspace-selection";
 import { OperationalScopeHelp } from "@/features/permissions/operational-scope";
 import Link from "next/link";
 import { ERPPageHeader } from "@/components/erp/page-header";
@@ -18,7 +18,7 @@ type Params = Record<string, string | string[] | undefined>;
 type Workspace = PayrollReviewWorkspaceData;
 type Review = NonNullable<Workspace["review"]>;
 type Snapshot = Review | NonNullable<Workspace["draft"]>;
-type Selection = { scope: PayrollReviewScope; month: string; review?: string; employee?: number; before?: number };
+type Selection = { scope: PayrollReviewScope; month: string; version?: string; review?: string; employee?: number; before?: number };
 
 const moment = new Intl.DateTimeFormat("en-AE", { timeZone: "Asia/Dubai", dateStyle: "medium", timeStyle: "short" });
 const monthName = new Intl.DateTimeFormat("en-AE", { timeZone: "UTC", month: "long", year: "numeric" });
@@ -59,9 +59,10 @@ function scopeKey(scope: PayrollReviewScope) {
   return scope.company_id + "." + scope.branch_id;
 }
 
-function reviewHref({ scope, month, review, employee, before }: Selection, section?: string) {
+function reviewHref({ scope, month, version, review, employee, before }: Selection, section?: string) {
   const params = new URLSearchParams({ company: String(scope.company_id), branch: String(scope.branch_id), month });
   if (review !== undefined) params.set("review", review);
+  else if (version !== undefined) params.set("version", version);
   if (employee !== undefined) params.set("employee", String(employee));
   if (before !== undefined) params.set("before", String(before));
   return payrollApprovalsPath + "?" + params + (section ? "#" + section : "");
@@ -100,7 +101,7 @@ function Versions({ selection, workspace, draft }: { selection: Selection; works
   return <nav aria-label={month + " payroll versions"} className="flex flex-wrap gap-2">
     {draft && <Link aria-current={!selection.review ? "page" : undefined}
       className={versionLink + (!selection.review ? " " + active : "")}
-      href={reviewHref({ scope: selection.scope, month: selection.month }, "payroll-snapshot")}>
+      href={reviewHref({ scope: selection.scope, month: selection.month, version: draft.version }, "payroll-snapshot")}>
       <span className="font-medium">Current draft · Version {draft.number}</span><State state="draft" />
     </Link>}
     {workspace.reviews.map(review => <Link key={review.id}
@@ -332,19 +333,21 @@ function EmployeeDetail({ detail }: { detail: NonNullable<Workspace["detail"]> }
 export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
   const scopes = await listPayrollReviewScopes();
   const { scope, requested } = payrollScope(scopes, params, scopeKey);
-  const { month, invalidMonth } = payrollPeriod(params.review !== undefined ? params.month ?? "" : params.month);
+  const { month, invalidMonth } = workspacePeriod(params);
   const query = payrollReviewQuery.safeParse({
     company: scope?.company_id, branch: scope?.branch_id, month: invalidMonth ? undefined : month + "-01",
     review: params.review, employee: optionalId(params.employee), before: optionalId(params.before),
   });
   const workspace = query.success ? await readPayrollReview(query.data) : null;
   const matched = query.success && workspace && workspace.review?.id === query.data.review &&
+    (params.version === undefined || params.version === (workspace.review ?? workspace.draft)?.version) &&
     workspace.detail?.id === query.data.employee &&
     (!workspace.draft || workspace.draft.month === query.data.month) &&
     (!workspace.review || workspace.review.month === query.data.month) &&
     workspace.reviews.every(review => review.month === query.data.month);
   const selection: Selection | null = scope && query.success && matched ? {
-    scope, month, review: workspace?.review?.id, employee: query.data.employee, before: query.data.before,
+    scope, month, review: workspace?.review?.id, version: workspace?.draft?.version,
+    employee: query.data.employee, before: query.data.before,
   } : null;
   const latest = workspace?.draft;
   const draft = latest && !workspace?.reviews.some(review => review.version === latest.version) ? latest : null;
@@ -356,6 +359,7 @@ export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
     if (runScopes?.some(entry => entry.company_id === scope.company_id && entry.branch_id === scope.branch_id && entry.can_calculate)) {
       draftLink = payrollRunsPath + "?" + new URLSearchParams({
         company: String(scope.company_id), branch: String(scope.branch_id), month,
+        ...(snapshot && { version: snapshot.version }),
       });
     }
   }
@@ -365,11 +369,11 @@ export async function PayrollApprovalWorkspace({ params }: { params: Params }) {
     ]} actions={draftLink ? <Link className={linkClass + " text-sm"} href={draftLink}>Open Payroll Runs</Link> : undefined} />
     {scopes === null && <p role="alert" className="rounded-lg border p-4 text-sm">Payroll approval access could not be loaded. Refresh or sign in again.</p>}
     {scopes?.length === 0 && <OperationalScopeHelp area="approvals" />}
-    {scopes && scopes.length > 0 && <Selector scopes={scopes} scope={scope} month={month} />}
+    {scopes && scopes.length > 0 && <Selector key={(scope ? scopeKey(scope) : "") + ":" + month} scopes={scopes} scope={scope} month={month} />}
     {requested && scopes && scopes.length > 0 && !scope && <p role="alert" className="rounded-lg border p-4 text-sm">
       Choose an employer and branch from the available list.
     </p>}
-    {scope && invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">Choose a valid payroll month.</p>}
+    {invalidMonth && <p role="alert" className="rounded-lg border p-4 text-sm">Choose a valid payroll month.</p>}
     {scope && !invalidMonth && !selection && <p role="alert" className="rounded-lg border p-4 text-sm">
       {workspace ? "The payroll details no longer match this selection." : "The selected payroll version could not be loaded."}{" "}
       <Link href={reviewHref({ scope, month })} className={linkClass}>Reload this month</Link>.

@@ -2,7 +2,8 @@
 
 import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { needsBusinessRole } from "./operational-scope";
-import { matrixAssigned, permissionEditReason, type PermissionEditor } from "./permission-access";
+import { matrixAssigned, permissionEditReason, requiresRecordedGrant, roleModuleRows, type PermissionEditor } from "./permission-access";
+import { bulkRoleRestriction, routineDependencyChanges, type ModuleAccessChange } from "@/lib/rbac/module-access";
 
 import {
   AlertDialog,
@@ -50,6 +51,7 @@ export type PermissionDraftChange = {
   originalAssigned: boolean;
   roleIsSystem: boolean;
   permissionIsSystem: boolean;
+  routineDependency?: true;
 };
 
 // ── Status helpers ────────────────────────────────────────────────────────────
@@ -170,6 +172,9 @@ function PermissionSummaryCard({ permission }: PermissionSummaryCardProps) {
               {permission.description}
             </p>
           )}
+          {requiresRecordedGrant(permission) && <p className="mt-2 text-sm">
+            This permission requires an explicit grant. Check the business role and its assigned scope in Users.
+          </p>}
           {permission.permission_code === "users.security.manage" && (
             <p className="text-xs mt-2">To open a user record, the operator also needs <code>users.view</code> in the relevant scope. Security actions require authority over all of the account’s assignments.</p>
           )}
@@ -502,6 +507,7 @@ export function PermissionCommandCenter({
     formId: "permission-command-center", enabled: canManage, ownerRoute: "/admin/permissions",
   });
   const [advanced, setAdvanced] = useState(false);
+  const [focusedRoleId, setFocusedRoleId] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const selectedPermission = permissions.find(permission => permission.id === selectedId) ?? null;
   // Build the original assignment lookup map
@@ -521,6 +527,7 @@ export function PermissionCommandCenter({
   }, [rolePermissions, roles, permissions]);
 
   const roleMap = useMemo(() => new Map(roles.map(role => [role.id, role])), [roles]);
+  const focusedRole = focusedRoleId === null ? undefined : roleMap.get(focusedRoleId);
   const permissionMap = useMemo(() => new Map(permissions.map(permission => [permission.id, permission])), [permissions]);
   const canApply = useCallback((change: PermissionDraftChange) => {
     const role = roleMap.get(change.roleId);
@@ -553,37 +560,82 @@ export function PermissionCommandCenter({
     return () => window.removeEventListener("beforeunload", warn);
   }, [draftChanges.size]);
 
-  const handleToggle = useCallback(
-    (role: Role, permission: Permission, originalAssigned: boolean) => {
-      if (savingRef.current || permissionEditReason(role, permission, originalAssigned, access)) return;
-      const key = `${permission.id}:${role.id}`;
-      setDraftChanges((prev) => {
-        const next = new Map(prev);
-        if (next.has(key)) {
-          // User toggled back to original — remove from draft
-          next.delete(key);
-        } else {
-          // New draft change
-          const action = originalAssigned ? "revoke" : "grant";
-          next.set(key, {
-            permissionId: permission.id,
-            permissionCode: permission.permission_code,
-            permissionName: permission.display_name ?? permission.permission_name,
-            roleId: role.id,
-            roleCode: role.role_code,
-            roleName: role.display_name ?? role.role_name,
-            action,
-            originalAssigned,
-            roleIsSystem: role.is_system_role,
-            permissionIsSystem: permission.is_system_permission ?? false,
-          });
-        }
-        return next;
+  // Treat one proposal as a unit. Never invert a pending exception by replaying
+  // per-cell toggles or stage a partial set if one of the rows became locked.
+  function handleStage(role: Role, changes: ModuleAccessChange[], dependencies: readonly string[] = []) {
+    if (savingRef.current || !changes.length) return;
+    if (draftChanges.size + changes.length > 500) {
+      toast.error("Save or reduce the current draft before adding more than 500 changes.");
+      return;
+    }
+    const next = new Map(draftChanges);
+    const failures = new Set(failedKeys);
+    for (const change of changes) {
+      const permission = permissionMap.get(change.id);
+      const key = `${change.id}:${role.id}`;
+      const originalAssigned = originalPermissions.get(key) ?? false;
+      if (!permission || next.has(key) || originalAssigned !== change.expectedAssigned ||
+          change.assigned === originalAssigned || permissionEditReason(role, permission, originalAssigned, access)) {
+        toast.error("A required permission is locked or has changed. Review pending grants and removals first.");
+        return;
+      }
+      next.set(key, {
+        permissionId: permission.id, permissionCode: permission.permission_code,
+        permissionName: permission.display_name ?? permission.permission_name,
+        roleId: role.id, roleCode: role.role_code, roleName: role.display_name ?? role.role_name,
+        action: change.assigned ? "grant" : "revoke", originalAssigned,
+        roleIsSystem: role.is_system_role, permissionIsSystem: permission.is_system_permission ?? false,
+        ...(dependencies.includes(permission.permission_code) ? { routineDependency: true } : {}),
       });
-      setFailedKeys((previous) => { const next = new Set(previous); next.delete(key); return next; });
-    },
-    [access],
-  );
+      failures.delete(key);
+    }
+    setDraftChanges(next);
+    setFailedKeys(failures);
+    if (dependencies.length) toast.info(`Added required access to the draft: ${dependencies.join(", ")}.`);
+  }
+
+  function handleToggle(role: Role, permission: Permission, originalAssigned: boolean) {
+    if (savingRef.current || permissionEditReason(role, permission, originalAssigned, access)) return;
+    const key = `${permission.id}:${role.id}`;
+    const automatic = role.is_active && !bulkRoleRestriction(role.role_code, role.is_system_role, isGlobalAdmin);
+    const rows = roleModuleRows(permissions, role, permissionModuleGroup(permission.module_code), originalPermissions, draftChanges, access);
+    if (draftChanges.has(key)) {
+      const next = new Map(draftChanges);
+      next.delete(key);
+      if (automatic) {
+        // Recompute only the pending requests on this role and module. Never
+        // prune an existing grant or an explicitly staged exception.
+        const requests = rows.flatMap(row => {
+          const draft = next.get(`${row.id}:${role.id}`);
+          return !draft || draft.routineDependency ? [] :
+            [{ id: row.id, assigned: draft.action === "grant", expectedAssigned: row.assigned }];
+        });
+        const remaining = routineDependencyChanges(rows, requests, isGlobalAdmin);
+        if (remaining.dependencies.includes(permission.permission_code)) {
+          toast.error("Another pending grant requires this access. Undo that grant first.");
+          return;
+        }
+        if (!remaining.reason) for (const row of rows) {
+          const rowKey = `${row.id}:${role.id}`;
+          if (next.get(rowKey)?.routineDependency && !remaining.dependencies.includes(row.permission_code)) next.delete(rowKey);
+        }
+      }
+      setDraftChanges(next);
+      setFailedKeys(previous => { const remaining = new Set(previous); remaining.delete(key); return remaining; });
+      return;
+    }
+    const change = { id: permission.id, assigned: !originalAssigned, expectedAssigned: originalAssigned };
+    if (originalAssigned || !automatic) {
+      handleStage(role, [change]);
+      return;
+    }
+    const proposal = routineDependencyChanges(rows.map(row => ({ ...row, assigned: row.afterDraft })), [change], isGlobalAdmin);
+    if (proposal.reason) {
+      toast.error(proposal.reason);
+      return;
+    }
+    handleStage(role, proposal.changes, proposal.dependencies);
+  }
 
   const handleDiscard = useCallback(() => {
     if (draftChanges.size > 0) {
@@ -604,6 +656,26 @@ export function PermissionCommandCenter({
     if ([...draftChanges.values()].some(change => !canApply(change))) {
       toast.error("A role or permission has changed. Reload and review your draft before saving.");
       return;
+    }
+    // Recheck the combined draft after individual edits or workspace restore.
+    // Never add a previously unreviewed prerequisite during the save itself.
+    const checked = new Set<string>();
+    for (const change of draftChanges.values()) {
+      if (change.action !== "grant") continue;
+      const role = roleMap.get(change.roleId)!;
+      const group = permissionModuleGroup(permissionMap.get(change.permissionId)!.module_code);
+      const key = `${role.id}:${group}`;
+      if (checked.has(key) || bulkRoleRestriction(role.role_code, role.is_system_role, isGlobalAdmin)) continue;
+      checked.add(key);
+      const rows = roleModuleRows(permissions, role, group, originalPermissions, draftChanges, access);
+      const requested = rows.filter(row => row.pending).map(row => ({
+        id: row.id, assigned: row.afterDraft, expectedAssigned: row.assigned,
+      }));
+      const verified = routineDependencyChanges(rows, requested, isGlobalAdmin);
+      if (verified.reason || verified.changes.length !== requested.length) {
+        toast.error(verified.reason ?? `Review required access for ${role.role_name}: ${verified.dependencies.join(", ")}.`);
+        return;
+      }
     }
     savingRef.current = true;
     setIsSaving(true);
@@ -648,22 +720,22 @@ export function PermissionCommandCenter({
       }
 
       if (succeeded.length > 0) {
-        router.refresh();
-        toast.success(
-          `${succeeded.length} permission change${succeeded.length !== 1 ? "s" : ""} saved successfully.`,
-        );
+        let refreshFailed = result.refreshFailed;
+        try { router.refresh(); } catch { refreshFailed = true; }
+        if (refreshFailed) toast.warning("Permission changes saved. Reload to see current role access.");
+        else toast.success(`${succeeded.length} permission change${succeeded.length !== 1 ? "s" : ""} saved successfully.`);
       }
 
       if (failed.length === 0) {
         setShowReviewDialog(false);
       }
     } catch {
-      toast.error("An unexpected error occurred while saving permission changes.");
+      toast.error("The save could not be confirmed. Reload and review current grants before retrying.");
     } finally {
       savingRef.current = false;
       setIsSaving(false);
     }
-  }, [draftChanges, canManage, canApply, router]);
+  }, [draftChanges, canManage, canApply, router, roleMap, permissionMap, isGlobalAdmin, permissions, originalPermissions, access]);
 
   const changesList = [...draftChanges.values()];
   const hasDraft = changesList.length > 0;
@@ -688,12 +760,12 @@ export function PermissionCommandCenter({
         <Button type="button" size="sm" variant={advanced ? "outline" : "default"} aria-pressed={!advanced}
           onClick={() => setAdvanced(false)}>Module access</Button>
         <Button type="button" size="sm" variant={advanced ? "default" : "outline"} aria-pressed={advanced}
-          onClick={() => setAdvanced(true)}>Individual permissions</Button>
+          onClick={() => { setFocusedRoleId(null); setAdvanced(true); }}>Individual permissions</Button>
       </div>
       <fieldset hidden={advanced} disabled={isSaving} aria-busy={isSaving} className="min-w-0">
         <ModuleAccessPanel roles={roles} permissions={permissions} saved={originalPermissions}
-          pending={draftChanges} access={access} onToggle={handleToggle}
-          onDetail={p => { setSelectedId(p.id); setAdvanced(true); }} />
+          pending={draftChanges} access={access} onToggle={handleToggle} onStage={handleStage}
+          onDetail={(p, role) => { setSelectedId(p.id); setFocusedRoleId(role?.id ?? null); setAdvanced(true); }} />
       </fieldset>
       {advanced && (
       <fieldset disabled={isSaving} aria-busy={isSaving}
@@ -725,9 +797,14 @@ export function PermissionCommandCenter({
             )}
           </div>
           <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+            {focusedRole && <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-sm">
+              <span>Checking {focusedRole.display_name ?? focusedRole.role_name} · {focusedRole.role_code}</span>
+              <Button type="button" variant="outline" size="sm" onClick={() => setFocusedRoleId(null)}>Show all roles</Button>
+            </div>}
             <RoleAssignmentPanel
+              key={focusedRole?.id ?? "all"}
               selectedPermission={selectedPermission}
-              roles={roles}
+              roles={focusedRole ? [focusedRole] : roles}
               originalPermissions={originalPermissions}
               draftChanges={draftChanges}
               access={access}

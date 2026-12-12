@@ -8,18 +8,18 @@ import { ERPChildDialogForm } from "@/components/erp/erp-child-dialog-form";
 import { RequiredLabel } from "@/components/erp/required-label";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { invalidateRecruitmentCandidateReadModels } from "@/lib/query/invalidation";
 import { queryKeys } from "@/lib/query/query-keys";
 import { createWorkspaceSaveAttempt } from "@/lib/workspace/save-contract";
 import { candidateDocumentLinkInput, candidateDocumentLinkReceipt, matchesCandidateDocumentLink } from "@/lib/hr/candidate-document-link-contract";
-import { archiveCandidateDocument, linkCandidateDmsDocument, verifyCandidateDocument } from "@/server/actions/hr/recruitment";
-import { useQueryClient } from "@tanstack/react-query";
+import { archiveCandidateDocument, linkCandidateDmsDocument, searchCandidateDocuments, verifyCandidateDocument } from "@/server/actions/hr/recruitment";
+import { candidateRecordIdentity } from "@/lib/reads/hr-candidate-record-schema";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {useHrCandidateChildren, type CandidateChildReadProps} from "@/hooks/use-hr-candidate-children";
 import { CheckCircle, FileText, Link2, Trash2 } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 type Props = CandidateChildReadProps & {
@@ -59,7 +59,14 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
   const linkHadUnknown = useRef(false);
   const linkLifetime = useRef(false);
 
-  const [dmsDocId, setDmsDocId] = useState("");
+  const [dmsDocId, setDmsDocId] = useState<number | null>(null);
+  const [search, setSearch] = useState("");
+  const [searchTerm, setSearchTerm] = useState("");
+  useEffect(() => {
+    if (search === searchTerm) return;
+    const timer = setTimeout(() => setSearchTerm(search), 250);
+    return () => clearTimeout(timer);
+  }, [search, searchTerm]);
   const [purpose, setPurpose] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
 
@@ -67,6 +74,21 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
   const uiRead1 = read.query, docsRes = uiRead1.data, docs = read.rows;
   const documentReadAdmitted = uiRead1.isSuccess && docsRes?.success === true && !uiRead1.isFetching && !readHasFailed(uiRead1);
   const mutationReady = canManage && mutationAdmitted && documentReadAdmitted && !retryingReads;
+  const choices = useQuery({
+    queryKey: ["recruitment", "candidate-document-choices", candidateId, candidateRecordIdentity(authContext), searchTerm],
+    queryFn: () => searchCandidateDocuments(candidateId, searchTerm),
+    enabled: dialogOpen && mutationReady && !linkUncertain && !isPending && searchTerm === search,
+    gcTime: 0, staleTime: 30_000, retry: false,
+  });
+  const choicesPending = searchTerm !== search || choices.isFetching;
+  const choicesFailed = !choicesPending && (choices.isError || choices.data?.success === false);
+  const rows = !canManage || choicesFailed || searchTerm !== search || !choices.data?.success ? [] : choices.data.data?.rows ?? [];
+  const selectionReady = linkUncertain || (!choices.isFetching && rows.some(row => row.id === dmsDocId));
+  const admittedDocument = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    admittedDocument.current = dialogOpen && mutationReady && selectionReady ? dmsDocId : null;
+    return () => { admittedDocument.current = null; };
+  }, [dialogOpen, mutationReady, selectionReady, dmsDocId]);
   // A retained callback must consult the latest committed admission, including
   // after terminal parent unmount. A portal does not inherit its parent's inert.
   const mutationAdmission = useRef(false);
@@ -100,7 +122,9 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
     linkAttempt.current.resolved();
     linkHadUnknown.current = false;
     setLinkUncertain(false);
-    setDmsDocId("");
+    setDmsDocId(null);
+    setSearch("");
+    setSearchTerm("");
     setPurpose(null);
     setNotes("");
     setDialogOpen(true);
@@ -113,13 +137,13 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
   }
 
   function handleLink() {
-    if (!mutationAdmission.current || linkFlight.current) return;
+    if (!mutationAdmission.current || linkFlight.current || !dmsDocId || admittedDocument.current !== dmsDocId) return;
     const request = candidateDocumentLinkInput.safeParse({
-      dms_document_id: Number(dmsDocId),
+      dms_document_id: dmsDocId,
       document_purpose: purpose,
       notes: notes || null,
     });
-    if (!request.success) { toast.error("Enter a valid DMS document ID"); return; }
+    if (!request.success) { toast.error("Select a document and check its purpose."); return; }
     let operationId: string;
     try {
       operationId = linkAttempt.current.begin([candidateId, request.data], null).operationId;
@@ -146,7 +170,10 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
         if (linkLifetime.current) {
           linkHadUnknown.current = uncertain;
           setLinkUncertain(uncertain);
-          if (!uncertain) linkAttempt.current.resolved();
+          if (!uncertain) {
+            linkAttempt.current.resolved();
+            if (mutationAdmission.current) void choices.refetch();
+          }
         }
         toast.error(uncertain ? "The operation could not be confirmed. Retry the original link." : result.error ?? "Failed to link document");
         return;
@@ -255,7 +282,7 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
         mode="add"
         size="md"
         isSubmitting={isPending}
-        submitDisabled={!mutationReady}
+        submitDisabled={!mutationReady || !selectionReady}
         onSubmit={handleLink}
         closeDisabled={linkUncertain}
         submitLabel={linkUncertain ? "Retry link" : "Link Document"}
@@ -270,14 +297,26 @@ export function CandidateDocumentsTab({ candidateId, canManage, authContext, onR
         {linkUncertain && mutationReady && <p role="alert" className="mb-4 text-sm">Document link unconfirmed. Retry to check the original request.</p>}
         <fieldset disabled={isPending || linkUncertain} className="grid grid-cols-12 gap-4">
           <div className="col-span-12">
-            <RequiredLabel required>DMS Document ID</RequiredLabel>
-            <Input aria-label="DMS Document ID" required
-              type="number"
+            <RequiredLabel required>DMS Document</RequiredLabel>
+            <ERPCombobox ariaLabel="DMS Document" required
               value={dmsDocId}
-              onChange={(e) => setDmsDocId(e.target.value)}
-              placeholder="Enter DMS document ID"
+              disabled={!mutationReady || isPending || linkUncertain}
+              options={rows.map(row => ({value: row.id, label: [row.document_no, row.title].filter(Boolean).join(" — ")}))}
+              onValueChange={id => setDmsDocId(rows.find(row => row.id === id)?.id ?? null)}
+              onSearchQueryChange={value => {setSearch(value); setDmsDocId(null);}}
+              filterFn={() => true}
+              resultsPending={choicesPending}
+              placeholder="Choose a document"
+              searchPlaceholder="Search by document number or title"
+              emptyText={choicesFailed ? "Document search unavailable" : "No matching documents available."}
             />
-            <p className="text-xs text-muted-foreground mt-1">Enter the numeric ID of the document from the DMS module.</p>
+            {choicesFailed && mutationReady && <div role="alert" className="mt-2 text-sm">
+              {choices.data?.error ?? "Document search is unavailable."}
+              <Button type="button" variant="outline" disabled={choices.isFetching} onClick={() => void choices.refetch()}>Retry search</Button>
+            </div>}
+            {!choicesPending && !choicesFailed && choices.data?.data?.hasMore && <p className="mt-1 text-xs text-muted-foreground">
+              Showing the latest 40 matches. Narrow your search by number or title.
+            </p>}
           </div>
           <div className="col-span-12">
             <Label>Document Purpose</Label>

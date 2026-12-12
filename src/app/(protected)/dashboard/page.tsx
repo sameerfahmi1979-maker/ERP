@@ -5,12 +5,13 @@ import {ERPPageHeader} from "@/components/erp/page-header";
 import {ERPStatCard} from "@/components/erp/stat-card";
 import {ERPSectionCard} from "@/components/erp/section-card";
 import {getAuthContext,hasPermission,isGlobalAdmin} from "@/lib/rbac/check";
-import {canAccessRoute,getFirstPermittedRoute} from "@/lib/rbac/route-access-registry";
+import {canAccessRoute,getFirstPermittedRoute,getNavigationRestrictions} from "@/lib/rbac/route-access-registry";
 import {readHomeDashboard} from "@/server/reads/home-dashboard";
 
 export default async function DashboardPage(){
   const ctx=await getAuthContext();
-  if(!hasPermission(ctx,"dashboard.view"))redirect(getFirstPermittedRoute(ctx.permissionCodes,isGlobalAdmin(ctx), ctx.globalPermissionCodes));
+  const restrictedRoutes=getNavigationRestrictions(ctx);
+  if(!hasPermission(ctx,"dashboard.view"))redirect(getFirstPermittedRoute(ctx.permissionCodes,isGlobalAdmin(ctx), ctx.globalPermissionCodes, restrictedRoutes));
   const data=await readHomeDashboard(ctx);
   const label=(metric:{status:string;value?:number})=>metric.status==="ready"?String(metric.value):metric.status==="restricted"?"Restricted":"Unavailable";
   const cards=[
@@ -24,7 +25,7 @@ export default async function DashboardPage(){
     {label:"Documents",href:"/dms/documents"},
     {label:"Audit Logs",href:"/admin/audit"},
     {label:"Reports",href:"/admin/reports"},
-  ].filter(item=>canAccessRoute(item.href,ctx.permissionCodes,isGlobalAdmin(ctx),ctx.globalPermissionCodes));
+  ].filter(item=>canAccessRoute(item.href,ctx.permissionCodes,isGlobalAdmin(ctx),ctx.globalPermissionCodes,undefined,restrictedRoutes));
   return <div className="space-y-6 max-w-[1400px]">
     <ERPPageHeader title="Executive Dashboard" description="Current records available to your account" breadcrumbs={[{label:"Home",href:"/"},{label:"Dashboard"}]}/>
     <p className="text-xs text-muted-foreground">Read at {data.asOf}. Counts describe currently permitted records and can change after refresh.</p>

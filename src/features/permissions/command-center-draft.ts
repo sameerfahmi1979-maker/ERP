@@ -13,6 +13,7 @@ export function parseCommandCenterDraft(raw: string): Map<string, PermissionDraf
           !Number.isSafeInteger(c.roleId) || Number(c.roleId) <= 0 ||
           typeof c.originalAssigned !== "boolean" ||
           c.action !== (c.originalAssigned ? "revoke" : "grant") ||
+          (c.routineDependency !== undefined && (c.routineDependency !== true || c.action !== "grant")) ||
           typeof c.roleIsSystem !== "boolean" || typeof c.permissionIsSystem !== "boolean" ||
           ![c.permissionCode,c.permissionName,c.roleCode,c.roleName].every(x => typeof x === "string" && x.length <= 500)) return new Map();
       const key = `${c.permissionId}:${c.roleId}`;

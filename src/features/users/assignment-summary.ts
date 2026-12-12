@@ -32,13 +32,15 @@ export function sensitiveGrantLabel(code: string): string | undefined {
   if (code.endsWith(".download")) return "Downloads";
   if (code.endsWith(".export")) return "Exports";
   if (code.endsWith(".delete")) return "Deletion";
-  if (/^hr\.payroll\./.test(code)) return "Payroll";
+  if (/^hr\.payroll\./.test(code) || code === "hr.leave.payroll.read") return "Payroll";
+  if (/^hr\.exit\.settlement\./.test(code)) return "Final settlement";
+  if (code === "finance.view" || /^master_data\.finance_basics\./.test(code)) return "Financial information";
   if (/^hr\.recovery\./.test(code)) return "Fines and recovery";
   if (/^master_data\.parties\.[a-z_]+_bank_details$/.test(code)) return "Party bank details";
   if (/^hr\.medical\./.test(code)) return "Medical";
   if (/^hr\.banking\./.test(code)) return "Banking";
   if (/^hr\.confidential\./.test(code)) return "Confidential HR";
-  if (/^dms\.documents\.view\.(hr|finance|legal|executive)$/.test(code)) return "Restricted documents";
+  if (/^dms\.documents\.view\.(company|internal|hr|finance|legal|executive)$/.test(code)) return "Restricted documents";
   if (code === "users.roles.assign" || code === "users.roles.remove") return "Role administration";
   if (code === "reports.sensitive_fields.use" || code === "reports.sensitive_fields.approve") return "Sensitive reports";
 }

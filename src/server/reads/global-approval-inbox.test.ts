@@ -54,6 +54,24 @@ const request = { id: 1, employee_id: 45, request_status: "pending", approval_ty
 beforeEach(() => { vi.resetAllMocks(); });
 
 describe("current user's consolidated approvals", () => {
+  it("links only pending independent access reviews in the same authorized scope", async () => {
+    const ctx = actor("users.view", "users.roles.assign");
+    expect(canAccessRoute("/admin/global-approvals", ctx.permissionCodes, false)).toBe(true);
+    expect(canViewApprovalInbox(actor("users.view"))).toBe(false);
+    expect(canViewApprovalInbox({ ...ctx, roleAssignments: ctx.permissionCodes.map(code =>
+      ({ ...ctx.roleAssignments![0], permissionCodes: [code] })) })).toBe(false);
+    mocks.auth.mockResolvedValue(ctx);
+    const request = { id: reviewId, company: 11, branch: 22, role: "clerk", requester: 7, target: 8,
+      submittedAt: "2026-12-12T02:15:00Z" };
+    mocks.rpc.mockResolvedValueOnce({ data: [request, { ...request, requester: 5, target: 9 },
+      { ...request, branch: 23, target: 10 }, { ...request, target: 5 }, { ...request, role: null }] });
+    expect(await readApprovalInbox(ctx)).toMatchObject({ items: [{
+      reference: "User #8", target: { href: "/admin/users#access-review-" + reviewId },
+    }], warnings: [] });
+    expect(mocks.rpc).toHaveBeenCalledExactlyOnceWith("erp_pending_admin_access");
+    mocks.rpc.mockResolvedValueOnce({ data: [{ ...request, id: "//external" }] });
+    expect(await readApprovalInbox(ctx)).toMatchObject({ items: [], warnings: [{ reason: "unavailable" }] });
+  });
   it.each([
     ["fleet.operations.view", "fleet.operations.approve"],
     ["fleet.assets.view", "fleet.custody.approve"],
@@ -73,12 +91,48 @@ describe("current user's consolidated approvals", () => {
     expect(canViewApprovalInbox({ ...ctx, roleAssignments: [
       { ...assignment, ownerCompanyId: null, branchId: null },
     ] })).toBe(false);
+    mocks.rpc.mockResolvedValue({ data: [] });
     mocks.auth.mockResolvedValueOnce(ctx).mockResolvedValueOnce(actor(view));
     expect(await readApprovalInbox(ctx)).toEqual({ items: [], warnings: [] });
     expect(await readApprovalInbox(ctx)).toBeNull();
-    for (const read of [mocks.documents, mocks.hr, mocks.time, mocks.scopes, mocks.queue, mocks.rpc]) {
+    expect(mocks.rpc.mock.calls).toEqual([["global_fleet_inbox"], ["global_fleet_inbox"]]);
+    for (const read of [mocks.documents, mocks.hr, mocks.time, mocks.scopes, mocks.queue]) {
       expect(read).not.toHaveBeenCalled();
     }
+  });
+
+  it("opens only exact native Fleet actions, including separate pending revisions on one order", async () => {
+    const ctx = actor("fleet.operations.view", "fleet.operations.approve", "fleet.operations.commercial",
+      "fleet.assets.view", "fleet.custody.approve");
+    mocks.auth.mockResolvedValue(ctx);
+    const row = { parent: 40, item: 40, revision: 2, reference: "OP-40" };
+    mocks.rpc.mockResolvedValue({ data: [
+      { ...row, kind: "trip" }, { ...row, kind: "rental", parent: 41, item: 41 },
+      { ...row, parent: 42, kind: "terms", item: 9 }, { ...row, parent: 42, kind: "statement", item: 9 },
+      { ...row, parent: 42, kind: "handover", item: 3 }, { ...row, kind: "loan", item: 15, revision: 0 },
+    ] });
+    const result = await readApprovalInbox(ctx);
+    expect(result?.warnings).toEqual([]);
+    expect(result?.items.map(item => item.target)).toEqual([
+      "/modules/fleet/operations/42?review=handover.3.2#fleet-review",
+      "/modules/fleet/40?loan=15#custody",
+      "/modules/fleet/operations/41?review=rental.41.2#fleet-review",
+      "/modules/fleet/operations/42?review=statement.9.2#fleet-review",
+      "/modules/fleet/operations/42?review=terms.9.2#fleet-review",
+      "/modules/fleet/operations/40?review=trip.40.2#fleet-review",
+    ].map(href => ({ kind: "workflow", href })));
+  });
+
+  it("fails closed on malformed Fleet references and distinguishes denied access", async () => {
+    const ctx = actor("fleet.operations.view", "fleet.operations.approve");
+    mocks.auth.mockResolvedValue(ctx);
+    const row = { parent: 40, item: 41, revision: 2, kind: "trip", reference: "OP-40" };
+    for (const bad of [row, { ...row, item: 40, href: "//external" }, { ...row, item: 40, revision: 0 }]) {
+      mocks.rpc.mockResolvedValueOnce({ data: [bad] });
+      expect(await readApprovalInbox(ctx)).toMatchObject({ items: [], warnings: [{ reason: "unavailable" }] });
+    }
+    mocks.rpc.mockResolvedValueOnce({ error: { code: "42501" } });
+    expect(await readApprovalInbox(ctx)).toMatchObject({ items: [], warnings: [{ reason: "denied" }] });
   });
 
   it("denies ungranted, inactive and forced-change users before reading queues", async () => {

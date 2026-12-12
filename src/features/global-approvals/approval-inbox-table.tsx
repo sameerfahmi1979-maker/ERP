@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, useTransition } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
@@ -8,7 +8,7 @@ import type { ColumnDef } from "@tanstack/react-table";
 import { toast } from "sonner";
 import { recordFirstLeaveReview } from "@/server/actions/global-approvals/leave-review";
 import type { AuthContext } from "@/lib/rbac/check";
-import { fleetReviewAccess, type ApprovalInboxResult, type ApprovalItem } from "@/lib/global-approvals/inbox";
+import type { ApprovalInboxResult, ApprovalItem } from "@/lib/global-approvals/inbox";
 import { useReadCacheOwner, type ReadCacheIdentity } from "@/components/layout/read-cache-boundary";
 import { ERPDataTable } from "@/components/erp/table/erp-data-table";
 import { Button } from "@/components/ui/button";
@@ -93,24 +93,11 @@ export function ApprovalInboxTable(props: Props) {
   return <InboxSession key={owner.generation} {...props} />;
 }
 
-// Fleet decisions stay in the owning transaction. These links expose no
-// records or counts. The native review rechecks both endpoints and revisions.
-function FleetReviews({ auth }: { auth: AuthContext }) {
-  const { loans, dispatch, rental } = fleetReviewAccess(auth);
-  if (!loans && !dispatch) return null;
-  return <nav aria-label="Fleet reviews" className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
-    <span>Review separately in Fleet</span>
-    {loans && <Link prefetch={false} href="/modules/fleet" className={link}>Asset custody and loans</Link>}
-    {dispatch && <Link prefetch={false} href="/modules/fleet/operations?kind=trip" className={link}>Trip dispatch</Link>}
-    {rental && <Link prefetch={false} href="/modules/fleet/operations?kind=rental" className={link}>Rental revisions</Link>}
-  </nav>;
-}
-
 function FirstLeaveReview({ target, title, current, close, complete }: {
   target: Extract<ApprovalItem["target"], { kind: "first-leave" }>;
   title: string; current: () => boolean; close: () => void; complete: () => void;
 }) {
-  const [state, setState] = useState<"ready" | "posting" | "unknown" | "stale" | "saved">("ready");
+  const [state, setState] = useState<"ready" | "posting" | "unknown" | "stale">("ready");
   const operation = useRef<string | null>(null);
   const posting = useRef(false);
   async function record() {
@@ -124,13 +111,13 @@ function FirstLeaveReview({ target, title, current, close, complete }: {
         setState(result.uncertain ? "unknown" : "stale");
         return;
       }
-      setState("saved");
-      complete();
     } catch {
       setState("unknown");
+      return;
     } finally {
       posting.current = false;
     }
+    complete();
   }
   return <section aria-label="First leave review" className="space-y-2 rounded-md border p-4 text-sm">
     <h3 className="font-semibold">Leave #{target.requestId} · Employee #{target.employeeId}</h3>
@@ -138,7 +125,6 @@ function FirstLeaveReview({ target, title, current, close, complete }: {
     <p>The request stays pending. A different reviewer must make the final decision before any balance changes.</p>
     {state === "unknown" && <p role="alert">The first vote is unconfirmed. Retry the same vote or refresh the inbox.</p>}
     {state === "stale" && <p role="alert">This request or your authority changed. Close the review and refresh the inbox.</p>}
-    {state === "saved" && <p role="status">First vote recorded. Awaiting independent review.</p>}
     <div className="flex flex-wrap gap-2">
       <Button type="button" size="sm" disabled={state !== "ready" && state !== "unknown"} onClick={record}>
         {state === "unknown" ? "Retry same vote" : "Record first vote"}
@@ -156,7 +142,13 @@ function InboxSession({ auth, identity, result }: Props) {
   const [deniedResult, setDeniedResult] = useState<ApprovalInboxResult | null>(null);
   const denied = deniedResult === result;
   const [opened, setOpened] = useState<{ id: string; action?: Decision; revision?: number; employeeId?: number; token?: string } | null>(null);
-  const item = result.items.find(entry => entry.id === opened?.id);
+  // A refresh may still show the previous snapshot. Retire only confirmed
+  // votes for this session. A new request revision has a different token.
+  const [recordedVotes, setRecordedVotes] = useState(() => new Set<string>());
+  const items = useMemo(() => recordedVotes.size === 0 ? result.items : result.items.filter(
+    entry => entry.target.kind !== "first-leave" || !recordedVotes.has(entry.target.token)
+  ), [result.items, recordedVotes]);
+  const item = items.find(entry => entry.id === opened?.id);
   const target = item?.target;
   const selected = target && "employeeId" in target && target.employeeId !== opened?.employeeId ? undefined : target;
   const stale = selected && "revision" in selected && selected.revision !== opened?.revision;
@@ -195,12 +187,11 @@ function InboxSession({ auth, identity, result }: Props) {
   ];
   return <div className="space-y-3">
     {!denied && <div className="flex flex-wrap items-center justify-between gap-2">
-      <p role="status" className="text-sm">{result.items.length} {result.warnings.length ? "verified items loaded" : "pending reviews"}</p>
+      <p role="status" className="text-sm">{items.length} {result.warnings.length ? "verified items loaded" : "pending reviews"}</p>
       <Button size="sm" type="button" variant="outline" disabled={!!opened || pending} onClick={refresh}>
         {pending ? "Refreshing…" : "Refresh inbox"}
       </Button>
     </div>}
-    {!denied && <FleetReviews auth={auth} />}
     {!denied && result.warnings.length > 0 && <div role="alert" className="space-y-1 rounded-md border p-3 text-sm">
       <p>The inbox is incomplete. Only verified reviews are shown.</p>
       {result.warnings.map(warning => <p key={warning.href}>
@@ -211,7 +202,13 @@ function InboxSession({ auth, identity, result }: Props) {
     {selected?.kind === "first-leave" && (stale || opened?.token !== selected.token
       ? <p role="alert">The leave request changed. <Button type="button" onClick={close}>Return to inbox</Button></p>
       : <FirstLeaveReview key={selected.token} target={selected} title={item?.title ?? ""} current={current}
-          close={close} complete={() => { toast.success("First vote recorded. Awaiting independent review."); refresh(); }} />)}
+          close={close} complete={() => {
+            if (!owner?.admits(identity)) return;
+            setOpened(active => active?.token === selected.token ? null : active);
+            setRecordedVotes(previous => new Set(previous).add(selected.token));
+            toast.success("First vote recorded. Awaiting independent review.");
+            refresh();
+          }} />)}
     {selected?.kind === "document" && <DocumentReview key={opened?.id} target={selected} auth={auth} close={close}
       blocked={denied} onDenied={() => setDeniedResult(result)}
       completed={() => { invalidateDmsApprovalOutcome(client, selected.documentId); close(); refresh(); }} />}
@@ -238,7 +235,7 @@ function InboxSession({ auth, identity, result }: Props) {
       }} />}
     {opened && !selected && <p role="status">The request changed. <Button type="button" onClick={close}>Return to inbox</Button></p>}
     {!denied && <ERPDataTable presentation="worklist" tableId="global-approvals.inbox" resultsLabel="Approval requests"
-      columns={columns} data={result.items} enablePreferences={false} enableRowSelection={false} isLoading={pending}
+      columns={columns} data={items} enablePreferences={false} enableRowSelection={false} isLoading={pending}
       searchPlaceholder="Search loaded approvals…" emptyMessage={result.warnings.length
         ? "No matching items in the verified results." : "No pending approvals match this view."} />}
   </div>;

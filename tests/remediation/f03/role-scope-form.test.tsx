@@ -7,6 +7,12 @@ import { AssignRoleDialog } from '@/features/users/assign-role-dialog';
 import type { UserDirectoryRecord } from '@/server/queries/users';
 import type { Role, OwnerCompany, Branch } from '@/types/domain';
 
+import { getAssignmentPreview } from "@/server/actions/users/assignment-preview";
+vi.mock("@/server/actions/users/assignment-preview", () => import("../f03/assignment-preview-fixture"));
+async function submitReviewed(ui: ReturnType<typeof render>) {
+  await ui.findByRole("region", { name: "Effective access preview" });
+  fireEvent.click(ui.getByText("Submit assignment"));
+}
 const actions=vi.hoisted(()=>({assign:vi.fn(),batch:vi.fn(),refresh:vi.fn()}));
 vi.mock('next/navigation',()=>({useRouter:()=>({refresh:actions.refresh})}));
 vi.mock('@/server/actions/users',()=>({assignRoleToUser:actions.assign}));
@@ -39,7 +45,7 @@ it('never infers authority from profile defaults and never widens a cleared scop
  chooseBranch(ui);
  fireEvent.change(ui.getByLabelText('Select scope...'),{target:{value:''}});
  expect((ui.getByLabelText('Select scope...') as HTMLSelectElement).value).toBe('branch');
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledWith({user_profile_id:999,role_id:7,owner_company_id:101,branch_id:201,is_active:true}));
 });
 it('uses global scope only after explicit selection',async()=>{
@@ -47,7 +53,7 @@ it('uses global scope only after explicit selection',async()=>{
  const ui=render(<AssignRoleDialog {...props}/>);
  fireEvent.change(ui.getByLabelText('Select role...'),{target:{value:'7'}});
  fireEvent.change(ui.getByLabelText('Select scope...'),{target:{value:'global'}});
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledWith({user_profile_id:999,role_id:7,owner_company_id:null,branch_id:null,is_active:true}));
 });
 it('requires fresh selections after close/reopen without submitting discarded state',()=>{
@@ -75,7 +81,7 @@ it('requires a specific branch for Branch Administrator and sends the exact scop
  fireEvent.change(ui.getByLabelText('Select organization...'),{target:{value:'101'}});
  expect((ui.getByLabelText('Select branch...') as HTMLSelectElement).value).toBe('');
  fireEvent.click(ui.getByText('Submit assignment'));expect(actions.assign).not.toHaveBeenCalled();
- fireEvent.change(ui.getByLabelText('Select branch...'),{target:{value:'201'}});fireEvent.click(ui.getByText('Submit assignment'));
+ fireEvent.change(ui.getByLabelText('Select branch...'),{target:{value:'201'}});await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledWith({user_profile_id:999,role_id:8,owner_company_id:101,branch_id:201,is_active:true}));
 });
 it('Company Administrator clears a previous branch instead of silently retaining it',async()=>{
@@ -86,7 +92,7 @@ it('Company Administrator clears a previous branch instead of silently retaining
  fireEvent.change(ui.getByLabelText('Select role...'),{target:{value:'8'}});
  expect((ui.getByLabelText('Select organization...') as HTMLSelectElement).value).toBe('');
  fireEvent.change(ui.getByLabelText('Select organization...'),{target:{value:'101'}});
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledWith({user_profile_id:999,role_id:8,owner_company_id:101,branch_id:null,is_active:true}));
 });
 
@@ -97,12 +103,12 @@ it('adds another independent company scope without closing or reusing the last c
  fireEvent.change(ui.getByLabelText('Select role...'),{target:{value:'8'}});
  fireEvent.change(ui.getByLabelText('Select organization...'),{target:{value:'101'}});
  fireEvent.click(ui.getByLabelText('Keep open to add another company or branch'));
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledTimes(1));
  expect(close).not.toHaveBeenCalled();
  expect((ui.getByLabelText('Select organization...') as HTMLSelectElement).value).toBe('');
  fireEvent.change(ui.getByLabelText('Select organization...'),{target:{value:'102'}});
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledTimes(2));
  expect(actions.assign.mock.calls.map(call=>call[0].owner_company_id)).toEqual([101,102]);
  expect(actions.assign.mock.calls.every(call=>call[0].branch_id===null)).toBe(true);
@@ -117,7 +123,7 @@ it('resets branch choices when company changes, including identically named bran
  const branch=ui.getByLabelText('Select branch...') as HTMLSelectElement;
  expect(branch.value).toBe('');expect(Array.from(branch.options).some(o=>o.value==='201')).toBe(false);
  fireEvent.click(ui.getByText('Submit assignment'));expect(actions.assign).not.toHaveBeenCalled();
- fireEvent.change(branch,{target:{value:'202'}});fireEvent.click(ui.getByText('Submit assignment'));
+ fireEvent.change(branch,{target:{value:'202'}});await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledWith({user_profile_id:999,role_id:8,owner_company_id:102,branch_id:202,is_active:true}));
 });
 it('retains selections after a rejected save so the user can correct and retry',async()=>{
@@ -125,7 +131,7 @@ it('retains selections after a rejected save so the user can correct and retry',
  const ui=render(<AssignRoleDialog {...props} onOpenChange={close}/>);
  fireEvent.change(ui.getByLabelText('Select role...'),{target:{value:'7'}});
  chooseBranch(ui);
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledTimes(1));expect(close).not.toHaveBeenCalled();
  expect((ui.getByLabelText('Select organization...') as HTMLSelectElement).value).toBe('101');
  expect((ui.getByLabelText('Select branch...') as HTMLSelectElement).value).toBe('201');
@@ -155,7 +161,7 @@ it('blocks only the identical assignment and keeps another branch independently 
  fireEvent.click(ui.getByText('Submit assignment'));
  expect(actions.assign).not.toHaveBeenCalled();
  fireEvent.change(ui.getByLabelText('Select branch...'),{target:{value:'202'}});
- fireEvent.click(ui.getByText('Submit assignment'));
+ await submitReviewed(ui);
  await waitFor(()=>expect(actions.assign).toHaveBeenCalledExactlyOnceWith({
    user_profile_id:999,role_id:7,owner_company_id:101,branch_id:202,is_active:true,
  }));
@@ -168,6 +174,31 @@ const eligible = {
   branches:[...props.branches, {...props.branches[0],id:202}, {...props.branches[0],id:203,owner_company_id:102}],
 };
 const request = {user_profile_id:999,role_id:7,owner_company_id:101,branch_ids:[201,202]};
+
+it("withholds assignment on preview failure and retries only the access check", async () => {
+  vi.mocked(getAssignmentPreview).mockRejectedValueOnce(new Error("internal diagnostic"));
+  const ui = openBranches();
+  fireEvent.click(ui.getByLabelText("Synthetic branch · #201"));
+  fireEvent.click(ui.getByText("Submit assignment"));
+  const error = await ui.findByRole("alert");
+  expect(error.textContent).not.toContain("internal diagnostic");
+  fireEvent.click(ui.getByText("Retry access preview"));
+  await ui.findByText(/Before · 0 → After · 1/);
+  expect(getAssignmentPreview).toHaveBeenCalledTimes(2);
+  expect(actions.assign).not.toHaveBeenCalled();
+});
+
+it("does not submit a multi-branch change with an earlier or incomplete preview", async () => {
+  const ui = openBranches();
+  fireEvent.click(ui.getByLabelText("Synthetic branch · #201"));
+  await ui.findByText(/Before · 0 → After · 1/);
+  vi.mocked(getAssignmentPreview).mockResolvedValueOnce({ success: true, data: [] });
+  fireEvent.click(ui.getByLabelText("Synthetic branch · #202"));
+  expect(ui.queryByText(/Before ·/)).toBeNull();
+  await ui.findByRole("alert");
+  fireEvent.click(ui.getByText("Submit assignment"));
+  expect(actions.batch).not.toHaveBeenCalled();
+});
 
 function openBranches() {
   const ui=render(<AssignRoleDialog {...eligible}/>);
@@ -192,7 +223,7 @@ it('previews each explicit branch and sends one batch with no sibling-company as
   expect(ui.getAllByRole('listitem').map(item=>item.textContent)).toEqual([
     'Synthetic company / Synthetic branch · #201','Synthetic company / Synthetic branch · #202',
   ]);
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await waitFor(()=>expect(actions.refresh).toHaveBeenCalledOnce());
   expect(actions.batch).toHaveBeenCalledExactlyOnceWith(request);
   expect(actions.assign).not.toHaveBeenCalled();
@@ -203,7 +234,7 @@ it('uses the original single-branch review route after deselection', async()=>{
   const ui=openBranches();
   selectBoth(ui);
   fireEvent.click(ui.getByLabelText('Synthetic branch · #201'));
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await waitFor(()=>expect(props.onOpenChange).toHaveBeenCalledWith(false));
   expect(actions.assign).toHaveBeenCalledExactlyOnceWith({
     user_profile_id:999,role_id:7,owner_company_id:101,branch_id:202,is_active:true,
@@ -249,11 +280,11 @@ it('retains the exact preview after denial, with no fallback or automatic retry'
   actions.batch.mockResolvedValueOnce({success:false,error:'Denied'}).mockResolvedValueOnce({success:true,data:{ids:[61,62]}});
   const ui=openBranches();
   selectBoth(ui);
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await waitFor(()=>expect(actions.batch).toHaveBeenCalledExactlyOnceWith(request));
   expect(props.onOpenChange).not.toHaveBeenCalled();
   expect(ui.getAllByRole('listitem')).toHaveLength(2);
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await waitFor(()=>expect(actions.refresh).toHaveBeenCalledOnce());
   expect(actions.batch).toHaveBeenNthCalledWith(2,request);
   expect(actions.assign).not.toHaveBeenCalled();
@@ -264,13 +295,13 @@ it('keeps an independent-review refusal separate from a single explicit request'
   actions.assign.mockResolvedValue({success:false,pendingReview:'review'});
   const ui=openBranches();
   selectBoth(ui);
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await ui.findByText(/Remove the other branches/);
   fireEvent.click(ui.getByText('Submit assignment'));
   expect(actions.batch).toHaveBeenCalledOnce();
   expect(actions.assign).not.toHaveBeenCalled();
   fireEvent.click(ui.getByLabelText('Synthetic branch · #202'));
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   await waitFor(()=>expect(props.onOpenChange).toHaveBeenCalledWith(false));
   expect(actions.assign).toHaveBeenCalledExactlyOnceWith({
     user_profile_id:999,role_id:7,owner_company_id:101,branch_id:201,is_active:true,
@@ -282,7 +313,7 @@ it.each(['transport','receipt'])('blocks a second write after an unconfirmed %s 
   else actions.batch.mockResolvedValue({success:false,reason:'unconfirmed',error:'Unconfirmed'});
   const ui=openBranches();
   selectBoth(ui);
-  fireEvent.click(ui.getByText('Submit assignment'));
+  await submitReviewed(ui);
   const alert=await ui.findByRole('alert');
   expect(alert.textContent).toContain('reload the user');
   expect(alert.textContent).not.toContain('private detail');

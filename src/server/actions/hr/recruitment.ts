@@ -12,6 +12,8 @@ import { createClient } from "@/lib/supabase/server";
 import type { RecruitmentSummary } from "@/lib/reads/hr-recruitment-summary-schema";
 import { logAudit } from "@/server/actions/audit";
 import { readRecruitmentSummary } from "@/server/reads/hr-recruitment-summary";
+import { readCandidateRecord } from "@/server/reads/hr-candidate-record";
+import { canBrowseEmployees, employeeAccessFromSubject, getLinkedEmployeeId } from "@/lib/rbac/employee-access";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { isDefiniteRecruitmentRejection, offerValues } from "@/lib/hr/recruitment-lifecycle-contract";
@@ -742,6 +744,47 @@ export type CandidateDocumentRow = {
   dms_document?: { id: number; document_number: string | null; document_title: string | null } | null;
 };
 
+const documentChoice = z.object({id: candidateLinkId, document_no: z.string().min(1), title: z.string().nullable()});
+export type CandidateDocumentChoice = z.infer<typeof documentChoice>;
+
+export async function searchCandidateDocuments(candidateId: number, search: string): Promise<
+  ActionResult<{rows: CandidateDocumentChoice[]; hasMore: boolean}> & {denied?: boolean}
+> {
+  const denied = {success: false, denied: true, error: "Document access is unavailable for this candidate."};
+  const unavailable = {success: false, error: "Document search is unavailable. Please retry."};
+  if (!candidateLinkId.safeParse(candidateId).success || typeof search !== "string" || search.length > 160) {
+    return {success: false, error: "Check the candidate and use up to 160 search characters."};
+  }
+  try {
+    const ctx = await getAuthContext();
+    if (!hasPermission(ctx, "hr.recruitment.manage") ||
+      !(hasPermission(ctx, "dms.documents.view") || hasPermission(ctx, "dms.admin"))) return denied;
+    const parent = await readCandidateRecord({kind: "record", candidateId}, ctx);
+    if (!parent.success) return parent.error === "Permission denied" ? denied : unavailable;
+    const scope = parent.data.salaryAccess;
+    if (parent.data.kind !== "record" || parent.data.candidate.id !== candidateId || !scope.canManageCandidate) return denied;
+
+    // The request-bound client routes this read through f03_read_documents.
+    // Apply the requisition scope before limiting, without fetching file contents.
+    const db = await createClient();
+    let query = db.from("dms_documents").select("id,document_no,title")
+      .is("deleted_at", null).eq("is_archived", false).not("status", "in", '("archived","superseded")');
+    if (scope.companyId !== null) query = query.eq("owning_company_id", scope.companyId);
+    if (scope.branchId !== null) query = query.or(`owning_branch_id.is.null,owning_branch_id.eq.${scope.branchId}`);
+    if (search.trim()) {
+      const term = literalContains(search.trim());
+      query = query.or(`document_no.ilike.${term},title.ilike.${term}`);
+    }
+    const {data, error} = await query.order("id", {ascending: false}).limit(41);
+    if (error) return error.code === "42501" ? denied : unavailable;
+    const rows = z.array(documentChoice).max(41).safeParse(data);
+    if (!rows.success) return unavailable;
+    return {success: true, data: {rows: rows.data.slice(0, 40), hasMore: rows.data.length > 40}};
+  } catch {
+    return unavailable;
+  }
+}
+
 export async function listCandidateDocuments(candidateId: number): Promise<ActionResult<CandidateDocumentRow[]>> {
   try {
     const ctx = await getAuthContext();
@@ -1397,7 +1440,26 @@ export async function archiveOnboardingTask(id: number): Promise<ActionResult<vo
 // Candidate Conversion
 // ============================================================================
 
-export async function prepareCandidateEmployeeConversion(candidateId: number): Promise<ActionResult<CandidateConversionPreparation>> {
+async function convertedEmployeeId(ctx: Awaited<ReturnType<typeof getAuthContext>>, candidateId: number) {
+  if (!canBrowseEmployees(ctx)) return null;
+  const db = await createClient();
+  const {data, error} = await db.from("employee_recruitment_links")
+    .select("candidate_id,employee_id,employee:employees!inner(id,owner_company_id,branch_id,reporting_manager_id)")
+    .eq("candidate_id", candidateId).is("employee.deleted_at", null).maybeSingle();
+  if (error && error.code !== "42501") throw new Error("Conversion link unavailable");
+  if (error || !data) return null;
+  const link = z.object({
+    candidate_id: z.literal(candidateId), employee_id: recruitmentId,
+    employee: z.object({id: recruitmentId, owner_company_id: recruitmentId,
+      branch_id: recruitmentId.nullable(), reporting_manager_id: recruitmentId.nullable()}),
+  }).parse(data);
+  if (link.employee.id !== link.employee_id) return null;
+  const needsLink = ctx.roleAssignments?.some(a => a.permissionCodes.some(code => code.endsWith(".self") || code.endsWith(".team")));
+  const linked = needsLink ? await getLinkedEmployeeId(ctx) : null;
+  return employeeAccessFromSubject(ctx, link.employee, linked) ? link.employee_id : null;
+}
+
+export async function prepareCandidateEmployeeConversion(candidateId: number): Promise<ActionResult<CandidateConversionPreparation & {convertedEmployeeId?: number | null}>> {
   try {
     if(!recruitmentId.safeParse(candidateId).success)return {success:false,error:'Invalid candidate.'};
     const ctx = await getAuthContext();
@@ -1408,6 +1470,10 @@ export async function prepareCandidateEmployeeConversion(candidateId: number): P
     const {data,error}=await supabase.rpc('prepare_numbered_candidate_conversion',{p_candidate:candidateId});
     const parsed=candidateConversionPreparationSchema.safeParse(data);
     if(error||!parsed.success||parsed.data.candidate.id!==candidateId)return {success:false,error:'Unable to verify candidate conversion sources.'};
+    if (parsed.data.already_converted) {
+      const employeeId = await convertedEmployeeId(ctx, candidateId);
+      return {success: true, data: {...parsed.data, convertedEmployeeId: employeeId}};
+    }
     return {success:true,data:parsed.data};
   } catch (err) {
     logger.error("prepareCandidateEmployeeConversion error", err);

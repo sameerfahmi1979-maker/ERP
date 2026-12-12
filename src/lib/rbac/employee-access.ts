@@ -4,19 +4,31 @@ import { assertAccountActive, canUseApplication, isGlobalAdmin, type AuthContext
 import { hasAssignmentInScope, requiresExplicitRecordGrant, requiresGlobalPermission } from "./scope";
 
 export type EmployeeSubject = { id: number; owner_company_id: number; branch_id: number | null; reporting_manager_id: number | null };
+// Mirror erp_private.sensitive_employee_subjects (20261213000100) on service
+// reads. These are runtime prerequisites, never automatic permission grants.
+const employeePrerequisites = new Map<string, string[]>([
+  ["hr.payroll.manage", ["hr.payroll.view"]],
+  ["hr.banking.view", ["hr.payroll.view"]],
+  ["hr.banking.manage", ["hr.payroll.view", "hr.payroll.manage", "hr.banking.view"]],
+  ["hr.confidential.view", ["hr.actions.view"]],
+  ["hr.confidential.manage", ["hr.actions.view", "hr.actions.manage", "hr.confidential.view"]],
+  ["hr.medical.manage", ["hr.medical.view"]],
+]);
+
 function hasEmployeeAccess(
   ctx: AuthContext, subject: EmployeeSubject, linkedEmployeeId: number | null, required: readonly string[],
 ): boolean {
   if (!Number.isSafeInteger(subject.id) || subject.id <= 0 || required.some(code => !code.trim())) return false;
+  const capabilities = required.flatMap(code => [code, ...(employeePrerequisites.get(code) ?? [])]);
   return hasAssignmentInScope(ctx, subject.owner_company_id, subject.branch_id, a => {
     if ((a.roleCode === "system_admin" || a.roleCode === "group_admin") &&
-        !required.some(requiresExplicitRecordGrant)) return true;
+        !capabilities.some(requiresExplicitRecordGrant)) return true;
     const permits = (code: string) => (a.ownerCompanyId === null || !requiresGlobalPermission(code)) &&
       (a.permissionCodes.includes(code) ||
         (linkedEmployeeId === subject.id && a.permissionCodes.includes(code + ".self")) ||
         (linkedEmployeeId !== null && linkedEmployeeId !== subject.id && linkedEmployeeId === subject.reporting_manager_id &&
           a.permissionCodes.includes(code + ".team")));
-    return (permits("hr.employees.view") || permits("hr.employee_profile.view")) && required.every(permits);
+    return (permits("hr.employees.view") || permits("hr.employee_profile.view")) && capabilities.every(permits);
   });
 }
 export function hasEmployeePermission(ctx: AuthContext, subject: EmployeeSubject, linkedEmployeeId: number | null, code: string): boolean {

@@ -1,13 +1,14 @@
 import "server-only";
 import { z } from "zod";
+import { readFleetInbox } from "./global-fleet-inbox";
 import { readHrTime } from "./hr-time";
 import { type AuthContext, getAuthContext } from "@/lib/rbac/check";
-import { hasPermission } from "@/lib/rbac/scope";
+import { hasPermission, hasPermissionsInScope, isGlobalAdmin } from "@/lib/rbac/scope";
 import { canUseHrChild } from "@/lib/hr/child-authority";
 import { canReadDmsApprovals } from "@/lib/reads/dms-approvals-schema";
 import { readScopeVersion } from "@/lib/reads/scope-version";
 import { workQueuePath } from "@/lib/operations/work-queue-contract";
-import { canViewApprovalInbox, canViewOperationsReviews, orderApprovals,
+import { canViewAccessReviews, canViewApprovalInbox, canViewOperationsReviews, fleetReviewAccess, orderApprovals,
   type ApprovalInboxResult, type ApprovalItem, type InboxWarning } from "@/lib/global-approvals/inbox";
 import { createClient } from "@/lib/supabase/server";
 import { readDmsApprovals } from "./dms-approvals";
@@ -250,10 +251,44 @@ async function operations(ctx: AuthContext): Promise<ApprovalInboxResult> {
   return { items: results.flatMap(result => result.items), warnings };
 }
 
+const accessId = z.int().positive();
+const accessReviews = z.array(z.object({
+  id: z.uuid(), target: accessId, requester: accessId, role: z.string().min(1).nullable(),
+  company: accessId.nullable(), branch: accessId.nullable(), submittedAt: z.iso.datetime({ offset: true }),
+}));
+
+async function readAccessInbox(ctx: AuthContext): Promise<ApprovalInboxResult> {
+  const warning = (reason: InboxWarning["reason"]) => ({ label: "Access reviews", href: "/admin/users", reason });
+  try {
+    // The native RPC checks the current fingerprint, destination, actor and pending vote.
+    const { data, error } = await (await createClient()).rpc("erp_pending_admin_access");
+    if (error) return { items: [], warnings: [warning(error.code === "42501" ? "denied" : "unavailable")] };
+    const items: ApprovalItem[] = [];
+    for (const row of accessReviews.parse(data)) {
+      if (row.target === ctx.profile?.id || row.requester === ctx.profile?.id || (!row.company && row.branch)) continue;
+      const permission = row.role === null ? "users.update" : "users.roles.assign";
+      if (!isGlobalAdmin(ctx) && (!row.company ||
+          !hasPermissionsInScope(ctx, ["users.view", permission], row.company, row.branch))) continue;
+      items.push({
+        id: "access/" + row.id, area: "Access", reference: "User #" + row.target,
+        title: row.role === null ? "Review transfer" : "Review role assignment",
+        opened: row.submittedAt, due: null, overdue: false, evidence: "Pending independent review",
+        target: { kind: "workflow", href: "/admin/users#access-review-" + row.id },
+      });
+    }
+    return { items, warnings: [] };
+  } catch {
+    return { items: [], warnings: [warning("unavailable")] };
+  }
+}
+
 /** Render-only. Never trust an actor, assignment, or scope from the client. */
 export async function readApprovalInbox(ctx: AuthContext): Promise<ApprovalInboxResult | null> {
   if (!canViewApprovalInbox(ctx)) return null;
+  const fleet = fleetReviewAccess(ctx);
   const results = await Promise.all([
+    ...(canViewAccessReviews(ctx) ? [readAccessInbox(ctx)] : []),
+    ...(fleet.loans || fleet.dispatch ? [readFleetInbox(fleet.loans)] : []),
     ...(canReadDmsApprovals(ctx) ? [readSource(documentSource(ctx))] : []),
     ...(canUseHrChild(ctx, "approval") ? [readSource(employeeSource(ctx))] : []),
     ...(canUseHrChild(ctx, "leave-request") ? [readSource(timeSource(ctx, "leave"))] : []),

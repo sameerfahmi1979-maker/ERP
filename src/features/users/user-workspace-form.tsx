@@ -34,6 +34,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { AssignmentAccessPreview, useAssignmentPreview } from "./assignment-access-preview";
 import { AssignRoleDialog } from "./assign-role-dialog";
 import { SecuritySection } from "./user-security-section";
 import { UserSecurityHistorySection } from "./user-security-history-section";
@@ -156,10 +157,20 @@ export function UserWorkspaceForm({
   const initialRole = roles.find(role => String(role.id) === initialRoleId);
   const requiredInitialScope = administratorScope(initialRole?.role_code ?? '');
   const [initialRoleScope, setInitialRoleScope] = useState(() => getDraftDefault("initial_role_scope_company_id", ""));
-  const [initialRoleBranch, setInitialRoleBranch] = useState(() => {
-    const saved = getDraftDefault("initial_role_scope_branch_id", "");
-    return grantOptions.branches.some(b => String(b.id) === saved && String(b.owner_company_id) === initialRoleScope) ? saved : "";
-  });
+  // A branch that disappeared since the draft was saved must never become company-wide access.
+  const [initialRoleBranch, setInitialRoleBranch] = useState(() => getDraftDefault("initial_role_scope_branch_id", ""));
+  const unavailableBranch = !!initialRoleBranch && !grantOptions.branches.some(branch =>
+    String(branch.id) === initialRoleBranch && String(branch.owner_company_id) === initialRoleScope);
+
+  const roleCompanyId = initialRoleScope === "global" ? null : Number(initialRoleScope);
+  const roleBranchId = initialRoleBranch ? Number(initialRoleBranch) : null;
+  const initialAccess = useAssignmentPreview(mode === "add" && initialRole?.is_active && initialRole.is_assignable !== false &&
+    initialRoleScope && !unavailableBranch && (roleCompanyId === null ? isGlobalAdmin(authContext) :
+      grantOptions.companies.some(company => company.id === roleCompanyId)) &&
+    !assignmentScopeError(initialRole.role_code, roleCompanyId, roleBranchId)
+    ? { kind: "assign", user_profile_id: null, role_id: initialRole.id, owner_company_id: roleCompanyId, branch_ids: [roleBranchId] }
+    : null);
+  const permitAccess = useAssignmentPreview(inspectPermit && permitReady ? { kind: "permit", user_profile_id: user.id } : null);
 
   const filteredBranches = selectedCompanyId
     ? profileOptions.branches.filter((b) => b.owner_company_id === selectedCompanyId)
@@ -234,7 +245,12 @@ export function UserWorkspaceForm({
       if (initialRoleId) {
         if (!initialRole?.is_active || initialRole.is_assignable === false) { toast.error('Choose an available initial role.'); return false; }
         const scopeError = assignmentScopeError(initialRole.role_code, initialRoleScope === 'global' ? null : Number(initialRoleScope), initialRoleBranch ? Number(initialRoleBranch) : null);
-        if (scopeError) { toast.error(scopeError); return false; }
+        if (scopeError) { setActiveSection("role"); toast.error(scopeError); return false; }
+        if (!initialAccess.ready) {
+          setActiveSection("role");
+          toast.error("Review the initial role and effective access before creating this user.");
+          return false;
+        }
       }
       creationOperation.current ??= crypto.randomUUID();
       const data = {
@@ -288,8 +304,11 @@ export function UserWorkspaceForm({
 
   const canConfirmRemoval = roleToRemove && canRemoveRole(roleToRemove) && user?.roles.some(row =>
     row.role_id === roleToRemove.role_id && sameRemovalTarget(roleToRemove, row));
+  const removalAccess = useAssignmentPreview(canConfirmRemoval && roleToRemove && user
+    ? { kind: "revoke", user_profile_id: user.id, user_role_id: roleToRemove.user_role_id }
+    : null, roleToRemove ?? undefined, roleToRemove?.assigned_at);
   const handleRemoveRoleConfirm = async () => {
-    if (!roleToRemove || !canConfirmRemoval || isRemovingRole) return;
+    if (!roleToRemove || !canConfirmRemoval || isRemovingRole || !removalAccess.ready) return;
     setIsRemovingRole(true);
     try {
       const result = await removeRoleFromUser({ user_role_id: roleToRemove.user_role_id });
@@ -581,6 +600,7 @@ export function UserWorkspaceForm({
                   <Label htmlFor="initial_role_scope_branch_id" className="text-muted-foreground text-xs">Role Scope: Branch</Label>
                   <select id="initial_role_scope_branch_id" name="initial_role_scope_branch_id" className={selectClass} value={initialRoleBranch} onChange={e => {setInitialRoleBranch(e.target.value);writeDraftField("initial_role_scope_branch_id",e.target.value);}} disabled={!initialRoleId || !initialRoleScope || initialRoleScope==="global" || requiredInitialScope==='company'} required={!!initialRoleId && requiredInitialScope==='branch'}>
                     <option value="">{requiredInitialScope === "branch" ? "Choose a specific branch" : "All branches within the chosen company"}</option>
+                    {unavailableBranch && <option value={initialRoleBranch} disabled>Saved branch unavailable</option>}
                     {grantOptions.branches.filter(b=>String(b.owner_company_id)===initialRoleScope).map((b) => (
                       <option key={b.id} value={b.id}>{b.branch_name_en} ({b.branch_code})</option>
                     ))}
@@ -600,6 +620,10 @@ export function UserWorkspaceForm({
                     </> : <p>No initial role selected. The home company alone grants no business access.</p>}
                   </div>
                 </div>
+                {unavailableBranch && <p role="alert" className="col-span-12 text-sm text-destructive">
+                  The saved branch is unavailable. Select the role scope again.
+                </p>}
+                <div className="col-span-12"><AssignmentAccessPreview preview={initialAccess} /></div>
               </div>
             </ERPRecordSectionPanel>
           )}
@@ -613,7 +637,8 @@ export function UserWorkspaceForm({
                 {inspectPermit && permitReady && (
                   <div className="space-y-2 rounded-md border p-3 text-sm">
                     <p>One-time audited assignment for ALGT / ICAD II only. Includes payroll preparation and submission, reconciliation, payslip and settlement access, and recovery review. Excludes payroll approval and WPS issuance.</p>
-                    <Button type="button" disabled={isSubmitting} onClick={async () => {
+                    <AssignmentAccessPreview preview={permitAccess} />
+                    <Button type="button" disabled={isSubmitting || !permitAccess.ready} onClick={async () => {
                       setIsSubmitting(true);
                       try {
                         const result = await branchPayrollPermit(true);
@@ -728,18 +753,19 @@ export function UserWorkspaceForm({
       )}
 
       <AlertDialog open={!!canConfirmRemoval} onOpenChange={(open) => { if (!open && !isRemovingRole) setRoleToRemove(null); }}>
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role</AlertDialogTitle>
             <AlertDialogDescription>
               Remove Role immediately removes {roleToRemoveLabel} from this user for {roleToRemoveScope}. Other assignments remain unchanged.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <AssignmentAccessPreview preview={removalAccess} />
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isRemovingRole}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               onClick={(e) => { e.preventDefault(); handleRemoveRoleConfirm(); }}
-              disabled={isRemovingRole}
+              disabled={isRemovingRole || !removalAccess.ready}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {isRemovingRole ? "Removing..." : "Remove Role"}

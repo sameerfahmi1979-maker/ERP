@@ -34,12 +34,12 @@ export type ActionResult<T = unknown> = {
 const batchSchema = z.array(z.object({
   roleId: z.number().int().positive(), permissionId: z.number().int().positive(), action: z.enum(["grant","revoke"]),
   expectedAssigned: z.boolean().optional(),
-})).max(500);
+}).refine(change => change.expectedAssigned === undefined || change.expectedAssigned === (change.action === "revoke"))).max(500);
 const receipts = z.array(z.object({
   roleId: z.int().positive(), permissionId: z.int().positive(), action: z.enum(["grant", "revoke"]), success: z.literal(true),
 }));
 
-export async function saveRolePermissionDraftChanges(changes: PermissionDraftChangeInput[]): Promise<{ success: boolean; results: BatchChangeResult[]; error?: string }> {
+export async function saveRolePermissionDraftChanges(changes: PermissionDraftChangeInput[]): Promise<{ success: boolean; results: BatchChangeResult[]; error?: string; refreshFailed?: boolean }> {
   const parsed = batchSchema.safeParse(changes);
   if (!parsed.success) return { success: false, results: [], error: "Invalid permission change batch." };
   try {
@@ -53,8 +53,8 @@ export async function saveRolePermissionDraftChanges(changes: PermissionDraftCha
     // against the current RLS-visible catalog before the transactional RPC.
     const client = await createClient();
     const [roles, permissions] = await Promise.all([
-      client.from("roles").select("id, role_code, is_system_role").in("id", [...new Set(parsed.data.map(c => c.roleId))]),
-      client.from("permissions").select("id, is_active").in("id", [...new Set(parsed.data.map(c => c.permissionId))]),
+      client.from("roles").select("id, role_code, is_system_role, is_active").in("id", [...new Set(parsed.data.map(c => c.roleId))]),
+      client.from("permissions").select("id, permission_code, is_active").in("id", [...new Set(parsed.data.map(c => c.permissionId))]),
     ]);
     if (roles.error || permissions.error) return { success: false, results: [], error: "Role and permission details could not be verified. Reload and review your draft." };
     const roleMap = new Map(roles.data.map(role => [role.id, role]));
@@ -63,10 +63,15 @@ export async function saveRolePermissionDraftChanges(changes: PermissionDraftCha
       canManage: true, isGlobalAdmin: isGlobalAdmin(ctx),
       heldRoleIds: (ctx.roleAssignments ?? []).map(assignment => assignment.roleId),
     };
-    for (const change of parsed.data) {
+    for (const [index, change] of parsed.data.entries()) {
       const role = roleMap.get(change.roleId);
       const permission = permissionMap.get(change.permissionId);
       if (!role || !permission) return { success: false, results: [], error: "A role or permission is unavailable. Reload and review your draft." };
+      const reviewed = changes[index];
+      if ((reviewed.roleCode && reviewed.roleCode !== role.role_code) ||
+          (reviewed.permissionCode && reviewed.permissionCode !== permission.permission_code)) {
+        return { success: false, results: [], error: "A role or permission changed since review. Reload and review your draft." };
+      }
       const reason = permissionEditReason(role, permission, change.action === "revoke", access);
       if (reason) return { success: false, results: [], error: `Cannot change ${role.role_code}. ${reason}.` };
     }
@@ -82,7 +87,11 @@ export async function saveRolePermissionDraftChanges(changes: PermissionDraftCha
       const requested = parsed.data[index];
       return receipt.roleId !== requested.roleId || receipt.permissionId !== requested.permissionId || receipt.action !== requested.action;
     })) return { success: false, results: [], error: "The save could not be confirmed. Reload and review the current grants before retrying." };
-    revalidatePath("/admin/permissions"); revalidatePath("/admin/roles");
+    try {
+      revalidatePath("/admin/permissions"); revalidatePath("/admin/roles");
+    } catch {
+      return { success: true, results: confirmed.data, refreshFailed: true };
+    }
     return { success: true, results: confirmed.data };
   } catch { return { success: false, results: [], error: "No permission changes were confirmed. Please reload and review." }; }
 }

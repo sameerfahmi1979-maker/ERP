@@ -3,6 +3,7 @@ import { createElement, type ComponentProps, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ApprovalPolicyVersion } from "@/lib/global-approvals/policy";
+import { approvalActions } from "@/lib/global-approvals/registry";
 import PolicyEditor from "./policy-editor";
 
 const { refresh, save } = vi.hoisted(() => ({ refresh: vi.fn(), save: vi.fn() }));
@@ -22,15 +23,15 @@ vi.mock("@/components/erp/table/erp-data-table", () => ({
 const draft: ApprovalPolicyVersion = {
   policyId: "4f20722f-cb87-476b-bae5-d149b8482a40", version: 1, status: "draft",
   companyId: 1, branchId: 10, inheritGlobal: false,
-  module: "dms", action: "dms.document.file", subtype: null,
-  mode: "single", conditions: { risk: "high" }, steps: [{ roleId: 4, rule: "one" }],
+  module: "hr", action: "hr.wps.release", subtype: null,
+  mode: "single", conditions: { risk: "critical" }, steps: [{ roleId: 4, rule: "one" }],
   effectiveFrom: "2026-10-01T00:00:00+04:00", effectiveUntil: null,
 };
 const props: ComponentProps<typeof PolicyEditor> = {
-  policies: [draft], roleOptions: [{ id: 4, name: "Records reviewer", companyId: 1, scope: "company", moduleCode: null }],
+  policies: [draft], roleOptions: [{ id: 4, name: "Payments reviewer", companyId: 1, scope: "company", moduleCode: null }],
   companyOptions: [{ id: 1, name: "North" }, { id: 2, name: "South" }],
   branchOptions: [{ id: 10, companyId: 1, name: "Branch A" }, { id: 11, companyId: 2, name: "Branch B" }],
-  actionOptions: ["dms.document.file"], canManage: true, ownDraftKeys: [], policyOwners: {},
+  actionOptions: approvalActions.map(entry => entry.action), canManage: true, ownDraftKeys: [], policyOwners: {},
 };
 const editor = (changes: Partial<typeof props> = {}) => createElement(PolicyEditor, { ...props, ...changes });
 const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
@@ -53,7 +54,7 @@ it("restricts draft editing and separates proposal from publication", () => {
 it("publishes the exact reviewed draft, requires a reason and refreshes after confirmation", async () => {
   render(editor());
   fireEvent.click(button("Publish"));
-  expect(screen.getByText(/Officer filing stays in the DMS approval workflow/)).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Policy summary" }).textContent).toContain("treasury review is enabled");
   fireEvent.click(button("Publish policy"));
   expect(save).not.toHaveBeenCalled();
   reason();
@@ -64,13 +65,14 @@ it("publishes the exact reviewed draft, requires a reason and refreshes after co
 });
 
 it.each([
-  { branchId: 11 }, { action: "dms.unknown" }, { steps: [{ roleId: 7, rule: "one" as const }] },
+  { branchId: 11 }, { steps: [{ roleId: 7, rule: "one" as const }] },
   { companyId: 2, branchId: 11 },
   { companyId: null, branchId: null, inheritGlobal: false },
-  { mode: "exception_only" as const, steps: [] },
-  { action: null },
-  { mode: "automatic" as const, steps: [] },
-  { mode: "automatic" as const, steps: [], subtype: "invoice", branchId: null },
+  { subtype: "exit-bank-transfer" },
+  { conditions: { risk: "high" as const } },
+  { conditions: { revision: "stale" } },
+  { conditions: { minEvidenceQuality: 99 } },
+  { fallback: draft.steps },
   { conditions: { minAmountMinor: 25000 } },
 ])("blocks an incomplete or unavailable publication %j", invalid => {
   render(editor({ policies: [{ ...draft, ...invalid }] }));
@@ -122,7 +124,8 @@ it("keeps draft edits separate from the prior version and removes an emptied fal
   const source = { ...draft, fallback: draft.steps };
   render(editor({ policies: [source], ownDraftKeys: [draft.policyId + ":1"] }));
   fireEvent.click(button("Edit draft"));
-  fireEvent.click(button("Remove Exception stage 1"));
+  expect(button("Save draft").disabled).toBe(true);
+  fireEvent.click(button("Remove unsupported exception route"));
   fireEvent.change(screen.getByLabelText("Minimum amount in minor units"), { target: { value: "0" } });
   expect(button("Save draft").disabled).toBe(true);
   fireEvent.change(screen.getByLabelText("Currency code"), { target: { value: "aed" } });
@@ -134,61 +137,100 @@ it("keeps draft edits separate from the prior version and removes an emptied fal
   }, "save", "Annual review", source);
 });
 
-it("permits a complete scoped DMS automation proposal and rejects other automated actions", () => {
-  const automatic = { ...draft, mode: "automatic" as const, subtype: "EMIRATES_ID", steps: [],
-    conditions: { revision: "a".repeat(64) } };
-  const { unmount } = render(editor({ policies: [automatic] }));
-  fireEvent.click(button("Publish"));
-  expect(button("Publish policy").disabled).toBe(false);
-  expect(screen.getByText("Automatic approval for qualified files")).toBeTruthy();
-  expect(screen.getByText(/independent AI Quality approval and duplicate clearance/)).toBeTruthy();
-  unmount();
-  render(editor({ policies: [{ ...automatic, module: "hr", action: "hr.leave.decide" }], actionOptions: ["hr.leave.decide"] }));
-  fireEvent.click(button("Publish"));
-  expect(button("Publish policy").disabled).toBe(true);
-  expect(screen.queryByText("Automatic approval for qualified files")).toBeNull();
-  expect(screen.getByText("Unsupported mode")).toBeTruthy();
-  expect(screen.getByText(/No registered action supports/)).toBeTruthy();
+it("explains all four modes and every registered operation without exposing unsupported actions", () => {
+  render(editor({ policies: [] }));
+  for (const name of ["No Approval", "Automatic Approval", "Exception Only", "Manual Approval"]) {
+    expect(screen.getAllByText(name).length).toBeGreaterThan(0);
+  }
+  for (const entry of approvalActions) expect(screen.getByText(entry.action)).toBeTruthy();
+  expect(screen.getByText(/cannot authorize a priced commitment/)).toBeTruthy();
+  expect(screen.getByText(/Unattended filing is paused/)).toBeTruthy();
+  expect(screen.getByText(/HR uses the assigned leave workflow/)).toBeTruthy();
 });
 
-it.each(["automatic", "exception_only"] as const)("requires a pinned profile before publishing %s", mode => {
-  render(editor({ policies: [{ ...draft, mode, subtype: "invoice", steps: [], fallback: draft.steps }] }));
+it.each([
+  { module: "hr", action: "hr.leave.decide" },
+  { module: "supply", action: "supply.purchase.commit" },
+  { module: null, action: null },
+  { module: "hr", action: "hr.unknown" },
+])("keeps historical %j visible and excludes it from new policies", target => {
+  const legacy = { ...draft, ...target };
+  const loaded = { policies: [legacy], actionOptions: target.action ? [target.action] : [] };
+  const { rerender } = render(editor(loaded));
+  expect(screen.queryByText("New policy")).toBeNull();
+  expect(screen.queryByText("Publish")).toBeNull();
+  rerender(editor({ ...loaded, ownDraftKeys: [draft.policyId + ":1"] }));
+  expect(screen.queryByText("Edit draft")).toBeNull();
+  fireEvent.click(button("View"));
+  expect(screen.getByRole("region", { name: "Policy summary" }).textContent).toContain(target.action ?? "Default");
+  expect(save).not.toHaveBeenCalled();
+});
+
+it.each(["automatic", "exception_only"] as const)("permits exact DMS %s publication without starting workers and retains revocation", async mode => {
+  const policy = { ...draft, module: "dms", action: "dms.document.file", mode, subtype: "EMIRATES_ID", steps: [],
+    conditions: { revision: "a".repeat(64) }, ...(mode === "exception_only" ? { fallback: draft.steps } : {}) };
+  const { rerender } = render(editor({ policies: [policy] }));
   fireEvent.click(button("Publish"));
-  expect(screen.getByText(/Set the document type code to EMIRATES_ID/)).toBeTruthy();
-  expect(screen.getByText(/64 lowercase hexadecimal characters/)).toBeTruthy();
-  expect(screen.getByText(/L3-scan-unlinked/)).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Policy summary" }).textContent).toContain("Unattended filing is paused");
+  reason();
+  fireEvent.click(button("Publish policy"));
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith(policy, "publish", "Annual review", policy));
+  save.mockClear();
+  const published = { ...policy, status: "published" as const };
+  rerender(editor({ policies: [published] }));
+  expect(button("New version")).toBeTruthy();
+  fireEvent.click(button("Revoke"));
+  const summary = screen.getByRole("region", { name: "Policy summary" });
+  expect(summary.textContent).toContain(mode === "automatic" ? "Automatic Approval" : "Exception Only");
+  expect(summary.textContent).toContain("Unattended filing is paused");
+  expect(summary.textContent).toContain("a".repeat(64));
+  reason();
+  fireEvent.click(button("Revoke policy"));
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith(published, "revoke", "Annual review", published));
+});
+
+it.each([
+  { branchId: null }, { subtype: "invoice" }, { conditions: {} },
+  { conditions: { revision: "a".repeat(64), minEvidenceQuality: 99 } },
+  { fallback: draft.steps }, { mode: "exception_only" as const },
+])("blocks incomplete or unsupported DMS publication %j", changes => {
+  const policy = { ...draft, module: "dms", action: "dms.document.file", mode: "automatic" as const, subtype: "EMIRATES_ID",
+    steps: [], conditions: { revision: "a".repeat(64) }, ...changes };
+  render(editor({ policies: [policy] }));
+  fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(true);
   expect(save).not.toHaveBeenCalled();
 });
 
-it.each(["Clear Action", "Clear Module"])("resets unattended approval when the target changes via %s", clear => {
-  const automatic = { ...draft, mode: "automatic" as const, subtype: "invoice", steps: [] };
-  render(editor({ policies: [automatic], ownDraftKeys: [draft.policyId + ":1"] }));
+it("keeps the exact filing hash and exception reviewer in the draft summary", () => {
+  const policy = { ...draft, module: "dms", action: "dms.document.file", mode: "exception_only" as const,
+    subtype: "EMIRATES_ID", steps: [], fallback: draft.steps, conditions: {} };
+  render(editor({ policies: [policy], ownDraftKeys: [draft.policyId + ":1"] }));
   fireEvent.click(button("Edit draft"));
-  const mode = screen.getByRole("combobox", { name: "Approval mode" });
-  expect(mode.textContent).toBe("Automatic approval for qualified files");
-  fireEvent.click(button(clear));
-  expect(mode.textContent).toBe("Single approval");
+  const summary = screen.getByRole("region", { name: "Policy summary" });
+  expect(summary.textContent).toContain("Exception Only");
+  expect(summary.textContent).toContain("Payments reviewer (one assignee)");
+  expect(screen.getByText(/64 lowercase hexadecimal characters/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText(/Active AI Fill profile hash/), { target: { value: "a".repeat(64) } });
+  expect(summary.textContent).toContain("a".repeat(64));
+  expect(button("Save draft").disabled).toBe(false);
+  fireEvent.click(button("Remove Exception stage 1"));
   expect(button("Save draft").disabled).toBe(true);
   expect(save).not.toHaveBeenCalled();
 });
 
-it("shows the selected branch, owner and exception route before saving a draft", () => {
-  const selected = { ...draft, mode: "exception_only" as const, subtype: "EMIRATES_ID", steps: [], fallback: draft.steps };
+it("shows scope, owner and all ordered manual stages before saving", () => {
+  const selected = { ...draft, mode: "multiple" as const, steps: [...draft.steps, { roleId: 4, rule: "all" as const }] };
   render(editor({ policies: [selected], ownDraftKeys: [draft.policyId + ":1"],
     policyOwners: { [draft.policyId + ":1"]: "Policy owner A" } }));
   fireEvent.click(button("Edit draft"));
   const summary = screen.getByRole("region", { name: "Policy summary" });
   expect(summary.textContent).toContain("North · Branch A");
   expect(summary.textContent).toContain("Policy owner A");
-  expect(summary.textContent).toContain("Review exceptions only");
-  expect(summary.textContent).toContain("Records reviewer (one assignee)");
+  expect(summary.textContent).toContain("Manual Approval · Multiple");
+  expect(summary.textContent).toContain("Payments reviewer (one assignee) → Payments reviewer (all assignees)");
   expect(summary.textContent).toContain("No overlap found");
-  expect(screen.getByText(/64 lowercase hexadecimal characters/)).toBeTruthy();
   expect(button("Save draft").disabled).toBe(false);
-  fireEvent.change(screen.getByLabelText(/Active AI Fill profile hash/), { target: { value: "a".repeat(64) } });
-  expect(screen.queryByText(/64 lowercase hexadecimal characters/)).toBeNull();
-  expect(summary.textContent).toContain("a".repeat(64));
   fireEvent.change(screen.getByLabelText("Effective from (UTC) *"), { target: { value: "" } });
   expect(summary.textContent).toContain("Choose a date");
   expect(button("Save draft").disabled).toBe(true);
@@ -216,20 +258,32 @@ it("does not retain authority to save after access is revoked", () => {
 
 it.each(["branch", "company", "module"])("honors the native module constraint on %s roles", scope => {
   const role = { ...props.roleOptions[0], scope };
-  const { rerender } = render(editor({ roleOptions: [{ ...role, moduleCode: "HR" }] }));
+  const { rerender } = render(editor({ roleOptions: [{ ...role, moduleCode: "FLEET" }] }));
   fireEvent.click(button("Publish"));
   expect(button("Publish policy").disabled).toBe(true);
   expect(screen.getByText(/Choose an available approval role/)).toBeTruthy();
-  rerender(editor({ roleOptions: [{ ...role, moduleCode: "DMS" }] }));
+  rerender(editor({ roleOptions: [{ ...role, moduleCode: "HR" }] }));
   expect(button("Publish policy").disabled).toBe(false);
 });
 
-it("keeps unsupported unattended conditions visible and blocks publication", () => {
-  const policy = { ...draft, mode: "automatic" as const, steps: [], subtype: "EMIRATES_ID",
-    conditions: { revision: "b".repeat(64), minEvidenceQuality: 99 } };
-  render(editor({ policies: [policy] }));
-  fireEvent.click(button("Publish"));
-  expect(screen.getByText(/Revision 3 can verify only/)).toBeTruthy();
-  expect(button("Publish policy").disabled).toBe(true);
-  expect(save).not.toHaveBeenCalled();
+it("keeps unsupported report settings visible until explicitly removed", async () => {
+  const source = { ...draft, module: "reports", action: "reports.email.send", subtype: "annual",
+    conditions: { minEvidenceQuality: 99, documentFamily: "monthly" } };
+  render(editor({ policies: [source], ownDraftKeys: [draft.policyId + ":1"] }));
+  fireEvent.click(button("Edit draft"));
+  expect(screen.queryByRole("combobox", { name: "Branch" })).toBeNull();
+  expect(screen.queryByLabelText("Currency code")).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Risk" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Policy summary" }).textContent).toContain("99");
+  expect(button("Save draft").disabled).toBe(true);
+  fireEvent.click(button("Use company scope"));
+  fireEvent.click(button("Remove unsupported condition · Minimum evidence quality (0–100)"));
+  expect(button("Save draft").disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("Document family"), { target: { value: "annual" } });
+  expect(button("Save draft").disabled).toBe(false);
+  reason();
+  fireEvent.click(button("Save draft"));
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    ...source, branchId: null, conditions: { documentFamily: "annual" },
+  }, "save", "Annual review", source));
 });

@@ -33,7 +33,7 @@ async function renderPermissionsPage() {
         <Card>
           <CardHeader>
             <CardTitle>Access denied</CardTitle>
-            <CardDescription>You need permissions.view at Global System scope.</CardDescription>
+            <CardDescription>Ask a Global System administrator for View permissions (permissions.view) at Global System scope. To change grants, you also need Manage roles (roles.manage).</CardDescription>
           </CardHeader>
         </Card>
       </div>

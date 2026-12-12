@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
+import "../f05/setup";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RolePermissionsSection } from "@/features/roles/role-permissions-section";
 
 const port = vi.hoisted(() => ({
-  save: vi.fn(), get: vi.fn(), write: vi.fn(), clear: vi.fn(), refetch: vi.fn(), global: vi.fn(),
+  save: vi.fn(), get: vi.fn(), write: vi.fn(), clear: vi.fn(), refetch: vi.fn(), global: vi.fn(), extra: vi.fn(),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("@/hooks/use-workspace-form-draft", () => ({ useWorkspaceFormDraft: () => ({
@@ -23,6 +24,11 @@ vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({
       { ...row(7, "dms.renewals.view", "view"), is_active: false },
       { ...row(8, "dms.notifications.view", "view"), inherited: true, assigned: true },
       row(9, "dms.unmapped.view", "view"),
+      row(11, "dms.validation.review", "review"),
+      row(12, "dms.review_queue.manage", "manage"),
+      row(13, "dms.validation.view", "view", true),
+      row(14, "dms.review_queue.view", "view", true),
+      ...(port.extra() ?? []),
     ] },
     { module_code: "hr", permissions: [row(10, "hr.payroll.view", "view", true)] },
   ] }, refetch: port.refetch,
@@ -43,9 +49,13 @@ afterEach(cleanup);
 function open(level: string, props = {}) {
   const ui = render(<RolePermissionsSection roleId={901} roleCode="operator" isSystemRole={false}
     canManage isGlobalAdmin={false} {...props} />);
-  fireEvent.click(ui.getByText("Compare permission presets"));
-  fireEvent.change(ui.getByLabelText("Module to compare"), { target: { value: "dms" } });
-  fireEvent.change(ui.getByLabelText("Permission preset"), { target: { value: level } });
+  fireEvent.click(ui.getByRole("combobox", { name: "Module to compare" }));
+  fireEvent.click(ui.getByRole("option", { name: "Document Management" }));
+  if (["view", "create", "edit", "approve", "full"].includes(level)) {
+    fireEvent.click(ui.getByText("Individual actions and approvals"));
+  }
+  const label = level === "full" ? "Full Control" : level === "admin" ? "Administrator" : level[0].toUpperCase() + level.slice(1);
+  fireEvent.click(ui.getByRole("button", { name: label }));
   return ui;
 }
 
@@ -65,6 +75,62 @@ it("stages only the reviewed module delta and uses native optimistic save after 
   expect(port.save.mock.calls[0][0]).toEqual([1,2,3,4].map(permissionId => expect.objectContaining({
     permissionId, roleId: 901, action: permissionId === 4 ? "revoke" : "grant", expectedAssigned: permissionId === 4,
   })));
+});
+
+it.each([["manager", 11], ["admin", 12]] as const)("requires fresh explicit review of %s rights", (level, id) => {
+  const ui = open(level);
+  const consent = () => ui.getByRole("checkbox", { name: "Include the additional rights I reviewed" });
+  expect(consent().getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(consent());
+  fireEvent.click(ui.getByRole("button", { name: "Viewer" }));
+  fireEvent.click(ui.getByRole("button", { name: level === "manager" ? "Manager" : "Administrator" }));
+  expect(consent().getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(consent());
+  fireEvent.click(ui.getByText("Add to permission draft"));
+  expect(Object.keys(JSON.parse(port.write.mock.calls[0][1]))).toEqual(["1", "2", "3", String(id)]);
+  expect(port.save).not.toHaveBeenCalled();
+});
+
+it("leaves decisions and explicit grants unchanged when adding just routine rights", () => {
+  const ui = open("manager");
+  fireEvent.click(ui.getByText("Add standard rights to draft"));
+  expect(Object.keys(JSON.parse(port.write.mock.calls[0][1]))).toEqual(["1", "2", "3"]);
+  expect(port.save).not.toHaveBeenCalled();
+});
+
+it("distinguishes a confirmed save from a failed refresh", async () => {
+  port.refetch.mockRejectedValueOnce(new Error("Unavailable"));
+  const ui = open("user");
+  fireEvent.click(ui.getByText("Add to permission draft"));
+  fireEvent.click(ui.getByText("Review changes"));
+  fireEvent.click(ui.getByText("Apply reviewed changes"));
+  await waitFor(() => expect(ui.getByRole("alert").textContent).toContain("changes were saved"));
+  expect(ui.queryByText("Apply reviewed changes")).toBeNull();
+  expect(port.clear).toHaveBeenCalledOnce();
+});
+
+it("derives and reviews routine reads for advanced writes without adding unrelated access", async () => {
+  port.get.mockReturnValue(JSON.stringify({ 3: { assigned: true, expectedAssigned: false } }));
+  const ui = render(<RolePermissionsSection roleId={901} roleCode="operator" isSystemRole={false}
+    canManage isGlobalAdmin={false} />);
+  expect(ui.getByRole("status").textContent).toContain("2 unsaved");
+  fireEvent.click(ui.getByText("Review changes"));
+  expect(ui.getByText(/routine prerequisite/).textContent).toContain("dms.documents.view");
+  fireEvent.click(ui.getByText("Apply reviewed changes"));
+  await waitFor(() => expect(port.clear).toHaveBeenCalledOnce());
+  expect(port.save.mock.calls[0][0]).toEqual([2, 3].map(permissionId => expect.objectContaining({
+    permissionId, roleId: 901, action: "grant", expectedAssigned: false,
+  })));
+});
+
+it("blocks review when the required read is held", () => {
+  port.extra.mockReturnValue([row(15, "dms.expiry.manage", "manage")]);
+  port.get.mockReturnValue(JSON.stringify({ 15: { assigned: true, expectedAssigned: false } }));
+  const ui = render(<RolePermissionsSection roleId={901} roleCode="operator" isSystemRole={false}
+    canManage isGlobalAdmin={false} />);
+  expect(ui.getByRole("alert").textContent).toContain("dms.expiry.view");
+  expect(ui.getByText("Review changes").hasAttribute("disabled")).toBe(true);
+  expect(port.save).not.toHaveBeenCalled();
 });
 
 it("preserves unrelated edits and invalidates earlier confirmation when adding a module", () => {

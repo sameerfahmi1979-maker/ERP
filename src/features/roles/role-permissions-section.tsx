@@ -20,7 +20,7 @@ import { administratorScope } from "@/lib/rbac/administrator-policy";
 import { permissionEditReason, requiresRecordedGrant } from "@/features/permissions/permission-access";
 import { needsBusinessRole } from "@/features/permissions/operational-scope";
 import { RolePresetPreview } from "./role-preset-preview";
-import { bulkRoleRestriction, moduleAccessPreview } from "@/lib/rbac/module-access";
+import { bulkRoleRestriction, moduleAccessPreview, routineDependencyChanges } from "@/lib/rbac/module-access";
 
 type Props = {
   roleCode?: string;
@@ -40,12 +40,13 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
     formId: `role-permission-draft-${roleId}`, enabled: canDraft,
   });
   const [toggling, setToggling] = useState<number | null>(null);
-  const [draft, setDraft] = useState<PermissionDraft>(() => parsePermissionDraft(getDraftDefault("permission_changes", "{}")));
-  const [reviewing, setReviewing] = useState(false);
+  const [edits, setDraft] = useState<PermissionDraft>(() => parsePermissionDraft(getDraftDefault("permission_changes", "{}")));
+  const [reviewed, setReviewed] = useState("");
+  const [advanced, setAdvanced] = useState(false);
   const saving = useRef(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const dirty = Object.keys(draft).length > 0;
+  const dirty = Object.keys(edits).length > 0;
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   useEffect(() => {
     if (!dirty) return;
@@ -73,28 +74,51 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
   const rows = groups.flatMap(group => group.permissions.map(permission => ({
     ...permission, module_code: group.module_code, moduleLabel: permissionModuleLabel(group.module_code),
     inherited: permission.inherited && (reserved !== "global" || !requiresRecordedGrant(permission)),
-    lock: permissionEditReason(role, permission, permission.assigned, access),
+    lock: permissionEditReason(role, permission, permission.assigned, access) ??
+      (permission.inherited ? "Inherited permissions are protected" : null),
   })));
   const byId = new Map(rows.map(row => [row.id, row]));
-  const draftConflict = Object.entries(draft).some(([id, change]) => {
+  const restriction = heldRoleIds.includes(roleId) ? "Use individual review for roles you hold." :
+    bulkRoleRestriction(role.role_code, role.is_system_role, access.isGlobalAdmin);
+  // Persist only deliberate edits. Undoing an advanced grant must remove any
+  // prerequisites added solely for it, without undoing other grants.
+  const draft = { ...edits };
+  let dependencyError: string | null = null;
+  if (dirty && canEdit && !restriction) {
+    for (const group of groups) {
+      const selection = rows.filter(row => row.module_code === group.module_code);
+      const changes = selection.filter(row => edits[row.id]).map(row => ({ id: row.id, ...edits[row.id] }));
+      if (!changes.length) continue;
+      const result = routineDependencyChanges(selection, changes, access.isGlobalAdmin);
+      if (result.reason) {
+        dependencyError = result.reason;
+        break;
+      }
+      for (const change of result.changes) {
+        if (!edits[change.id]) draft[change.id] = { assigned: change.assigned, expectedAssigned: change.expectedAssigned };
+      }
+    }
+  }
+  const draftConflict = byId.size !== rows.length || Object.entries(draft).some(([id, change]) => {
     const row = byId.get(Number(id));
     return !row || !!row.lock || row.assigned !== change.expectedAssigned;
   });
-  const canReview = canEdit && !draftConflict && !saveError && !isLoading && toggling === null;
-  const restriction = bulkRoleRestriction(role.role_code, role.is_system_role, access.isGlobalAdmin);
-  const canStage = canReview && !restriction && !heldRoleIds.includes(roleId) && byId.size === rows.length;
+  const reviewKey = dirty ? JSON.stringify([role, draft, rows]) : "";
+  const reviewing = !!reviewed && reviewed === reviewKey;
+  const canReview = canEdit && !draftConflict && !dependencyError && !saveError && !isLoading && toggling === null;
+  const canStage = canReview && !restriction;
   const updateDraft = (next: PermissionDraft) => {
-    setReviewing(false);
+    setReviewed("");
     writeDraftField("permission_changes", JSON.stringify(next));
     setDraft(next);
   };
 
-  const stageModule = (moduleCode: string, level: string) => {
+  const stageModule = (moduleCode: string, level: string, includeReviewed: boolean) => {
     if (!canStage || saving.current) return;
-    const preview = moduleAccessPreview(level, rows.filter(row => row.module_code === moduleCode));
+    const preview = moduleAccessPreview(level, rows.filter(row => row.module_code === moduleCode), includeReviewed, access.isGlobalAdmin);
     if (preview.reason || !preview.changes.length ||
         preview.items.some(item => typeof item.proposed === "boolean" && draft[item.id])) return;
-    const next = { ...draft };
+    const next = { ...edits };
     for (const change of preview.changes) {
       const row = byId.get(change.id);
       if (!row || row.module_code !== moduleCode || row.lock !== null || row.inherited || !row.is_active ||
@@ -106,8 +130,9 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
   };
 
   const handleToggle = (permId: number, originallyAssigned: boolean) => {
-    if (!canEdit || byId.get(permId)?.lock !== null || toggling !== null || saveError) return;
-    const next = { ...draft };
+    if (!canEdit || byId.get(permId)?.lock !== null || toggling !== null || saveError ||
+        (draft[permId] && !edits[permId])) return;
+    const next = { ...edits };
     const expectedAssigned = draft[permId]?.expectedAssigned ?? originallyAssigned;
     const assigned = !(draft[permId]?.assigned ?? originallyAssigned);
     if (assigned === expectedAssigned) delete next[permId]; else next[permId] = { assigned, expectedAssigned };
@@ -125,9 +150,14 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
 
       if (result.success) {
         toast.success("Reviewed permission changes applied");
-        clearDraft(); setDraft({}); setReviewing(false);
-        router.refresh();
-        await refetch();
+        clearDraft(); setDraft({}); setReviewed("");
+        try {
+          router.refresh();
+          const refreshed = await refetch();
+          if (refreshed?.isError) setSaveError("Permission changes were saved. Reload to see current permissions.");
+        } catch {
+          setSaveError("Permission changes were saved. Reload to see current permissions.");
+        }
       } else {
         setSaveError("Permission changes could not be applied. Your draft is retained. Reload the current permissions and review before retrying.");
         toast.error(result.error ?? "Failed to update permission");
@@ -142,6 +172,8 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
   };
 
   const totalAssigned = rows.filter(p => p.assigned || p.inherited).length;
+  const proposedAssigned = rows.filter(p => p.inherited || (draft[p.id]?.assigned ?? p.assigned)).length;
+  const advancedOpen = advanced || !!restriction || !canEdit;
   const totalPerms = groups.reduce((n, g) => n + g.permissions.length, 0);
   type PermissionRow = typeof rows[number];
   const columns: ColumnDef<PermissionRow>[] = [
@@ -159,11 +191,12 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
         return <div className="flex items-center gap-2" title={p.lock ?? undefined}>
           <Checkbox aria-label={`Assign ${p.permission_name}`}
             checked={p.inherited || (change?.assigned ?? p.assigned)}
-            disabled={!!p.lock || toggling !== null || !!saveError}
+            disabled={!!p.lock || toggling !== null || !!saveError || (!!change && !edits[p.id])}
             onCheckedChange={() => handleToggle(p.id, p.assigned)} />
           {reserved && needsBusinessRole(p.permission_code) ? <Badge variant="outline">Business role required</Badge> :
             p.inherited && <Badge variant="outline">Inherited</Badge>}
-          {change && <Badge variant="outline">Unsaved</Badge>}
+          {change && <Badge variant="outline">{edits[p.id] ? "Unsaved" : "Required by draft"}</Badge>}
+          {requiresRecordedGrant(p) && <Badge variant="outline">Explicit access</Badge>}
         </div>;
       },
     },
@@ -206,29 +239,37 @@ export function RolePermissionsSection({ roleId, roleCode = "", authorityKey, he
       )}
 
       {!error && !saveError && data && rows.length > 0 && (
-        <RolePresetPreview rows={rows} draft={draft} restriction={restriction}
+        <RolePresetPreview rows={rows} draft={draft} restriction={restriction} isGlobalAdmin={access.isGlobalAdmin}
           onStage={canStage ? stageModule : undefined} />
       )}
 
       {/* Permission groups */}
       {canDraft && dirty && <div className="rounded-md border p-3 space-y-3">
         <p role="status">{Object.keys(draft).length} unsaved permission changes. Nothing is applied until you review and confirm.</p>
+        {!error && dependencyError && <p role="alert">{dependencyError}</p>}
+        {!error && !draftConflict && !dependencyError && <p>Assigned to this role · {totalAssigned} now → {proposedAssigned} after saving</p>}
         {!error && draftConflict && <p>Some draft changes no longer match the current grants. Discard the draft and review the current permissions.</p>}
         {reviewing && !error && <ul className="list-disc pl-5">{Object.entries(draft).map(([id, change]) => {
           const row = byId.get(Number(id));
-          return <li key={id}>{change.assigned ? "Grant" : "Revoke"}: {row?.permission_name ?? id}
+          return <li key={id}>{change.assigned ? "Grant" : "Revoke"} · {row?.moduleLabel} · {row?.permission_name ?? id}
+            {!edits[Number(id)] && " (routine prerequisite)"}
+            {row && requiresRecordedGrant(row) && " (explicit access)"}
             {row && <code className="ml-2 break-all text-xs text-muted-foreground">{row.permission_code}</code>}
           </li>;
         })}</ul>}
-        <div className="flex gap-2"><Button type="button" variant="outline" disabled={toggling !== null} onClick={() => { clearDraft(); setDraft({}); setReviewing(false); }}>Discard changes</Button>
-          {reviewing ? <Button type="button" disabled={!canReview} onClick={handleApply}>Apply reviewed changes</Button> : <Button type="button" disabled={!canReview} onClick={() => setReviewing(true)}>Review changes</Button>}
+        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={toggling !== null} onClick={() => { clearDraft(); setDraft({}); setReviewed(""); }}>Discard changes</Button>
+          {reviewing ? <Button type="button" disabled={!canReview} onClick={handleApply}>Apply reviewed changes</Button> : <Button type="button" disabled={!canReview} onClick={() => setReviewed(reviewKey)}>Review changes</Button>}
         </div>
       </div>}
       {(error || saveError) && <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
         <p>{saveError ?? "Role permissions could not be loaded. Reload to check the current grants."}</p>
-        <Button type="button" variant="outline" disabled={toggling !== null} onClick={() => { setReviewing(false); void refetch().then(result => { if (!result.isError) setSaveError(null); }); }}>Reload permissions</Button>
+        <Button type="button" variant="outline" disabled={toggling !== null} onClick={() => { setReviewed(""); void refetch().then(result => { if (!result.isError) setSaveError(null); }); }}>Reload permissions</Button>
       </div>}
-      {!error && <ERPDataTable presentation="embedded" tableId={`role.permissions:${roleId}`} resultsLabel="Role permissions" data={rows} columns={columns} enableRowSelection={false}/>}
+      {!error && canEdit && !restriction && <Button type="button" variant="outline"
+        aria-expanded={advancedOpen} onClick={() => setAdvanced(!advanced)}>
+        Advanced permissions and exceptions
+      </Button>}
+      {!error && advancedOpen && <ERPDataTable presentation="embedded" tableId={`role.permissions:${roleId}`} resultsLabel="Role permissions" data={rows} columns={columns} enableRowSelection={false}/>}
     </div>
   );
 }

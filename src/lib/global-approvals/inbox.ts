@@ -1,5 +1,5 @@
 import type { AuthContext } from "@/lib/rbac/check";
-import { hasAssignmentInScope, hasPermission } from "@/lib/rbac/scope";
+import { hasAssignmentInScope, hasPermission, hasPermissionsInScope, isGlobalAdmin } from "@/lib/rbac/scope";
 import { canUseHrChild } from "@/lib/hr/child-authority";
 import { canReadDmsApprovals } from "@/lib/reads/dms-approvals-schema";
 import type { WorkQueueScope } from "@/lib/operations/work-queue-contract";
@@ -28,11 +28,17 @@ export function fleetReviewAccess(ctx: AuthContext) {
   };
 }
 
+export function canViewAccessReviews(ctx: AuthContext) {
+  return isGlobalAdmin(ctx) || !!ctx.roleAssignments?.some(a => a.ownerCompanyId !== null &&
+    ["users.roles.assign", "users.update"].some(code =>
+      hasPermissionsInScope(ctx, ["users.view", code], a.ownerCompanyId!, a.branchId)));
+}
+
 /** Navigation only. Each case needs its owning workflow's live authorization. */
 export function canViewApprovalInbox(ctx: AuthContext) {
   return canReadDmsApprovals(ctx) || canUseHrChild(ctx, "approval") || canViewOperationsReviews(ctx)
     || canUseHrChild(ctx, "leave-request") || canUseHrChild(ctx, "attendance-summary")
-    || Object.values(fleetReviewAccess(ctx)).some(Boolean);
+    || Object.values(fleetReviewAccess(ctx)).some(Boolean) || canViewAccessReviews(ctx);
 }
 
 export type ApprovalItem = {

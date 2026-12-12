@@ -7,7 +7,7 @@ export const permissionPresets = [
   { id: "viewer", label: "Viewer" },
   { id: "user", label: "User" },
   { id: "manager", label: "Manager" },
-  { id: "admin", label: "Admin" },
+  { id: "admin", label: "Administrator" },
 ] as const;
 
 type PreviewRow = {
@@ -47,11 +47,13 @@ const crosswalk: readonly [string, Family, string[]][] = [
   ["inventory", "V", ["inventory.view"]],
   ["master_data", "S", ["master_data.finance_basics.view", "master_data.finance_basics.manage", "master_data.finance_basics.export", "master_data.finance_basics.audit_view", "master_data.parties.manage_bank_details", "master_data.parties.view_bank_details", "master_data.parties.verify_bank_details"]],
   ["notifications", "V", ["notifications.view"]],
+  ["notifications", "U", ["notifications.dismiss"]],
   ["operations", "V", ["operations.view"]],
   ["outputs", "V", ["outputs.ops.view"]],
   ["procurement", "V", ["procurement.view"]],
   ["rental", "V", ["rental.view"]],
   ["reports", "V", ["reports.view", "reports.history.view"]],
+  ["reports", "U", ["reports.run"]],
   ["reports", "S", ["reports.sensitive_fields.use", "reports.sensitive_fields.approve"]],
   ["workshop", "V", ["workshop.view"]],
 ];

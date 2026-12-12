@@ -18,7 +18,7 @@ import {hrDocumentBrowserCriteriaSchema, hrDocumentBrowserIdentity, hrBrowserEmp
 import {hrBrowserPrefix} from "@/hooks/use-hr-document-browser";
 import {ReadError} from "@/lib/reads/client";
 import type {AuthContext} from "@/lib/rbac/check";
-const context = {profile: {id: 1, auth_user_id: "synthetic-one", must_change_password: false}, isAccountActive: true, accountStatus: "active", roleCodes: [], permissionCodes: ["hr.employees.view", "dms.documents.view"], roleAssignments: []} as unknown as AuthContext;
+const context = {profile: {id: 1, auth_user_id: "synthetic-one", must_change_password: false}, isAccountActive: true, accountStatus: "active", roleCodes: [], permissionCodes: ["hr.employees.view", "dms.documents.view"], roleAssignments: [{roleId: 1, roleCode: "hr_documents", ownerCompanyId: 1, branchId: null, permissionCodes: ["hr.employees.view", "dms.documents.view"]}]} as unknown as AuthContext;
 const doc = (id: number, extra: Partial<HrBrowserDocument> = {}): HrBrowserDocument => ({key: `dms:${id}`, id, title: `Document ${id}`, documentNo: `DOC-${id}`, source: "dms_link", typeNameEn: "Evidence", status: "draft", issueDate: null, expiryDate: null, ...extra});
 function response(input: unknown, changes: Record<string, unknown> = {}) {
   const criteria = hrDocumentBrowserCriteriaSchema.parse(input), asOf = new Date().toISOString();

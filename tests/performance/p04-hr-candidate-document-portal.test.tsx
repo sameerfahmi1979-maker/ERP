@@ -21,7 +21,7 @@ import type {AuthContext} from '@/lib/rbac/check';
 import type {CandidateRow} from '@/server/actions/hr/recruitment';
 
 const state = vi.hoisted(() => ({read: vi.fn(), salary: vi.fn(), requisitions: vi.fn(), docs: vi.fn(), interviews: vi.fn(), offers: vi.fn(),
-  onboarding: vi.fn(), prep: vi.fn(), mutate: vi.fn(), dispatch: vi.fn(), error: vi.fn(), success: vi.fn(), warning: vi.fn(),
+  onboarding: vi.fn(), prep: vi.fn(), choices: vi.fn(), mutate: vi.fn(), dispatch: vi.fn(), error: vi.fn(), success: vi.fn(), warning: vi.fn(),
   dialogSubmit: null as (() => void | Promise<unknown>) | null,
   store: null as ReturnType<typeof createWorkspaceDraftStore> | null, pathname: '/admin/hr/recruitment/candidates/record/880100'}));
 vi.mock('@/lib/reads/client', async original => ({...await original<typeof import('@/lib/reads/client')>(), readJson:
@@ -39,6 +39,7 @@ vi.mock('@/components/workspace/workspace-draft-provider', () => ({useWorkspaceD
 vi.mock('@/hooks/use-workspace', () => ({useWorkspace: () => ({closeTab: vi.fn(), markDirty: vi.fn(), updateTabRoute: vi.fn(), isTabActive: () => true})}));
 vi.mock('sonner', () => ({toast: {error: state.error, success: state.success, warning: state.warning}}));
 vi.mock('@/server/actions/hr/recruitment', () => ({
+  searchCandidateDocuments: state.choices,
   createCandidate: state.mutate, updateCandidate: state.mutate, getRecruitmentSalaryAccess: state.salary, listCandidateRequisitionChoices: state.requisitions,
   listCandidateDocuments: state.docs, archiveCandidateDocument: state.mutate, linkCandidateDmsDocument: state.mutate, verifyCandidateDocument: state.mutate,
   listCandidateInterviews: state.interviews, archiveInterview: state.mutate, createInterview: state.mutate, updateInterview: state.mutate,
@@ -67,6 +68,7 @@ const clients: QueryClient[] = [];
 beforeEach(() => {
   vi.clearAllMocks(); state.dialogSubmit = null; state.store = createWorkspaceDraftStore();
   salaryVisible=true; state.read.mockImplementation(reply);
+  state.choices.mockResolvedValue({success:true, data:{rows:[{id:880112,document_no:'SYN-CHOICE',title:'Synthetic passport'}],hasMore:false}});
   state.salary.mockResolvedValue({success: true, data: {canView: true, canManage: true, companyId: 880101, branchId: null}});
   state.requisitions.mockResolvedValue({success: true, data: {rows: [{id: 880109, requisition_code: 'SYNTHETIC-REQ', requisition_title: 'Synthetic job'}], totalCount: 1}});
   state.docs.mockResolvedValue({success: true, data: [{id: 880111, candidate_id: 880100, dms_document_id: 880112, document_purpose: 'cv', verification_status: 'unverified',
@@ -112,8 +114,17 @@ async function openFilledDocumentDialog() {
   await waitFor(()=>expect(opener.disabled).toBe(false));
   fireEvent.click(opener);
   const dialog=await screen.findByRole('dialog',{name:'Link DMS Document'});
-  fireEvent.change(within(dialog).getByLabelText('DMS Document ID'),{target:{value:'880112'}});
+  // Let the outer dialog establish focus before opening the portalled search.
+  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+  fireEvent.click(within(dialog).getByLabelText('DMS Document'));
+  const option = await screen.findByRole('option',{name:'SYN-CHOICE — Synthetic passport'});
+  await waitFor(() => expect(option.getAttribute('aria-selected')).toBe('true'));
+  fireEvent.keyDown(screen.getByPlaceholderText('Search by document number or title'),{key:'Enter',code:'Enter'});
   fireEvent.change(within(dialog).getByLabelText('Notes'),{target:{value:'DIALOG SYNTHETIC DRAFT'}});
+  await waitFor(() => {
+    expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE');
+    expect((within(dialog).getByRole('button',{name:'Link Document'}) as HTMLButtonElement).disabled).toBe(false);
+  });
   return dialog;
 }
 async function failParentRead(client:QueryClient,kind:'record'|'salary-access') {
@@ -123,7 +134,7 @@ async function failParentRead(client:QueryClient,kind:'record'|'salary-access') 
   await screen.findByText(/Access could not be refreshed\. Your draft is retained; saving is paused\./);
 }
 function assertDraft(dialog:HTMLElement) {
-  expect((within(dialog).getByLabelText('DMS Document ID') as HTMLInputElement).value).toBe('880112');
+  expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE — Synthetic passport');
   expect((within(dialog).getByLabelText('Notes') as HTMLTextAreaElement).value).toBe('DIALOG SYNTHETIC DRAFT');
 }
 async function assertPaused(dialog:HTMLElement,retainedSubmit:()=>void|Promise<unknown>) {
@@ -216,7 +227,29 @@ it('successful read admission does not replace business permission when candidat
   await within(dialog).findByText(/You do not have permission to change candidate documents/);
   expect((within(dialog).getByRole('button',{name:'Link Document'}) as HTMLButtonElement).disabled).toBe(true);
   await act(async()=>{await retainedSubmit();await state.dialogSubmit?.();});
-  expect(state.mutate).not.toHaveBeenCalled();assertDraft(dialog);
+  expect(state.mutate).not.toHaveBeenCalled();
+  expect(within(dialog).getByLabelText('DMS Document').textContent).not.toContain('SYN-CHOICE');
+  expect((within(dialog).getByLabelText('Notes') as HTMLTextAreaElement).value).toBe('DIALOG SYNTHETIC DRAFT');
+});
+
+it('clears stale choices on a new search and blocks a retained submission after denied results', async () => {
+  mount(); await ready();
+  const dialog = await openFilledDocumentDialog();
+  const retained = state.dialogSubmit!;
+  state.choices.mockResolvedValueOnce({success:false,denied:true,error:'Document access is unavailable for this candidate.'});
+  fireEvent.click(within(dialog).getByLabelText('DMS Document'));
+  fireEvent.change(await screen.findByPlaceholderText('Search by document number or title'),{target:{value:'passport'}});
+  expect(document.body.textContent).not.toContain('SYN-CHOICE');
+  await screen.findByText(/Document access is unavailable for this candidate/, {}, {timeout: 3000});
+  expect(state.choices).toHaveBeenLastCalledWith(880100,'passport');
+  await act(async()=>{await retained();await state.dialogSubmit?.();});
+  expect(state.mutate).not.toHaveBeenCalled();
+  expect((within(dialog).getByRole('button',{name:'Link Document',hidden:true}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(within(dialog).getByText('Retry search'));
+  const restored = await screen.findByRole('option',{name:'SYN-CHOICE — Synthetic passport'});
+  fireEvent.click(restored);
+  await waitFor(() => expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE'));
+  expect((within(dialog).getByLabelText('Notes') as HTMLTextAreaElement).value).toBe('DIALOG SYNTHETIC DRAFT');
 });
 
 it.each([401,403])('terminal parent %s closes the portal and retires an earlier retained callback',async status=>{
@@ -311,7 +344,7 @@ it('retries a lost link response using the same operation and keeps confirmed re
 
   fireEvent.click(within(dialog).getByRole('button', {name: 'Link Document'}));
   const retry = await within(dialog).findByRole('button', {name: 'Retry link'});
-  expect(within(dialog).getByLabelText('DMS Document ID').matches(':disabled')).toBe(true);
+  expect(within(dialog).getByLabelText('DMS Document').matches(':disabled')).toBe(true);
   expect(within(dialog).getByLabelText('Notes').matches(':disabled')).toBe(true);
   expect(document.body.textContent).not.toContain('Private response loss');
   assertDraft(dialog);

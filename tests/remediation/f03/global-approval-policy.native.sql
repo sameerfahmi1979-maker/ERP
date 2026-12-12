@@ -63,6 +63,17 @@ INSERT INTO erp_private.t02_role_validity VALUES (4,now()-interval '1 hour'),(2,
 
 \ir ../../../supabase/migrations/20261211120100_global_approval_policies.sql
 
+-- Narrow fixture projections of the two independent review queues.
+CREATE TABLE erp_private.global_approval_requests (
+  policy_id uuid, version integer, company_id bigint, branch_id bigint,
+  action text, revision text, state text
+);
+CREATE TABLE erp_private.admin_access_reviews (
+  company_id bigint, branch_id bigint, state text, policy_request uuid,
+  role_id bigint, fingerprint text
+);
+\ir ../../../supabase/migrations/20261213000200_global_approval_publication_guards.sql
+
 DO $$ BEGIN
   ASSERT NOT has_function_privilege('anon','public.global_approval_settings()','EXECUTE');
   ASSERT NOT has_function_privilege('service_role','public.global_approval_save(jsonb,text,text,jsonb)','EXECUTE');
@@ -93,7 +104,7 @@ SET ROLE authenticated;
 DO $$
 DECLARE
   draft jsonb := '{"policyId":"a0000000-0000-4000-8000-000000000001","version":1,"status":"draft",
-    "companyId":1,"branchId":11,"inheritGlobal":false,"module":"hr","action":"hr.leave.decide","subtype":null,
+    "companyId":1,"branchId":11,"inheritGlobal":false,"module":"hr","action":"hr.wps.release","subtype":null,
     "mode":"single","effectiveFrom":"2020-01-01T00:00:00Z","effectiveUntil":null,
     "conditions":{"currency":"AED","maxAmountMinor":100},"steps":[{"roleId":7,"rule":"one"}]}';
   edited jsonb := draft||'{"conditions":{"currency":"AED","maxAmountMinor":200}}';
@@ -175,4 +186,98 @@ DO $$ BEGIN
   ASSERT (SELECT array_agg(event ORDER BY id) FROM erp_private.global_approval_events)
     =ARRAY['save','save','publish','save','save','save','supersede','publish','revoke'];
   ASSERT NOT EXISTS(SELECT FROM erp_private.global_approval_events WHERE event='publish' AND snapshot->>'status'<>'published');
+END $$;
+
+-- Test the public RPC, including calls not made through the editor.
+INSERT INTO public.approval_roles VALUES (12,'Independent',1,true,true,NULL,'company',NULL);
+CREATE FUNCTION pg_temp.route(overrides jsonb) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT '{"version":1,"status":"draft","companyId":1,"branchId":11,"inheritGlobal":false,
+    "module":"hr","action":"hr.wps.release","subtype":null,"mode":"single",
+    "effectiveFrom":"2020-01-01T00:00:00Z","effectiveUntil":null,
+    "conditions":{},"steps":[{"roleId":12,"rule":"one"}]}'::jsonb
+    || jsonb_build_object('policyId',gen_random_uuid()) || overrides
+$$;
+CREATE FUNCTION pg_temp.try_publication(route jsonb, denial text DEFAULT NULL) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.become(1);
+  PERFORM public.global_approval_save(route,'save','Save candidate',NULL);
+  PERFORM pg_temp.become(2);
+  IF denial IS NULL THEN
+    ASSERT public.global_approval_save(route,'publish','Independent publication',route)->>'status'='published';
+  ELSE
+    PERFORM pg_temp.must_deny(route,'publish',route,denial);
+  END IF;
+END $$;
+
+SET ROLE authenticated;
+DO $$
+DECLARE item jsonb;
+BEGIN
+  FOR item IN SELECT value FROM jsonb_array_elements('[
+    {"action":"hr.leave.decide"},
+    {"module":"supply","action":"supply.purchase.commit"},
+    {"module":"dms","action":"dms.document.dispose","subtype":"DMS_TEST_RESET"},
+    {"module":"dms","action":"dms.document.file","subtype":"EMIRATES_ID"},
+    {"module":"dms","action":"dms.document.file","subtype":"EMIRATES_ID","mode":"automatic","steps":[],
+      "conditions":{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","risk":"low"}},
+    {"module":"dms","action":"dms.document.file","subtype":"EMIRATES_ID","mode":"exception_only","steps":[],
+      "fallback":[{"roleId":12,"rule":"one"}]},
+    {"fallback":[{"roleId":12,"rule":"one"}]},
+    {"subtype":"cash"},{"conditions":{"risk":"high"}},{"conditions":{"revision":"stale"}},
+    {"conditions":{"minEvidenceQuality":90}},{"action":"hr.settlement.release","subtype":"wps"},
+    {"module":"reports","action":"reports.email.send"},
+    {"module":"reports","action":"reports.email.send","branchId":null,"subtype":"A","conditions":{"documentFamily":"B"}},
+    {"module":"reports","action":"reports.email.send","branchId":null,"conditions":{"currency":"AED"}},
+    {"module":"admin","action":"admin.access.grant","subtype":"delete"},
+    {"module":"admin","action":"admin.access.grant","conditions":{"risk":"low"}},
+    {"module":"admin","action":"admin.access.grant","conditions":{"requesterRelationship":"self"}}
+  ]') LOOP
+    PERFORM pg_temp.try_publication(pg_temp.route(item),'22023');
+  END LOOP;
+  PERFORM pg_temp.try_publication(pg_temp.route('{"module":"reports","action":"reports.email.send","branchId":null,
+    "subtype":"A","conditions":{"documentFamily":"A"}}'));
+  PERFORM pg_temp.try_publication(pg_temp.route('{"action":"hr.settlement.release","subtype":"exit-bank-transfer",
+    "mode":"multiple","steps":[{"roleId":12,"rule":"all"}],"conditions":{"risk":"critical","currency":"AED","maxAmountMinor":200}}'));
+  PERFORM pg_temp.try_publication(pg_temp.route('{"policyId":"d0000000-0000-4000-8000-000000000001","subtype":"wps"}'));
+END $$;
+RESET ROLE;
+
+-- Isolated policy metadata only. There are no DMS workers or service grants.
+BEGIN;
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  filing jsonb := '{"module":"dms","action":"dms.document.file","subtype":"EMIRATES_ID","mode":"automatic",
+    "steps":[],"conditions":{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}';
+BEGIN
+  PERFORM pg_temp.try_publication(pg_temp.route(filing||'{"subtype":"OTHER"}'),'22023');
+  PERFORM pg_temp.try_publication(pg_temp.route(filing||'{"branchId":null}'),'22023');
+  PERFORM pg_temp.try_publication(pg_temp.route(filing||'{"fallback":[{"roleId":12,"rule":"one"}]}'),'22023');
+  PERFORM pg_temp.try_publication(pg_temp.route(jsonb_set(filing,'{conditions,documentFamily}','"OTHER"')),'22023');
+  PERFORM pg_temp.try_publication(pg_temp.route(jsonb_set(filing,'{conditions,revision}',to_jsonb(repeat('A',64)))),'22023');
+  PERFORM pg_temp.try_publication(pg_temp.route(filing));
+  PERFORM pg_temp.try_publication(pg_temp.route(filing||'{"mode":"exception_only","fallback":[{"roleId":12,"rule":"one"}],
+    "conditions":{"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","documentFamily":"EMIRATES_ID"}}'));
+END $$;
+ROLLBACK;
+
+INSERT INTO erp_private.global_approval_requests VALUES
+  ('d0000000-0000-4000-8000-000000000001',1,1,11,'hr.wps.release',repeat('b',64),'reconciliation');
+INSERT INTO erp_private.admin_access_reviews VALUES (1,11,'pending',NULL,42,repeat('a',64));
+SET ROLE authenticated;
+DO $$ BEGIN
+  PERFORM pg_temp.try_publication(pg_temp.route('{"policyId":"d0000000-0000-4000-8000-000000000001",
+    "version":2,"subtype":"wps","conditions":{"currency":"USD"}}'),'PT409');
+  PERFORM pg_temp.try_publication(pg_temp.route('{"subtype":"cheque"}'));
+  PERFORM pg_temp.try_publication(pg_temp.route('{"module":"admin","action":"admin.access.grant","subtype":"role"}'),'PT409');
+  PERFORM pg_temp.try_publication(pg_temp.route('{"module":"admin","action":"admin.access.grant",
+    "subtype":"transfer","conditions":{"risk":"high"}}'));
+END $$;
+RESET ROLE;
+DO $$ BEGIN
+  ASSERT (SELECT count(*) FROM erp_private.global_approval_policies WHERE status='published')=5;
+  ASSERT (SELECT count(*) FROM erp_private.global_approval_events WHERE event='publish')=7;
+  ASSERT (SELECT count(*) FROM erp_private.global_approval_events WHERE event='supersede')=1;
+  ASSERT (SELECT state FROM erp_private.global_approval_requests)='reconciliation';
+  ASSERT (SELECT state FROM erp_private.admin_access_reviews)='pending';
 END $$;

@@ -358,7 +358,7 @@ function browserCompositionResponse(input: unknown, phase: "seed" | "old" | "fre
 }
 type BrowserCompositionPending = {input: HrDocumentBrowserCriteria; signal: AbortSignal; finish: (value: ReturnType<typeof browserCompositionResponse>) => void};
 it.each([false, true])("actual employee edit retires same-default-key documents disabled by an injected invalid criterion (seeded=%s)", async seeded => {
-  const q = client(), context = {...auth, permissionCodes: [...auth.permissionCodes, "dms.documents.view"], roleAssignments: []};
+  const q = client(), context = {...auth, permissionCodes: [...auth.permissionCodes, "dms.documents.view"], roleAssignments: [{roleId: 1, roleCode: "hr_documents", ownerCompanyId: 1, branchId: null, permissionCodes: ["hr.employees.view", "dms.documents.view"]}]};
   let confirmed = false, documentCalls = 0, old: BrowserCompositionPending | undefined, fresh: BrowserCompositionPending | undefined;
   m.read.mockImplementation((resource: string, input: HrDocumentBrowserCriteria, signal: AbortSignal) => {
     if (resource !== "hr-document-browser") throw Error("Unexpected composition read resource");

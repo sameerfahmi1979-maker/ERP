@@ -18,6 +18,7 @@ import { EmbeddedListNavigation } from "@/components/erp/table/embedded-list-nav
 import type { ColumnDef, PaginationState } from "@tanstack/react-table";
 import { useWorkspace } from "@/hooks/use-workspace";
 import { getRoleWithUsersAction, type AssignedUserRow } from "@/server/actions/roles";
+import { AssignmentAccessPreview, useAssignmentPreview } from "@/features/users/assignment-access-preview";
 import { sameRemovalTarget } from "@/features/users/assignment-summary";
 import { removeRoleFromUser } from "@/server/actions/users";
 import { useQuery } from "@tanstack/react-query";
@@ -65,8 +66,11 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
   const currentTarget = !error && deassignTarget && data?.assigned_users.find(row =>
     row.is_active && row.can_remove_assignment && row.user_profile_id === deassignTarget.user_profile_id &&
     sameRemovalTarget(deassignTarget, row));
+  const removalAccess = useAssignmentPreview(currentTarget
+    ? { kind: "revoke", user_profile_id: currentTarget.user_profile_id, user_role_id: currentTarget.user_role_id }
+    : null, currentTarget || undefined, currentTarget ? JSON.stringify([authorityKey, roleId, currentTarget.assigned_at]) : undefined);
   const handleDeassign = async () => {
-    if (!currentTarget || isDeassigning) return;
+    if (!currentTarget || isDeassigning || !removalAccess.ready) return;
     setIsDeassigning(true);
     try {
       const result = await removeRoleFromUser({ user_role_id: currentTarget.user_role_id });
@@ -195,7 +199,7 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
 
 
       <AlertDialog open={!!currentTarget} onOpenChange={(open) => !open && !isDeassigning && setDeassignTarget(null)}>
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role Assignment?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -204,12 +208,13 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
               in <strong>{currentTarget && currentTarget.scope_label}</strong>? Other assignments remain unchanged.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <AssignmentAccessPreview preview={removalAccess} />
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isDeassigning}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               onClick={(event) => { event.preventDefault(); void handleDeassign(); }}
-              disabled={isDeassigning}
+              disabled={isDeassigning || !removalAccess.ready}
             >
               {isDeassigning ? "Checking..." : "Remove Role"}
             </AlertDialogAction>

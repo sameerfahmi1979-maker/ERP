@@ -3,7 +3,7 @@ import {z} from "zod";
 import androidBuilds from "./android-builds.json";
 import {NextRequest} from "next/server";
 import {createHash} from "node:crypto";
-import {canUseApplication,hasPermission,type AuthContext} from "@/lib/rbac/check";
+import {canUseApplication,hasPermission,hasPermissionsInScope,isGlobalAdmin,type AuthContext} from "@/lib/rbac/check";
 import {getLinkedEmployeeId} from "@/lib/rbac/employee-access";
 import {createClient} from "@/lib/supabase/server";
 import {readAllPages} from "@/server/reads/all-pages";
@@ -15,7 +15,7 @@ import {readDmsRenewalPage} from "@/server/reads/dms-renewal-page";
 import {readDmsExpiryPage} from "@/server/reads/dms-expiry-page";
 import {readDmsNotifications} from "@/server/reads/dms-notifications";
 import {approveDocument,rejectDocument} from "@/server/actions/dms/document-approvals";
-import {completeDmsRenewalRequest} from "@/server/actions/dms/renewals";
+import {completeDmsRenewalRequest,type DmsRenewalRequestRow} from "@/server/actions/dms/renewals";
 import {literalContains} from "@/lib/reads/search";
 import {normalizeIdentity} from "@/lib/ai/search/vocabulary";
 import {dmsBusinessDate} from "@/lib/dms/expiry-calendar";
@@ -198,6 +198,34 @@ export async function readMobileUploads(beforeId:number|undefined,ctx:AuthContex
  if(r.error||!rows.success||r.count===null||!Number.isSafeInteger(r.count)||r.count<0||rows.data.length!==Math.min(30,Math.max(0,r.count-offset))||new Set(rows.data.map(x=>x.id)).size!==rows.data.length)throw new MobileDmsError("Upload status could not be completely checked.");
  return {rows:rows.data,total:r.count,more:offset+30<r.count};
 }
+// One protected scope lookup per page. The picker and completion RPCs still
+// recheck the exact request, its workflow, both documents and the current user.
+async function actionableRenewals(rows:DmsRenewalRequestRow[],ctx:AuthContext) {
+ const actions=new Set<number>();
+ if(!allowed(ctx,"dms.renewals.manage") || !allowed(ctx,"dms.documents.edit"))return actions;
+ const candidates=rows.filter(row=>row.document?.id===row.document_id &&
+  ["requested","in_progress","waiting_for_document"].includes(row.status) &&
+  row.completed_at===null && row.cancelled_at===null);
+ if(!candidates.length)return actions;
+ const ids=[...new Set(candidates.map(row=>row.document_id))];
+ const db=await createClient();
+ const result=await db.from("dms_documents").select("id,owning_company_id,owning_branch_id",{count:"exact"})
+  .in("id",ids).is("deleted_at",null).eq("is_archived",false).not("status","in",'("archived","superseded","deleted")');
+ const docs=z.array(z.object({id:rowId,owning_company_id:rowId.nullable(),owning_branch_id:rowId.nullable()})).safeParse(result.data);
+ if(result.error || !docs.success || docs.data.length!==result.count ||
+    new Set(docs.data.map(d=>d.id)).size!==docs.data.length || docs.data.some(d=>!ids.includes(d.id))) {
+  throw new MobileDmsError("Renewal access could not be checked. Refresh your tasks.");
+ }
+ for(const doc of docs.data){
+  const {owning_company_id:company,owning_branch_id:branch}=doc;
+  if(company===null)continue;
+  if(isGlobalAdmin(ctx) || hasPermissionsInScope(ctx,["dms.admin"],company,branch) ||
+     hasPermissionsInScope(ctx,["dms.renewals.manage","dms.documents.edit"],company,branch)) {
+   for(const row of candidates)if(row.document_id===doc.id)actions.add(row.id);
+  }
+ }
+ return actions;
+}
 export async function readMobileTasks(input:MobileTasksInput,ctx:AuthContext){
  admitted(ctx);const caps=mobileCapabilities(ctx),page=input.page??1;
  if(input.kind==="uploads"){const r=await readMobileUploads(input.beforeId,ctx,page);return {...r,rows:r.rows.map(x=>({id:x.id,title:x.original_filename,status:x.intake_status,sessionCode:x.session_code,documentId:x.document_id,canAct:false}))};}
@@ -208,7 +236,8 @@ export async function readMobileTasks(input:MobileTasksInput,ctx:AuthContext){
  }
  if(input.kind==="renewals"){
   if(!caps.renewals)denied();const r=await readDmsRenewalPage({page,pageSize:25});if(!r.success||!r.data)throw new MobileDmsError(r.error??"Renewals unavailable.");
-  return {rows:r.data.rows.map(x=>({id:x.id,title:x.document?.title??"[Restricted Document]",status:x.status,documentId:x.document?.id,description:x.notes,expiry:x.old_expiry_date,replacementDocumentId:x.replacement_document_id,canAct:allowed(ctx,"dms.renewals.manage")})),total:r.data.totalCount,more:page*25<r.data.totalCount};
+  const actions=await actionableRenewals(r.data.rows,ctx);
+  return {rows:r.data.rows.map(x=>({id:x.id,title:x.document?.title??"[Restricted Document]",status:x.status,documentId:x.document?.id,description:x.notes,expiry:x.old_expiry_date,replacementDocumentId:x.replacement_document_id,canAct:actions.has(x.id)})),total:r.data.totalCount,more:page*25<r.data.totalCount};
  }
  if(input.kind==="notifications"){
   if(!caps.notifications)denied();const r=await readDmsNotifications({audience:"my",page,pageSize:25},ctx);if(!r.success)throw new MobileDmsError(r.error);

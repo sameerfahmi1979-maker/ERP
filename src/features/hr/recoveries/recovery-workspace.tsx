@@ -227,7 +227,7 @@ export async function RecoveryWorkspace({ query }: {
   const scopes = await listRecoveryScopes();
   const requested = recoveryId(query.branch);
   const selected = query.branch !== undefined ? scopes?.find(scope => scope.id === requested)
-    : scopes?.length === 1 ? scopes[0] : undefined;
+    : query.case === undefined && scopes?.length === 1 ? scopes[0] : undefined;
   const caseId = recoveryId(query.case);
   const before = recoveryId(query.before);
   const { month: currentMonth, invalidMonth } = payrollPeriod(caseId ? query.month ?? "" : query.month);
@@ -264,7 +264,7 @@ export async function RecoveryWorkspace({ query }: {
       <Link className="text-primary underline" href={href(selected.id, undefined, before)}>Return to cases for {currentMonth}</Link>
     </p>}
     {selected &&
-      <form method="get" className="flex flex-wrap items-end gap-2">
+      <form key={selected.id + ":" + currentMonth} method="get" className="flex flex-wrap items-end gap-2">
         <input type="hidden" name="branch" value={selected.id} />{caseId && <input type="hidden" name="case" value={caseId} />}
         <label className="grid gap-1 text-sm">Payroll review month<Input name="month" type="month" defaultValue={currentMonth} required /></label>
         <Button type="submit" variant="outline">Apply month</Button>

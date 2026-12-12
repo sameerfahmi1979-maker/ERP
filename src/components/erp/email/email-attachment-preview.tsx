@@ -116,7 +116,7 @@ export function EmailAttachmentPreview({
   // Loading state
   if (isLoading) {
     return (
-      <div className="rounded-lg border border-input bg-muted/30 p-4">
+      <div role="status" className="rounded-lg border border-input bg-muted/30 p-4">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-md bg-muted">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -137,14 +137,14 @@ export function EmailAttachmentPreview({
   // Error state
   if (error) {
     return (
-      <div className="rounded-lg border border-destructive bg-destructive/10 p-4">
+      <div role="alert" className="rounded-lg border border-destructive bg-destructive/10 p-4">
         <div className="flex items-start gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-md bg-destructive/20">
             <AlertTriangle className="h-5 w-5 text-destructive" />
           </div>
           <div className="flex-1">
             <p className="text-sm font-medium text-destructive">Failed to generate attachment</p>
-            <p className="text-xs text-destructive/80 mt-0.5">{error}</p>
+            <p className="text-xs text-destructive/80 mt-0.5">Try another available format. If the problem continues, contact support.</p>
           </div>
         </div>
       </div>

@@ -109,7 +109,7 @@ export function PermissionReviewSaveDialog({
               )}
 
               <p className="text-xs text-muted-foreground">
-                Changes affect user access immediately after saving.
+                Changes apply to everyone with these roles. Company, branch and workflow checks still apply.
               </p>
             </div>
           </AlertDialogDescription>
@@ -120,23 +120,24 @@ export function PermissionReviewSaveDialog({
           <div className="px-6 py-4 space-y-4">
             {groupedList.map((group) => (
               <div key={group.permissionId} className="space-y-1.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium">{group.permissionName}</span>
-                  <span className="text-[11px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded">
+                  <span className="break-all text-[11px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded">
                     {group.permissionCode}
                   </span>
                 </div>
 
                 {group.grants.length > 0 && (
                   <div className="ml-3 space-y-1">
-                    <p className="text-xs text-muted-foreground font-medium">Grant to:</p>
+                    <p className="text-xs text-muted-foreground font-medium">Unassigned → Assigned</p>
                     {group.grants.map((c) => {
                       const key = `${c.permissionId}:${c.roleId}`;
                       const failed = failedKeys.has(key);
                       return (
                         <div key={c.roleId} className={cn("flex items-center gap-2 text-sm", failed && "text-destructive")}>
                           <Check className={cn("h-3 w-3", failed ? "text-destructive" : "text-emerald-600 dark:text-emerald-300")} />
-                          <span>{c.roleName}</span>
+                          <span className="break-words">{c.roleName} · {c.roleCode}</span>
+                          {c.routineDependency && <Badge variant="outline">Required access</Badge>}
                           {c.roleIsSystem && (
                             <Badge variant="outline" className="text-[10px] h-4 px-1 border-blue-300 text-blue-700 dark:border-blue-800 dark:text-blue-200">
                               System
@@ -151,14 +152,14 @@ export function PermissionReviewSaveDialog({
 
                 {group.revokes.length > 0 && (
                   <div className="ml-3 space-y-1">
-                    <p className="text-xs text-muted-foreground font-medium">Revoke from:</p>
+                    <p className="text-xs text-muted-foreground font-medium">Assigned → Unassigned</p>
                     {group.revokes.map((c) => {
                       const key = `${c.permissionId}:${c.roleId}`;
                       const failed = failedKeys.has(key);
                       return (
                         <div key={c.roleId} className={cn("flex items-center gap-2 text-sm", failed && "text-destructive")}>
                           <X className={cn("h-3 w-3", failed ? "text-destructive" : "text-amber-500 dark:text-amber-300")} />
-                          <span>{c.roleName}</span>
+                          <span className="break-words">{c.roleName} · {c.roleCode}</span>
                           {c.roleIsSystem && (
                             <Badge variant="outline" className="text-[10px] h-4 px-1 border-blue-300 text-blue-700 dark:border-blue-800 dark:text-blue-200">
                               System

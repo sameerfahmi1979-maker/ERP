@@ -4,6 +4,7 @@ import {
   type ApprovalMode, type ApprovalPolicyInput, type ApprovalPolicyResolution, type ApprovalPolicyVersion,
 } from "./policy";
 import { approvalAdapter, filingRequirements, unattendedFiling } from "./registry";
+import { approvalPolicyIssues, approvalPolicySupport } from "./policy-support";
 
 export function simulationNotice(action: string) {
   switch (approvalAdapter(action)) {
@@ -12,7 +13,10 @@ export function simulationNotice(action: string) {
     case "hold":
       return "Purchase commitments stay on hold. This comparison cannot authorize a priced commitment.";
     case "filing":
-      return "For automatic filing, enter the Emirates ID profile hash under optional facts. Only the document family and profile hash are supplied by the filing service. Separate branch authority and current evidence are required.";
+      return "Automatic filing remains paused. To compare a policy, enter the Emirates ID profile hash under optional facts. Only the document family and profile hash come from the filing service. Separate branch authority and current evidence are required.";
+    case "access":
+    case "treasury":
+      return approvalPolicySupport(action).reason;
     case "report":
       return "The global route supports normal-sensitivity reports for one company. Recipient and attachment checks still apply.";
     default:
@@ -146,6 +150,7 @@ export function compareRoutes(snapshot: CoverageSnapshot, policies: readonly App
     }
     const errors = validateApprovalPublication(proposed, policies, example.at);
     errors.push(...filingRequirements(proposed));
+    if (approvalPolicySupport(action.action).kind === "central") errors.push(...approvalPolicyIssues(proposed));
     if (errors.length) return { error: errors.join(" · "), rows: [] };
     if (compareInstant(example.at, proposed.effectiveFrom) < 0
       || (proposed.effectiveUntil && compareInstant(example.at, proposed.effectiveUntil) >= 0)) {
@@ -154,9 +159,11 @@ export function compareRoutes(snapshot: CoverageSnapshot, policies: readonly App
   }
   const future = proposed ? [...policies.filter(p => p.policyId !== proposed.policyId), proposed] : policies;
   const dms = action.action === "dms.document.file";
+  const adapter = approvalAdapter(action.action);
   const subjects = dms ? snapshot.rows.filter(row => !example.subtype || row.type === example.subtype)
-    : [...new Map(snapshot.rows.map(row => [scopeKey(row), row])).values()];
-  if (!subjects.length) return { error: "The document type is unavailable.", rows: [] };
+    : [...new Map(snapshot.rows.map(row => [scopeKey(row), row])).values()].filter(row =>
+      adapter === "report" ? row.branchId === null : adapter !== "treasury" || row.branchId !== null);
+  if (!subjects.length) return { error: dms ? "The document type is unavailable." : "No applicable scope is available.", rows: [] };
   if (proposed && !subjects.some(row =>
     (proposed.companyId === null || proposed.companyId === row.companyId)
     && (proposed.branchId === null || proposed.branchId === row.branchId)

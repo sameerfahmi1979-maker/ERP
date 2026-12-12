@@ -84,7 +84,12 @@ describe("T08 administrator scope", () => {
     for (const code of [medical, payroll, "hr.banking.view", "hr.confidential.view", "finance.view"]) {
       expect(hasPermissionInScope(ordinary, code, 1, 11)).toBe(false);
       expect(employeeAccessFromSubject(ordinary, subjects[0], null)?.allows(code)).toBe(false);
-      const allowed = actor({ ...admin, roleCode, permissionCodes: [view, code] });
+      const prerequisite = code === "hr.banking.view" ? payroll : code === "hr.confidential.view" ? "hr.actions.view" : null;
+      if (prerequisite) {
+        const incomplete = actor({ ...admin, roleCode, permissionCodes: [view, code] });
+        expect(employeeAccessFromSubject(incomplete, subjects[0], null)?.allows(code)).toBe(false);
+      }
+      const allowed = actor({ ...admin, roleCode, permissionCodes: [view, code, ...(prerequisite ? [prerequisite] : [])] });
       expect(hasPermissionInScope(allowed, code, 1, 11)).toBe(true);
       expect(employeeAccessFromSubject(allowed, subjects[0], null)?.allows(code)).toBe(true);
     }

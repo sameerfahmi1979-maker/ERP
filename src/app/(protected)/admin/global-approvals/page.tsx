@@ -14,6 +14,7 @@ import { approvalActions } from "@/lib/global-approvals/registry";
 export default async function GlobalApprovalsPage() {
   const ctx = await getRenderAuthContext();
   const administrator = ctx.roleAssignments?.some(a => a.roleCode === "system_admin" &&
+    Number.isSafeInteger(a.roleId) && a.roleId > 0 &&
     a.ownerCompanyId === null && a.branchId === null);
   if (!canUseApplication(ctx) || (!administrator && !canViewApprovalInbox(ctx))) notFound();
   const settings = administrator ? await getGlobalApprovalSettings() : null;
@@ -36,7 +37,7 @@ export default async function GlobalApprovalsPage() {
       </div>
       <TabsContent value="inbox"><ApprovalInbox /></TabsContent>
       <TabsContent value="policies" className="space-y-3">
-        <p className="text-sm text-muted-foreground">A policy determines the review route. Each module still checks its own permissions and activation status. DMS automation also requires current worker and AI Quality authorization.</p>
+        <p className="text-sm text-muted-foreground">Publishing a policy sets a review route. Each transaction still requires current permissions, eligible reviewers and an enabled workflow. Automatic DMS filing remains paused.</p>
         <PolicyEditor policies={settings.policies} roleOptions={settings.roleOptions}
           companyOptions={settings.companyOptions} branchOptions={settings.branchOptions}
           policyOwners={settings.policyOwners} ownDraftKeys={settings.ownDraftKeys}

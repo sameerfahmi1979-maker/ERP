@@ -225,11 +225,36 @@ describe("monthly payroll workspace", () => {
 
 it.each([
   { month: "2026-13" }, { month: "0000-01" }, { month: "" }, { month: ["2026-01"] },
-  { branch: "0" }, { branch: ["2"] }, { branch: "2.0" }, { case: "NaN" }, { before: "-3" },
+  { branch: "0" }, { branch: ["2"] }, { branch: "2.0" }, { case: "NaN" }, { before: "-3" }, { case: "56" },
 ])("does not substitute another recovery selection for %j", async query => {
   mock.rpc.mockResolvedValueOnce({ data: [{ id: 2, branch: "Test branch", company: "Test company" }], error: null });
   const html = renderToStaticMarkup(await RecoveryWorkspace({ query }));
   expect(mock.rpc).toHaveBeenCalledTimes(1);
   expect(html).toContain('role="alert"');
   expect(html).not.toContain("No cases in this branch.");
+});
+
+it.each([
+  { id: 56, month: "2026-11-01", visible: true },
+  { id: 57, month: "2026-11-01", visible: false },
+  { id: 56, month: "2026-10-01", visible: false },
+])("opens only the requested recovery case for its original month %j", async ({ id, month, visible }) => {
+  const summary = {
+    id, source_kind: "fine", source_status: "open", subject_status: "verified", occurred_at: cutoff,
+    currency: "AED", employee_id: 44, incident_id: null,
+  };
+  const record = {
+    ...summary, source_amount: 100, empl_company_id: 9, operating_branch: 7, reviews: [], disputes: [], evidence: [],
+    hr_basis: "a".repeat(64), accounts_basis: null, deduction: { status: "held", month },
+  };
+  mock.rpc.mockResolvedValueOnce({ data: [{ id: 2, branch: "North", company: "Test" }, { id: 3, branch: "South", company: "Test" }] })
+    .mockResolvedValueOnce({ data: {
+      cases: [summary], case: record, policies: [], can_review: true, can_reconcile: false, can_manage_policy: false,
+    } });
+  const html = renderToStaticMarkup(await RecoveryWorkspace({ query: { branch: "2", month: "2026-11", case: "56", before: "99" } }));
+  expect(mock.rpc).toHaveBeenLastCalledWith("t13_recovery_workspace", { p_branch: 2, p_month: selection.month, p_case: 56, p_before: 99 });
+  expect(html.includes("Save responsibility review")).toBe(visible);
+  expect(html.includes("This recovery case is unavailable")).toBe(!visible);
+  expect(html).toContain(`branch=2&amp;month=2026-11&amp;case=${id}&amp;before=99#recovery-case`);
+  expect(html).not.toContain("Accounts review");
 });

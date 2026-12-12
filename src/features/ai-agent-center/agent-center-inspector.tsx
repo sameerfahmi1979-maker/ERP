@@ -32,6 +32,7 @@ export function AgentCenterInspector({ snapshot, caseReference, caseLoading, onR
   const item = snapshot.selectedCase;
   const link = item && caseHref(item);
   const attention = snapshot.attention;
+  const attentionLink = attention && caseHref(attention);
   return <aside className="ac-inspector" aria-label="Agent details">
     <div className="ac-tabs" role="group" aria-label="Inspector view">
       <button type="button" aria-pressed={tab === "activity"} onClick={() => onTab("activity")}>Live activity</button>
@@ -82,6 +83,9 @@ export function AgentCenterInspector({ snapshot, caseReference, caseLoading, onR
         <span><strong title={attention.title}>{attention.title}</strong><small>{CASE_STATUS[attention.status]}</small></span>
         <span>View timeline</span>
       </button>
+      {attentionLink && <Link className="ac-monitor-event-link" href={attentionLink.href} prefetch={false}>
+        {attentionLink.label}<ArrowUpRight size={14} aria-hidden="true" />
+      </Link>}
     </section>}
     <div className="ac-next-scan">
       <span><Clock size={15} aria-hidden="true" />Last SharePoint check</span>

@@ -13,7 +13,7 @@ const movementLabels = { issue: "Issue", "unused-return": "Unused return", rever
 function PurchaseHistory({ purchase, uom }: { purchase: Purchase; uom: string }) {
   return <li className="space-y-2">
     <p className="font-medium">{purchase.reference ?? "Purchase #" + purchase.id}{purchase.supplier && " · " + purchase.supplier}</p>
-    <p>{purchase.quantity} {uom} · {purchase.approved_at ? "Approved " + at(purchase.approved_at) : "Awaiting approval"}</p>
+    <p>{purchase.quantity} {uom} · {purchase.approved_at ? "Quantity approved " + at(purchase.approved_at) : "Awaiting quantity approval"}</p>
     {purchase.receipts.length > 0 && <ul className="space-y-2 pl-3">
       {purchase.receipts.map(receipt => <li key={receipt.id} className="border-l pl-3">
         <p className="font-medium">{receipt.label ?? "Receipt #" + receipt.id} · {at(receipt.received_at)}</p>

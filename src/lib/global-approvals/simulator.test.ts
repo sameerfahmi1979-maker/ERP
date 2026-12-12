@@ -17,27 +17,35 @@ const scopes = [
   { companyId: 1, company: "A", branchId: 11, branch: "SECOND" },
   { companyId: 2, company: "B", branchId: 20, branch: "SITE" },
 ];
-const rows = scopes.flatMap(scope => ["SICK_LEAVE", "OTHER"].map((type, i): CoverageRow => ({
+const rows = scopes.flatMap(scope => ["SICK_LEAVE", "EMIRATES_ID"].map((type, i): CoverageRow => ({
   ...scope, type, required: i === 0, workflow: null, status: i === 0 ? "required_gap" : "optional_unmapped",
   stages: null, votes: null, pending: 0, held: 0,
 })));
 const snapshot = { asOf, typeCount: 2, scopeCount: 4, rows };
 const current: ApprovalPolicyVersion = {
   policyId: "route", version: 1, companyId: 1, branchId: 10, inheritGlobal: false,
-  status: "published", module: "dms", action: "dms.document.file", subtype: "OTHER",
+  status: "published", module: "dms", action: "dms.document.file", subtype: "EMIRATES_ID",
   effectiveFrom: "2026-01-01T00:00:00Z", effectiveUntil: null, conditions: {},
   mode: "single", steps: [{ roleId: 7, rule: "one" }],
 };
-const draft: ApprovalPolicyVersion = { ...current, status: "draft", version: 2, mode: "automatic", steps: [] };
+const revision = "e".repeat(64);
+const draft: ApprovalPolicyVersion = {
+  ...current, status: "draft", version: 2, mode: "automatic", steps: [], conditions: { revision },
+};
 const scenario: Scenario = {
   action: "dms.document.file", at: asOf, subtype: null, draft: "route:2",
-  exception: false, assumeReviewers: true, facts: {},
+  exception: false, assumeReviewers: true, facts: { revision },
 };
 
 describe("T07 scope and catalog integrity", () => {
   it("rejects partial, inconsistent, duplicate and unmasked records", () => {
     expect(coverageSnapshot.parse(snapshot)).toEqual(snapshot);
-    for (const bad of [rows.slice(1), [rows[1], ...rows.slice(1)], [{...rows[0], held: 1}, ...rows.slice(1)],
+    for (const bad of [
+      rows.map(r => r.branchId === 20 ? { ...r, branchId: 10 } : r),
+      rows.map(r => r.branchId === 11 ? { ...r, company: "B" } : r),
+      [{ ...rows[0], workflow: "UNEXPECTED" }, ...rows.slice(1)],
+      [{ ...rows[0], votes: 2 }, ...rows.slice(1)],
+      rows.slice(1), [rows[1], ...rows.slice(1)], [{...rows[0], held: 1}, ...rows.slice(1)],
       [{...rows[0], subject: "restricted"}, ...rows.slice(1)], [{...rows[0], status: "configured"}, ...rows.slice(1)]]) {
       expect(coverageSnapshot.safeParse({ ...snapshot, rows: bad }).success).toBe(false);
     }
@@ -47,14 +55,44 @@ describe("T07 scope and catalog integrity", () => {
     const result = compareRoutes(snapshot, [current, draft], approvalActions, scenario);
     expect(result.error).toBeNull();
     expect(result.rows).toHaveLength(8);
-    const formal = compareRoutes(snapshot, [current, draft].map(p => ({ ...p, subtype: "SICK_LEAVE" })), approvalActions, scenario);
-    expect(formal.rows[2].proposed).toContain("automatic not allowed");
+    const required = rows.map(row => ({ ...row, required: true, status: "required_gap" as const }));
+    const formal = compareRoutes({ ...snapshot, rows: required }, [current, draft], approvalActions, scenario);
+    expect(formal.rows[3].proposed).toContain("automatic not allowed");
     expect(result.rows[3].change).toContain("New automation");
     expect(result.rows[3].change).toContain("1 stage removed");
     expect(result.rows.filter(r => r.proposed.includes("Automatic"))).toHaveLength(1);
     expect(result.rows[7].current).toContain("no matching policy");
     expect(draft.status).toBe("draft");
     expect(current.status).toBe("published");
+  });
+
+  it("rejects ineligible drafts and holds legacy automation without native proof", () => {
+    const compare = (policies: ApprovalPolicyVersion[]) => compareRoutes(snapshot, policies, approvalActions, scenario);
+    expect(compare([current, { ...draft, conditions: {} }]).error).toMatch(/hash/i);
+    expect(compare([current, draft].map(p => ({ ...p, subtype: "OTHER" }))).error).toMatch(/EMIRATES_ID/);
+    expect(compare([current, draft].map(p => ({ ...p, branchId: 20 }))).error).toMatch(/scope/);
+    expect(compare([current, draft, draft]).error).toMatch(/draft changed/);
+    const legacy = { ...draft, status: "published" as const, conditions: {} };
+    const result = compareRoutes(snapshot, [legacy], approvalActions, { ...scenario, draft: null });
+    expect(result.rows[3].current).toContain("hold");
+    expect(result.rows[3].current).not.toContain("Automatic");
+  });
+
+  it("keeps stricter native conditions on hold even if a synthetic risk would bypass them", () => {
+    const parent = { ...current, policyId: "parent", branchId: null, conditions: { risk: "high" as const } };
+    const result = compareRoutes(snapshot, [parent, current, draft], approvalActions,
+      { ...scenario, facts: { revision, risk: "low" } });
+    expect(result.rows[3].proposed).toContain("missing material fact");
+    expect(result.rows[3].change).not.toContain("New automation");
+  });
+
+  it("distinguishes exception-only filing from independent fallback review", () => {
+    const proposal = { ...draft, mode: "exception_only" as const, fallback: current.steps };
+    const compare = (exception: boolean, assumeReviewers: boolean) =>
+      compareRoutes(snapshot, [current, proposal], approvalActions, { ...scenario, exception, assumeReviewers }).rows[3];
+    expect(compare(false, false).proposed).toContain("Exception only");
+    expect(compare(true, false).proposed).toContain("missing reviewer");
+    expect(compare(true, true).proposed).toContain("Exception review");
   });
 
   it("shows missing reviewers unless explicitly modeled and preserves ordered vote rules", () => {
@@ -111,7 +149,8 @@ describe("authenticated coverage and export", () => {
   it("refuses scoped, legacy, forced-change and inactive contexts before reading any data", async () => {
     for (const invalid of [{ ...context, isAccountActive: false }, { ...context, profile: { must_change_password: true } },
       { ...context, roleAssignments: [{ ...assignment, roleCode: "group_admin" }] },
-      { ...context, roleAssignments: [{ ...assignment, ownerCompanyId: 1 }] }]) {
+      { ...context, roleAssignments: [{ ...assignment, ownerCompanyId: 1 }] },
+      { ...context, roleAssignments: [{ ...assignment, roleCode: "group_admin" }, { ...assignment, roleId: 0 }] }]) {
       mocks.auth.mockResolvedValueOnce(invalid);
       expect((await readApprovalCoverage()).status).toBe("denied");
     }
@@ -122,6 +161,14 @@ describe("authenticated coverage and export", () => {
     expect((await readApprovalCoverage()).status).toBe("unavailable");
     mocks.rpc.mockResolvedValueOnce({ data: null, error: {code: "42501"} });
     expect((await readApprovalCoverage()).status).toBe("denied");
+  });
+  it("exports native-only and held decisions with their execution limits", async () => {
+    const example = { ...scenario, draft: null };
+    const native = await exportApprovalSimulation({ ...example, action: "hr.leave.decide" });
+    const held = await exportApprovalSimulation({ ...example, action: "supply.purchase.commit" });
+    expect(native?.limitations).toMatch(/existing module workflow/);
+    expect(held?.limitations).toMatch(/stay on hold/);
+    expect(native?.dmsCoverage).toBeUndefined();
   });
   it("rechecks authority and rebuilds from the server on each export", async () => {
     expect(await exportApprovalSimulation({ ...scenario, rows })).toBeNull();

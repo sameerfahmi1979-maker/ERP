@@ -174,8 +174,13 @@ export function CandidateOnboardingTab({ candidateId, canManage, authContext, on
     });
   }
 
-  function handleComplete(id: number) {
-    decide(id,'complete');
+  function completionBlock(task: CandidateChildRowMap["onboarding"]) {
+    if (!task.assigned_to) return "Assign this task before completion.";
+    if (task.assigned_to !== authContext.profile?.id) return "Only the assigned person can complete this task.";
+    if (!task.completion_criteria?.trim()) return "Add completion criteria before completing this task.";
+    if (task.is_required && !task.due_date) return "Set a due date before completing this task.";
+    if (task.evidence_required && !task.dms_document_id) return "Link the required document before completing this task.";
+    return null;
   }
 
   function handleArchive(id: number) {
@@ -184,6 +189,8 @@ export function CandidateOnboardingTab({ candidateId, canManage, authContext, on
   function decide(id:number,action:RecruitmentLifecycleRequest['action']){const row=tasks.find(t=>t.id===id);if(openingFlight.current||!row||!mutation.canDispatch()||session.pending||session.blocked||!session.startNew())return;setSubjectEmployee(row.employee_id);setDecision({kind:'task',candidateId,employeeId:row.employee_id,id,revision:String(row.workspace_revision),action,values:{},reason:''});}
 
   const completedCount = tasks.filter((t) => t.task_status === "completed").length;
+  const reviewedTask = tasks.find(t => t.id === decision?.id && String(t.workspace_revision) === decision.revision);
+  const staleDecision = !!decision && (!reviewedTask || (decision.action === "complete" && !!completionBlock(reviewedTask)));
 
   const recovered=()=>{setDialogOpen(false);setDecision(null);onChildOpen?.(false);invalidateRecruitmentCandidateReadModels(queryClient,candidateId,'onboarding');void queryClient.invalidateQueries({queryKey:candidateChildPrefix('onboarding',candidateId)});};
   const recovery=<RecruitmentRecovery session={session}onSaved={recovered}onRetire={()=>{setForm(EMPTY_FORM);setEditing(null);setDialogOpen(false);setDecision(null);onChildOpen?.(false);}}/>;
@@ -191,7 +198,15 @@ export function CandidateOnboardingTab({ candidateId, canManage, authContext, on
   return (
     <QueryReadBoundary queries={read.reads}><div className="p-6">
       {!dialogOpen&&!decision&&recovery}
-      <RecruitmentDecisionDialog request={decision}busy={isPending}locked={!!session.pending}recovery={recovery}onClose={()=>setDecision(null)}onConfirm={async reason=>{if(!decision||!mutation.canDispatch())return;const r=await session.submit({...decision,reason});if(r.success&&session.isCurrent())recovered();}}/>
+      <RecruitmentDecisionDialog key={decision ? `${decision.id}-${decision.action}` : "closed"}
+        request={decision} busy={isPending} locked={!!session.pending}
+        recovery={<>{recovery}{staleDecision && <p role="alert">The task changed or is unavailable. Close and review the current task.</p>}</>}
+        onClose={()=>setDecision(null)}
+        onConfirm={async reason=>{
+          if (!decision || staleDecision || !mutation.canDispatch()) return;
+          const result = await session.submit({...decision,reason});
+          if (result.success && session.isCurrent()) recovered();
+        }}/>
       {unavailableEditor && <p role="alert" className="mb-3 text-sm text-destructive">This child record is no longer available. Its private editor entries were removed; your candidate draft is unchanged.</p>}
       <div className="flex items-center justify-between mb-4">
         <div>
@@ -211,9 +226,9 @@ export function CandidateOnboardingTab({ candidateId, canManage, authContext, on
       {
         <div className="divide-y border rounded-lg">
 <RecordCollection presentation="embedded" id="hr.candidate-onboarding-tab.CandidateOnboardingTab.tasks" rows={tasks} serverRead={read.serverRead} isLoading={read.busy} message={read.validationMessage} userProfileId={String(authContext.profile?.id ?? "")} fields={[{"id":"task_title","path":"task_title","label":"Task Title"},{"id":"task_status","path":"task_status","label":"Task Status"},{"id":"due_date","path":"due_date","label":"Due Date"}]} renderRecord={(task) => (
-            <div key={task.id} className="flex items-center gap-3 p-3">
+            <div key={task.id} className="flex flex-wrap items-center gap-3 p-3">
               <CheckSquare className={`h-4 w-4 flex-shrink-0 ${task.task_status === "completed" ? "text-green-500" : "text-slate-400"}`} />
-              <div className="flex-1 min-w-0">
+              <div className="min-w-0 flex-1 basis-60 break-words">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className={`text-sm font-medium ${task.task_status === "completed" ? "line-through text-muted-foreground" : ""}`}>{task.task_title}</span>
                   <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${STATUS_COLORS[task.task_status]}`}>
@@ -224,16 +239,26 @@ export function CandidateOnboardingTab({ candidateId, canManage, authContext, on
                 {task.due_date && (
                   <p className="text-xs text-muted-foreground mt-0.5">Due: {task.due_date}</p>
                 )}
+                {task.completion_criteria && <p className="text-sm">{task.completion_criteria}</p>}
+                {task.evidence_required && <p className="text-xs text-muted-foreground">
+                  {task.dms_document_id ? "Required document linked" : "Required document missing"}
+                </p>}
+                {canManage && !["completed", "not_applicable", "cancelled"].includes(task.task_status) &&
+                  completionBlock(task) && <p className="text-xs">{completionBlock(task)}</p>}
                 <RecruitmentHistory candidate={candidateId}employee={task.employee_id}kind="task"id={task.id}identity={read.identity}/>
               </div>
               {canManage && (
-                <div className="flex gap-1">
-                  {task.task_status !== "completed" && task.task_status !== "not_applicable" && (
-                    <Button aria-label="Mark complete" size="sm" variant="ghost" onClick={() => handleComplete(task.id)} disabled={isPending || !mutation.ready} title="Mark complete">
+                <div className="flex flex-wrap gap-1">
+                  {!["completed", "not_applicable", "cancelled"].includes(task.task_status) && !completionBlock(task) && (
+                    <Button aria-label="Mark complete" size="sm" variant="ghost" onClick={() => decide(task.id, "complete")} disabled={isPending || !mutation.ready} title="Mark complete">
                       <CheckCircle className="h-4 w-4 text-green-600" />
                     </Button>
                   )}
-                  <Button aria-label="Edit record" size="sm" variant="ghost" onClick={() => openEdit(task)} disabled={!mutation.ready}><Pencil className="h-4 w-4" /></Button>
+                  {!["completed", "not_applicable", "cancelled"].includes(task.task_status) &&
+                    <Button size="sm" variant="ghost" onClick={() => openEdit(task)} disabled={!mutation.ready}>
+                      <Pencil aria-hidden className="h-4 w-4" />
+                      {task.evidence_required && !task.dms_document_id ? "Link evidence" : <span className="sr-only">Edit record</span>}
+                    </Button>}
                   {['completed','cancelled','not_applicable','blocked'].includes(task.task_status)&&<Button size="sm"variant="ghost"disabled={isPending||!mutation.ready}onClick={()=>decide(task.id,'reopen')}>Reopen</Button>}
                   {!['completed','cancelled','not_applicable'].includes(task.task_status)&&<><Button size="sm"variant="ghost"disabled={isPending||!mutation.ready}onClick={()=>decide(task.id,'not-applicable')}>Not applicable</Button><Button size="sm"variant="ghost"disabled={isPending||!mutation.ready}onClick={()=>decide(task.id,'block')}>Block</Button><Button size="sm"variant="ghost"disabled={isPending||!mutation.ready}onClick={()=>decide(task.id,'cancel')}>Cancel task</Button></>}
                   <Button aria-label="Archive record" size="sm" variant="ghost" onClick={() => handleArchive(task.id)} disabled={isPending || !mutation.ready}><Trash2 className="h-4 w-4 text-red-500" /></Button>

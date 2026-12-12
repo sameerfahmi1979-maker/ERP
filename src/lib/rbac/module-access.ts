@@ -1,3 +1,7 @@
+import { moduleReviewCandidate, permissionPresets } from "./permission-preset-preview";
+
+export const modulePresetLevels = permissionPresets;
+
 /** Draft proposals for ONE saved role and module. The server must revalidate
  * the normal permission draft. This table is never an authorization source.
  *
@@ -70,16 +74,19 @@ register("rental", "view", ["rental.view"]);
 register("reports", "view", ["reports.view", "reports.history.view"]);
 register("workshop", "view", ["workshop.view"]);
 
-function classify(row: ModuleAccessRow): Verb | null {
+function editableModule(row: ModuleAccessRow): string | null {
   if (row.is_active !== true || row.inherited !== false || row.lock !== null ||
       row.administrator_scope !== "branch") return null;
-  const rule = standard.get(row.permission_code);
   // The navigation group may normalize new module aliases. Never let that
   // grouping stand in for an exact source module supplied by the role reader.
   const source = row.source_module_code === undefined ? row.module_code : row.source_module_code;
-  return rule && typeof source === "string" && rule.module === source.toLowerCase() &&
-    rule.module === row.module_code.toLowerCase() && rule.action === row.action_code
-    ? rule.verb : null;
+  const moduleCode = row.module_code.toLowerCase();
+  return typeof source === "string" && source.toLowerCase() === moduleCode ? moduleCode : null;
+}
+
+function classify(row: ModuleAccessRow): Verb | null {
+  const rule = standard.get(row.permission_code);
+  return rule && rule.module === editableModule(row) && rule.action === row.action_code ? rule.verb : null;
 }
 
 function exclusion(row: ModuleAccessRow): string {
@@ -100,11 +107,23 @@ export function moduleAccessPreview(level: string, rows: readonly ModuleAccessRo
     new Set(rows.map(row => row.id)).size !== rows.length ||
     new Set(rows.map(row => row.permission_code.toLowerCase())).size !== rows.length;
   const verbs = ambiguous ? [] : rows.map(classify);
+  const elevated = level === "manager" || level === "admin";
+  const reviewItems = ambiguous || !elevated ? [] : rows.flatMap(row => {
+    const moduleCode = editableModule(row);
+    if (!moduleCode || moduleReviewCandidate(row.permission_code, moduleCode, row.action_code) !== level) return [];
+    return [{ id: row.id, code: row.permission_code, label: row.permission_name, assigned: row.assigned }];
+  });
+  const requiresWrites = level === "user" || elevated;
   let reason: string | null = null;
-  if (ambiguous || !moduleAccessLevels.some(option => option.id === level)) {
+  if (ambiguous || !(moduleAccessLevels.some(option => option.id === level) ||
+      modulePresetLevels.some(option => option.id === level))) {
     reason = "Select one valid module and access level.";
   } else if (level === "approve") {
     reason = "Approval rights require a separate decision.";
+  } else if (elevated && !reviewItems.length) {
+    reason = "No eligible rights for this level. Review individual permissions.";
+  } else if (requiresWrites && (!verbs.includes("create") || !verbs.includes("edit"))) {
+    reason = "This preset requires both standard create and edit access. Review individual permissions.";
   } else if (!verbs.some(Boolean)) {
     reason = "No editable standard permissions are available for this module.";
   } else if ((level === "create" || level === "edit") && !verbs.includes(level)) {
@@ -120,7 +139,7 @@ export function moduleAccessPreview(level: string, rows: readonly ModuleAccessRo
       counts.excluded++;
       return { id, code, label, status: verb ? "No change" : exclusion(row), proposed: null };
     }
-    const proposed = level !== "none" && (level === "full" || verb === "view" || level === verb);
+    const proposed = level !== "none" && (requiresWrites || level === "full" || verb === "view" || level === verb);
     let status = proposed ? "Keep assigned" : "Keep unassigned";
     if (proposed === row.assigned) {
       counts.unchanged++;
@@ -132,7 +151,21 @@ export function moduleAccessPreview(level: string, rows: readonly ModuleAccessRo
     }
     return { id, code, label, status, proposed };
   });
-  return { items, counts, changes, reason };
+  return { items, counts, changes, reason, reviewItems };
+}
+
+/** Exact saved role comparison only. A partial set, a protected grant or any
+ * additional exception must never imply an assignment or a higher level. */
+export function currentModulePreset(rows: readonly ModuleAccessRow[]): string {
+  for (const { id, label } of modulePresetLevels) {
+    const preview = moduleAccessPreview(id, rows);
+    if (preview.reason || preview.changes.length || preview.reviewItems.some(item => !item.assigned)) continue;
+    const reviewed = new Set(preview.reviewItems.map(item => item.id));
+    if (rows.every((row, index) => !row.assigned || preview.items[index].proposed === true || reviewed.has(row.id))) {
+      return label;
+    }
+  }
+  return "Custom";
 }
 
 // System status alone does not determine whether a role is operational. Only

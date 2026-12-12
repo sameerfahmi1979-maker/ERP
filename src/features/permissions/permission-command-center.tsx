@@ -284,7 +284,7 @@ function RoleAssignmentPanel({
 
 
 return (<>
-                      {status === "assigned" && administratorScope(role.role_code) && needsBusinessRole(selectedPermission.permission_code)
+                      {administratorScope(role.role_code) && needsBusinessRole(selectedPermission.permission_code)
                         ? <Badge variant="outline">Business role required</Badge>
                         : <StatusBadge status={status} />}
                     </>);}},{id:"actions",header:"Assignment",enableSorting:false,enableHiding:false,cell:({row})=>{const role=row.original;                 const key = `${selectedPermission.id}:${role.id}`;

@@ -38,7 +38,7 @@ export function AssistedLeavePanel({ employee, identity, authContext }: { employ
   const has = (permission: string) => authContext.permissionCodes.includes(permission);
   const assist = has("hr.leave.assist"), gm = has("hr.leave.approve"), medical = has("hr.leave.sick.review");
   const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
-  const [retry, setRetry] = useState<{ write: Write; complete: (value: Receipt) => void } | null>(null);
+  const [retry, setRetry] = useState<{ write: Write; complete: (value: Receipt) => void | Promise<void> } | null>(null);
   const [category, setCategory] = useState<Request["category"]>("annual");
   const [dates, setDates] = useState({ from: "", to: "" });
   const [reason, setReason] = useState(""), [returnDay, setReturnDay] = useState("");
@@ -62,7 +62,7 @@ export function AssistedLeavePanel({ employee, identity, authContext }: { employ
     catch { if (life.active) setMessage("The leave record could not be loaded. Try again."); }
     finally { if (life.active) setBusy(false); }
   };
-  const dispatch = async (write: Write, complete: (value: Receipt) => void) => {
+  const dispatch = async (write: Write, complete: (value: Receipt) => void | Promise<void>) => {
     if (!life.active || busy) return;
     const original = retry ?? { write, complete };
     setBusy(true); setRetry(original); setMessage("");
@@ -72,9 +72,13 @@ export function AssistedLeavePanel({ employee, identity, authContext }: { employ
       if (!result.uncertain) setRetry(null);
       if (result.data) {
         setMessage("Saved.");
-        invalidateHrEmployeeTime(qc, employee);
-        invalidateHrGlobalLeaveRequests(qc);
-        original.complete(result.data);
+        try {
+          invalidateHrEmployeeTime(qc, employee);
+          invalidateHrGlobalLeaveRequests(qc);
+          await original.complete(result.data);
+        } catch {
+          if (life.active) setMessage("Saved. Reload to see the latest details.");
+        }
       } else {
         if (!result.uncertain) setPreview(null);
         setMessage(result.error);
@@ -84,13 +88,23 @@ export function AssistedLeavePanel({ employee, identity, authContext }: { employ
     } finally { if (life.active) setBusy(false); }
   };
   const openRequest = async (id: number) => {
+    setRecord(null); setReason(""); setReturnDay(""); setChoices(null); setCertificateId("");
+    setRevising(false); setPreview(null);
     const result = await readAssistedLeave(employee, id);
-    if (life.active) { setRecord(result); setChoices(null); setCertificateId(""); if (!result) setMessage("Request unavailable."); }
+    if (life.active) { setRecord(result); if (!result) setMessage("Request unavailable."); }
   };
-  const finishRequest = ({ id }: Receipt) => {
-    setPreview(null); setRevising(false); setBalance(null); setReason("");
-    void openRequest(id).catch(() => { if (life.active) setMessage("Saved. Reload the request to see the result."); });
-    void listAssistedLeave(employee).then(rows => { if (life.active) setList(rows); }).catch(() => {});
+  const finishRequest = async ({ id, status }: Receipt) => {
+    const saved = `Leave request #${id} saved (${status}).`;
+    setMessage(saved); setList(null); setBalance(null); setRecord(null); setReason(""); setReturnDay("");
+    setChoices(null); setCertificateId(""); setPreview(null); setRevising(false);
+    // Keep all decisions locked until the refreshed revision is available.
+    const [detail, rows] = await Promise.all([
+      readAssistedLeave(employee, id).catch(() => null),
+      listAssistedLeave(employee).catch(() => null),
+    ]);
+    if (!life.active) return;
+    setRecord(detail); setList(rows);
+    if (!detail || !rows) setMessage(`${saved} Some details could not be refreshed. Reload recent requests.`);
   };
   const savePreview = () => {
     if (preview?.status !== "ready") return;
@@ -157,7 +171,7 @@ export function AssistedLeavePanel({ employee, identity, authContext }: { employ
       })}>Load recent requests</Button>
       {list?.length === 0 && <p>No assisted requests recorded.</p>}
       {list?.map(item => <div key={item.id}><Button type="button" variant="link" disabled={locked} onClick={() => void read(async () => {
-        await openRequest(item.id); if (life.active) { setRevising(false); setPreview(null); }
+        await openRequest(item.id);
       })}>#{item.id} · {item.category} · {item.from} to {item.to} · {item.status}</Button></div>)}
       {record && <div className="space-y-3 rounded border p-3">
         <p className="font-medium">{record.category} leave #{record.id} · {record.status}</p>

@@ -222,3 +222,42 @@ it("shows pinned review details and hides actions when the server withholds them
   expect(earlier).not.toContain("Approve exact version");
   expect(earlier).not.toContain("Release approval");
 });
+
+it.each([undefined, "2026-13", ["2026-11", "2026-10"]])("requires an explicit month on payroll review links (%j)", async month => {
+  mock.rpc.mockResolvedValueOnce({ data: [gmScope] });
+  const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params: { scope: "9.2", month, review: reviewId } }));
+  expect(html).toContain("Choose a valid payroll month.");
+  expect(mock.rpc).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { ...review, month: "2026-10-01" },
+  { ...review, id: operation },
+])("does not expose a different payroll review or period", async selected => {
+  mock.rpc.mockResolvedValueOnce({ data: [gmScope] }).mockResolvedValueOnce({ data: { ...empty, review: selected } });
+  const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params: { ...params, review: reviewId } }));
+  expect(html).toContain("no longer match this selection");
+  expect(html).toContain("company=9&amp;branch=2&amp;month=2026-11");
+  expect(html).not.toContain(digest);
+  expect(html).not.toContain("Payroll decision");
+});
+
+it.each([
+  { scope: accountsScope, canApprove: true },
+  { scope: gmScope, canApprove: false },
+])("withholds approval when either scope or workspace lacks authority", async ({ scope, canApprove }) => {
+  mock.rpc.mockResolvedValueOnce({ data: [scope] })
+    .mockResolvedValueOnce({ data: { ...empty, can_approve: canApprove, review } });
+  const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params: { scope: "9.2", month: "2026-11", review: reviewId } }));
+  expect(html).toContain("An independent payroll reviewer");
+  expect(html).not.toContain("Payroll decision");
+});
+
+it("keeps rejection available on a blocked submission without exposing approval or release", async () => {
+  mock.rpc.mockResolvedValueOnce({ data: [gmScope] })
+    .mockResolvedValueOnce({ data: { ...empty, review: { ...review, blocking_count: 1, actions: ["approve", "reject", "release"] } } });
+  const html = renderToStaticMarkup(await PayrollApprovalWorkspace({ params: { ...params, review: reviewId } }));
+  expect(html).toContain("Reject this version");
+  expect(html).not.toContain("Approve exact version");
+  expect(html).not.toContain("Release approval");
+});

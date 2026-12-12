@@ -15,7 +15,10 @@ import { readHrActionInquiry } from "./hr-action-inquiries";
 import { readWorkQueue, readWorkQueueScopes } from "./work-queues";
 import { eligibleKinds, readWorkflowItem } from "./global-approval-workflows";
 
-type Page = { total: number; scanned: number; items: ApprovalItem[]; incomplete?: boolean };
+type Page = { total: number; keys: (string | number)[]; items: ApprovalItem[]; incomplete?: boolean };
+class QueueIssue extends Error {
+  constructor(readonly reason: "stale" | "denied") { super(reason); }
+}
 type Source = { label: string; href: string; pageSize: number; read: (page: number) => Promise<Page> };
 const maxPages = 5;
 
@@ -36,23 +39,30 @@ async function mapBounded<T, R>(values: readonly T[], limit: number, read: (valu
 async function readSource(source: Source): Promise<ApprovalInboxResult> {
   const { label, href } = source;
   const items: ApprovalItem[] = [];
+  // Count every native row before filtering. An overlapping page can hide an
+  // assigned case even if the total is unchanged and the repeat is redacted.
+  const seen = new Set<string | number>();
   let count: number | undefined;
   let incomplete = false;
   try {
     for (let page = 1; page <= maxPages; page++) {
       const result = await source.read(page);
-      if (count !== undefined && result.total !== count) throw Error("Queue changed");
+      if (count !== undefined && result.total !== count) throw new QueueIssue("stale");
       count = result.total;
       const offset = (page - 1) * source.pageSize;
-      if (result.scanned !== Math.min(source.pageSize, count - offset)) throw Error("Queue incomplete");
+      if (result.keys.length !== Math.min(source.pageSize, count - offset)) throw Error("Queue incomplete");
+      for (const key of result.keys) {
+        if (seen.has(key)) throw new QueueIssue("stale");
+        seen.add(key);
+      }
       items.push(...result.items);
       incomplete ||= !!result.incomplete;
-      if (offset + result.scanned === count) break;
+      if (seen.size === count) break;
       if (page === maxPages) incomplete = true;
     }
     return { items, warnings: incomplete ? [{ label, href, reason: "incomplete" }] : [] };
-  } catch {
-    return { items: [], warnings: [{ label, href, reason: "unavailable" }] };
+  } catch (error) {
+    return { items: [], warnings: [{ label, href, reason: error instanceof QueueIssue ? error.reason : "unavailable" }] };
   }
 }
 
@@ -61,6 +71,7 @@ function documentSource(ctx: AuthContext): Source {
   const canOpen = hasPermission(ctx, "dms.documents.view") || hasPermission(ctx, "dms.admin");
   return { label: "Documents", href: "/dms/approvals", pageSize, async read(page) {
     const result = await readDmsApprovals({ mode: "queue", status: "pending_approval", page, pageSize, sortDirection: "asc" }, ctx);
+    if (!result.success && result.kind === "forbidden") throw new QueueIssue("denied");
     if (!result.success || !("rows" in result.data) || result.data.criteria.mode !== "queue") throw Error("Document queue unavailable");
     const items: ApprovalItem[] = [];
     for (const row of result.data.rows) {
@@ -72,7 +83,7 @@ function documentSource(ctx: AuthContext): Source {
           href: canOpen ? "/dms/documents/record/" + row.documentId : null },
       });
     }
-    return { items, total: result.data.totalCount, scanned: result.data.rows.length };
+    return { items, total: result.data.totalCount, keys: result.data.rows.map(row => row.documentId) };
   } };
 }
 
@@ -86,6 +97,7 @@ async function hrAuthority(kind: HrSource, ids: number[]) {
   if (!ids.length) return new Map<number, (typeof authority._output)[number]>();
   const db = await createClient();
   const response = await db.rpc("global_hr_inbox_authority", { p_kind: kind, p_ids: ids });
+  if (response.error?.code === "42501") throw new QueueIssue("denied");
   if (response.error) throw Error("HR authority unavailable");
   const rows = authority.parse(response.data);
   const grants = new Map(rows.map(row => [row.id, row]));
@@ -98,6 +110,7 @@ function employeeSource(ctx: AuthContext): Source {
   return { label: "HR requests", href: "/admin/hr/actions/approvals", pageSize, async read(page) {
     const result = await readHrActionInquiry({ kind: "approvals", columnFilters: { request_status: "pending" },
       sortKey: "requested_at", sortDir: "asc", pageSize, page }, ctx);
+    if (!result.success && result.error === "Permission denied") throw new QueueIssue("denied");
     if (!result.success || result.data?.kind !== "approvals") throw Error("HR queue unavailable");
     const grants = await hrAuthority("approval", result.data.rows.map(row => row.id));
     const items: ApprovalItem[] = [];
@@ -107,11 +120,11 @@ function employeeSource(ctx: AuthContext): Source {
       items.push({
         id: "employee/" + row.id, area: "HR requests", reference: "Request #" + row.id, title: row.request_title,
         opened: row.requested_at, due: null, overdue: false, evidence: row.approval_type.replaceAll("_", " "),
-        target: { kind: "employee", employeeId: row.employee_id, requestId: row.id,
+        target: { kind: "employee", employeeId: row.employee_id, requestId: row.id, revision: grant.revision,
           approve: grant.can_approve, reject: grant.can_reject },
       });
     }
-    return { items, total: result.data.totalCount, scanned: result.data.rows.length };
+    return { items, total: result.data.totalCount, keys: result.data.rows.map(row => row.id) };
   } };
 }
 
@@ -123,6 +136,7 @@ const overtimeRow = z.strictObject({
 async function timeRows(ctx: AuthContext, kind: "attendance" | "leave" | "overtime", page: number, pageSize: number) {
   if (kind !== "overtime") {
     const result = await readHrTime({ kind, status: "pending", sortDir: "asc", pageSize, page }, ctx);
+    if (!result.success && result.error === "Permission denied") throw new QueueIssue("denied");
     if (!result.success || !result.data || result.data.kind !== kind) throw Error("Time queue unavailable");
     return result.data;
   }
@@ -134,9 +148,9 @@ async function timeRows(ctx: AuthContext, kind: "attendance" | "leave" | "overti
     .select("id,employee_id,overtime_date,hours,approval_status,workspace_revision", { count: "exact" })
     .is("deleted_at", null).eq("approval_status", "pending").order("overtime_date").order("id")
     .range(from, from + pageSize - 1);
+  if (result.error?.code === "42501") throw new QueueIssue("denied");
   if (result.error || result.count == null || !Number.isSafeInteger(result.count)) throw Error("Overtime unavailable");
   const rows = z.array(overtimeRow).max(pageSize).parse(result.data);
-  if (new Set(rows.map(row => row.id)).size !== rows.length) throw Error("Overtime changed");
   return { rows, totalCount: result.count };
 }
 
@@ -152,7 +166,7 @@ function timeSource(ctx: AuthContext, kind: "attendance" | "leave" | "overtime")
     for (const row of rows) {
       const grant = grants.get(row.id);
       if (!grant || row.approval_status !== "pending") continue;
-      if ("workspace_revision" in row && grant.revision !== row.workspace_revision) throw Error("Time record changed");
+      if ("workspace_revision" in row && grant.revision !== row.workspace_revision) throw new QueueIssue("stale");
       const reject = kind !== "attendance" && grant.can_reject;
       if (!grant.can_approve && !reject) continue;
       const title = "start_date" in row ? row.start_date + " – " + row.end_date + " · " + (row.total_days ?? "—") + " days"
@@ -161,35 +175,38 @@ function timeSource(ctx: AuthContext, kind: "attendance" | "leave" | "overtime")
       items.push({
         id: recordKind + "/" + row.id, area: label, reference: label + " #" + row.id, title,
         opened: null, due: null, overdue: false, evidence: "Employee #" + row.employee_id,
-        target: { kind: "time", employeeId: row.employee_id, requestId: row.id, recordKind,
+        target: { kind: "time", employeeId: row.employee_id, requestId: row.id, recordKind, revision: grant.revision,
           approve: grant.can_approve, reject },
       });
     }
-    return { items, total: totalCount, scanned: rows.length };
+    return { items, total: totalCount, keys: rows.map(row => row.id) };
   } };
 }
 
 async function operations(ctx: AuthContext): Promise<ApprovalInboxResult> {
   const issue = (reason: InboxWarning["reason"]): InboxWarning => ({ label: "Operations", href: workQueuePath, reason });
   const scopes = await readWorkQueueScopes();
-  if (scopes.status !== "ok") return { items: [], warnings: [issue("unavailable")] };
+  if (scopes.status !== "ok") return { items: [], warnings: [issue(scopes.status === "restricted" ? "denied" : "unavailable")] };
   const sources = scopes.data.flatMap(scope => eligibleKinds(ctx, scope).map((kind): Source => ({
     label: scope.company_name + " · " + scope.branch_name + " · " + kind,
     href: workQueuePath + "?scope=" + scope.company + "." + scope.branch + "&kind=" + kind, pageSize: 25,
     async read(page) {
       const result = await readWorkQueue({ company: scope.company, branch: scope.branch, kind, query: "", page });
+      if (result.status === "restricted") throw new QueueIssue("denied");
       if (result.status !== "ok") throw Error("Operations queue unavailable");
       let incomplete = false;
       const rows = await mapBounded(result.data.rows, 3, async row => {
         try { return await readWorkflowItem(ctx, scope, row); }
         catch { incomplete = true; return null; }
       });
-      return { items: rows.filter(item => item !== null), total: result.data.total, scanned: result.data.rows.length, incomplete };
+      return { items: rows.filter(item => item !== null), total: result.data.total,
+        keys: result.data.rows.map(row => row.source_type + "/" + row.source_id), incomplete };
     },
   })));
-  const results = await mapBounded(sources.slice(0, 24), 3, readSource);
+  const distinct = [...new Map(sources.map(source => [source.href, source])).values()];
+  const results = await mapBounded(distinct.slice(0, 24), 3, readSource);
   const warnings = results.flatMap(result => result.warnings);
-  if (sources.length > 24) warnings.push(issue("incomplete"));
+  if (distinct.length > 24) warnings.push(issue("incomplete"));
   return { items: results.flatMap(result => result.items), warnings };
 }
 

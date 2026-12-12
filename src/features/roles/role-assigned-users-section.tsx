@@ -18,6 +18,7 @@ import { EmbeddedListNavigation } from "@/components/erp/table/embedded-list-nav
 import type { ColumnDef, PaginationState } from "@tanstack/react-table";
 import { useWorkspace } from "@/hooks/use-workspace";
 import { getRoleWithUsersAction, type AssignedUserRow } from "@/server/actions/roles";
+import { sameRemovalTarget } from "@/features/users/assignment-summary";
 import { removeRoleFromUser } from "@/server/actions/users";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, UserMinus, Users } from "lucide-react";
@@ -61,14 +62,17 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
   const lastPageIndex = data ? Math.max(0, Math.ceil(data.totalCount / pageSize) - 1) : pageIndex;
   if (pageIndex > lastPageIndex) setPagination({ pageIndex: lastPageIndex, pageSize });
 
+  const currentTarget = !error && deassignTarget && data?.assigned_users.find(row =>
+    row.is_active && row.can_remove_assignment && row.user_profile_id === deassignTarget.user_profile_id &&
+    sameRemovalTarget(deassignTarget, row));
   const handleDeassign = async () => {
-    if (!deassignTarget?.can_remove_assignment || isDeassigning) return;
+    if (!currentTarget || isDeassigning) return;
     setIsDeassigning(true);
     try {
-      const result = await removeRoleFromUser({ user_role_id: deassignTarget.user_role_id });
+      const result = await removeRoleFromUser({ user_role_id: currentTarget.user_role_id });
       if (result.success) {
         setDeassignTarget(null);
-        toast.success("Role removed from user");
+        toast.success(`Removed ${roleName} · ${currentTarget.scope_label}`);
         if (result.warning) toast.warning(result.warning);
         try { router.refresh(); await load(); }
         catch { toast.warning("Role removed. Reload the assigned users to see the change."); }
@@ -143,7 +147,7 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                       </Button>}
-                      {u.can_remove_assignment && (
+                      {u.is_active && u.can_remove_assignment && (
                         <Button
                           variant="ghost"
                           size="sm"
@@ -190,14 +194,14 @@ export function RoleAssignedUsersSection({ roleId, roleName, authorityKey }: Pro
       </>}
 
 
-      <AlertDialog open={!!deassignTarget} onOpenChange={(open) => !open && !isDeassigning && setDeassignTarget(null)}>
+      <AlertDialog open={!!currentTarget} onOpenChange={(open) => !open && !isDeassigning && setDeassignTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove Role Assignment?</AlertDialogTitle>
             <AlertDialogDescription>
               Remove the <strong>{roleName}</strong> role from{" "}
-              <strong>{deassignTarget?.full_name ?? deassignTarget?.display_name ?? deassignTarget?.user_code}</strong>{" "}
-              in <strong>{deassignTarget?.scope_label}</strong>?
+              <strong>{currentTarget && (currentTarget.full_name ?? currentTarget.display_name ?? currentTarget.user_code)}</strong>{" "}
+              in <strong>{currentTarget && currentTarget.scope_label}</strong>? Other assignments remain unchanged.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

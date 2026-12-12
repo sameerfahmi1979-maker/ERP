@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { createElement, type ComponentProps, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ApprovalInboxTable } from "./approval-inbox-table";
 import type { ApprovalItem } from "@/lib/global-approvals/inbox";
 import type { AuthContext } from "@/lib/rbac/check";
@@ -45,7 +45,7 @@ const inbox = (items: ApprovalItem[] = [documentItem]) => {
 const state = (approvalId: number) => ({
   ready: true, busy: false, isCurrent: () => true,
   data: { record: { documentId: 10, documentNo: "DMS-TEST", currentApprovalId: approvalId,
-    approvalStatus: "pending_approval", canApprove: true, canReject: false } },
+    approvalStatus: "pending_approval", canApprove: true, canReject: false, selfApprovalBlocked: false } },
 });
 const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 beforeEach(() => {
@@ -91,7 +91,7 @@ it("uses the native assignment change and refreshes only after its confirmation"
 
 it("offers only the authorized HR decision and opens its original request", () => {
   render(inbox([{ ...documentItem, id: "employee/8", target: {
-    kind: "employee", employeeId: 24, requestId: 8, approve: false, reject: true,
+    kind: "employee", employeeId: 24, requestId: 8, revision: 2, approve: false, reject: true,
   } }]));
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   click("Reject");
@@ -100,8 +100,64 @@ it("offers only the authorized HR decision and opens its original request", () =
 
 it("passes the exact employee, record and action to the native time editor", () => {
   render(inbox([{ ...documentItem, id: "leave-request/8", target: {
-    kind: "time", recordKind: "leave-request", employeeId: 24, requestId: 8, approve: true, reject: false,
+    kind: "time", recordKind: "leave-request", employeeId: 24, requestId: 8, revision: 2, approve: true, reject: false,
   } }]));
   click("Approve");
   expect(mocks.time.mock.calls[0][0]).toMatchObject({ employeeId: 24, target: { kind: "leave-request", id: 8, action: "approve" } });
+});
+
+it("blocks conflicting decision flags on a self-submitted document", () => {
+  const own = state(45);
+  own.data.record.selfApprovalBlocked = true;
+  mocks.read.mockReturnValue(own);
+  render(inbox());
+  click("Review document");
+  expect(screen.getByRole("alert").textContent).toContain("you submitted");
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(screen.queryByText("Native routing 10")).toBeNull();
+});
+
+it("retains the native editor but blocks the old vote after an HR revision change", () => {
+  const review = (revision: number) => inbox([{ ...documentItem, id: "employee/8", target: {
+    kind: "employee", employeeId: 24, requestId: 8, revision, approve: true, reject: false,
+  } }]);
+  const { rerender } = render(review(2));
+  click("Approve");
+  expect(mocks.hr.mock.lastCall![0].canDispatch()).toBe(true);
+  rerender(review(3));
+  expect(mocks.hr.mock.lastCall![0].canDispatch()).toBe(false);
+  expect(mocks.hr.mock.lastCall![0].admission.blocked).toBe(true);
+});
+
+it("retires a denied review until a new server result is available", () => {
+  const view = inbox([{ ...documentItem, id: "employee/8", target: {
+    kind: "employee", employeeId: 24, requestId: 8, revision: 2, approve: true, reject: false,
+  } }]);
+  const { rerender } = render(view);
+  click("Approve");
+  act(() => { mocks.hr.mock.lastCall![0].onDenied(); });
+  expect(screen.queryByText("DMS-TEST")).toBeNull();
+  click("Refresh inbox");
+  expect(screen.queryByText("DMS-TEST")).toBeNull();
+  rerender(inbox([]));
+  expect(screen.getByRole("status").textContent).toContain("0 pending reviews");
+});
+
+it("links only to native Fleet reviews backed by one scoped assignment and no inferred decisions", () => {
+  const grant = (branchId: number, ...permissionCodes: string[]) =>
+    ({ roleId: 5, roleCode: "operator", ownerCompanyId: 2, branchId, permissionCodes });
+  const view = (...roleAssignments: NonNullable<AuthContext["roleAssignments"]>) => createElement(ApprovalInboxTable, {
+    auth: { isAccountActive: true, profile: {}, roleAssignments } as AuthContext,
+    identity: { authUserId: "actor", scopeVersion: "scope" }, result: { items: [], warnings: [] },
+  });
+  const { rerender } = render(view(grant(1, "fleet.operations.view"), grant(2, "fleet.operations.approve")));
+  expect(screen.queryByRole("navigation")).toBeNull();
+  rerender(view(grant(1, "fleet.operations.view", "fleet.operations.approve"), grant(2, "fleet.operations.commercial")));
+  expect(screen.getByRole("link", {name: "Trip dispatch"}).getAttribute("href")).toBe("/modules/fleet/operations?kind=trip");
+  expect(screen.queryByText("Rental revisions")).toBeNull();
+  rerender(view(grant(1, "fleet.operations.view", "fleet.operations.approve", "fleet.operations.commercial"),
+    grant(2, "fleet.assets.view", "fleet.custody.approve")));
+  expect(screen.getByRole("link", {name: "Rental revisions"}).getAttribute("href")).toBe("/modules/fleet/operations?kind=rental");
+  expect(screen.getByRole("link", {name: "Asset custody and loans"}).getAttribute("href")).toBe("/modules/fleet");
+  expect(screen.queryByRole("button", {name: "Approve"})).toBeNull();
 });

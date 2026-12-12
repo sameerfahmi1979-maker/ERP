@@ -445,7 +445,7 @@ export async function getCityById(id: number): Promise<ActionResult<CityWithEmir
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("cities")
-      .select("*, emirate:emirates(id, emirate_name_en, emirate_name_ar, emirate_code, country_id)")
+      .select("*, emirate:emirates(id, name_en, name_ar, emirate_code, country_id)")
       .eq("id", id)
       .single();
     if (error) { console.error("getCityById error", error); return { success: false, error: error.message }; }
@@ -465,13 +465,15 @@ export async function getAreaById(id: number): Promise<ActionResult<AreaZoneWith
     }
     const supabase = await createClient();
     const { data, error } = await supabase
-      .from("area_zones")
-      .select("*, city:cities(id, city_name_en, emirate_id), emirate:emirates(id, emirate_name_en, country_id)")
+      .from("areas_zones")
+      .select("*, city:cities(id, city_code, name_en, name_ar, emirate_id, emirate:emirates(id, emirate_code, name_en, name_ar, country_id))")
       .eq("id", id)
       .single();
     if (error) { console.error("getAreaById error", error); return { success: false, error: error.message }; }
     if (!data) return { success: false, error: "Area not found" };
-    return { success: true, data: data as AreaZoneWithRelations };
+    const { city, ...area } = data;
+    const { emirate, ...cityFields } = city ?? {};
+    return { success: true, data: { ...area, city: city ? cityFields : undefined, emirate: emirate ?? undefined } };
   } catch (error) {
     console.error("getAreaById exception", error);
     return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -487,7 +489,7 @@ export async function getPortById(id: number): Promise<ActionResult<PortWithRela
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("ports")
-      .select("*, country:countries(id, country_name_en, country_code)")
+      .select("*, country:countries(id, name_en, name_ar, country_code), emirate:emirates(id, emirate_code, name_en, name_ar)")
       .eq("id", id)
       .single();
     if (error) { console.error("getPortById error", error); return { success: false, error: error.message }; }

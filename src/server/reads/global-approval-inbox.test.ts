@@ -74,7 +74,7 @@ describe("current user's consolidated approvals", () => {
       kind: "document", documentId: 1, approvalId: 1001, href: null,
     });
     expect(result?.items.find(item => item.id === "employee/1")?.target).toEqual({
-      kind: "employee", employeeId: 45, requestId: 1, approve: false, reject: true,
+      kind: "employee", employeeId: 45, requestId: 1, revision: 2, approve: false, reject: true,
     });
     expect(mocks.rpc).toHaveBeenCalledWith("global_hr_inbox_authority", { p_kind: "approval", p_ids: [1, 2] });
     expect(JSON.stringify(result)).not.toMatch(/private|No authority/);
@@ -97,7 +97,7 @@ describe("current user's consolidated approvals", () => {
     mocks.rpc.mockResolvedValue({ data: [{ id: 7, revision: 4, can_approve: true, can_reject: true }] });
     const result = await readApprovalInbox(context);
     expect(result?.items.map(item => item.id)).toEqual(["attendance-summary/7", "leave-request/7", "overtime/7"]);
-    expect(result?.items[0].target).toMatchObject({ approve: true, reject: false });
+    expect(result?.items[0].target).toMatchObject({ approve: true, reject: false, revision: 4 });
     expect(mocks.rpc).toHaveBeenCalledTimes(3);
     expect(mocks.from).toHaveBeenCalledWith("employee_overtime_records");
     expect(JSON.stringify(result)).not.toMatch(/Private subject|Medical absence/);
@@ -147,7 +147,27 @@ describe("current user's consolidated approvals", () => {
     expect(result?.items[0].target).toMatchObject({ href: "/dms/documents/record/101" });
     const changed = await readApprovalInbox(context);
     expect(changed?.items).toEqual([]);
-    expect(changed?.warnings[0].reason).toBe("unavailable");
+    expect(changed?.warnings[0].reason).toBe("stale");
+  });
+
+  it("rejects repeated native rows across pages even when hidden and the count stays constant", async () => {
+    const context = actor("dms.approvals.act");
+    mocks.auth.mockResolvedValue(context);
+    const rows = Array.from({ length: 100 }, (_, i) => ({ ...doc(i + 1), isRedacted: i === 99 }));
+    mocks.documents.mockResolvedValueOnce(documents(rows, 101)).mockResolvedValueOnce(documents([rows[99]], 101));
+    const result = await readApprovalInbox(context);
+    expect(result?.items).toEqual([]);
+    expect(result?.warnings[0].reason).toBe("stale");
+  });
+
+  it("distinguishes loss of access from a failed read and keeps verified sources", async () => {
+    const context = actor("dms.approvals.act", "hr.payroll.run.approve", "hr.payroll.view");
+    mocks.auth.mockResolvedValue(context);
+    mocks.documents.mockResolvedValue(documents([doc(2)]));
+    mocks.scopes.mockResolvedValue({ status: "restricted" });
+    const result = await readApprovalInbox(context);
+    expect(result?.items.map(item => item.id)).toEqual(["document/1002"]);
+    expect(result?.warnings[0].reason).toBe("denied");
   });
 
   it("labels a bounded result as incomplete and points to its native continuation", async () => {
@@ -169,6 +189,7 @@ describe("current user's consolidated approvals", () => {
     const result = await readApprovalInbox(context);
     expect(result?.items).toHaveLength(1);
     expect(result?.items[0].title).toContain("Version 7");
+    expect(mocks.queue).toHaveBeenCalledOnce();
     const first = result!.items[0];
     const overdue: ApprovalItem = { ...first, id: "late", due: "2026-12-01", overdue: true };
     expect(orderApprovals([first, overdue])[0]).toBe(overdue);

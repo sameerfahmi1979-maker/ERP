@@ -50,6 +50,13 @@ it("holds release for each commercial exception while retaining the independent 
   const disabled = /<button[^>]* disabled=""[^>]*>Pass QC and release Workshop hold/;
   const overrun = render({ ...qc, repair_review: "overrun", can_authorize_repair: true });
   expect(overrun).toContain("Approve actual repair cost");
+  expect(overrun).toContain("Job revision 4 · Overrun AED 25.00");
+  for (const cost of [null, 100]) {
+    const malformed = render({ ...qc, cost, repair_review: "overrun", can_authorize_repair: true });
+    expect(malformed).toContain("could not be verified");
+    expect(malformed).not.toContain("Approve actual repair cost");
+    expect(malformed).toMatch(disabled);
+  }
   expect(overrun).toMatch(disabled);
   expect(overrun).toContain("Return for more work");
   expect(render({ ...qc, outside_variance_pending: true })).toMatch(disabled);
@@ -64,7 +71,13 @@ it("sends the original identity and operation to the scoped RPC and refreshes th
   mock.auth.mockResolvedValueOnce(false);
   expect(await saveWorkshopAction(request)).toMatchObject({ ok: false, uncertain: false });
   expect(mock.rpc).not.toHaveBeenCalled();
-  mock.rpc.mockResolvedValueOnce({ data: { assessment: 2, job: 3, cycle: 1, state: "qc", replayed: true }, error: null });
+  const receipt = { assessment: 2, job: 3, cycle: 1, state: "qc", authorized: "overrun", revision: 4, replayed: true };
+  for (const mismatch of [{ revision: 3 }, { job: 4 }, { assessment: 9 }, { authorized: "estimate" }]) {
+    mock.rpc.mockResolvedValueOnce({ data: { ...receipt, ...mismatch }, error: null });
+    expect(await saveWorkshopAction(request)).toMatchObject({ ok: false, uncertain: true });
+  }
+  expect(mock.refresh).not.toHaveBeenCalled();
+  mock.rpc.mockResolvedValueOnce({ data: receipt, error: null });
   expect(await saveWorkshopAction(request)).toMatchObject({ ok: true, receipt: { replayed: true } });
   expect(mock.rpc).toHaveBeenCalledWith("t21_authorize_repair", {
     p_asset: 1, p_operation: nonce, p_action: request.action, p_data: data,

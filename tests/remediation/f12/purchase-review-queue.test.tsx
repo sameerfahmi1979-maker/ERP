@@ -24,6 +24,7 @@ describe("T23 procurement review", () => {
       kind: "purchase-approval", open: true, search: "old", page: 5, scope: "7.31", receiptPage: 3,
       result: { queue: "purchase-approval", rows: [row], page: 5, pageSize: 25, totalCount: 101 },
     }} />);
+    expect(screen.getByText("Purchase amount unavailable. Financial commitment unverified.")).toBeTruthy();
     const options = within(screen.getByLabelText("Pending purchase line"));
     expect(options.getByRole("option", { name: /Eligible old line/ })).toBeTruthy();
     expect(options.queryByText("Ineligible recent line")).toBeNull();

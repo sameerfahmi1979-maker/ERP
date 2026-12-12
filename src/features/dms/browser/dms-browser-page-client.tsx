@@ -23,7 +23,7 @@ const COL_WIDTH_KEY = "dms-browser-col-widths-v1", COL_DEFAULT = 380, COL_MIN = 
 const PAGE_SIZE = 25, AI_WORD_THRESHOLD = 4;
 function searchKey(query: string, filters: DmsBrowserActiveFilters) {
   return JSON.stringify([query.trim(), [...new Set(filters.documentTypeIds)].sort((a, b) => a - b),
-    filters.status, filters.issueDateFrom, filters.issueDateTo, filters.linkedEntityType, filters.semanticOn]);
+    filters.status, filters.issueDateFrom, filters.issueDateTo, filters.linkedEntityType]);
 }
 function loadColWidth(): number {
   if (typeof window === "undefined") return COL_DEFAULT;
@@ -72,9 +72,11 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
   const [currentQuery, setCurrentQuery] = useState(""), [filters, setFilters] = useState<DmsBrowserActiveFilters>(DEFAULT_FILTERS);
   const [selectedId, setSelectedId] = useState<number | null>(null), [fileOffset, setFileOffset] = useState(0), [accessDenied, setAccessDenied] = useState(false);
   const [aiIntent, setAiIntent] = useState<DmsSearchIntent | null>(null), [aiRows, setAiRows] = useState<DmsBrowserDocument[]>([]), [semanticRows, setSemanticRows] = useState<DmsBrowserDocument[]>([]);
-  const [isAiSearching, setIsAiSearching] = useState(false), [providerFailed, setProviderFailed] = useState(false);
-  const epoch = useRef(0), mounted = useRef(true);
-  const lastSearch = useRef(searchKey("", DEFAULT_FILTERS));
+  const [isAiSearching, setIsAiSearching] = useState(false), [aiFailed, setAiFailed] = useState(false);
+  const [semanticFailed, setSemanticFailed] = useState(false);
+  const providerFailed = aiFailed || semanticFailed;
+  const epoch = useRef(0), semanticEpoch = useRef(0), mounted = useRef(true);
+  const lastSearch = useRef({key: searchKey("", DEFAULT_FILTERS), semanticOn: DEFAULT_FILTERS.semanticOn});
   const aiRequests = useRef(new Map<string, ReturnType<typeof askDmsDocumentsQuestion>>());
   const semanticRequests = useRef(new Map<string, ReturnType<typeof semanticSearchDmsDocuments>>());
   useEffect(() => {mounted.current = true; return () => {mounted.current = false;};}, []);
@@ -83,7 +85,7 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
     epoch.current++; setAccessDenied(true); setSelectedId(null); setAiRows([]); setSemanticRows([]); setAiIntent(null); setIsAiSearching(false);
     const queryKey = dmsBrowserPrefix(identity); void queryClient.cancelQueries({queryKey}); queryClient.removeQueries({queryKey});
   }, [identity, queryClient]);
-  const hasQuery = currentQuery.trim().length > 0 || Object.values(filters).some(v => Array.isArray(v) ? v.length > 0 : !!v);
+  const hasQuery = searchKey(currentQuery, filters) !== searchKey("", DEFAULT_FILTERS);
   const parsed = dmsBrowserSearchCriteria.safeParse({operation: "search", query: currentQuery, documentTypeIds: filters.documentTypeIds, status: filters.status,
     issueDateFrom: filters.issueDateFrom, issueDateTo: filters.issueDateTo, linkedEntityType: filters.linkedEntityType, limit: PAGE_SIZE});
   const types = useDmsBrowserRead(authContext, {operation: "types"}, {enabled: !accessDenied, onDenied});
@@ -105,39 +107,48 @@ function BrowserSession({authContext}: {authContext: AuthContext}) {
 
   // Existing paid-provider actions/thresholds are unchanged. They are additive
   // top-N suggestions, never part of the exact metadata/content total. No retry.
-  const runProviders = useCallback((query: string, active: DmsBrowserActiveFilters, token: number) => {
-    const current = () => mounted.current && epoch.current === token;
+  const runProviders = useCallback((query: string, active: DmsBrowserActiveFilters, exactChanged: boolean) => {
+    const token = epoch.current, semanticToken = semanticEpoch.current;
+    const current = (mode: "content" | "semantic" = "content") =>
+      mounted.current && epoch.current === token && (mode === "content" || semanticEpoch.current === semanticToken);
     const constrain=async<T extends DmsAiSearchResult|DmsSemanticSearchResult>(rows:T[],mode:"content"|"semantic"="content")=>{
-      if(!current()||!rows.length)return [];
+      if(!current(mode)||!rows.length)return [];
       const allowed=await filterSearchCandidateIds({query,mode,candidateIds:rows.map(r=>r.documentId),filters:{documentTypeIds:active.documentTypeIds,status:active.status&&active.status!=="all"?active.status:undefined,issueFrom:active.issueDateFrom||undefined,issueTo:active.issueDateTo||undefined,linkedType:active.linkedEntityType||undefined}});
       if(!allowed.success||!allowed.data)throw Error("Suggestion scope unavailable");
-      return current()?rows.filter(r=>allowed.data!.includes(r.documentId)):[];
+      return current(mode)?rows.filter(r=>allowed.data!.includes(r.documentId)):[];
     };
-    if (query.trim().split(/\s+/).filter(Boolean).length >= AI_WORD_THRESHOLD) {
+    if (exactChanged && query.trim().split(/\s+/).filter(Boolean).length >= AI_WORD_THRESHOLD) {
       setIsAiSearching(true);
       const key = query.trim();
       const request = reusePendingSearch(aiRequests.current, key, () => askDmsDocumentsQuestion(key));
       void request.then(async result => {
         if (!current()) return;
-        if (result.success && result.data) {const rows=await constrain(result.data.results);if(current()){setAiRows(rows.map(row => suggestion(row, row.matchReason || row.contentSnippet))); setAiIntent(result.data.intent);}} else setProviderFailed(true);
-      }).catch(() => {if (current()) setProviderFailed(true);}).finally(() => {if (current()) setIsAiSearching(false);});
+        if (result.success && result.data) {const rows=await constrain(result.data.results);if(current()){setAiRows(rows.map(row => suggestion(row, row.matchReason || row.contentSnippet))); setAiIntent(result.data.intent);}} else setAiFailed(true);
+      }).catch(() => {if (current()) setAiFailed(true);}).finally(() => {if (current()) setIsAiSearching(false);});
     }
     if (active.semanticOn && query.trim()) {
       const key = query.trim();
       const request = reusePendingSearch(semanticRequests.current, key, () => semanticSearchDmsDocuments(key));
       void request.then(async result => {
-        if (!current()) return;
-        if (result.success && result.data) {const rows=await constrain(result.data,"semantic");if(current())setSemanticRows(rows.map(row => suggestion(row, row.aiSummarySnippet || row.matchReason)));} else setProviderFailed(true);
-      }).catch(() => {if (current()) setProviderFailed(true);});
+        if (!current("semantic")) return;
+        if (result.success && result.data) {const rows=await constrain(result.data,"semantic");if(current("semantic"))setSemanticRows(rows.map(row => suggestion(row, row.aiSummarySnippet || row.matchReason)));} else setSemanticFailed(true);
+      }).catch(() => {if (current("semantic")) setSemanticFailed(true);});
     }
   }, []);
   const change = useCallback((query: string, active: DmsBrowserActiveFilters) => {
     const key = searchKey(query, active);
-    if (key === lastSearch.current) return;
-    lastSearch.current = key;
-    const token = ++epoch.current;
-    setCurrentQuery(query); setFilters(active); setSelectedId(null); setFileOffset(0); setAiRows([]); setSemanticRows([]); setAiIntent(null); setIsAiSearching(false); setProviderFailed(false);
-    if (!accessDenied && query.trim().length <= 200) runProviders(query, active, token);
+    const exactChanged = key !== lastSearch.current.key;
+    if (!exactChanged && active.semanticOn === lastSearch.current.semanticOn) return;
+    lastSearch.current = {key, semanticOn: active.semanticOn};
+    // Semantic suggestions are independent. Toggling them must not reopen the
+    // selected file or repeat an unchanged AI question.
+    if (exactChanged) {
+      epoch.current++;
+      setSelectedId(null); setFileOffset(0); setAiRows([]); setAiIntent(null); setIsAiSearching(false); setAiFailed(false);
+    }
+    semanticEpoch.current++;
+    setCurrentQuery(query); setFilters(active); setSemanticRows([]); setSemanticFailed(false);
+    if (!accessDenied && query.trim().length <= 200) runProviders(query, active, exactChanged);
   }, [accessDenied, runProviders]);
   const selectDocument = (row: DmsBrowserDocument) => {setSelectedId(row.id); setFileOffset(0);};
   const typeRows = types.data?.availability === "available" ? types.data.rows : [];

@@ -55,8 +55,8 @@ function ProcurementHistory({ data, history }: { data: SupplyWorkspace; history:
       <h2 className="font-semibold">Recent purchase lines</h2>
       {!data.purchases?.length && <p className="text-sm text-muted-foreground">No purchase lines in this branch.</p>}
       <ul className="divide-y">{data.purchases?.map(row => <li key={row.id} className="py-2 text-sm">
-        <p className="font-medium">{row.label} · {row.approved_at ? "Approved" : row.disposition === "corrected" ? "Replaced by #" + row.replacement :
-            row.disposition === "returned" ? "Returned for correction" : row.disposition === "rejected" ? "Rejected" : "Awaiting approval"}</p>
+        <p className="font-medium">{row.label} · {row.approved_at ? "Quantity approved" : row.disposition === "corrected" ? "Replaced by #" + row.replacement :
+            row.disposition === "returned" ? "Returned for correction" : row.disposition === "rejected" ? "Rejected" : "Awaiting quantity approval"}</p>
         <p>{data.items.find(item => item.id === row.item_id)?.label} · {row.supplier ?? "Supplier restricted"}</p>
         <p className="text-muted-foreground">Ordered {row.quantity} · Delivered {row.delivered} · Open to receive {row.approved_at ? row.quantity - row.delivered : 0}</p>
       </li>)}</ul>

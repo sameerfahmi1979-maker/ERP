@@ -2,7 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { assignedLocation, assignmentLocation } from "@/features/users/assignment-summary";
+import { assignedLocation, assignmentLocation, sameRemovalTarget } from "@/features/users/assignment-summary";
 import { UserEffectiveAccessSection } from "@/features/users/user-effective-access-section";
 import type { AuthContext } from "@/lib/rbac/check";
 import type { UserRoleAssignment } from "@/types/domain";
@@ -31,6 +31,9 @@ it.each([
   ["hr.payroll.view", true, "Payroll"],
   ["hr.payroll.view", false, null],
   ["hr.view", true, null],
+  ["reports.export", true, "Exports"],
+  ["dms.documents.download", true, "Downloads"],
+  ["dms.documents.delete", true, "Deletion"],
   ["master_data.parties.view_bank_details", true, "Party bank details"],
   ["master_data.parties.manage_bank_details", true, "Party bank details"],
   ["master_data.parties.verify_bank_details", true, "Party bank details"],
@@ -56,4 +59,34 @@ it.each([
   expect(Boolean(screen.queryByText("Sensitive permissions"))).toBe(warning !== null);
   if (warning) expect(screen.getByRole("note").textContent).toContain(warning);
   client.clear();
+});
+
+it("binds sensitive hints to the returned role and scope across same-named branches", async () => {
+  const sibling = { ...branch, user_role_id: 6, owner_company_id: 11, branch_id: 21, scope_company_name: "Company B" };
+  const grant = {source_role_code:branch.role_code, source_role_name:"HR Officer", scope_type:"branch", module_code:"hr"};
+  read.mockResolvedValue({success:true, subject:{id:99, active:true, globalAdmin:false}, data:[
+    {...grant, permission_code:"hr.medical.view", owner_company_id:10, branch_id:20},
+    {...grant, permission_code:"hr.medical.manage", owner_company_id:10, branch_id:20},
+    {...grant, permission_code:"hr.view", owner_company_id:11, branch_id:21},
+  ]});
+  const client = new QueryClient();
+  const auth: AuthContext = {
+    profile:{id:1,must_change_password:false} as AuthContext["profile"],
+    accountStatus:"active", isAccountActive:true, email:null, roleCodes:[], permissionCodes:["users.view"],
+  };
+  render(<QueryClientProvider client={client}>
+    <UserEffectiveAccessSection authContext={auth} userProfileId={99} assignments={[sibling, branch]} />
+  </QueryClientProvider>);
+  const note = await screen.findByRole("note");
+  expect(note.textContent).toContain("Company A / Main · HR Officer · Medical");
+  expect(note.textContent).not.toMatch(/Company B|Payroll|Finance/);
+  expect(screen.getAllByRole("listitem")).toHaveLength(1);
+  client.clear();
+});
+
+it("requires a fresh removal confirmation when a role assignment changes", () => {
+  expect(sameRemovalTarget(branch, {...branch})).toBe(true);
+  for (const change of [{user_role_id:6}, {owner_company_id:11}, {branch_id:21}, {assigned_at:"2026-02-01"}]) {
+    expect(sameRemovalTarget(branch, {...branch, ...change})).toBe(false);
+  }
 });

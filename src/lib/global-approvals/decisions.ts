@@ -61,15 +61,16 @@ export async function reconcileApprovalReceipt(
   try {
     result = await adapter.readNativeReceipt(claim.operationId);
   } catch {
-    return pending;
+    result = undefined;
   }
+  // A timed-out or stale lookup still discloses the operation ID.
+  if (await adapter.authorizeCurrentRead(claim) !== true) throw new Error("approval_access_denied");
   const parsed = nativeReceipt.safeParse(result);
   if (!parsed.success) return pending;
   const receipt = parsed.data;
   if ((Object.keys(claim) as (keyof ApprovalReservation)[]).some(key => claim[key] !== receipt[key])) {
     return pending;
   }
-  if (await adapter.authorizeCurrentRead(claim) !== true) throw new Error("approval_access_denied");
   return {
     status: "completed", operationId: claim.operationId,
     nativeReference: receipt.nativeReference, committedAt: receipt.committedAt,

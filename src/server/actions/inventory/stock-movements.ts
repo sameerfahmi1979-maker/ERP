@@ -85,6 +85,9 @@ export async function saveSupplyAction(request: unknown): Promise<OperationsComm
   try {
     if (!canUseApplication(await getAuthContext())) return { ok: false, uncertain: false, error: "Sign in again to continue." };
     const { nonce, parent, family, action, data } = validity.data;
+    if (family === "stock" && action === "decide" && data.post !== undefined && data.post !== false) {
+      return { ok: false, uncertain: false, error: "Review the adjustment first. Post an approved adjustment separately." };
+    }
     const args = { p_operation: nonce, p_action: action, p_data: data,
       ...(family === "fuel" ? { p_asset: parent } : { p_branch: parent }) };
     const client = await createClient();
@@ -103,7 +106,14 @@ export async function saveSupplyAction(request: unknown): Promise<OperationsComm
         validation ? "Check for invalid fields or an existing reference." : "The save could not be confirmed. Retry with the same details." };
     }
     const result = supplyActionReceipt.safeParse(raw);
-    if (!result.success) return { ok: false, uncertain: true, error: "The save could not be confirmed. Retry with the same details." };
+    if (!result.success ||
+        (family === "purchase" && action === "review" && result.data.id !== data.purchase) ||
+        (family === "stock" && (action === "decide" || action === "post") &&
+          (result.data.id !== data.review || result.data.posted !== (action === "post") ||
+            result.data.decision !== (action === "post" ? "approved" : data.outcome) ||
+            (action === "decide" && result.data.movement != null)))) {
+      return { ok: false, uncertain: true, error: "The save could not be confirmed. Retry with the same details." };
+    }
     const job = fleetId.safeParse(data.job);
     const refresh = refreshOperationsPaths({
       kind: "supply", ...(family === "stock" || family === "purchase" ? { job: job.data ?? null } : {}),

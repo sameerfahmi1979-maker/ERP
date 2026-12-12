@@ -41,11 +41,11 @@ function inventoryOperations(data: SupplyWorkspace, queue: SupplyActionQueue | n
   }
   if (rights.has("supply.approve")) {
     const pendingReviews = queue?.queue === "stock-review"
-      ? queue.rows.map(row => ({ id: row.id, label: `#${row.id} · ${row.item} · ${row.label}` })) : [];
+      ? queue.rows.map(row => ({ id: row.id, label: `#${row.id} · ${row.item} · ${row.label} · ${row.kind} · Quantity ${row.quantity}` })) : [];
     add("setup", "decide", "Decide proposed approval route", [select("policy", "Pending proposal", data.policies.filter(p => p.can_decide)
       .map(p => ({ id: p.id, label: p.domain + " · " + p.reason }))), choice("decision", "Decision", { accepted: "Accept pilot scope", suspended: "Suspend booking" })]);
     add("stock", "decide", "Decide stock review", [select("review", "Pending review", pendingReviews),
-      choice("outcome", "Decision", { approved: rights.has("supply.stock") ? "Approve and post" : "Approve", rejected: "Reject" })]);
+      choice("outcome", "Decision", { approved: "Approve", rejected: "Reject" })]);
   }
   if (rights.has("supply.request")) add("stock", "demand", "Request material or verified internal fuel", [
     select("job", "Workshop job (parts only)", data.jobs ?? [], true), select("fuel", "Internal voucher (fuel only)",
@@ -205,9 +205,6 @@ export function SupplyActions({ data, workspace, queueView }: {
     if (needsQueue(next)) openQueue(next);
   }
   function transform(form: SupplyRequest["data"]) {
-    if (selected?.family === "stock" && selected.action === "decide" && form.outcome === "approved" && data.rights.includes("supply.stock")) {
-      form.post = true;
-    }
     if (selected?.family === "stock" && ["count", "reserve"].includes(selected.action)) {
       const layer = data.layers?.find(row => row.id === form.layer);
       if (layer) {
@@ -230,8 +227,11 @@ export function SupplyActions({ data, workspace, queueView }: {
         <Button type="button" variant="outline" size="sm" onClick={() => openQueue(selection)}>Retry queue</Button></p>)}
     {selected && selection === queueAction && queueView && !queueNeedsOpening &&
       <SupplyQueueControls view={{ ...queueView, kind: queueKind }} workspace={workspace} branch={data.branch} />}
-    {selected && !queueNeedsOpening && selection === "purchase:review" &&
-      <p className="text-sm">This review authorizes quantities only. Monetary approval requires priced commitments and a finance policy.</p>}
+    {selected && !queueNeedsOpening && selection === "stock:decide" &&
+      <p className="text-sm">Approval leaves the stock balance unchanged. Posting requires a separate action using the approved review ID.</p>}
+    {selected && !queueNeedsOpening && ["purchase:prepare", "purchase:correct", "purchase:review"].includes(selection) &&
+      <p className="text-sm"><strong>Purchase amount unavailable. Financial commitment unverified.</strong>{" "}
+        This line covers quantities only. If a price or spending limit is required, the commitment stays on hold.</p>}
     {selected && !queueNeedsOpening && selection === "purchase:correct" &&
       <p className="text-sm">Use an unused line number for the replacement. The returned line remains in the audit history.</p>}
     {selected && !queueNeedsOpening && <SupplyForm key={selection + ":" + (result?.page ?? "") + ":" + (queueView?.search ?? "")} parent={data.branch} family={selected.family} action={selected.action} title={selected.title}

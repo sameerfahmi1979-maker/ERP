@@ -38,12 +38,15 @@ describe("FA03 Supply actions", () => {
   });
 
   it("uses only the pending review queue and distinguishes an unavailable read", () => {
-    render(<SupplyActions workspace="inventory" data={workspace} queueView={{
+    render(<SupplyActions workspace="inventory" data={{ ...workspace, rights: ["supply.approve", "supply.stock"] }} queueView={{
       search: "", page: 1, open: false,
       result: { queue: "stock-review", page: 1, pageSize: 25, totalCount: 1,
         rows: [{ id: 7, label: "Older undecided review", item: "Filter", kind: "count", quantity: 2 }] },
     }} />);
     fireEvent.change(screen.getByLabelText("Choose an action"), { target: { value: "stock:decide" } });
+    expect(screen.queryByRole("option", { name: "Approve and post" })).toBeNull();
+    expect(screen.getByRole("option", { name: "Approve" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Post approved adjustment" })).toBeTruthy();
     const options = within(screen.getByLabelText("Pending review"));
     expect(options.getByRole("option", { name: /Older undecided review/ })).toBeTruthy();
     expect(options.queryByText("Decided history only")).toBeNull();

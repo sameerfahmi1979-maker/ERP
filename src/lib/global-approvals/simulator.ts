@@ -1,8 +1,24 @@
 import { z } from "zod";
 import {
   compareInstant, resolveApprovalPolicy, validateApprovalPublication,
-  type ApprovalMode, type ApprovalPolicyResolution, type ApprovalPolicyVersion,
+  type ApprovalMode, type ApprovalPolicyInput, type ApprovalPolicyResolution, type ApprovalPolicyVersion,
 } from "./policy";
+import { approvalAdapter, filingRequirements, unattendedFiling } from "./registry";
+
+export function simulationNotice(action: string) {
+  switch (approvalAdapter(action)) {
+    case "native":
+      return "The existing module workflow still decides this action. Global rules are shown for comparison only.";
+    case "hold":
+      return "Purchase commitments stay on hold. This comparison cannot authorize a priced commitment.";
+    case "filing":
+      return "For automatic filing, enter the Emirates ID profile hash under optional facts. Only the document family and profile hash are supplied by the filing service. Separate branch authority and current evidence are required.";
+    case "report":
+      return "The global route supports normal-sensitivity reports for one company. Recipient and attachment checks still apply.";
+    default:
+      return "The module must still verify scope and independent reviewers before acting.";
+  }
+}
 
 export const coverageLabels = {
   required_gap: "Required route missing",
@@ -33,14 +49,22 @@ export const coverageSnapshot = z.strictObject({
   asOf: instant, typeCount: id, scopeCount: id, rows: z.array(coverage),
 }).refine(({ rows, typeCount, scopeCount }) => {
   if (rows.length !== typeCount * scopeCount) return false;
+  const companies = new Map<number, string>(), branches = new Map<number, number>();
   const types = new Map<string, boolean>(), scopes = new Map<string, string>(), keys = new Set<string>();
   for (const row of rows) {
     const key = scopeKey(row);
     if ((row.branchId === null) !== (row.branch === null) || row.held > row.pending
+      || (companies.has(row.companyId) && companies.get(row.companyId) !== row.company)
+      || (row.branchId !== null && branches.has(row.branchId) && branches.get(row.branchId) !== row.companyId)
+      || (row.status !== "configured" && row.votes !== null)
+      || (["required_gap", "optional_unmapped", "overlap"].includes(row.status)
+        ? row.workflow !== null || row.stages !== null : !row.workflow || row.stages === null)
       || (types.has(row.type) && types.get(row.type) !== row.required)
       || (scopes.has(key) && scopes.get(key) !== scopeLabel(row))
       || (row.status === "required_gap" && !row.required) || (row.status === "optional_unmapped" && row.required)
       || (row.status === "configured" && (!row.stages || !row.votes || row.votes < row.stages || !row.workflow))) return false;
+    companies.set(row.companyId, row.company);
+    if (row.branchId !== null) branches.set(row.branchId, row.companyId);
     types.set(row.type, row.required);
     scopes.set(key, scopeLabel(row));
     keys.add(JSON.stringify([key, row.type]));
@@ -67,8 +91,9 @@ export const draftKey = (p: ApprovalPolicyVersion) => p.policyId + ":" + p.versi
 function describe(result: ApprovalPolicyResolution) {
   const policy = result.policy;
   const outcome = result.status !== "route" ? result.status + " · " + result.reason.replaceAll("_", " ")
-    : !result.steps.length ? "Automatic"
-    : result.steps.map(s => s.rule + " · role " + s.roleId).join(" → ");
+    : !result.steps.length ? (policy?.mode === "exception_only" ? "Exception only · Automatic" : "Automatic")
+    : (result.reason === "exception_route" ? "Exception review · " : "Manual · ")
+      + result.steps.map(s => s.rule + " · role " + s.roleId).join(" → ");
   return policy ? outcome + " · " + policy.policyId + " v" + policy.version : outcome;
 }
 
@@ -88,19 +113,39 @@ function difference(current: ApprovalPolicyResolution, proposed: ApprovalPolicyR
   return changes.join(" · ") || "Same decision route";
 }
 
+// The native filing service supplies only the type and the current profile hash.
+// Extra example facts must never make a stricter rule disappear for automation.
+function simulate(input: ApprovalPolicyInput): ApprovalPolicyResolution {
+  const result = resolveApprovalPolicy(input);
+  if (input.action !== "dms.document.file" || result.status !== "route" || result.steps.length) return result;
+  const { policy } = result;
+  if (!policy || !unattendedFiling(policy) || filingRequirements(policy).length) {
+    return { status: "hold", reason: "unsupported_filing_policy", policy, steps: [] };
+  }
+  const { documentFamily, revision } = input.facts;
+  const native = resolveApprovalPolicy({ ...input, facts: { documentFamily, revision } });
+  if (native.status !== "route") return native;
+  if (native.policy?.policyId !== policy.policyId || native.policy.version !== policy.version || native.steps.length) {
+    return { status: "hold", reason: "native_filing_route_changed", policy, steps: [] };
+  }
+  return native;
+}
+
 /** A hypothetical comparison only. Never use these results to submit, decide or commit. */
 export function compareRoutes(snapshot: CoverageSnapshot, policies: readonly ApprovalPolicyVersion[],
   actions: readonly Action[], example: Scenario) {
   const action = actions.find(a => a.action === example.action);
   if (!action) return { error: "The action is unavailable.", rows: [] };
-  const draft = policies.find(p => p.status === "draft" && draftKey(p) === example.draft);
-  if (example.draft && !draft) return { error: "The draft changed. Refresh the simulator.", rows: [] };
+  const drafts = policies.filter(p => p.status === "draft" && draftKey(p) === example.draft);
+  const draft = drafts[0];
+  if (example.draft && drafts.length !== 1) return { error: "The draft changed. Refresh the simulator.", rows: [] };
   const proposed = draft && { ...draft, status: "published" as const };
   if (proposed) {
     if (proposed.action !== example.action || (proposed.subtype && example.subtype && proposed.subtype !== example.subtype)) {
       return { error: "Choose a draft that applies to this action and subtype.", rows: [] };
     }
     const errors = validateApprovalPublication(proposed, policies, example.at);
+    errors.push(...filingRequirements(proposed));
     if (errors.length) return { error: errors.join(" · "), rows: [] };
     if (compareInstant(example.at, proposed.effectiveFrom) < 0
       || (proposed.effectiveUntil && compareInstant(example.at, proposed.effectiveUntil) >= 0)) {
@@ -112,6 +157,12 @@ export function compareRoutes(snapshot: CoverageSnapshot, policies: readonly App
   const subjects = dms ? snapshot.rows.filter(row => !example.subtype || row.type === example.subtype)
     : [...new Map(snapshot.rows.map(row => [scopeKey(row), row])).values()];
   if (!subjects.length) return { error: "The document type is unavailable.", rows: [] };
+  if (proposed && !subjects.some(row =>
+    (proposed.companyId === null || proposed.companyId === row.companyId)
+    && (proposed.branchId === null || proposed.branchId === row.branchId)
+    && (!proposed.subtype || proposed.subtype === (dms ? row.type : example.subtype)))) {
+    return { error: "The draft does not cover an available scope and subtype. Check the subtype or refresh the simulator.", rows: [] };
+  }
   // A switch explicitly marks all listed roles as fictitious staffed roles.
   // No existing user, role membership or right to act is inferred.
   const eligibleRoleIds = example.assumeReviewers ?
@@ -124,8 +175,8 @@ export function compareRoutes(snapshot: CoverageSnapshot, policies: readonly App
       at: example.at, subtype: dms ? row.type : example.subtype, exception: example.exception, eligibleRoleIds,
       facts: dms ? { ...example.facts, documentFamily: row.type } : example.facts,
     };
-    const current = resolveApprovalPolicy({ ...input, policies });
-    const next = proposed ? resolveApprovalPolicy({ ...input, policies: future }) : current;
+    const current = simulate({ ...input, policies });
+    const next = proposed ? simulate({ ...input, policies: future }) : current;
     const native = coverageLabels[row.status] + (row.workflow ? " · " + row.workflow : "")
       + (row.votes && row.stages ? " · " + quantity(row.stages, "step") + ", " + quantity(row.votes, "vote") : "");
     const nativeDelta = dms && row.status === "configured" && row.stages && next.status === "route"

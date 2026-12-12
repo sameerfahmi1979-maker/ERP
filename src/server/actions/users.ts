@@ -32,6 +32,26 @@ export type ActionResult<T = unknown> = {
   pendingReview?: string;
 };
 
+// A one-time permit is bound to the authenticated account by the database.
+// No role, user or branch identifiers are accepted from the browser.
+export async function branchPayrollPermit(confirmAssignment: boolean): Promise<ActionResult<boolean>> {
+  const ctx = await getAuthContext();
+  assertAccountActive(ctx);
+  if (!ctx.profile || !isGlobalAdmin(ctx) || !hasGlobalPermission(ctx, "users.roles.assign")) return { success: false };
+  const db = await createClient();
+  const { data, error } = await db.rpc("my_branch_payroll_permit");
+  const permit = data?.[0];
+  if (error || !permit || permit.profile_id !== ctx.profile.id) return { success: false };
+  if (confirmAssignment !== true) return { success: true, data: true };
+  const result = await db.rpc("erp_assign_user_role", {
+    target_profile_id: ctx.profile.id, target_role_id: permit.role_id,
+    company_id: permit.company_id, branch_id: permit.branch_id, assignment_active: true,
+  });
+  if (result.error || !result.data) return { success: false };
+  revalidatePath("/admin/users");
+  return { success: true, data: true };
+}
+
 // ── USERS.1 — Last system-admin protection ────────────────────────────────────
 
 /**

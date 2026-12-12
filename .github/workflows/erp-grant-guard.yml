@@ -1,0 +1,30 @@
+name: ERP grant guard
+on:
+  pull_request:
+  push:
+    branches: [main, 'codex/**']
+permissions:
+  contents: read
+jobs:
+  migration-grants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EXPECTED_CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check exact candidate and install pinned PostgreSQL 17 parser
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE_SHA"
+          python3.12 -m venv "$RUNNER_TEMP/erp-grant-guard"
+          "$RUNNER_TEMP/erp-grant-guard/bin/python" -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'PIN'
+          pglast==7.25 --hash=sha256:5f238eb3e9808d1b919ad3673ad66ef25299a84f908e19a8b33d0d861163e83d
+          PIN
+      - name: Check positive and negative fixtures, then compare with reviewed R1 baseline
+        run: |
+          "$RUNNER_TEMP/erp-grant-guard/bin/python" -B tooling/security/erp-grant-guard.test.py
+          "$RUNNER_TEMP/erp-grant-guard/bin/python" -B tooling/security/erp-grant-guard.py

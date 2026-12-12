@@ -36,3 +36,37 @@ it('actual handler health returns zero work without DB/provider access', async (
 it('actual handler rejects wrong secret before touching DB', async () => expect((await (await handler())(request('wrong'.padEnd(64,'z')))).status).toBe(401));
 it('actual handler rejects missing internal worker config', async () => expect((await (await handler({INTERNAL_API_SECRET:undefined}))(request())).status).toBe(503));
 it('actual handler rejects unknown mode before touching DB', async () => expect((await (await handler())(request(key,'typo'))).status).toBe(400));
+
+describe('scheduler run authentication before business processing', () => {
+  it.each(['', '?mode=run', '?mode=health', '?mode=unknown'])('rejects alternate credentials before routing %s', async suffix => {
+    const dispatch = await handler();
+    const url = new URL('https://synthetic.invalid/' + suffix);
+    url.searchParams.set('x-dms-scheduler-secret', key);
+    const response = await dispatch(new Request(url, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + key, apikey: key },
+    }));
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+  });
+
+  it('rejects duplicate scheduler headers even when one value is valid', async () => {
+    const req = request(key, 'run');
+    req.headers.append('x-dms-scheduler-secret', key);
+    const response = await (await handler())(req);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'Unauthorized' });
+  });
+
+  it('rejects a stale run request after rotation and verifies the new key with a no-work health check', async () => {
+    const replacement = 'rotated-'.padEnd(64, 'z');
+    const dispatch = await handler({ DMS_SCHEDULER_SECRET: replacement });
+    expect((await dispatch(request(key, 'run'))).status).toBe(401);
+    expect(await (await dispatch(request(replacement))).json()).toEqual({ ok: true, mode: 'health', processed: 0, sent: 0 });
+  });
+
+  it.each([undefined, 'x'.repeat(257), key + ' '])('fails closed on invalid scheduler configuration %#', async secret => {
+    const response = await (await handler({ DMS_SCHEDULER_SECRET: secret }))(request(key, 'run'));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: 'Scheduler authentication is not configured' });
+  });
+});

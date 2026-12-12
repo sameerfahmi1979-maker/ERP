@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { permissions } from "../../../docs/security/administrator-capabilities.json";
-import { permissionPresets, previewPermissionPreset } from "./permission-preset-preview";
-import { permissionModuleGroup } from "./permission-taxonomy";
+import { permissionPresets, previewPermissionPreset } from "../../../src/lib/rbac/permission-preset-preview";
+import { permissionModuleGroup } from "../../../src/lib/rbac/permission-taxonomy";
 
 type Row = Parameters<typeof previewPermissionPreset>[1][number];
 const rows: Row[] = permissions.map((p, i) => ({

@@ -51,7 +51,11 @@ it('disabled proposal controls do not mutate selections or expose an unrelated t
 it('failed search retains the query and does not display raw server errors',async()=>{m.search.mockRejectedValue(Error('PRIVATE'));render(<Wrap><SearchPageClient initialRecent={[]} aiSearchEnabled={false} semanticEnabled={false}/></Wrap>);fireEvent.change(screen.getByRole('textbox',{name:'Search ERP'}),{target:{value:'synthetic'}});fireEvent.click(screen.getByRole('button',{name:'Search',exact:true}));await screen.findByText(/Search could not be completed/);expect((screen.getByRole('textbox',{name:'Search ERP'}) as HTMLInputElement).value).toBe('synthetic');expect(screen.queryByText('PRIVATE')).toBeNull();});
 it('changing search text invalidates an older in-flight response',async()=>{let done!:(x:unknown)=>void;m.search.mockReturnValue(new Promise(r=>{done=r;}));render(<Wrap><SearchPageClient initialRecent={[]} aiSearchEnabled={false} semanticEnabled={false}/></Wrap>);const input=screen.getByRole('textbox',{name:'Search ERP'});fireEvent.change(input,{target:{value:'old'}});fireEvent.click(screen.getByRole('button',{name:'Search',exact:true}));fireEvent.change(input,{target:{value:'new'}});await act(async()=>done({success:false,error:'PRIVATE'}));expect(screen.queryByText(/Search could not be completed/)).toBeNull();expect((input as HTMLInputElement).value).toBe('new');});
 const doc=(title:string)=>({key:'dms:1',id:1,title,documentNo:'SYN-1',source:'dms_link',status:'active',issueDate:null,expiryDate:null,typeNameEn:null});
-const browserAuth=syntheticAuthContext(['hr.employees.view','dms.documents.view']);
+const browserGrants=['hr.employees.view','dms.documents.view'];
+const browserAuth={
+ ...syntheticAuthContext(browserGrants),globalPermissionCodes:[],
+ roleAssignments:[{roleId:1,roleCode:'hr_documents',ownerCompanyId:1,branchId:null,permissionCodes:browserGrants}],
+};
 const documents=(criteria:HrDocumentBrowserCriteria,title?:string)=>({success:true,data:{criteria,asOf:new Date().toISOString(),totalCount:title?1:0,rows:title?[doc(title)]:[]}});
 it('document selection ignores a late response for the previous employee',async()=>{
  let a!:(x:unknown)=>void,prior!:HrDocumentBrowserCriteria;m.docs.mockImplementation((p:HrDocumentBrowserCriteria)=>p.operation==='documents'&&p.entityId===1?(prior=p,new Promise(r=>{a=r;})):Promise.resolve(documents(p,'B document')));

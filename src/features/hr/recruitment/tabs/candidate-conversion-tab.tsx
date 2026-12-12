@@ -155,7 +155,7 @@ export function CandidateConversionTab({ candidate, authContext, canManage, canC
     try{await Promise.all([queryClient.invalidateQueries({queryKey:['recruitment','conversion-prep',candidate.id]}),queryClient.invalidateQueries({queryKey:queryKeys.recruitment.candidates()})]);}catch{toast.message('Saved. Refresh the candidate to see its updated status.');}
   }
 
-  if (prepLoading&&!session.pending) {
+  if (prepLoading&&!session.pending&&!dialogOpen) {
     return <div className="p-6"><Skeleton className="h-32 rounded" /></div>;
   }
 

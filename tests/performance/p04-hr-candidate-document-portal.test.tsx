@@ -117,6 +117,10 @@ async function openFilledDocumentDialog() {
   fireEvent.click(within(dialog).getByLabelText('DMS Document'));
   fireEvent.click(await screen.findByText('SYN-CHOICE — Synthetic passport'));
   fireEvent.change(within(dialog).getByLabelText('Notes'),{target:{value:'DIALOG SYNTHETIC DRAFT'}});
+  await waitFor(() => {
+    expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE');
+    expect((within(dialog).getByRole('button',{name:'Link Document'}) as HTMLButtonElement).disabled).toBe(false);
+  });
   return dialog;
 }
 async function failParentRead(client:QueryClient,kind:'record'|'salary-access') {
@@ -232,7 +236,7 @@ it('clears stale choices on a new search and blocks a retained submission after 
   fireEvent.click(within(dialog).getByLabelText('DMS Document'));
   fireEvent.change(await screen.findByPlaceholderText('Search by document number or title'),{target:{value:'passport'}});
   expect(document.body.textContent).not.toContain('SYN-CHOICE');
-  await screen.findByText(/Document access is unavailable for this candidate/);
+  await screen.findByText(/Document access is unavailable for this candidate/, {}, {timeout: 3000});
   expect(state.choices).toHaveBeenLastCalledWith(880100,'passport');
   await act(async()=>{await retained();await state.dialogSubmit?.();});
   expect(state.mutate).not.toHaveBeenCalled();

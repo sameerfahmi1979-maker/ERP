@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import type { UserRoleAssignment } from "@/types/domain";
 import type { UserDirectoryRecord, UserRoleOption } from "@/server/queries/users";
 import { scopeOptionsForOperation, type UserCompanyOption, type UserBranchOption } from "@/lib/users/scope-options";
-import { createUser, adminUpdateUserProfile, removeRoleFromUser } from "@/server/actions/users";
+import { branchPayrollPermit, createUser, adminUpdateUserProfile, removeRoleFromUser } from "@/server/actions/users";
 import { RequiredLabel } from "@/components/erp/required-label";
 import { useWorkspaceFormDirty as useFormDirty } from "@/hooks/use-workspace-form-dirty";
 import { Key, User, Building2, Shield, ShieldAlert, Info, Lock, Clock, LayoutDashboard } from "lucide-react";
@@ -122,6 +122,16 @@ export function UserWorkspaceForm({
 
   const isEditing = mode === "edit";
   const isViewing = mode === "view";
+  const [permitReady, setPermitReady] = useState(false);
+  const inspectPermit = isViewing && activeSection === "roles" && !!user &&
+    user.id === authContext.profile?.id && isGlobalAdmin(authContext);
+  useEffect(() => {
+    let current = true;
+    if (inspectPermit) void branchPayrollPermit(false).then(result => {
+      if (current) setPermitReady(result.success);
+    }).catch(() => { if (current) setPermitReady(false); });
+    return () => { current = false; };
+  }, [inspectPermit]);
   const profileReadOnly = isViewing || (isEditing && !actions?.update);
   const grantOptions = scopeOptionsForOperation(authContext, companies, branches, "users.roles.assign");
   const profileOptions = scopeOptionsForOperation(authContext, companies, branches,
@@ -590,6 +600,23 @@ export function UserWorkspaceForm({
               <div className="space-y-3">
                 <p className="text-sm text-muted-foreground">Each row is one company or branch assignment. Add more assignments as needed; removing one does not remove the others.</p>
                 <ERPDataTable presentation="embedded" tableId={`user.roles:${user?.id}`} resultsLabel="Assigned roles" data={user?.roles ?? []} columns={assignedRoleColumns} enableRowSelection={false}/>
+                {inspectPermit && permitReady && (
+                  <div className="space-y-2 rounded-md border p-3 text-sm">
+                    <p>One-time audited assignment for ALGT / ICAD II only. Includes payroll preparation and submission, reconciliation, payslip and settlement access, and recovery review. Excludes payroll approval and WPS issuance.</p>
+                    <Button type="button" disabled={isSubmitting} onClick={async () => {
+                      setIsSubmitting(true);
+                      try {
+                        const result = await branchPayrollPermit(true);
+                        if (!result.success) throw new Error();
+                        setPermitReady(false);
+                        toast.success("ICAD II Payroll and Recovery assigned.");
+                        router.refresh();
+                      } catch {
+                        toast.error("Assignment unconfirmed. Reload Roles to check the current grant.");
+                      } finally { setIsSubmitting(false); }
+                    }}>Assign ICAD II Payroll and Recovery to myself</Button>
+                  </div>
+                )}
                 {canAssignRoles && user && (
                   <Button
                     type="button"

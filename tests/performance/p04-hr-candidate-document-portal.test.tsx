@@ -114,8 +114,12 @@ async function openFilledDocumentDialog() {
   await waitFor(()=>expect(opener.disabled).toBe(false));
   fireEvent.click(opener);
   const dialog=await screen.findByRole('dialog',{name:'Link DMS Document'});
+  // Let the outer dialog establish focus before opening the portalled search.
+  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
   fireEvent.click(within(dialog).getByLabelText('DMS Document'));
-  fireEvent.click(await screen.findByText('SYN-CHOICE — Synthetic passport'));
+  const option = await screen.findByRole('option',{name:'SYN-CHOICE — Synthetic passport'});
+  await waitFor(() => expect(option.getAttribute('aria-selected')).toBe('true'));
+  fireEvent.keyDown(screen.getByPlaceholderText('Search by document number or title'),{key:'Enter',code:'Enter'});
   fireEvent.change(within(dialog).getByLabelText('Notes'),{target:{value:'DIALOG SYNTHETIC DRAFT'}});
   await waitFor(() => {
     expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE');
@@ -242,7 +246,9 @@ it('clears stale choices on a new search and blocks a retained submission after 
   expect(state.mutate).not.toHaveBeenCalled();
   expect((within(dialog).getByRole('button',{name:'Link Document',hidden:true}) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(within(dialog).getByText('Retry search'));
-  await screen.findByText('SYN-CHOICE — Synthetic passport');
+  const restored = await screen.findByRole('option',{name:'SYN-CHOICE — Synthetic passport'});
+  fireEvent.click(restored);
+  await waitFor(() => expect(within(dialog).getByLabelText('DMS Document').textContent).toContain('SYN-CHOICE'));
   expect((within(dialog).getByLabelText('Notes') as HTMLTextAreaElement).value).toBe('DIALOG SYNTHETIC DRAFT');
 });
 

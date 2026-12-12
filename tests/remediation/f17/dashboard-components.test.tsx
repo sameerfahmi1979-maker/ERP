@@ -31,6 +31,6 @@ it("shares one usage request across six independently rendered panels and discar
 it("the runtime fallback retries rendering rather than submitting a save",async()=>{
  const retry=vi.fn();render(<ApplicationError error={Error("PRIVATE raw error")} retry={retry}/>);
  expect(screen.getByRole("alert").textContent).not.toContain("PRIVATE");
- expect(screen.getByText(/check its retained status/)).toBeTruthy();
+ expect(screen.getByText(/check the record before submitting again\. Your changes may already be saved/)).toBeTruthy();
  fireEvent.click(screen.getByRole("button",{name:"Try again"}));expect(retry).toHaveBeenCalledOnce();
 });

@@ -44,6 +44,38 @@ const allocationReceipt = settlementReceipt.extend({ unallocated: z.number().non
 const reversalReceipt = settlementReceipt.extend({ reverses_allocation_id: fleetId });
 type RecoveryReceipt = z.infer<typeof commandReceipt | typeof allocationReceipt | typeof reversalReceipt>;
 
+// SQLSTATEs are shared by business rejections and internal database failures.
+// Only explicit, fixed instructions may cross the server action boundary.
+const recoveryInstructions = new Set([
+  "HR review must be independent of Accounts",
+  "Accounts review must be independent of HR",
+  "Complete responsibility intake first",
+  "Verified employment and a valid dated recovery rule are required",
+  "Enter the employee notification date and response or documented follow-up",
+  "This approved policy does not allow that dispute route",
+  "Disputed amount exceeds the reviewed ceiling",
+  "Upheld amount exceeds the disputed amount",
+  "The dispute already has a decision",
+  "The required protected DMS original is unavailable",
+  "Enter the verified cash or offset date",
+  "Review eligible amounts and settle open receipts before proposing repayment",
+  "Each instalment needs an increasing eligible month and an amount within policy",
+  "Instalments must reconcile to the outstanding supported principal",
+  "Confirm the exact approved schedule, month, line and amount for this receipt",
+  "Allocation exceeds verified cash or the approved line amount",
+  "Reversal exceeds the original allocation after prior corrections",
+  "Settle any open refund payment before withdrawing the remaining proposal",
+  "Review the verified correction and link the refund to the original collection",
+]);
+
+function recoveryFailure(code: string, message: string) {
+  if (recoveryInstructions.has(message)) return message;
+  if (code === "42501") return "Check your recovery permission for the original branch and whether an independent reviewer is required.";
+  if (code === "22023") return "Check the recovery amount, payroll month, reason and required evidence.";
+  if (code === "55000") return "Review the current case, outstanding amounts and applicable recovery policy before saving.";
+  return "Reload the recovery record and check the latest decision before making changes.";
+}
+
 export async function saveRecovery(action: RecoveryAction, target: number, nonce: string, form: FormData):
   Promise<OperationsCommandResult<RecoveryReceipt>> {
   const header = recoveryRequest.safeParse({ nonce, target, reason: form.get("reason"), basis: form.get("basis") });
@@ -96,7 +128,9 @@ export async function saveRecovery(action: RecoveryAction, target: number, nonce
     dispatched = true;
     const { data, error } = await client.rpc(rpc, params);
     if (error) {
-      if (["PT409", "42501", "22023", "55000", "P0409"].includes(error.code)) return { ok: false, uncertain: false, error: error.message };
+      if (["PT409", "42501", "22023", "55000", "P0409"].includes(error.code)) {
+        return { ok: false, uncertain: false, error: recoveryFailure(error.code, error.message) };
+      }
       if (["23505", "23514", "23P01", "22007", "22008", "22P02"].includes(error.code)) {
         return { ok: false, uncertain: false, error: "Check the dates, evidence and references for a conflict or an existing record." };
       }

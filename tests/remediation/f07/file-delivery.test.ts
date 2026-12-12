@@ -10,6 +10,31 @@ beforeEach(()=>{vi.clearAllMocks();s.ctx={profile:{id:1,auth_user_id:'synthetic-
 it('serves exact historical bytes only after a verified audit receipt',async()=>{const r=await GET(request());expect(r.status).toBe(200);expect(await r.text()).toBe('abc');expect(r.headers.get('content-disposition')).toContain("filename*=UTF-8''");expect(r.headers.get('cache-control')).toContain('no-store');expect(s.rpc).toHaveBeenCalledWith('f07_record_file_response',expect.objectContaining({p_file:9,p_binding:s.file,p_bytes:3,p_sha:'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',p_claims:{sub:'synthetic-user',session_id:'synthetic-session'}}));});
 it.each(['fileId=0','fileId=-1','fileId=1.2','fileId=9007199254740992','fileId=9&disposition=other'])('rejects bad input %s',async q=>{const r=await GET(request(q));expect(r.status).toBe(400);expect(r.headers.get('cache-control')).toContain('no-store');expect(s.download).not.toHaveBeenCalled();});
 it('does not fetch storage for a denied capability',async()=>{s.permission.mockReturnValue(false);expect((await GET(request())).status).toBe(403);expect(s.download).not.toHaveBeenCalled();});
+it.each(['fileId=9', 'fileId=9&disposition=inline'])('does not substitute a download grant for preview access (%s)', async query => {
+  s.permission.mockImplementation((_ctx, permission) => permission === 'dms.documents.download');
+  const response = await GET(request(query));
+  expect(response.status).toBe(403);
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(response.headers.has('content-disposition')).toBe(false);
+  expect(await response.json()).toEqual({error: 'Permission denied: requires dms.documents.preview'});
+  expect(s.from).not.toHaveBeenCalled();
+  expect(s.download).not.toHaveBeenCalled();
+  expect(s.rpc).not.toHaveBeenCalled();
+});
+it('withholds the inline preview when the document grant is revoked during storage I/O', async () => {
+  s.permission.mockImplementation((_ctx, permission) => permission === 'dms.documents.preview');
+  s.access.mockResolvedValueOnce({allowed: true}).mockResolvedValueOnce({allowed: false});
+  const response = await GET(request('fileId=9&disposition=inline'));
+  expect(s.download).toHaveBeenCalledOnce();
+  expect(s.access.mock.calls.map(([, id, , permission]) => [id, permission])).toEqual([
+    [7, 'dms.documents.preview'], [7, 'dms.documents.preview'],
+  ]);
+  expect(response.status).toBe(403);
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(response.headers.has('content-disposition')).toBe(false);
+  expect(await response.json()).toEqual({error: 'File access changed. Please retry.'});
+  expect(s.rpc).not.toHaveBeenCalled();
+});
 it('does not fetch bytes for a confidential/cross-company denial',async()=>{s.access.mockResolvedValue({allowed:false});expect((await GET(request())).status).toBe(403);expect(s.download).not.toHaveBeenCalled();});
 it('does not record a successful response on storage failure',async()=>{s.download.mockResolvedValue({data:null,error:{message:'PRIVATE'}});const r=await GET(request());expect(r.status).toBe(502);expect(await r.text()).not.toContain('PRIVATE');expect(s.rpc).not.toHaveBeenCalled();});
 it('does not return bytes after concurrent binding change',async()=>{s.download.mockImplementation(async()=>{s.current={...s.file,storage_path:'changed'};return {data:new Blob(['abc']),error:null};});expect((await GET(request())).status).toBe(403);expect(s.rpc).not.toHaveBeenCalled();});

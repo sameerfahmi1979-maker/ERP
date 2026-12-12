@@ -239,6 +239,8 @@ export const ROUTE_ACCESS_REGISTRY: Record<string, RouteAccess> = {
       { requiredAllPermissions: ["hr.actions.view", "hr.actions.manage"] },
       { requiredAllPermissions: ["hr.leave.view", "hr.leave.manage"] },
       { requiredAllPermissions: ["hr.attendance.view", "hr.attendance.manage"] },
+      { requiredAllPermissions: ["fleet.operations.view", "fleet.operations.approve"] },
+      { requiredPermission: "fleet.assets.view", requiredAnyPermissions: ["fleet.custody.approve", "integrated.custody.transfer"] },
       { requiredAnyPermissions: ["fleet.allowance.approve", "workshop.jobs.release", "hr.recovery.review", "hr.recovery.accounts", "hr.payroll.run.approve", "hr.exit.settlement.approve"] },
     ],
   },
@@ -308,8 +310,12 @@ export function canAccessRoute(
   permissionCodes: string[],
   isGlobalAdmin: boolean,
   globalPermissionCodes: string[] = [],
+  approvalInboxAllowed?: boolean,
 ): boolean {
-  const access = findRouteAccess(path.split(/[?#]/)[0].replace(/\/+$/, ""));
+  const pathname = path.split(/[?#]/)[0].replace(/\/+$/, "");
+  // The union of sidebar permission codes can combine unrelated Fleet assignments.
+  if (pathname === "/admin/global-approvals" && approvalInboxAllowed === false) return false;
+  const access = findRouteAccess(pathname);
   if (!access || access.publicToAllActive || isGlobalAdmin) return true;
   return matchesAccess(access, permissionCodes, globalPermissionCodes);
 }

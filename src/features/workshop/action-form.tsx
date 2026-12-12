@@ -39,7 +39,7 @@ export function EvidenceSelect({ choices, required = false }: { choices: Worksho
   return <Field label={required ? "Signed return original" : "DMS finding original"}>
     <select className={selectStyle} name="file" required={required} defaultValue="">
       <option value="">{required ? "Choose a verified original" : "No original selected"}</option>
-      {choices.map(item => <option key={item.file} value={item.file}>{item.number} Ã‚Â· {item.title}</option>)}
+      {choices.map(item => <option key={item.file} value={item.file}>{item.number} · {item.title}</option>)}
     </select>
     {!choices.length && <span className="text-xs font-normal text-muted-foreground">Upload or link the document to this asset in DMS, then reload.</span>}
   </Field>;
@@ -58,7 +58,7 @@ export function WorkshopForm({ asset, action, button, makeData, children, reason
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (command.blocked) return;
+    if (disabled || command.blocked) return;
     const form = event.currentTarget;
     const inputs = new FormData(form);
     const fields = makeData(inputs);

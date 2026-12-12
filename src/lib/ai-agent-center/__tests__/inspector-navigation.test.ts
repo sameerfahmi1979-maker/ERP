@@ -147,6 +147,7 @@ it("uses the next authorized attention item after a newer detail read confirms t
   const attention = host.querySelector('[aria-label="Needs attention"]');
   expect(attention?.textContent).toContain(nextAttention.title);
   expect(attention?.textContent).not.toContain(item.title);
+  expect(attention?.querySelector("a")?.getAttribute("href")).toBe("/dms/intake/SESSION_1152");
   expect(host.querySelector(".ac-case-list")?.textContent).toContain(previousReceipt.title);
   expect(readJson).toHaveBeenCalledTimes(1);
   await click("Case timeline");
@@ -181,5 +182,7 @@ it.each([
   ["a case still under review", { ...newerRead, selectedCase: { ...item, updatedAt: filedCase.updatedAt } }],
 ] satisfies [string, AgentCenterSnapshot][])("keeps pending attention for %s", async (_description, snapshot) => {
   await returnToActivityAfterCaseRead(snapshot);
-  expect(host.querySelector('[aria-label="Needs attention"]')?.textContent).toContain(item.title);
+  const attention = host.querySelector('[aria-label="Needs attention"]');
+  expect(attention?.textContent).toContain(item.title);
+  expect(attention?.querySelector("a")?.getAttribute("href")).toBe("/dms/intake/SESSION_1151");
 });

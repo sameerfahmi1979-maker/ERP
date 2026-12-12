@@ -1,5 +1,5 @@
 import type { AuthContext } from "@/lib/rbac/check";
-import { hasPermission } from "@/lib/rbac/scope";
+import { hasAssignmentInScope, hasPermission } from "@/lib/rbac/scope";
 import { canUseHrChild } from "@/lib/hr/child-authority";
 import { canReadDmsApprovals } from "@/lib/reads/dms-approvals-schema";
 import type { WorkQueueScope } from "@/lib/operations/work-queue-contract";
@@ -16,10 +16,23 @@ export function canViewOperationsReviews(ctx: AuthContext) {
   return Object.values(decisionPermissions).flat().some(code => hasPermission(ctx, code));
 }
 
+/** Only expose a native Fleet link when one active business assignment supplies all its permissions. */
+export function fleetReviewAccess(ctx: AuthContext) {
+  const has = (...codes: string[]) => ctx.roleAssignments?.some(a => a.ownerCompanyId !== null &&
+    hasAssignmentInScope(ctx, a.ownerCompanyId, a.branchId, grant =>
+      grant === a && codes.every(code => grant.permissionCodes.includes(code)))) ?? false;
+  return {
+    loans: has("fleet.assets.view", "fleet.custody.approve") || has("fleet.assets.view", "integrated.custody.transfer"),
+    dispatch: has("fleet.operations.view", "fleet.operations.approve"),
+    rental: has("fleet.operations.view", "fleet.operations.approve", "fleet.operations.commercial"),
+  };
+}
+
 /** Navigation only. Each case needs its owning workflow's live authorization. */
 export function canViewApprovalInbox(ctx: AuthContext) {
   return canReadDmsApprovals(ctx) || canUseHrChild(ctx, "approval") || canViewOperationsReviews(ctx)
-    || canUseHrChild(ctx, "leave-request") || canUseHrChild(ctx, "attendance-summary");
+    || canUseHrChild(ctx, "leave-request") || canUseHrChild(ctx, "attendance-summary")
+    || Object.values(fleetReviewAccess(ctx)).some(Boolean);
 }
 
 export type ApprovalItem = {

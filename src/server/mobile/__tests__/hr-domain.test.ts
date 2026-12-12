@@ -155,6 +155,47 @@ it.each([
 describe("current HR wire admissions",()=>{
   const staff={roster:true,approvalsGeneral:false,approvalsProposal:false,approvalsLeave:false,requestsTeam:true};
   const own={employeeId:12,profile:false,leave:false,attendance:false,compliance:false,medical:false,submit:false,mine:false,actions:true,evidence:false};
+  it("uses the employee from home for leave selection, submission and pending status without a directory lookup", async () => {
+    const linked = { ...own, leave: true, submit: true };
+    const dates = { startDate: "2026-12-14", endDate: "2026-12-15" };
+    const leave = { id: 31, revision: 1, label: "Annual", ...dates, status: "pending", canCancel: true };
+    rpc.mockImplementation(async (name: string, params) => {
+      if (name === "mobile_hr_own_access") return { data: linked };
+      if (name === "mobile_hr_staff_capabilities") return { data: staff };
+      if (name === "mobile_hr_leave_read") return { data: params.p_kind === "options"
+        ? [{ id: 2, label: "Annual", requiresDocument: false }] : [leave] };
+      if (name === "mobile_hr_command_v1") return { data: { id: 31, employeeId: 12, operationId: uid, revision: 1, replayed: false } };
+      throw new Error("Unexpected employee lookup");
+    });
+    const home = await dispatchHr({ op: "home" }, ctx) as { employeeId: number };
+    expect(home).toMatchObject({ employeeId: 12, capabilities: { leaveSubmit: true } });
+    const { employeeId } = home;
+    const options = await dispatchHr({ op: "leaveOptions", employeeId, page: 1 }, ctx) as { rows: { id: number }[] };
+    const request = { employeeId, operationId: uid, leaveTypeId: options.rows[0].id, ...dates, reason: "Annual leave" };
+    const receipt = await dispatchHr({ op: "leaveSubmit", ...request, documentId: null, documentVersionId: null }, ctx);
+    expect(rpc).toHaveBeenCalledWith("mobile_hr_command_v1", { p_action: "leave.submit", p_data: request });
+    expect(receipt).toMatchObject({ id: 31, employeeId, revision: "1", replayed: false });
+    expect(await dispatchHr({ op: "leaveRequests", employeeId, page: 1 }, ctx))
+      .toMatchObject({ rows: [{ ...leave, revision: "1" }], more: false });
+    expect(rpc).toHaveBeenCalledWith("mobile_hr_leave_read", { p_kind: "requests", p_employee: employeeId, p_cursor: 1 });
+  });
+  it("rechecks medical access before reading a leave certificate and withholds revoked evidence", async () => {
+    const eligible = { ...own, leave: true, submit: true, evidence: true, medical: true };
+    const query = { op: "evidence", employeeId: own.employeeId, purpose: "leave", page: 1 } as const;
+    rpc.mockResolvedValueOnce({ data: eligible })
+      .mockResolvedValueOnce({ data: [{ id: 71, versionId: 3, label: "Synthetic certificate" }] })
+      .mockResolvedValueOnce({ data: { ...eligible, medical: false } });
+    expect(await dispatchHr(query, ctx)).toMatchObject({ rows: [{ id: 71, versionId: 3 }] });
+    await expect(dispatchHr(query, ctx)).rejects.toMatchObject({ status: 403 });
+    expect(rpc.mock.calls.map(([name]) => name)).toEqual(["mobile_hr_own_access", "mobile_hr_evidence", "mobile_hr_own_access"]);
+  });
+  it("sends the exact certificate version and rejects a receipt bound to a different employee", async () => {
+    const request = { employeeId: 12, operationId: uid, leaveTypeId: 4, startDate: "2026-12-10", endDate: "2026-12-10",
+      reason: "Sick leave", documentId: 71, documentVersionId: 3 };
+    rpc.mockResolvedValueOnce({ data: { id: 31, employeeId: 13, operationId: uid, revision: 1, replayed: false } });
+    await expect(dispatchHr({ op: "leaveSubmit", ...request }, ctx)).rejects.toMatchObject({ status: 503, uncertain: true });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith("mobile_hr_command_v1", { p_action: "leave.submit", p_data: request });
+  });
   it("allows team history separately and refuses own history after submit revocation",async()=>{
     rpc.mockImplementation(async(name:string)=>({error:null,data:name==="mobile_hr_staff_capabilities"?staff:name==="mobile_hr_own_access"?own:{items:[],nextAfterId:null}}));
     expect(await dispatchHr({op:"home"},ctx)).toMatchObject({capabilities:{requests:false,requestsTeam:true}});

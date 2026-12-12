@@ -2,8 +2,8 @@
 import { createElement, type ChangeEvent } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import DmsRecurringAuthorization from "./dms-recurring-authorization";
-import { policy } from "../../../tests/integration/dms/recurring-policy.fixture";
+import DmsRecurringAuthorization from "@/features/global-approvals/dms-recurring-authorization";
+import { policy } from "./recurring-policy.fixture";
 
 const { preview, manage } = vi.hoisted(() => ({ preview: vi.fn(), manage: vi.fn() }));
 vi.mock("@/server/actions/dms-filing-preview", () => ({ previewDmsFiling: preview }));

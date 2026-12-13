@@ -47,7 +47,10 @@ it('surfaces the actual verification failure and keeps approval blocked',async()
  state.prepare.mockResolvedValue({success:false,error:'Original file changed. Retain this review.'});
  const t=setup();fireEvent.click(screen.getByRole('button',{name:'Verify original for review'}));
  await screen.findByText('Original file changed. Retain this review.');
- expect(t.block).toHaveBeenLastCalledWith('Original file changed. Retain this review.');expect(t.change).toHaveBeenLastCalledWith(null);
+ // The error text renders before the effect publishes the final block reason.
+ await waitFor(()=>expect(t.block).toHaveBeenLastCalledWith('Original file changed. Retain this review.'));
+ expect(t.change).toHaveBeenLastCalledWith(null);
+ expect(t.change.mock.calls.every(([value])=>value===null)).toBe(true);
 });
 it('blocks approval while account identity is unavailable',()=>{
  state.live=false;const t=setup();expect(t.block).toHaveBeenLastCalledWith(expect.stringContaining('account or access is changing'));expect(t.change).toHaveBeenLastCalledWith(null);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOpitoBasicAward, readOpitoAward } from "../opito-evidence";
+import { reconcileOpitoReading, isOpitoBasicAward, readOpitoAward } from "../opito-evidence";
 
 const text = [
   "This is to certify that", "EXAMPLE CERTIFICATE HOLDER", "attended a course at Example Technical Centre",
@@ -27,5 +27,24 @@ describe("OPITO Basic award source verification", () => {
   });
   it.each(["A01234567", "2026", "2028", "0042", "1234", "EXAMPLE", "Technical"])("rejects changed %s", part => {
     expect(readOpitoAward(text, photo.replace(part, "REPLACED"))).toBeUndefined();
+  });
+});
+
+describe("reviewing a dual-source OPITO award", () => {
+  const proof = readOpitoAward(text, photo)!;
+  it("keeps the original outcome even when the reviewer transcribes ASCII punctuation", () => {
+    const value = proof.printed_outcome.value;
+    const reading = [{fieldCode:"printed_outcome",value:"and "+value.replace(/‐/gu, "-")+":"}];
+    const result = reconcileOpitoReading(proof, reading);
+    expect(result?.get("printed_outcome")).toBe(value);
+    expect(result?.has("issue_date")).toBe(false);
+    expect(reconcileOpitoReading(proof, [...reading,...reading])).toBeUndefined();
+  });
+  it.each([
+    ["issue_date", "2028-07-07"],["course_code","01234"],["holder_name","Other Holder"],
+    ["learner_reference","a01234567"], ["certificate_number","OPITO‐0042"],
+    ["printed_outcome","attended"],["__proto__", "forged"],
+  ])("rejects divergent %s", (fieldCode, value) => {
+    expect(reconcileOpitoReading(proof, [{fieldCode,value}])).toBeUndefined();
   });
 });

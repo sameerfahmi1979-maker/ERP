@@ -227,6 +227,10 @@ BEGIN
   RETURN erp_private.dms_r3_compare_document(p_company,p_branch,(snap->>'intakeId')::bigint,(snap->>'resultId')::bigint,snap->>'originalHash');
 END
 $entry$;
+REVOKE ALL ON FUNCTION public.dms_four_generic_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid)
+  FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.dms_four_generic_comparison(bigint,bigint,text,bigint,bigint,bigint,uuid)
+  TO authenticated;
 -- Call inside the native filing transaction, before any status transition.
 -- Private predicate only. The caller still verifies policy, authority, scope,
 -- independent review, type, original and the native operation fence.

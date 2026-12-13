@@ -10,20 +10,70 @@ const maxPixels = 25_000_000;
 const comparable = (value: string) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
 const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(text);
 
-// Mixed PDFs can contain a text-only header or footer alongside scanned
-// content. A rendered page uses only the independent pixel read. Require
-// every embedded line to be visible in that same read, in order and whole.
-// Never match a bare number inside a longer identifier, move a label to
-// another page, or use an invisible text layer to supply evidence.
+// Tesseract can surround a bilingual line or value with direction marks.
+// Only strip boundary marks for comparison. Never edit the actual OCR or
+// remove an invisible character inside an identifier.
+const printed = (s: string) => comparable(s).replace(/^[\u061c\u200e\u200f]+|[\u061c\u200e\u200f]+$/gu, "").trim();
+const caption = /^([^:：#\t]{1,100})([:：#\t])(.*)$/u;
+
+// A PDF's text objects can be emitted in a different column order from the
+// physical scan. Match complete caption/value pairs on this page, independently
+// of that order. No inferred aliases or translation. Repeated roles cannot
+// select a convenient value and an unpaired caption cannot borrow a value
+// through an intervening caption, blank line or page boundary.
+function printedRows(text: string) {
+  const rows = text.split(/\r\n?|\n/u);
+  const facts = new Map<string, { pair: string; precedingLines: number }>();
+  const other: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i].trim();
+    if (!row) continue;
+    const pair = caption.exec(row);
+    if (!pair) {
+      const line = printed(row);
+      if (line) other.push(line);
+      continue;
+    }
+    const label = printed(pair[1]);
+    const role = label.toLowerCase();
+    if (!label || facts.has(role)) return;
+    let value = printed(pair[3]);
+    if (!value) {
+      const next = rows[++i]?.trim();
+      if (!next || /[:：#\t]/u.test(next)) return;
+      value = printed(next);
+    }
+    if (!value) return;
+    // Same digit mapping as labelledWitnesses. Keep punctuation, case and
+    // leading zeroes, including on date strings and compound identifiers.
+    const digits = value.replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15));
+    facts.set(role, { pair: label + (pair[2] === "#" ? "#" : ":") + digits, precedingLines: other.length });
+  }
+  return { facts, other };
+}
+
+// No percentage or substring match: a single missing number, instruction,
+// name or heading must still veto a rendered read. Only the pixel read can
+// supply evidence to downstream classification and required-field checks.
 function coversPrintedLayer(text: string, scan: string, digital: boolean) {
-  if (comparable(text) === comparable(scan)) return true;
-  if (digital) return false;
-  const lines = scan.split(/\r\n?|\n/u).map(comparable).filter(Boolean);
+  if (digital) return comparable(text) === comparable(scan);
+  const layer = printedRows(text);
+  const raster = printedRows(scan);
+  if (!layer || !raster || (!layer.facts.size && !layer.other.length)) return false;
+  const anchors: number[] = [];
   let cursor = 0;
-  for (const part of text.split(/\r\n?|\n/u).map(comparable).filter(Boolean)) {
-    while (cursor < lines.length && lines[cursor] !== part) cursor++;
-    if (cursor >= lines.length) return false;
-    cursor++;
+  for (const part of layer.other) {
+    while (cursor < raster.other.length && raster.other[cursor] !== part) cursor++;
+    if (cursor >= raster.other.length) return false;
+    anchors.push(cursor++);
+  }
+  // Columns can reorder within a section, never across a printed heading
+  // (for example, a former versus current credential).
+  for (const [role, { pair, precedingLines }] of layer.facts) {
+    const observed = raster.facts.get(role);
+    if (!observed || observed.pair !== pair ||
+        (precedingLines > 0 && observed.precedingLines <= anchors[precedingLines - 1]) ||
+        (precedingLines < anchors.length && observed.precedingLines > anchors[precedingLines])) return false;
   }
   return true;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readH2sLayout } from "../h2s-evidence";
+import { academyReviewValue, readH2sLayout } from "../h2s-evidence";
 import type { SourcePage } from "../batch";
 
 const typeCode = "H2S_TRAINING_CERTIFICATE";
@@ -23,6 +23,21 @@ const visible: Parameters<typeof readH2sLayout>[0] = [
 ];
 
 describe("readH2sLayout", () => {
+  it("compares the complete printed statement without conflating attendance and completion", () => {
+    const fields = readH2sLayout([original(), ...visible], typeCode)!.fields;
+    const raw = "has attended and completed";
+    expect(academyReviewValue("printed_outcome", raw, fields)).toBe("completed");
+    expect(academyReviewValue("certificate_level", "2", fields)).toBe("Level 2");
+    expect(academyReviewValue("certificate_level", "3", fields)).toBe("3");
+    for (const value of ["has attended", "has been assessed", "has not completed", "incomplete"]) {
+      expect(academyReviewValue("printed_outcome", value, fields)).toBe(value);
+    }
+    for (const change of [{ method: "pdf-native" }, { page: 2 }, { region: "h2s-provider" }, { raw: "has attended" }]) {
+      expect(academyReviewValue("printed_outcome", raw,
+        { ...fields, printed_outcome: { ...fields.printed_outcome, ...change } })).toBe(raw);
+    }
+    expect(fields.printed_outcome.raw).toBe(raw);
+  });
   it("verifies title, printed dates and completion against separate evidence from the same page", () => {
     const proof = readH2sLayout([original(), ...visible], typeCode);
     expect(proof?.profileId).toBe("h2s-training");

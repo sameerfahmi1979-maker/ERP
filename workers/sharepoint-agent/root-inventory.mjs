@@ -46,7 +46,8 @@ export function bindInventory(scope, env) {
 
 export function scopedCursor(value, scope, terminal) {
   const path = '/v1.0/drives/' + scope.drive + '/items/' + scope.root + '/delta';
-  requireThat(typeof value === 'string' && value.length <= 12288, 'bound_delta_cursor_invalid');
+  requireThat(typeof value === 'string' && value.length <= 12288 &&
+    value.startsWith(graphOrigin+path+'?') && !/[#\u0000-\u0020\u007f]/.test(value), 'bound_delta_cursor_invalid');
   let url;
   try { url = new URL(value); } catch { throw new ObservationError('bound_delta_cursor_invalid'); }
   const entries = [...url.searchParams.keys()].map(k=>k.toLowerCase());
@@ -57,7 +58,7 @@ export function scopedCursor(value, scope, terminal) {
     'bound_delta_cursor_invalid');
   const key = cursorKeys[0];
   const token = [...url.searchParams].find(([name])=>name.toLowerCase()===key)[1];
-  requireThat(typeof token === 'string' && token.length > 0 && token.toLowerCase() !== 'latest' &&
+  requireThat(typeof token === 'string' && token.trim().length > 0 && !/^'?latest'?$/i.test(token.trim()) &&
     (terminal === undefined || (terminal ? ['token','$deltatoken'].includes(key) : ['token','$skiptoken','skiptoken'].includes(key))),
     'bound_delta_cursor_invalid');
   return value;
@@ -94,7 +95,7 @@ function toRow(item, scope) {
   }
   requireThat(typeof item.name==='string' && item.name.length>0 && item.name.length<=1024, 'source_name_invalid');
   row.name=digest(item.name);
-  row.kind=(item.remoteItem || item.package) ? 'other' : item.folder ? 'folder' : item.file ? 'file' : 'other';
+  row.kind=(item.remoteItem || item.package || (item.file && item.folder)) ? 'other' : item.folder ? 'folder' : item.file ? 'file' : 'other';
   if (row.kind==='file') {
     const tag=typeof item.cTag==='string' && item.cTag ? 'c:'+item.cTag :
       typeof item.eTag==='string' && item.eTag ? 'e:'+item.eTag : null;
@@ -169,10 +170,11 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
       const itemBase=graphOrigin+'/v1.0/drives/'+s.drive+'/items/';
       // Reverify the exact container and three direct-folder pins before publishing another page.
       for(const key of ['root','pilot','index','catalog']) {
-        const row=await fetchJson(itemBase+s[key]+'?$select=id,name,folder,remoteItem,parentReference,sharepointIds',
+        const row=await fetchJson(itemBase+s[key]+'?$select=id,name,folder,file,remoteItem,package,deleted,parentReference,sharepointIds',
           {method:'GET',headers,signal},'graph_pin',256000,assertCurrent);
         const sp=row.sharepointIds||{};
-        requireThat(row.id===s[key] && row.folder && !row.remoteItem && row.parentReference?.driveId===s.drive &&
+        requireThat(row.id===s[key] && row.folder && !row.remoteItem && !row.package && !row.deleted && !row.file &&
+          row.parentReference?.driveId===s.drive &&
           sp.siteId != null && sp.webId != null && sp.siteUrl != null && matchesSource(row, s) &&
           (key==='root'||row.parentReference.id===s.root) &&
           (key!=='root'||row.name==='Human Resources') && (key!=='index'||row.name?.toLowerCase()==='_agentindex') &&

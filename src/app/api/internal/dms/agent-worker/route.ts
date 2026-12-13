@@ -8,7 +8,7 @@ import { evaluateDmsFourLifecycle } from "@/server/dms-four-lifecycle";
 import { runDmsFourReview } from "@/server/dms-four-review";
 import { admitSingleUpload, acknowledgeSingleUpload } from "@/server/dms-single-upload-admission";
 import {
-  authenticateDmsFourWorker, inventoryReplies, parseDmsFourWorkerCommand, type DmsFourWorkerCommand,
+  authenticateDmsFourWorker, authenticateDmsMachineRequest, inventoryReplies, parseDmsFourWorkerCommand, type DmsFourWorkerCommand,
 } from "@/server/dms-four-worker-request";
 
 export const runtime = "nodejs";
@@ -24,6 +24,9 @@ const controlInput = z.object({
 });
 const scheduleInput = z.object({
   runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative(),
+});
+const deferredBudget = z.object({
+  reason: z.literal("daily_budget_exhausted"), retryAt: z.iso.datetime({ offset: true }),
 });
 const intakePreparation = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("authorized") }),
@@ -67,7 +70,9 @@ async function readCommand(request: Request) {
       }
       chunks.push(value);
     }
-    return parseDmsFourWorkerCommand(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
+    const body = Buffer.concat(chunks, size);
+    const cmd = parseDmsFourWorkerCommand(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)));
+    return cmd ? { cmd, body } : null;
   } catch {
     return null;
   } finally {
@@ -77,6 +82,7 @@ async function readCommand(request: Request) {
 
 async function advance(
   cmd: DmsFourWorkerCommand, accessToken: string, actorId: number, sourceKey: string | undefined, signal: AbortSignal,
+  machineUserId?: string,
 ) {
   const ctx = await getAuthContext();
   const permissions = ctx.roleAssignments?.filter(a =>
@@ -84,7 +90,10 @@ async function advance(
   if (!canUseApplication(ctx) || isGlobalAdmin(ctx) || ctx.profile?.id !== actorId ||
       !capabilities[cmd.agent].every(code => permissions.includes(code))) throw new WorkerError(403);
 
-  // Only the user's authenticated, branch-bound Review session may ask for work.
+  if (machineUserId && (ctx.profile.auth_user_id !== machineUserId || ctx.roleAssignments?.length !== 1 ||
+      permissions.includes("numbering.rules.generate") || permissions.includes("dms.admin"))) throw new WorkerError(403);
+
+  // Only the authenticated, branch-bound Review session may ask for work.
   // The database chooses the case. Never accept a caller-provided intake, policy or decision.
   if (cmd.action === "service_file") {
     if (process.env.DMS_FOUR_SERVICE_FILING !== "enabled" ||
@@ -109,6 +118,38 @@ async function advance(
     return data;
   }
   const scope = { p_company: cmd.companyId, p_branch: cmd.branchId, p_worker: cmd.serviceId };
+  if (machineUserId && cmd.agent === "intake" && cmd.action !== "heartbeat") {
+    if (!sourceKey || !cmd.intakeScopeSha256 || !cmd.intakeExclusionsSha256 ||
+        await rpc("dms_r3_source_authorized", { ...scope, p_source: sourceKey,
+          p_scope_sha256: cmd.intakeScopeSha256, p_exclusions_sha256: cmd.intakeExclusionsSha256 }) !== true) {
+      throw new WorkerError(403);
+    }
+    // The worker never receives an Auth token or uses the general mobile API.
+    if (cmd.action === "intake_profile") {
+      return { userId: machineUserId, capabilities: { upload: permissions.includes("dms.documents.upload"),
+        preview: permissions.includes("dms.documents.preview"), numbering: permissions.includes("numbering.rules.generate") } };
+    }
+    if (cmd.action === "intake_scopes") {
+      const { readDmsUploadScopes } = await import("@/server/actions/dms/upload-scope");
+      const result = await readDmsUploadScopes("");
+      if (!result.success || result.hasMore || result.rows.length !== 1 ||
+          result.rows[0].companyId !== cmd.companyId || result.rows[0].branchId !== cmd.branchId) throw new WorkerError(403);
+      return [{ companyId: cmd.companyId, branchId: cmd.branchId }];
+    }
+    if (cmd.action === "intake_readback") {
+      const client = await createClient();
+      const { data: row, error } = await client.from("dms_upload_sessions")
+        .select("id,session_code,status,intake_status,original_filename,mime_type,document_id,origin_entity_type,origin_entity_id,owning_company_id,owning_branch_id,is_duplicate,ai_result_id")
+        .eq("session_code", cmd.code).eq("owning_company_id", cmd.companyId).eq("owning_branch_id", cmd.branchId)
+        .eq("uploaded_by", actorId).is("deleted_at", null).is("batch_id", null).is("batch_draft_operation_id", null)
+        .abortSignal(signal).maybeSingle();
+      if (error || !row || row.status !== "uploaded") throw new WorkerError(409);
+      return { id: row.id, code: row.session_code, status: row.intake_status, name: row.original_filename,
+        mime: row.mime_type, documentId: row.document_id, entityType: row.origin_entity_type, entityId: row.origin_entity_id,
+        companyId: row.owning_company_id, branchId: row.owning_branch_id, duplicate: row.is_duplicate,
+        canPreview: permissions.includes("dms.documents.preview"), ai: row.ai_result_id === null ? null : true };
+    }
+  }
   if (cmd.action === "inventory_observe") {
     if (!sourceKey) throw new WorkerError(403);
     // The registered source and authenticated actor are authoritative. The RPC
@@ -273,40 +314,65 @@ async function advance(
     const fill = await runDmsFourAiFill({
       ...target, actorId, accessToken, uploadSessionId: job.intakeId, sourceSha256: job.originalHash,
       retryFailed: true,
-    });
+    }, Boolean(machineUserId));
     if (fill.status === "review_pending") {
       return finish("filled", { extractionRevision: fill.extractionRevision }, {
         p_intake: job.intakeId, p_result: fill.resultId, p_profile_revision: fill.profileRevision,
         p_policy_revision: "recommend-only-v1",
       });
     }
+    const deferral = deferredBudget.safeParse(fill);
+    if (fill.status === "retryable" && deferral.success) return finish("retry", deferral.data);
     return finish(fill.status === "held" ? "held" : "retry", { reason: fill.reason });
   }
   if (job.resultId === null) throw new WorkerError(409);
   if (cmd.agent === "review") {
     const review = await runDmsFourReview(ctx, {
       ...target, sessionId: job.intakeId, resultId: job.resultId, sourceHash: job.originalHash,
-    }, signal);
+    }, signal, Boolean(machineUserId));
     if (review.status === "superseded") throw new WorkerError(409);
+    if (review.status === "unconfirmed" && review.reasons.length === 1 && "retryAt" in review) {
+      const deferral = deferredBudget.safeParse({ reason: review.reasons[0], retryAt: review.retryAt });
+      if (deferral.success) return finish("retry", deferral.data);
+    }
     return finish(review.status === "verified" ? "accepted" : review.status === "unconfirmed" ? "reconcile" : "held",
       { reasons: review.reasons, reviewId: review.reviewId ?? null });
   }
   const lifecycle = await evaluateDmsFourLifecycle(ctx, {
     ...target, intakeId: job.intakeId, resultId: job.resultId, originalHash: job.originalHash,
   }, signal);
-  return finish(lifecycle.outcome, { reason: lifecycle.reason, documentId: lifecycle.documentId ?? null });
+  return finish(lifecycle.outcome, { reason: lifecycle.reason, documentId: lifecycle.documentId ?? null,
+    ...(lifecycle.verdict ? { verdict: lifecycle.verdict, operationId: job.operationId } : {}) });
 }
 
 export async function POST(request: Request) {
-  const cmd = await readCommand(request);
-  if (!cmd) return respond({ success: false, error: "Invalid DMS worker request." }, 400);
-  const token = request.headers.get("authorization")?.match(/^Bearer (.+)$/i)?.[1] ?? null;
-  const actorToken = request.headers.get("x-dms-actor-token");
-  const binding = authenticateDmsFourWorker(cmd, token, process.env.DMS_FOUR_WORKER_BINDINGS);
-  if (!binding || !actorToken || actorToken.length > 8192) {
-    return respond({ success: false, error: "DMS worker binding refused." }, 401);
-  }
+  const parsed = await readCommand(request);
+  if (!parsed) return respond({ success: false, error: "Invalid DMS worker request." }, 400);
+  const { cmd, body } = parsed;
+  const authorization = request.headers.get("authorization") ?? "";
+  const externalActor = request.headers.get("x-dms-actor-token");
+  const raw = process.env.DMS_FOUR_WORKER_BINDINGS;
+  const mode = process.env.DMS_FOUR_WORKER_AUTH;
+  const refused = () => respond({ success: false, error: "DMS worker binding refused." }, 401);
+  if (mode !== undefined && mode !== "machine-v1") return refused();
   try {
+    const signed = authenticateDmsMachineRequest(cmd, authorization, body, raw);
+    if (signed) {
+      if (externalActor !== null || request.method !== "POST" ||
+          new URL(request.url).pathname !== "/api/internal/dms/agent-worker") return refused();
+      const { getDmsMachineAccessToken } = await import("@/server/dms-four-machine-session");
+      const { binding, nonce } = signed;
+      request.signal.throwIfAborted();
+      const actorToken = await getDmsMachineAccessToken(binding, nonce);
+      const data = await withMobileToken(actorToken, () =>
+        advance(cmd, actorToken, binding.actorId, binding.sourceKey, request.signal, binding.authUserId));
+      return respond({ success: true, data });
+    }
+    if (mode === "machine-v1") return refused();
+    const token = authorization.match(/^Bearer (.+)$/i)?.[1] ?? null;
+    const binding = authenticateDmsFourWorker(cmd, token, raw);
+    const actorToken = externalActor;
+    if (!binding || !actorToken || actorToken.length > 8192) return refused();
     const data = await withMobileToken(actorToken, () =>
       advance(cmd, actorToken, binding.actorId, binding.sourceKey, request.signal));
     return respond({ success: true, data });

@@ -56,10 +56,45 @@ it("requires an explicit matching former passport and rejects self-reference", (
     expect(credentialRelationship({ ...renewal, former })).toBeNull();
   }
   expect(credentialRelationship({ ...renewal, candidate: passport })).toBeNull();
+  expect(credentialRelationship({ ...renewal, priorFormer: renewal.candidate.ref })).toBeNull();
+  expect(credentialRelationship({ ...renewal, priorFormer: passport.ref })).toBeNull();
+  expect(credentialRelationship({ ...renewal, priorFormer: "P050" })).toBe("renewal_candidate");
 });
 
 it("holds changed Emirates ID series for both repeated and distinct cards", () => {
   for (const current of [card, replacement.candidate]) {
     expect(credentialRelationship({ ...replacement, candidate: { ...current, ref: "784198000000002" } })).toBeNull();
   }
+});
+
+describe.each([renewal, replacement])("$profile history", successor => {
+  const older = {
+    profile: successor.profile, candidate: successor.prior, prior: successor.candidate,
+    former: null, priorFormer: successor.former,
+    document: { ...document, issue_date: later.issue, expiry_date: later.expiry },
+  };
+
+  it("distinguishes a historical issue from a renewal or a rescan", () => {
+    expect(credentialRelationship(older)).toBe("historical_candidate");
+  });
+
+  it("holds conflicting or incomplete predecessor evidence", () => {
+    for (const change of [
+      { holder: "OTHER" }, { birth: "1981-05-06" }, { issuer: "OTHER" },
+      { issue: later.issue }, { expiry: later.expiry }, { expiry: "2040-01-01" },
+      { issue: null }, { instance: older.prior.instance },
+    ]) {
+      expect(credentialRelationship({ ...older, candidate: { ...older.candidate, ...change } })).toBeNull();
+    }
+    expect(credentialRelationship({ ...older, document: { ...older.document, expiry_date: null } })).toBeNull();
+    expect(credentialRelationship({ ...older, document: { ...older.document, expiry_tracking_override: "ignored" } })).toBeNull();
+    expect(credentialRelationship({ ...older, former: older.prior.ref })).toBeNull();
+    if (older.profile === "PASSPORT_COPY") {
+      for (const priorFormer of [null, undefined, "P999", older.prior.ref]) {
+        expect(credentialRelationship({ ...older, priorFormer })).toBeNull();
+      }
+    } else {
+      expect(credentialRelationship({ ...older, candidate: { ...older.candidate, ref: "784198000000002" } })).toBeNull();
+    }
+  });
 });

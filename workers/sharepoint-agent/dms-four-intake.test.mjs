@@ -123,7 +123,7 @@ test('explicit pilot scope still runs without any HR release or source-key pins'
   assert.equal(Object.hasOwn(source, 'intakeScopeSha256'), false);
 });
 
-function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot } = {}) {
+function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot, machineIntake = false } = {}) {
   const calls = [];
   const graph = {
     isDeltaCursor: () => true,
@@ -157,7 +157,7 @@ function fixture({ graph: graphOverrides, client: clientOverrides, now = () => s
     ...clientOverrides,
   };
   return {
-    adapter: createDmsFourIntakeAdapter({ graph, client, config: { ...config, pilot }, now }),
+    adapter: createDmsFourIntakeAdapter({ graph, client, config: { ...config, pilot, machineIntake, indexId: 'index' }, now }),
     calls,
     intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => {
       calls.push(['begin', proof]);
@@ -667,6 +667,55 @@ test('replays the exact native operation after interruption before admission or 
     recoverIntake: async () => ({ status: 'unconfirmed' }) }),
   { outcome: 'held', receipt: { reason: 'native_intake_recovery_source_changed' } });
   assert.deepEqual(changed.calls, ['verify']);
+});
+
+test('machine recovery follows a stable cTag after a rename without changing the native request or uploading twice', async () => {
+  const moved = { ...item, name: 'renamed.pdf', etag: 'new-metadata', ancestors: ['moved', config.sourceId] };
+  const recovery = { reconcile: true, effectReceipt: { originalHash, byteCount: bytes.length, mime: item.mime },
+    recoverIntake: async () => ({ status: 'unconfirmed' }), beginEffect: async () => assert.fail('already reserved') };
+  const f = fixture({ machineIntake: true, graph: {
+    readReconciliationMetadata: async (root, id, version) => {
+      assert.deepEqual([root, id, version], [config.sourceId, item.id, item.version]);
+      return moved;
+    },
+    readReconciliationFile: async file => {
+      assert.deepEqual(file, { ...moved, kind: 'file' });
+      return { name: moved.name, bytes };
+    },
+  }, client: { admit: async request => {
+    assert.equal(request.operationId, operationId);
+    assert.equal(request.metadata.original_filename, item.name);
+    assert.equal(request.metadata.sha256_hash, originalHash);
+    return { id: 42, code, uploadUrl: null, duplicate: true };
+  } } });
+  assert.equal((await f.adapter.intake({ ...f.intakeArgs, ...recovery })).outcome, 'uploaded');
+  assert.equal(f.calls.some(call => call[0] === 'upload'), false);
+  for (const changed of [null, { ...moved, id: 'other' }, { ...moved, version: 'c:changed' },
+    { ...moved, ancestors: ['index', config.sourceId] }, { ...moved, size: moved.size + 1 }]) {
+    const blocked = fixture({ machineIntake: true, graph: {
+      readReconciliationMetadata: async () => changed, readReconciliationFile: async () => assert.fail('outside binding'),
+    } });
+    assert.equal((await blocked.adapter.intake({ ...blocked.intakeArgs, ...recovery })).outcome, 'reconcile');
+    assert.deepEqual(blocked.calls, ['verify']);
+  }
+});
+
+test('machine Intake refuses broad or foreign Graph identity before the first source read', async () => {
+  const reader = { tid: hrVector[4], appid: hrVector[5], aud: 'https://graph.microsoft.com',
+    roles: ['Files.SelectedOperations.Selected'] };
+  for (const invalid of [{ tid: hrVector[5] }, { azp: hrVector[4] }, { roles: ['Files.Read.All'] },
+    { scp: 'Files.Read' }, { aud: 'other' }, { roles: [...reader.roles, 'Files.Read.All'] }]) {
+    const graph = createSharePointConnection({
+      tenantId: reader.tid, clientId: reader.appid, sourceId: 'root', driveId: 'drive', siteId: hrVector[6],
+      intakeScope: 'hr_root', pinnedRootId: 'root', indexId: 'index', catalogId: 'catalog',
+      machineIntake: true, scopedDelta: true, registeredControlVersions: [], isRegisteredControlVersion: () => false,
+    }, { fourWorkerIntake: true, fetch: async url => {
+      assert.ok(url.startsWith('https://login.microsoftonline.com/'));
+      const payload = Buffer.from(JSON.stringify({ ...reader, ...invalid })).toString('base64url');
+      return Response.json({ token_type: 'Bearer', access_token: 'fixture.' + payload + '.fixture', expires_in: 900 });
+    } });
+    await assert.rejects(graph.verifySource(), /graph_identity_mismatch/);
+  }
 });
 
 test('temporary metadata interruptions retry before dispatch without reserving an effect', async () => {

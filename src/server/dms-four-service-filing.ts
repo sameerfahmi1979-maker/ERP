@@ -41,6 +41,17 @@ const currentEidRelease = eidRelease.extend({
     profileRevision: digest, sourceHash: digest, typeId: id, intakeId: id, resultId: id,
   }),
 });
+// The standing route has its own contract. It never upgrades a retained /2
+// or /3 receipt and never accepts policy fields supplied by the HTTP caller.
+const machineRelease = z.strictObject({
+  subjectLinkMode: z.literal("deferred"), reviewRevision: z.literal("dms-intake-review/4"),
+  validFrom: instant, expiresAt: instant,
+  serviceContract: currentEidRelease.shape.serviceContract.extend({
+    adapter: z.literal("dms-machine-verification/1"), action: z.literal("file"),
+    typeCode: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/), authorization: z.literal("standing"),
+    operationId: z.uuid(), fence: id, batchId: z.uuid(), evidenceDigest: digest,
+  }),
+});
 type Scope = z.infer<typeof scopeSchema>;
 type Claim = z.infer<typeof claimSchema>;
 type Outcome = { status: "idle" | "filed" | "held" | "unconfirmed" | "denied" | "lifecycle_rearmed" };
@@ -61,10 +72,12 @@ function boundInput(value: unknown, claim: Claim, scope: Scope) {
 
 function qualifiedType(claim: Claim, scope: Scope, release: unknown) {
   if (retainedEidRelease.safeParse(release).success) return "EMIRATES_ID";
-  const parsed = currentEidRelease.safeParse(release);
+  const parsed = z.union([currentEidRelease, machineRelease]).safeParse(release);
   if (!parsed.success) return null;
   const { serviceContract: policy, validFrom, expiresAt } = parsed.data;
   const now = Date.now();
+  if (policy.authorization === "standing" &&
+      (policy.operationId !== claim.operationId || policy.fence !== claim.fence)) return null;
   if (Date.parse(validFrom) > now || Date.parse(expiresAt) <= now ||
       policy.companyId !== scope.companyId || policy.branchId !== scope.branchId ||
       policy.worker !== scope.serviceId || policy.controlVersion !== scope.controlVersion ||
@@ -83,7 +96,9 @@ function boundSnapshot(value: unknown, claim: Claim, scope: Scope, typeCode: str
       source.id !== claim.intakeId || source.ai_result_id !== claim.resultId ||
       snapshot.analysis_result_id !== claim.resultId || !snapshot.analysis_fingerprint ||
       snapshot.type.id !== claim.typeId || snapshot.type.type_code !== typeCode ||
-      snapshot.type.default_confidentiality !== "hr" ||
+      !(claim.release.reviewRevision === "dms-intake-review/4"
+        ? ["company", "internal", "hr"].includes(snapshot.type.default_confidentiality)
+        : snapshot.type.default_confidentiality === "hr") ||
       source.owning_company_id !== scope.companyId || source.owning_branch_id !== scope.branchId) return null;
   return snapshot;
 }
@@ -170,14 +185,17 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
       if (await rpc("dms_four_confirm_filing", { ...lease, p_request: request }) !== true) return held;
       signal.throwIfAborted();
       if (qualifiedType(claim, scope.data, release) !== typeCode) return held;
-      let result = await approveDmsFourNumberedIntake(request, operationId, fence);
+      const approve = (body: typeof request) => release.reviewRevision === "dms-intake-review/4"
+        ? approveDmsFourNumberedIntake(body, operationId, fence, typeCode)
+        : approveDmsFourNumberedIntake(body, operationId, fence);
+      let result = await approve(request);
       // Only an explicit read-only preparation permits the one numbered write.
       if (!result.success && result.prepared && !result.uncertain && !result.retained &&
           !result.recoveryRequired && !result.preparationRejected) {
         const snapshot = boundSnapshot(result.prepared, claim, scope.data, typeCode);
         if (!snapshot || qualifiedType(claim, scope.data, release) !== typeCode) return held;
         signal.throwIfAborted();
-        result = await approveDmsFourNumberedIntake({ ...request, prepared: snapshot }, operationId, fence);
+        result = await approve({ ...request, prepared: snapshot });
       }
       const observed = await readAndAcknowledgeReceipt(result);
       if (observed) return observed;

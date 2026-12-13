@@ -395,9 +395,24 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     await ensureCurrent(fence);
     await graph.verifySource(signal);
     await ensureCurrent(fence);
+    let readTarget = file;
+    // An uncertain admission retains its original request, including the
+    // filename. A rename may change the eTag or ancestors while preserving
+    // the cTag. Re-resolve that exact version inside the registered tree,
+    // then verify it again on both sides of the download and by byte hash.
+    if (config.machineIntake && reconcile && file.version.startsWith('c:')) {
+      const current = await graph.readReconciliationMetadata(sourceId, file.id, file.version, signal);
+      await ensureCurrent(fence);
+      if (!current) return { outcome: 'reconcile', receipt: { reason: 'reconciliation_file_unverified' } };
+      readTarget = readDiscoveryFile(current, sourceId);
+      if (readTarget.id !== file.id || readTarget.version !== file.version || readTarget.mime !== file.mime ||
+          readTarget.size !== file.size || readTarget.kind !== 'file' || inReservedFolder(readTarget)) {
+        return { outcome: 'reconcile', receipt: { reason: 'native_intake_recovery_source_changed' } };
+      }
+    }
     let source;
     try {
-      source = await graph.readReconciliationFile(file, sourceId, signal);
+      source = await graph.readReconciliationFile(readTarget, sourceId, signal);
     } catch (error) {
       if (!(error instanceof ConnectionError) || ![
         'reconciliation_file_unverified', 'reconciliation_file_changed', 'reconciliation_file_signature_invalid',
@@ -412,7 +427,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       }
       return { outcome: 'held', receipt: { reason: error.message } };
     }
-    if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== file.name) {
+    if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== readTarget.name) {
       return { outcome: 'held', receipt: { reason: 'source_binding_changed' } };
     }
     const originalHash = createHash('sha256').update(source.bytes).digest('hex');
@@ -531,7 +546,7 @@ function watchIntakeScope(env, intakeScopeSha256) {
     'DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256', 'DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256',
     'DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256', 'DMS_FOUR_WORKER_SCOPED_DELTA', 'DMS_FOUR_INTAKE_REANCHOR',
     'DMS_HR_INVENTORY_ENABLED', 'DMS_FOUR_WORKER_GRAPH_ORIGIN', 'DMS_FOUR_WORKER_LIVE_ORIGINS',
-    'AGENT_MODE', 'DMS_FOUR_WORKER_BUILD_REVISION', 'GRAPH_CLIENT_SECRET',
+    'AGENT_MODE', 'DMS_FOUR_WORKER_BUILD_REVISION', 'GRAPH_CLIENT_SECRET', 'DMS_FOUR_WORKER_AUTH',
     'DMS_FOUR_WORKER_COMPANY_ID', 'DMS_FOUR_WORKER_BRANCH_ID', 'GRAPH_TENANT_ID', 'GRAPH_CLIENT_ID',
     'GRAPH_SITE_ID', 'GRAPH_DRIVE_ID', 'GRAPH_SOURCE_FOLDER_ID', 'GRAPH_HR_ROOT_FOLDER_ID',
     'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_PILOT_FOLDER_ID',
@@ -558,7 +573,8 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
-      companyId, branchId, authUserId, pilot, reanchor, scopedDelta: graphConfig.scopedDelta === true } });
+      companyId, branchId, authUserId, pilot, reanchor, scopedDelta: graphConfig.scopedDelta === true,
+      machineIntake: graphConfig.machineIntake === true } });
   function guarded(action) {
     if (!binding || typeof action !== 'function') return action;
     return async (...args) => {

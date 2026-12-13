@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { POST } from "@/app/api/internal/dms/agent-worker/route";
 import { mobileAccessToken } from "@/lib/supabase/mobile-request";
 
@@ -8,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   adminRpc: vi.fn(),
   workerRpc: vi.fn(),
   serviceFiling: vi.fn(),
+  machineSession: vi.fn(),
+  fill: vi.fn(),
+  review: vi.fn(),
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -20,11 +24,12 @@ vi.mock("@/lib/supabase/admin", () => ({
       : { retry: () => mocks.workerRpc(name, params) },
   }),
 }));
-vi.mock("@/server/dms-four-ai-fill", () => ({ runDmsFourAiFill: vi.fn() }));
+vi.mock("@/server/dms-four-ai-fill", () => ({ runDmsFourAiFill: mocks.fill }));
 vi.mock("@/server/dms-four-lifecycle", () => ({ evaluateDmsFourLifecycle: vi.fn() }));
-vi.mock("@/server/dms-four-review", () => ({ runDmsFourReview: vi.fn() }));
+vi.mock("@/server/dms-four-review", () => ({ runDmsFourReview: mocks.review }));
 
 vi.mock("@/server/dms-four-service-filing", () => ({ runDmsFourServiceFiling: mocks.serviceFiling }));
+vi.mock("@/server/dms-four-machine-session", () => ({ getDmsMachineAccessToken: mocks.machineSession }));
 
 const userId = "00000000-0000-4000-8000-000000000009";
 const actorToken = "fixture.scoped.actor";
@@ -153,6 +158,104 @@ describe("DMS worker route authorization", () => {
   it("requires the configured actor even when another actor has the same exact grants", async () => {
     mocks.adminRpc.mockResolvedValue({ data: { ...graph, profile: { ...graph.profile, id: intake.actorId + 1 } } });
     expect((await post()).status).toBe(403);
+    expect(mocks.workerRpc).not.toHaveBeenCalled();
+  });
+});
+
+describe("machine-v1 worker route", () => {
+  const retryAt = "2026-12-14T00:00:00+04:00";
+  const reason = "daily_budget_exhausted";
+  it.each([
+    ["ai_fill", { status: "retryable", reason, retryAt }, "retry"],
+    ["review", { status: "unconfirmed", reasons: [reason], retryAt }, "retry"],
+    ["review", { status: "unconfirmed", reasons: [reason, "provider_outcome_unconfirmed"], retryAt }, "reconcile"],
+    ["review", { status: "unconfirmed", reasons: ["dispatch_already_reserved"], retryAt }, "reconcile"],
+    ["review", { status: "unconfirmed", reasons: [reason], retryAt: "invalid" }, "reconcile"],
+  ] as const)("preserves budget evidence for %s and leaves unknown outcomes in reconciliation (%o)",
+    async (agent, result, outcome) => {
+      const codes = ["dms.documents.view", "dms.documents.upload", "dms.documents.preview", "dms.documents.review_ai"];
+      mocks.adminRpc.mockResolvedValue({ data: { ...graph,
+        links: codes.map((_, index) => ({ role_id: 1, permission_id: index + 1 })),
+        permissions: codes.map((permission_code, index) => ({ id: index + 1, permission_code })) } });
+      const { intakeScopeSha256, ...actor } = enrolled;
+      vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({ [agent]: actor }));
+      const job = { jobId: 43, fence: 29, operationId: randomUUID(), intakeId: 818, resultId: 919,
+        originalHash: intakeScopeSha256 };
+      mocks.workerRpc.mockResolvedValueOnce({ data: job }).mockResolvedValueOnce({ data: true });
+      (agent === "review" ? mocks.review : mocks.fill).mockResolvedValueOnce(result);
+      const res = await signed({ action: "execute", agent, jobId: job.jobId, fence: job.fence, controlVersion: 2,
+        intakeScopeSha256: undefined, intakeExclusionsSha256: undefined, intakeSourceKey: undefined });
+      expect(res.status).toBe(200);
+      expect(mocks.workerRpc).toHaveBeenLastCalledWith("dms_agent_queue_finish", expect.objectContaining({
+        p_outcome: outcome, p_receipt: outcome === "retry" ? { reason, retryAt } : expect.not.objectContaining({ retryAt }),
+      }));
+    });
+  const path = "/api/internal/dms/agent-worker";
+  const enrolled = { ...intake, authMode: "machine-v1", authUserId: userId, buildRevision: command.buildRevision,
+    sourceKey: "registered-hr", intakeScopeSha256: "a".repeat(64) };
+  const pins = { intakeSourceKey: enrolled.sourceKey, intakeScopeSha256: enrolled.intakeScopeSha256,
+    intakeExclusionsSha256: "b".repeat(64) };
+  function signed(fields = {}, options: { skew?: number, extra?: string, header?: string, path?: string } = {}) {
+    const body = JSON.stringify({ ...command, ...pins, ...fields });
+    const nonce = randomUUID();
+    const seconds = Math.floor(Date.now() / 1000) + (options.skew ?? 0);
+    const digest = createHash("sha256").update(body).digest("hex");
+    const sig = createHmac("sha256", enrolled.token)
+      .update(["dms-machine-v1", "POST", path, seconds, nonce, digest].join("\n")).digest("hex");
+    return POST(new Request("https://fixture.invalid" + (options.path ?? path), {
+      method: "POST", body: body + (options.extra ?? ""), headers: { "content-type": "application/json",
+        authorization: `DMS-Machine-v1 ${seconds}.${nonce}.${sig}`,
+        ...(options.header && { "x-dms-actor-token": options.header }) },
+    }));
+  }
+  beforeEach(() => {
+    vi.stubEnv("DMS_FOUR_WORKER_AUTH", "machine-v1");
+    vi.stubEnv("DMS_FOUR_WORKER_BINDINGS", JSON.stringify({ intake: enrolled }));
+    mocks.machineSession.mockResolvedValue(actorToken);
+  });
+  it("validates native Auth and F03 before dispatch and never accepts a caller's token", async () => {
+    expect((await signed()).status).toBe(200);
+    expect(mocks.machineSession).toHaveBeenCalledWith({ ...enrolled, agent: "intake" }, expect.any(String));
+    expect(mocks.getUser).toHaveBeenCalledTimes(1);
+    expect(mocks.userRpc).toHaveBeenCalledWith("f03_current_session_valid");
+    expect(mocks.workerRpc).toHaveBeenCalledTimes(1);
+    expect((await signed({}, { header: actorToken })).status).toBe(401);
+    expect(mocks.machineSession).toHaveBeenCalledTimes(1);
+  });
+  it.each([{ skew: -70 }, { skew: 70 }, { extra: " " }, { path: "/api/mobile/dms/v1" }])(
+    "rejects stale, altered and misdirected commands before exchange %o", async opts => {
+      expect((await signed({}, opts)).status).toBe(401);
+      expect(mocks.machineSession).not.toHaveBeenCalled();
+    });
+  it.each([{ branchId: 35 }, { companyId: 99 }, { buildRevision: "other" }, { intakeSourceKey: "other" },
+    { intakeScopeSha256: "e".repeat(64) }, { intakeExclusionsSha256: undefined }])(
+    "rejects a changed registration %o", async fields => {
+      expect((await signed(fields)).status).toBe(401);
+      expect(mocks.machineSession).not.toHaveBeenCalled();
+    });
+  it("fails closed on a denied nonce or lost session without falling back to legacy", async () => {
+    mocks.machineSession.mockRejectedValue(new Error("private session error"));
+    const denied = await signed();
+    expect(denied.status).toBe(503);
+    expect(await denied.text()).not.toContain("private session error");
+    expect((await post(pins)).status).toBe(401);
+    vi.stubEnv("DMS_FOUR_WORKER_AUTH", undefined);
+    expect((await post({ ...pins, intakeExclusionsSha256: undefined })).status).toBe(401);
+    expect(mocks.getUser).not.toHaveBeenCalled();
+  });
+  it("checks exact root and exclusions before an intake action and returns only the machine profile", async () => {
+    mocks.workerRpc.mockResolvedValueOnce({ data: false }).mockResolvedValueOnce({ data: true });
+    expect((await signed({ action: "intake_profile" })).status).toBe(403);
+    const response = await signed({ action: "intake_profile" });
+    expect(await response.json()).toEqual({ success: true, data: { userId,
+      capabilities: { upload: true, preview: true, numbering: false } } });
+    expect(mocks.workerRpc).toHaveBeenCalledWith("dms_r3_source_authorized", { p_worker: intake.serviceId,
+      p_company: 12, p_branch: 34, p_source: enrolled.sourceKey, p_scope_sha256: pins.intakeScopeSha256,
+      p_exclusions_sha256: pins.intakeExclusionsSha256 });
+  });
+  it("refuses a revoked ERP session without calling the worker schedule", async () => {
+    mocks.userRpc.mockResolvedValue({ data: false });
+    expect((await signed()).status).toBe(403);
     expect(mocks.workerRpc).not.toHaveBeenCalled();
   });
 });

@@ -133,6 +133,10 @@ export function readConnectionConfig(env, { intakeOnly = false } = {}) {
       throw new ConnectionError('invalid_DMS_FOUR_WORKER_SCOPED_DELTA');
     }
     if (scopedDelta === 'true') config.scopedDelta = true;
+    if (env.DMS_FOUR_WORKER_AUTH === 'machine-v1') {
+      if (!config.scopedDelta || config.intakeScope !== 'hr_root') throw new ConnectionError('dms_intake_scope_invalid');
+      config.machineIntake = true;
+    }
     checkIntakeScope(config, config.scopedDelta === true);
     const registry = registeredControlMatcher(env, config);
     if (registry) {
@@ -285,6 +289,21 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
         typeof result.token_type !== 'string' || result.token_type.toLowerCase() !== 'bearer' ||
         !Number.isFinite(result.expires_in) || result.expires_in <= 0) {
       throw new ConnectionError('entra_token_invalid');
+    }
+    if (config.machineIntake) {
+      // This client-credential response came directly from the tenant endpoint.
+      // Match the observation worker's narrow reader before any Graph request.
+      let claims;
+      try {
+        claims = JSON.parse(Buffer.from(result.access_token.split('.')[1], 'base64url').toString('utf8'));
+      } catch {
+        throw new ConnectionError('graph_identity_mismatch');
+      }
+      if (claims?.tid !== config.tenantId || (claims.appid ?? claims.azp) !== config.clientId ||
+          (claims.azp != null && claims.azp !== config.clientId) ||
+          ![microsoftGraphOrigin, '00000003-0000-0000-c000-000000000000'].includes(claims.aud) ||
+          !Array.isArray(claims.roles) || claims.roles.length !== 1 || claims.roles[0] !== 'Files.SelectedOperations.Selected' ||
+          claims.scp != null || result.expires_in <= 60) throw new ConnectionError('graph_identity_mismatch');
     }
     cachedToken = { value: result.access_token, expiresAt: startedAt + (result.expires_in - 60) * 1000 };
     return cachedToken.value;
@@ -633,8 +652,9 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const deadline = AbortSignal.timeout(45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
     const item = await readItem(id, signal);
-    if (item?.file?.mimeType !== 'application/pdf' || item.folder || item.remoteItem) return null;
-    const ancestors = await resolveAncestry(item, new Map(), signal);
+    if ((config.machineIntake ? !supportedMime.has(item?.file?.mimeType) : item?.file?.mimeType !== 'application/pdf') ||
+        item.folder || item.remoteItem || item.package) return null;
+    const ancestors = await resolveAncestry(item, new Map(), signal, true);
     if (!ancestors?.includes(rootId)) return null;
     const file = reconciliationFile(item, ancestors);
     return file.version === version ? file : null;

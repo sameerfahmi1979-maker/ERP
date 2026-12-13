@@ -137,6 +137,8 @@ export interface ExtractFileContentOptions {
   skipPdfPageRendering?: boolean;
   /** Require independent per-page verification before automated worker review. */
   verifyPdfTextCoverage?: boolean;
+  /** Autonomous Review may use the printed pages when native text is incomplete. */
+  requireCompletePdfText?: boolean;
   /** Explicit user request to ignore the embedded layer and read page images. */
   forcePdfVision?: boolean;
   /** The same input buffer has already failed the embedded text check. */
@@ -177,11 +179,16 @@ export async function extractFileContent(
       ? { pdfEmbeddedText: text.slice(0, 100_000) }
       : {};
     if (!isPdfTextEmpty(text) && !pdfTextRejected) {
-      const pdfTextCoverage = options?.verifyPdfTextCoverage && pageCount
+      const pdfTextCoverage = (options?.verifyPdfTextCoverage || options?.requireCompletePdfText) && pageCount
         ? await verifyDigitalPdfText(buffer, text, pageCount)
         : undefined;
-      return { text, images: [], hasContent: true, method: "pdf-text-layer", pageCount,
-        ...(pdfTextCoverage && { pdfTextCoverage }) };
+      if (!options?.requireCompletePdfText || pdfTextCoverage) {
+        return { text, images: [], hasContent: true, method: "pdf-text-layer", pageCount,
+          ...(pdfTextCoverage && { pdfTextCoverage }) };
+      }
+      // A mixed PDF can look digital while omitting entire scanned pages.
+      // Never give a worker a partial transcription or sample of a larger file.
+      if (!pageCount || pageCount > 4 || text.length > 48_000) return { ...EMPTY, method: "pdf-incomplete" };
     }
 
     // No text layer — scanned PDF.
@@ -190,7 +197,11 @@ export async function extractFileContent(
     }
 
     // Render pages to images for vision
-    const pages = await traceSpan('dms.pdf.render', () => convertPdfPagesToImages(buffer, 4));
+    const pages = await traceSpan('dms.pdf.render', () => options?.requireCompletePdfText
+      ? convertPdfPagesToImages(buffer, 4, { requireCompletePages: true })
+      : convertPdfPagesToImages(buffer, 4));
+    if (options?.requireCompletePdfText && (!pages.length || pages.length !== pages[0].totalPages ||
+        (pageCount && pageCount !== pages.length))) return { ...EMPTY, method: "pdf-incomplete" };
     if (pages.length > 0) {
       return {
         text: "",

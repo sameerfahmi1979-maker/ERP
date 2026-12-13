@@ -31,7 +31,7 @@ const VERIFICATION_TEXT_LIMIT = 100_000;
 const VERIFICATION_ITEM_LIMIT = 20_000;
 const VERIFICATION_PIXEL_LIMIT = 25_000_000;
 
-async function loadLocalPdf(buffer: Buffer, stopAtErrors = false) {
+export async function loadLocalPdf(buffer: Buffer, stopAtErrors = false, maxImageSize?: number) {
   const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const pdfRoot = path.resolve(process.cwd(), "node_modules/pdfjs-dist");
   const assetDirectory = (name: string) => path.resolve(pdfRoot, name).replace(/\\/g, "/") + "/";
@@ -46,7 +46,7 @@ async function loadLocalPdf(buffer: Buffer, stopAtErrors = false) {
     cMapPacked: true,
     wasmUrl: assetDirectory("wasm"),
     verbosity: 0,
-    stopAtErrors,
+    stopAtErrors, maxImageSize,
   });
 }
 
@@ -181,17 +181,20 @@ export async function readSinglePdfPageForVerification(buffer: Buffer): Promise<
 export async function convertPdfPagesToImages(
   buffer: Buffer,
   maxPages: number = DEFAULT_MAX_PAGES,
-  options?: { requireSinglePage?: boolean },
+  options?: { requireSinglePage?: boolean; requireCompletePages?: boolean },
 ): Promise<PdfPageImage[]> {
   let loadingTask: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
   try {
     const { createCanvas } = await import("@napi-rs/canvas");
-    loadingTask = await loadLocalPdf(buffer, options?.requireSinglePage === true);
+    const strict = options?.requireSinglePage === true || options?.requireCompletePages === true;
+    loadingTask = await loadLocalPdf(buffer, strict);
 
     const pdf = await loadingTask.promise;
     if (options?.requireSinglePage && pdf.numPages !== 1) return [];
+    if (options?.requireCompletePages && (pdf.numPages < 1 || pdf.numPages > Math.min(maxPages, DEFAULT_MAX_PAGES))) return [];
     const numPages = Math.min(pdf.numPages, maxPages);
     const images: PdfPageImage[] = [];
+    let encodedLength = 0;
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       try {
@@ -199,7 +202,7 @@ export async function convertPdfPagesToImages(
         const viewport = page.getViewport({ scale: RENDER_SCALE });
         const width = Math.ceil(viewport.width);
         const height = Math.ceil(viewport.height);
-        if (options?.requireSinglePage && (!Number.isFinite(width * height) || width < 1 || height < 1
+        if (strict && (!Number.isFinite(width * height) || width < 1 || height < 1
           || width * height > VERIFICATION_PIXEL_LIMIT)) return [];
 
         const canvas = createCanvas(width, height);
@@ -214,6 +217,8 @@ export async function convertPdfPagesToImages(
         page.cleanup();
 
         const pngBuffer = canvas.toBuffer("image/png");
+        encodedLength += Math.ceil(pngBuffer.byteLength / 3) * 4;
+        if (options?.requireCompletePages && encodedLength > 16 * 1024 * 1024) return [];
         images.push({
           fileName: `page-${pageNum}.png`,
           base64: pngBuffer.toString("base64"),
@@ -227,7 +232,7 @@ export async function convertPdfPagesToImages(
       }
     }
 
-    return images;
+    return options?.requireCompletePages && images.length !== pdf.numPages ? [] : images;
   } catch (err) {
     logger.error("[pdf-to-images] PDF rendering failed:", err);
     return [];

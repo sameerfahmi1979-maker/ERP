@@ -94,6 +94,37 @@ beforeEach(() => {
 });
 
 describe("fenced Review service filing", () => {
+  const machine = {
+    subjectLinkMode: "deferred", reviewRevision: "dms-intake-review/4",
+    validFrom: qualified.validFrom, expiresAt: qualified.expiresAt,
+    serviceContract: {
+      ...qualified.serviceContract, adapter: "dms-machine-verification/1", action: "file",
+      typeCode: "OTHER", authorization: "standing", operationId, fence: claim.fence,
+      batchId: "88888888-8888-4888-8888-888888888888", evidenceDigest: "e".repeat(64),
+    },
+  };
+
+  it("files a verified restricted generic document without Quality or a person link", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: machine }));
+    const generic = { ...snapshot, type: { ...snapshot.type, type_code: "OTHER", default_confidentiality: "internal" } };
+    mock.approve.mockReset().mockResolvedValueOnce({ success: false, prepared: { ...prepared, snapshot: generic } })
+      .mockResolvedValue({ success: true, data: native });
+    expect(await run()).toEqual({ status: "filed" });
+    expect(mock.approve).toHaveBeenLastCalledWith({ ...request, prepared: generic }, operationId, 4, "OTHER");
+    expect(ack).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ batchId: null }, { evidenceDigest: "" }, { fence: 7 }, { operationId: scope.runId },
+    { branchId: 3 }, { action: "renew" }, { adapter: "unknown" }, { typeCode: " " }])(
+    "rejects a mismatched scheduled machine authorization %#", async patch => {
+      take.mockResolvedValueOnce(ok({ ...claim, release: {
+        ...machine, serviceContract: { ...machine.serviceContract, ...patch },
+      } }));
+      expect(await run()).toEqual({ status: "held" });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    });
+
   it("processes two independently reviewed originals under one qualified policy with separate native operations", async () => {
     take.mockResolvedValueOnce(ok({ ...claim, release: qualified }));
     expect(await run()).toEqual({ status: "filed" });

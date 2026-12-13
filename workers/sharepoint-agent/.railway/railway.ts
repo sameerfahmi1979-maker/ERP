@@ -26,6 +26,13 @@ export default defineRailway(({ projectName }) => {
       (intakeScope !== 'pilot' && intakeScope !== 'hr_root')) {
     throw new Error('Supply the reviewed Intake artifact SHA-256 and explicit Intake scope.');
   }
+  const workerAuth = process.env.DMS_FOUR_WORKER_AUTH;
+  if (workerAuth !== undefined && workerAuth !== 'machine-v1') {
+    throw new Error('Unsupported DMS worker authentication mode.');
+  }
+  if (workerAuth === 'machine-v1' && intakeScope !== 'hr_root') {
+    throw new Error('Machine authentication requires the reviewed HR root.');
+  }
   let manifest;
   try {
     manifest = JSON.parse(process.env.DMS_FOUR_INTAKE_RELEASE_MANIFEST ?? '');
@@ -69,8 +76,12 @@ export default defineRailway(({ projectName }) => {
         DMS_FOUR_WORKER_COMPANY_ID: preserve(),
         DMS_FOUR_WORKER_BRANCH_ID: preserve(),
         DMS_FOUR_WORKER_AUTH_USER_ID: preserve(),
-        DMS_FOUR_WORKER_EMAIL: preserve(),
-        DMS_FOUR_WORKER_PASSWORD: preserve(),
+        ...(workerAuth === 'machine-v1' ? {
+          DMS_FOUR_WORKER_AUTH: workerAuth,
+        } : {
+          DMS_FOUR_WORKER_EMAIL: preserve(),
+          DMS_FOUR_WORKER_PASSWORD: preserve(),
+        }),
         ...(mode === 'dms_intake' && {
           DMS_FOUR_INTAKE_SCOPE: intakeScope,
           DMS_HR_INVENTORY_ENABLED: preserve(),

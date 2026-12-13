@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { BATCH_MAX_BYTES } from "@/lib/dms/batch-admission";
 import { singleUploadRequestSchema } from "@/lib/dms/single-upload-admission";
@@ -18,6 +18,7 @@ const scope = {
   buildRevision: identity,
   intakeScopeSha256: hash.optional(),
   intakeSourceKey: identity.optional(),
+  intakeExclusionsSha256: hash.optional(),
 };
 const lease = { jobId: id, fence: id, controlVersion: z.int().nonnegative() };
 const scanLease = { runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative() };
@@ -100,6 +101,9 @@ export const inventoryReplies = {
 };
 
 const command = z.discriminatedUnion("action", [
+  z.strictObject({ ...scope, agent: z.literal("intake"), action: z.enum(["intake_profile", "intake_scopes"]) }),
+  z.strictObject({ ...scope, agent: z.literal("intake"), action: z.literal("intake_readback"),
+    code: z.string().regex(/^[A-F0-9]{32}$/) }),
   z.strictObject({ ...scope, agent: z.literal("intake"), action: z.literal("inventory_observe"), observation }),
   z.strictObject({ ...scope, action: z.literal("heartbeat"), observedVersion: z.int().nonnegative().optional() }),
   z.strictObject({ ...scope, action: z.enum(["claim", "scan_claim", "cycle_claim"]) }),
@@ -133,7 +137,10 @@ const binding = z.strictObject({
   sourceKey: identity.optional(),
   intakeScopeSha256: hash.optional(),
 });
-const bindings = z.partialRecord(stage, binding);
+const machine = binding.extend({
+  authMode: z.literal("machine-v1"), authUserId: z.uuid(), buildRevision: identity, sourceKey: identity,
+});
+const bindings = z.partialRecord(stage, z.union([binding, machine]));
 export type DmsFourWorkerCommand = z.infer<typeof command>;
 
 export function parseDmsFourWorkerCommand(input: unknown) {
@@ -149,13 +156,17 @@ export function parseDmsFourWorkerCommand(input: unknown) {
   return value;
 }
 
-export function authenticateDmsFourWorker(input: DmsFourWorkerCommand, workerToken: string | null, rawBindings: string | undefined) {
-  if (!workerToken || !token.safeParse(workerToken).success || !rawBindings) return null;
+function resolveBinding(input: DmsFourWorkerCommand, rawBindings: string | undefined):
+  z.infer<typeof binding> | z.infer<typeof machine> | null {
+  if (!rawBindings) return null;
   try {
     const configured = bindings.safeParse(JSON.parse(rawBindings));
     if (!configured.success) return null;
     const entries = Object.values(configured.data);
+    const machineEntries = entries.filter(value => "authMode" in value);
     if (new Set(entries.map(value => value.token)).size !== entries.length ||
+        new Set(entries.map(value => value.serviceId)).size !== entries.length ||
+        new Set(machineEntries.map(value => value.authUserId)).size !== machineEntries.length ||
         new Set(entries.map(value => value.actorId)).size !== entries.length) return null;
     const entry = configured.data[input.agent];
     if (!entry || entry.companyId !== input.companyId || entry.branchId !== input.branchId ||
@@ -169,10 +180,37 @@ export function authenticateDmsFourWorker(input: DmsFourWorkerCommand, workerTok
           entry.intakeScopeSha256 !== input.intakeScopeSha256 ||
           !entry.sourceKey || entry.sourceKey !== input.intakeSourceKey) return null;
     }
-    const expected = Buffer.from(entry.token);
-    const presented = Buffer.from(workerToken);
-    return expected.length === presented.length && timingSafeEqual(expected, presented) ? entry : null;
+    return entry;
   } catch {
     return null;
   }
+}
+
+export function authenticateDmsFourWorker(input: DmsFourWorkerCommand, workerToken: string | null, rawBindings: string | undefined) {
+  if (!workerToken || !token.safeParse(workerToken).success || input.intakeExclusionsSha256 !== undefined ||
+      ["intake_profile", "intake_scopes", "intake_readback"].includes(input.action)) return null;
+  const entry = resolveBinding(input, rawBindings);
+  if (!entry || "authMode" in entry) return null;
+  const expected = Buffer.from(entry.token);
+  const presented = Buffer.from(workerToken);
+  return expected.length === presented.length && timingSafeEqual(expected, presented) ? entry : null;
+}
+
+// The signed bytes cover the exact service, build, stage, company, branch,
+// operation and lease. Only the ERP can resolve an enrolled Auth session.
+// The database consumes the nonce once across all application replicas.
+export function authenticateDmsMachineRequest(input: DmsFourWorkerCommand, authorization: string,
+  body: Buffer, rawBindings: string | undefined) {
+  const parts = /^DMS-Machine-v1 ([1-9]\d{9})\.([a-f0-9-]{36})\.([a-f0-9]{64})$/.exec(authorization);
+  if (!parts || !z.uuid().safeParse(parts[2]).success ||
+      Math.abs(Math.floor(Date.now() / 1000) - Number(parts[1])) > 60) return null;
+  const entry = resolveBinding(input, rawBindings);
+  if (!entry || !("authMode" in entry) || entry.buildRevision !== input.buildRevision) return null;
+  if (input.agent === "intake" ? (!input.intakeScopeSha256 || !input.intakeExclusionsSha256 ||
+      input.intakeExclusionsSha256 === "0".repeat(64)) : input.intakeExclusionsSha256 !== undefined) return null;
+  const digest = createHash("sha256").update(body).digest("hex");
+  const signed = ["dms-machine-v1", "POST", "/api/internal/dms/agent-worker", parts[1], parts[2], digest].join("\n");
+  const expected = createHmac("sha256", entry.token).update(signed).digest();
+  if (!timingSafeEqual(expected, Buffer.from(parts[3], "hex"))) return null;
+  return { binding: { ...entry, agent: input.agent }, nonce: parts[2] };
 }

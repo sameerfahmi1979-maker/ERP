@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,6 +20,7 @@ const identifier = /^[A-Za-z0-9_.-]{1,128}$/;
 const bearerToken = /^[A-Za-z0-9_.~-]{32,512}$/;
 const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const canonicalErpOrigin = 'https://erp.algt.net';
+const workerPath = '/api/internal/dms/agent-worker';
 
 function positiveInteger(value) {
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
@@ -129,6 +130,12 @@ function verifyLiveRelease(env, mode, railwayGit) {
 
 export function readDmsFourWorkerConfig(env, mode) {
   if (!Object.hasOwn(dmsFourModes, mode)) throw new ConnectionError('invalid_AGENT_MODE');
+  const auth = env.DMS_FOUR_WORKER_AUTH;
+  if (auth !== undefined && auth !== 'machine-v1') throw new ConnectionError('dms_four_worker_auth_invalid');
+  const authUserId = env.DMS_FOUR_WORKER_AUTH_USER_ID;
+  if (auth === 'machine-v1' && (typeof authUserId !== 'string' || !serviceUuid.test(authUserId.toLowerCase()))) {
+    throw new ConnectionError('dms_four_worker_binding_required');
+  }
   const token = env.DMS_FOUR_WORKER_TOKEN;
   const company = env.DMS_FOUR_WORKER_COMPANY_ID;
   const branch = env.DMS_FOUR_WORKER_BRANCH_ID;
@@ -157,14 +164,46 @@ export function readDmsFourWorkerConfig(env, mode) {
 
   const railwayGit = verifyReleaseTransport(env, allowCanonicalLiveOrigins);
   const pins = allowCanonicalLiveOrigins ? verifyLiveRelease(env, mode, railwayGit) : {};
+  if (auth === 'machine-v1') {
+    const exclusions = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256;
+    if (mode !== 'dms_intake' && exclusions !== undefined) {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
+    if (mode === 'dms_intake') {
+      if (env.DMS_FOUR_INTAKE_SCOPE !== 'hr_root' || typeof exclusions !== 'string' ||
+          !/^(?!0{64}$)[a-f0-9]{64}$/i.test(exclusions)) {
+        throw new ConnectionError('dms_four_worker_source_unverified');
+      }
+      pins.intakeExclusionsSha256 = exclusions.toLowerCase();
+      // Loopback rehearsal uses the same wire identity. The Intake handler
+      // validates the manifest, Graph binding and exclusions before startup.
+      if (!allowCanonicalLiveOrigins) {
+        let manifest;
+        try {
+          manifest = JSON.parse(env.DMS_FOUR_WORKER_RELEASE_MANIFEST);
+        } catch {
+          throw new ConnectionError('dms_four_worker_source_unverified');
+        }
+        const sourceKey = env.DMS_FOUR_INTAKE_SOURCE_KEY;
+        if (manifest?.intakeScope !== 'hr_root' || typeof manifest.intakeScopeSha256 !== 'string' ||
+            !/^(?!0{64}$)[a-f0-9]{64}$/.test(manifest.intakeScopeSha256) ||
+            typeof sourceKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(sourceKey)) {
+          throw new ConnectionError('dms_four_worker_source_unverified');
+        }
+        pins.intakeScopeSha256 = manifest.intakeScopeSha256;
+        pins.intakeSourceKey = sourceKey;
+      }
+    }
+  }
 
   return {
     token,
-    endpoint: new URL('/api/internal/dms/agent-worker', origin),
+    auth,
+    endpoint: new URL(workerPath, origin),
     allowCanonicalLiveOrigins,
-    credentials: readDmsPilotConfig({
+    credentials: auth === 'machine-v1' ? Object.freeze({ authUserId: authUserId.toLowerCase() }) : readDmsPilotConfig({
       AGENT_DMS_PILOT: 'continuous',
-      PILOT_ERP_AUTH_USER_ID: env.DMS_FOUR_WORKER_AUTH_USER_ID,
+      PILOT_ERP_AUTH_USER_ID: authUserId,
       PILOT_ERP_COMPANY_ID: company,
       PILOT_ERP_EMAIL: env.DMS_FOUR_WORKER_EMAIL,
       PILOT_ERP_PASSWORD: env.DMS_FOUR_WORKER_PASSWORD,
@@ -180,10 +219,21 @@ export function readDmsFourWorkerConfig(env, mode) {
   };
 }
 
+function machineAuthorization(key, body) {
+  const seconds = String(Math.floor(Date.now() / 1000));
+  const nonce = randomUUID();
+  const digest = createHash('sha256').update(body, 'utf8').digest('hex');
+  const message = ['dms-machine-v1', 'POST', workerPath, seconds, nonce, digest].join('\n');
+  const signature = createHmac('sha256', key).update(message, 'utf8').digest('hex');
+  return `DMS-Machine-v1 ${seconds}.${nonce}.${signature}`;
+}
+
 export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch, assertIntakeScope }) {
+  const machine = config.auth === 'machine-v1';
+  if (!machine && config.auth !== undefined) throw new ConnectionError('dms_four_worker_auth_invalid');
   return async function request(action, details = {}, timeoutMs = 20_000, beforeDispatch) {
     signal.throwIfAborted();
-    const actorToken = await getAccessToken();
+    const actorToken = machine ? undefined : await getAccessToken();
     signal.throwIfAborted();
     beforeDispatch?.();
     // Check after the asynchronous actor login, including for heartbeats and claims.
@@ -194,14 +244,16 @@ export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetc
     const deadline = AbortSignal.timeout(timeoutMs);
     let response;
     try {
+      const body = JSON.stringify({ ...details, ...config.identity, action });
+      const authorization = machine ? machineAuthorization(config.token, body) : `Bearer ${config.token}`;
       response = await fetcher(config.endpoint, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${config.token}`,
-          'x-dms-actor-token': actorToken,
+          authorization,
+          ...(!machine && { 'x-dms-actor-token': actorToken }),
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ ...details, ...config.identity, action }),
+        body,
         redirect: 'error',
         cache: 'no-store',
         signal: AbortSignal.any([signal, deadline]),
@@ -223,6 +275,15 @@ export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetc
       throw new ConnectionError('dms_four_worker_response_invalid');
     }
     return result.data;
+  };
+}
+
+export function createDmsFourMachineIntakeClient(transport, upload) {
+  return {
+    profile: () => transport('intake_profile'),
+    scopes: () => transport('intake_scopes'),
+    intake: code => transport('intake_readback', { code }),
+    upload,
   };
 }
 
@@ -402,8 +463,11 @@ export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycl
 
 export async function runDmsFourQueueStep({ request, signal, intake, cycle, agent, env, reportRetry }) {
   if (signal.aborted) return { processed: undefined, cycle: null };
+  // Machine Review only asks the ERP to evaluate the scheduled lease. The
+  // ERP emergency stop and native standing policy decide whether it may file.
   const canFile = agent === 'review' && cycle?.trigger === 'scheduled' &&
-    env.DMS_FOUR_SERVICE_FILING === 'enabled';
+    (env.DMS_FOUR_WORKER_AUTH === 'machine-v1' ||
+      (env.DMS_FOUR_WORKER_AUTH === undefined && env.DMS_FOUR_SERVICE_FILING === 'enabled'));
   let processed;
   try {
     processed = await runDmsFourWorkerTick({ request, signal, intake, reviewCycle: canFile ? cycle : undefined });
@@ -468,7 +532,8 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
   if (config.identity.agent === 'intake' && !storageOrigin) {
     throw new ConnectionError('dms_four_worker_storage_origin_required');
   }
-  const client = createDmsPilotClient(config.credentials, {
+  const machine = config.auth === 'machine-v1';
+  const pilot = machine && config.identity.agent !== 'intake' ? undefined : createDmsPilotClient(config.credentials, {
     shutdown: signal, erpOrigin: config.endpoint.origin, storageOrigin,
     fourWorkerIntake: config.identity.agent === 'intake',
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
@@ -476,17 +541,25 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
   let handler;
   if (config.identity.agent === 'intake') {
     const { createDmsFourIntakeHandler } = await import('./dms-four-intake.mjs');
+    // Resolve transport lazily so every signed read runs the handler's root check.
+    const client = machine ? createDmsFourMachineIntakeClient((...args) => transport(...args), pilot.upload) : pilot;
     handler = createDmsFourIntakeHandler({
       env, signal, ...config.identity, client, authUserId: config.credentials.authUserId,
       allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
     });
-    if (config.allowCanonicalLiveOrigins && handler.source.intakeScopeSha256 !== config.identity.intakeScopeSha256) {
+    if ((config.allowCanonicalLiveOrigins || machine) &&
+        handler.source.intakeScopeSha256 !== config.identity.intakeScopeSha256) {
+      throw new ConnectionError('dms_four_worker_source_unverified');
+    }
+    if (machine && config.identity.intakeScopeSha256 &&
+        (env.DMS_FOUR_INTAKE_SOURCE_KEY !== config.identity.intakeSourceKey ||
+         env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256?.toLowerCase() !== config.identity.intakeExclusionsSha256)) {
       throw new ConnectionError('dms_four_worker_source_unverified');
     }
   }
 
   const transport = createDmsFourWorkerClient(config, {
-    signal, getAccessToken: client.getAccessToken, assertIntakeScope: handler?.assertIntakeScope,
+    signal, getAccessToken: machine ? undefined : pilot.getAccessToken, assertIntakeScope: handler?.assertIntakeScope,
   });
   const control = createDmsFourWorkerControl(transport, config.identity.buildRevision);
   const { request } = control;

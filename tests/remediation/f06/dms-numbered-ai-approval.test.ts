@@ -144,6 +144,24 @@ it('uses the same fenced actor for both worker passes, copy recheck and commit w
  expect(m.provider).not.toHaveBeenCalled();
  expect(m.orchestrate).not.toHaveBeenCalled();
 });
+it.each(['H2S_TRAINING_CERTIFICATE','OTHER','CICPA_PASS','Sample.Type-v2'])('uses a verified machine type %s on both passes and keeps HR confidentiality',async typeCode=>{
+ const {reply}=workerTransport();
+ const type={...filingSnapshot.type,type_code:typeCode,default_confidentiality:typeCode==='CICPA_PASS'?'hr' as const:'internal' as const};
+ m.rpc.mockReturnValueOnce(reply({...filingSnapshot,type}));
+ const submit=(value:unknown)=>withMobileToken('synthetic-scoped-worker',()=>approveDmsFourNumberedIntake(value,contract.operationId,7,typeCode));
+ const first=await submit(filingInput);
+ if(first.success||!first.prepared)throw Error('Expected a verified preparation');
+ expect(await submit({...filingInput,prepared:first.prepared.snapshot})).toEqual({success:true,data:receipt()});
+ expect(m.upload).toHaveBeenCalledTimes(1);
+});
+it.each(['wrong-type','legacy','finance','empty-type','wrong-sensitivity'])('rejects %s changed machine input before native reservation',async kind=>{
+ workerTransport();
+ const type={...filingSnapshot.type,type_code:'OTHER',default_confidentiality:kind==='finance'?'finance' as const:'internal' as const};
+ const value={...filingRequest,confidentialityLevel:kind==='wrong-sensitivity'?'internal':'hr',prepared:{...filingRequest.prepared,type}};
+ const typeCode=kind==='legacy'?undefined:kind==='empty-type'?'':kind==='wrong-type'?'CICPA_PASS':'OTHER';
+ expect(await withMobileToken('synthetic-scoped-worker',()=>approveDmsFourNumberedIntake(value,contract.operationId,7,typeCode))).toMatchObject({success:false});
+ expect(m.rpc).not.toHaveBeenCalled();expect(m.admin).not.toHaveBeenCalled();
+});
 it('rejects worker calls without a token, operation or positive integer fence before opening clients',async()=>{
  expect(await approveDmsFourNumberedIntake(filingInput,contract.operationId,7)).toMatchObject({success:false});
  for(const fence of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,NaN]){

@@ -27,6 +27,31 @@ beforeEach(()=>{
 });
 afterEach(()=>{for(const request of state.requests.filter(r=>/\/ai_mod02_search_(documents|global)$/.test(r.url.pathname))){for(const key of ['subject_id','subject_type','linked_type','expiry_state'])expect(request.url.searchParams.get(key),`${request.method} ${key}`).not.toBe('null');}});
 describe("shared document authority and API data",()=>{
+ it("resolves a printed Arabic name through the scoped subject lookup",async()=>{
+  state.subjects=[{entity_type:"employee",entity_id:13,label:"لَيْلَى حَسَن",code:"SYN-EMP-13"}];
+  const result=await searchDocuments({query:"جواز السفر ليلى حسن"},state.ctx);
+  expect(result.success).toBe(true);
+  const search=state.requests.find(r=>r.url.pathname.endsWith("ai_mod02_search_documents"))!.url.searchParams;
+  expect(search.get("subject_type")).toBe("employee");
+  expect(search.get("subject_id")).toBe("13");
+  expect(search.get("document_type_ids")).toBe("{1}");
+  expect(search.get("text_query")).toBe("");
+ });
+ it("does not turn ambiguous Arabic names into a broader passport search",async()=>{
+  state.subjects=[1,2].map(entity_id=>({entity_type:"employee",entity_id,label:"ليلى حسن",code:null}));
+  const result=await searchDocuments({query:"جواز السفر ليلى حسن"},state.ctx);
+  expect(result).toMatchObject({success:true,data:{outcome:"clarification_required",rows:[]}});
+  expect(state.requests.some(r=>r.url.pathname.endsWith("ai_mod02_search_documents"))).toBe(false);
+ });
+ it.each(["P-٠٠٧","۰۰۷/۰۲"])("keeps the exact identifier %s in a scoped semantic search",async identifier=>{
+  const result=await searchDocuments({query:"جواز السفر "+identifier,mode:"semantic",filters:{candidateIds:[101],companyId:1}},state.ctx);
+  expect(result.success).toBe(true);
+  const search=state.requests.find(r=>r.url.pathname.endsWith("ai_mod02_search_documents"))!.url.searchParams;
+  expect(search.get("document_type_ids")).toBe("{1}");
+  expect(search.get("text_query")).toBe(identifier.toLowerCase());
+  expect(search.get("id")).toBe("in.(101)");
+  expect(search.get("owning_company_id")).toBe("eq.1");
+ });
  it("resolves exact employee before querying passport membership",async()=>{state.subjects=[{entity_type:"employee",entity_id:1,label:"Sameer Fahmi Example",code:"SYN-EMP-1"}];const r=await searchDocuments({query:"sameer fahmi passport"},state.ctx);expect(r.success).toBe(true);const search=state.requests.find(r=>r.url.pathname.endsWith("ai_mod02_search_documents"))!.url;expect(search.searchParams.get("subject_type")).toBe("employee");expect(search.searchParams.get("subject_id")).toBe("1");expect(search.searchParams.get("text_query")).toBe("");expect(search.searchParams.get("document_type_ids")).toBe("{1}");});
  it("holds ambiguous people without running a document query",async()=>{state.subjects=[{entity_type:"employee",entity_id:1,label:"Sameer Fahmi One",code:null},{entity_type:"employee",entity_id:2,label:"Sameer Fahmi Two",code:null}];const r=await searchDocuments({query:"sameer fahmi passport"},state.ctx);expect(r).toMatchObject({success:true,data:{outcome:"clarification_required",rows:[],totalCount:null}});expect(state.requests.some(r=>r.url.pathname.endsWith("ai_mod02_search_documents"))).toBe(false);});
  it("does not fall back to a dependent's title when person cannot be resolved",async()=>{const r=await searchDocuments({query:"sameer fahmi passport"},state.ctx);expect(r).toMatchObject({success:true,data:{outcome:"clarification_required"}});});

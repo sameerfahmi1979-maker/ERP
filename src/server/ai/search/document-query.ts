@@ -36,7 +36,9 @@ export async function prepareDocumentQuery(db:Db,query:string,ctx:AuthContext,op
   const meaning=documentMeaning(options.typeHint?`${options.typeHint} ${query}`:query,types);
   let subject=options.subject,remaining=meaning.remainder;
   const hint=options.personHint??meaning.subjectHint;
-  if(hint&&hint.length>=2&&!/^[\d\W]+$/.test(hint)){
+  // An Arabic name requires the same scoped subject lookup as a Latin name.
+  // Pure numeric identifiers stay in the document predicate.
+  if(hint&&hint.length>=2&&/[\p{L}_]/u.test(hint)){
     const matches=await resolveSearchSubjects(db,hint,ctx,options.signal);
     if(subject){
       const selected=subject;
@@ -45,7 +47,7 @@ export async function prepareDocumentQuery(db:Db,query:string,ctx:AuthContext,op
     }
     else if(matches.length>1)throw new SearchClarification();
     else if(matches.length===1){subject=matches[0];remaining=remaining.replace(new RegExp(hint.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"iu"),"").trim();}
-    else if(options.personHint||(["passport","emirates id","cicpa","residence visa"].includes(meaning.typeHint??"")&&!/[\d@:/]/.test(hint)))throw new SearchClarification();
+    else if(options.personHint||(["passport","emirates id","cicpa","residence visa"].includes(meaning.typeHint??"")&&!/[\p{Nd}@:/]/u.test(hint)))throw new SearchClarification();
   }
   options.signal?.throwIfAborted();
   if(options.semantic)remaining=semanticHardText(remaining);

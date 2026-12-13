@@ -48,7 +48,7 @@ export type DmsFourAiFillOutcome =
   | { status: "review_pending"; uploadSessionId: number; resultId: number; sourceSha256: string; extractionRevision: string; profileRevision: string }
   | { status: "processing"; reason: "native_processing" }
   | { status: "retryable"; reason: "native_intake_unconfirmed" | "native_fill_unavailable" }
-  | { status: "held"; reason: "invalid_fill_claim" | "fill_actor_unavailable" | "native_intake_ineligible" | "native_fill_requires_reconciliation" | "native_profile_unpinned" | "native_provider_outcome_unconfirmed" };
+  | { status: "held"; reason: "metered_reader_required" | "invalid_fill_claim" | "fill_actor_unavailable" | "native_intake_ineligible" | "native_fill_requires_reconciliation" | "native_profile_unpinned" | "native_provider_outcome_unconfirmed" };
 
 function observedState(state: FillRead, input: DmsFourAiFillInput): DmsFourAiFillOutcome {
   switch (state.state) {
@@ -65,7 +65,9 @@ function observedState(state: FillRead, input: DmsFourAiFillInput): DmsFourAiFil
 }
 
 /** Advances an existing verified intake through its ordinary scoped ERP actor. */
-export async function runDmsFourAiFill(input: DmsFourAiFillInput): Promise<DmsFourAiFillOutcome> {
+export async function runDmsFourAiFill(input: DmsFourAiFillInput, machine = false): Promise<DmsFourAiFillOutcome> {
+  // The standalone build has no metered machine adapter. Never use the interactive provider as a fallback.
+  if (machine) return { status: "held", reason: "metered_reader_required" };
   const parsed = inputSchema.safeParse(input);
   if (!parsed.success) return { status: "held", reason: "invalid_fill_claim" };
 

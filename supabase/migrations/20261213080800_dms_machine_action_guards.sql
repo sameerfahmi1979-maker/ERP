@@ -33,6 +33,8 @@ BEGIN
        '28525947c88264ec5aaa726a9b1df928c30b69b48e941e8a00aa864ddacc5c0f'),
       ('erp_private.dms_four_filing_action_current(uuid,bigint)'::regprocedure,
        '8858c7ede3e204f2893a01457e4bb151686526149615c8a344d49e26c424a73c'),
+      ('public.dms_four_read_filing_receipt(uuid)'::regprocedure,
+       '88127c84c257ce4dcf6b5887c8da9a25d8251a6dfa55f043c622a46d527730e3'),
       ('erp_private.dms_four_filing_capture_completion()'::regprocedure,
        'df91c879088bd4c9c291ea388483b027f08c99a248866ae58d118842c932d15f')
     ) AS baseline(proc, digest)
@@ -46,7 +48,8 @@ BEGIN
       -- Revocation must not make a dedicated filing worker an ordinary user.
       before_part:='WHERE e.actor_auth_user_id = auth.uid());';
       after_part:=$patch$WHERE e.actor_auth_user_id = auth.uid())
-    OR EXISTS (SELECT FROM erp_private.dms_standing_worker_policies p WHERE p.worker_uid = auth.uid());$patch$;
+    OR EXISTS (SELECT FROM erp_private.dms_standing_worker_policies p WHERE p.stage = 'review' AND p.worker_uid = auth.uid())
+    OR EXISTS (SELECT FROM erp_private.dms_machine_sessions m WHERE m.stage = 'review' AND m.auth_user_id = auth.uid());$patch$;
     WHEN 'erp_private.dms_four_filing_guard_document()'::regprocedure THEN
       -- Include competing officer writes in other branches of the same company.
       before_part:=$patch$AND EXISTS (SELECT 1 FROM erp_private.dms_four_filing_enrollments e WHERE e.enabled
@@ -54,7 +57,7 @@ BEGIN
       after_part:=$patch$AND (EXISTS (SELECT 1 FROM erp_private.dms_four_filing_enrollments e WHERE e.enabled
     AND e.expires_at > clock_timestamp() AND e.company_id = NEW.owning_company_id AND e.type_id = NEW.document_type_id)
     OR EXISTS (SELECT 1 FROM erp_private.dms_standing_worker_policies p
-      WHERE p.company_id = NEW.owning_company_id AND p.enabled AND p.revoked_at IS NULL
+      WHERE p.company_id = NEW.owning_company_id AND p.stage = 'review' AND p.enabled AND p.revoked_at IS NULL
         AND p.valid_from <= clock_timestamp() AND p.expires_at > clock_timestamp())) THEN$patch$;
     WHEN 'erp_private.dms_four_filing_link_mode(bigint,jsonb)'::regprocedure THEN
       -- Both native callers first obtain the exact leased action. A null
@@ -77,6 +80,37 @@ BEGIN
     RETURN item;
   END IF;
   SELECT * INTO permit FROM erp_private.dms_four_filing_enrollments enrollment$patch$;
+    WHEN 'public.dms_four_read_filing_receipt(uuid)'::regprocedure THEN
+      -- A lost response is recoverable only by the current Review identity,
+      -- with the original grant and the same verified object still in place.
+      -- Keep the legacy enrollment path and native document visibility check.
+      before_part:='AND doc.deleted_at IS NULL AND public.current_user_can_view_dms_document(doc.id);';
+      after_part:=$patch$AND doc.deleted_at IS NULL AND public.current_user_can_view_dms_document(doc.id)
+    AND (action.standing_revision IS NULL OR EXISTS (
+      SELECT FROM erp_private.dms_standing_worker_policies p
+      JOIN public.dms_documents d ON d.id=doc.id AND d.deleted_at IS NULL AND d.status='active'
+        AND (d.owning_company_id,d.owning_branch_id,d.document_type_id,d.created_by)=
+          (action.company_id,action.branch_id,action.type_id,action.actor_id)
+      JOIN public.dms_document_versions v ON (v.id,v.document_id)=(d.current_version_id,d.id)
+        AND v.version_number=1 AND v.is_current AND v.unlinked_at IS NULL AND v.created_by=action.actor_id
+      JOIN public.dms_document_files f ON (f.document_id,f.version_id)=(d.id,v.id)
+        AND f.id=(plan.result->>'file_id')::bigint AND f.file_role='original' AND f.deleted_at IS NULL
+        AND f.integrity_status='verified' AND f.sha256_hash=action.original_hash
+        AND f.file_size_bytes=intake.file_size_bytes AND f.storage_bucket='dms-documents'
+        AND f.storage_path=plan.storage_path AND f.created_by=action.actor_id
+      JOIN erp_private.ai_approval_verified_copies proof ON (proof.actor_id,proof.operation_id,proof.request_hash)=
+          (action.actor_id,action.operation_id,plan.request_hash)
+        AND (proof.content_sha256,proof.file_size_bytes,proof.file_name,proof.verified_at)=
+          (f.sha256_hash,f.file_size_bytes,f.file_name,f.integrity_checked_at)
+      JOIN storage.objects o ON (o.id,o.version,o.updated_at)=(proof.object_id,proof.object_version,proof.object_updated_at)
+        AND (o.bucket_id,o.name)=(f.storage_bucket,f.storage_path)
+        AND o.metadata->>'size'=f.file_size_bytes::text AND o.metadata->>'mimetype'=f.mime_type
+      WHERE p.revision=action.standing_revision AND p.stage='review'
+        AND (p.worker_actor,p.worker_uid)=(action.actor_id,action.actor_auth_user_id)
+        AND erp_private.dms_standing_worker_policy(action.company_id,action.branch_id,p.source_key,
+          action.worker_id,'file','hr',action.standing_revision) IS NOT NULL
+      FOR SHARE OF p,d,v,f,proof,o
+    ));$patch$;
     WHEN 'erp_private.dms_four_filing_capture_completion()'::regprocedure THEN
       before_part:=$patch$SELECT e.* INTO enrollment FROM erp_private.dms_four_filing_enrollments e WHERE e.id = action.enrollment_id FOR SHARE;
   IF NOT FOUND OR NOT erp_private.dms_four_filing_enrollment_current(enrollment)
@@ -108,4 +142,6 @@ BEGIN
   END LOOP;
 END;
 $guards$;
+-- The standing receipt read now takes transaction-scoped locks.
+ALTER FUNCTION public.dms_four_read_filing_receipt(uuid) VOLATILE;
 COMMIT;

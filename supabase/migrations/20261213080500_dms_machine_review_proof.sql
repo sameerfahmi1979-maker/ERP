@@ -12,12 +12,20 @@ DECLARE
   codes jsonb := r->'verifiedFields';
   loc jsonb := r->'locators';
 BEGIN
-  IF (type_code <> '' AND r->>'revision'='dms-intake-review/4'
+  -- Keep the value-free envelope in sync with the strict v4 reader. Reject
+  -- unrecognised payloads even if they contain all the expected citations.
+  IF (type_code <> '' AND jsonb_typeof(r)='object'
+      AND r - ARRAY['revision','rulesRevision','decision','reasons','companyId','branchId',
+        'verifierId','intakeId','resultId','typeId','providerId','model','providerRevision',
+        'sourceHash','extractionRevision','scopedEvidenceProfileRevision','sourceObject',
+        'coverage','commonPage','verifiedFields','locators','physicalEvidence','eidRoleCitationRevision']='{}'::jsonb
+      AND r->>'revision'='dms-intake-review/4'
       AND r->>'rulesRevision'='dms-machine-verification/1'
       AND r->>'decision'='verified' AND r->'reasons'='[]'::jsonb
       AND r->>'sourceHash' ~ '^[a-f0-9]{64}$'
       AND r->>'scopedEvidenceProfileRevision' ~ '^[a-f0-9]{64}$'
       AND r->>'extractionRevision' ~ '^[a-f0-9]{64}$'
+      AND (r->'coverage') - ARRAY['pageCount','verifiedPages']='{}'::jsonb
       AND jsonb_typeof(r#>'{coverage,pageCount}')='number'
       AND jsonb_typeof(r#>'{coverage,verifiedPages}')='array'
       AND jsonb_typeof(codes)='array' AND jsonb_typeof(loc)='object'
@@ -67,24 +75,79 @@ $shape$;
 
 -- Fill and Review must agree on every page of the same source. A declaration
 -- of coverage from only one side is insufficient, including image-only files.
-CREATE FUNCTION erp_private.dms_r3_fill_coverage(pins jsonb, r jsonb)
+CREATE FUNCTION erp_private.dms_r3_fill_coverage(pins jsonb, r jsonb, p_mime text)
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $coverage$
 DECLARE
-  proof jsonb := coalesce(pins->'pdfTextCoverage',pins->'visualCoverage');
+  proof jsonb := coalesce(pins->'pdfTextCoverage',pins->'visualCoverage',pins->'documentTextCoverage');
 BEGIN
   RETURN (NOT (pins ? 'holdReasons')
-    AND (pins ? 'pdfTextCoverage') <> (pins ? 'visualCoverage')
+    AND num_nonnulls(pins->'pdfTextCoverage',pins->'visualCoverage',pins->'documentTextCoverage')=1
     AND proof->'sourceSha256'=r->'sourceHash'
     AND proof->'processedPages'=r#>'{coverage,pageCount}'
     AND proof->'originalPages'=r#>'{coverage,pageCount}'
-    AND CASE WHEN pins ? 'pdfTextCoverage' THEN proof->>'textSha256' ~ '^[a-f0-9]{64}$'
-      ELSE to_jsonb(jsonb_array_length(proof->'pageSha256'))=proof->'originalPages'
+    AND CASE WHEN pins ? 'visualCoverage' THEN
+       (p_mime='application/pdf' OR (p_mime IN ('image/jpeg','image/png') AND proof->'originalPages'='1'::jsonb))
+       AND to_jsonb(jsonb_array_length(proof->'pageSha256'))=proof->'originalPages'
        AND NOT EXISTS (SELECT FROM jsonb_array_elements_text(proof->'pageSha256') h
-         WHERE (h ~ '^[a-f0-9]{64}$') IS NOT TRUE) END
+         WHERE (h ~ '^[a-f0-9]{64}$') IS NOT TRUE)
+      WHEN pins ? 'pdfTextCoverage' THEN p_mime='application/pdf' AND proof->>'textSha256' ~ '^[a-f0-9]{64}$'
+      ELSE proof->>'textSha256' ~ '^[a-f0-9]{64}$' AND CASE proof->>'method'
+        WHEN 'docx-text' THEN p_mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        WHEN 'excel-text' THEN p_mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        WHEN 'pptx-text' THEN p_mime='application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        WHEN 'plain-text' THEN p_mime IN ('text/plain','text/markdown')
+        ELSE false END
+      END
   ) IS TRUE;
 EXCEPTION WHEN data_exception THEN RETURN false;
 END;
 $coverage$;
+
+-- These facts are independent evidence even when they are not catalog fields.
+-- Fill and Review must cite the same page of the original. Do not create
+-- metadata definitions or infer predecessor relationships here.
+CREATE FUNCTION erp_private.dms_r3_review_extra_facts(type_code text, fields jsonb,
+  confidence jsonb, r jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SECURITY INVOKER SET search_path = '' AS $facts$
+  SELECT CASE
+    WHEN type_code='PASSPORT_COPY' AND EXISTS (
+      SELECT FROM unnest(ARRAY['full_name','issuing_country','passport_number','date_of_birth','expiry_date','issue_date']) code
+      WHERE (code<>'issue_date' OR fields->>code IS NOT NULL)
+        AND (jsonb_typeof(fields->code)='string' AND nullif(btrim(fields->>code),'') IS NOT NULL
+          AND r->'verifiedFields' ? code) IS NOT TRUE
+    ) THEN false
+    WHEN type_code='PASSPORT_COPY' AND fields->>'former_passport_number' IS NOT NULL THEN
+      (jsonb_typeof(fields->'former_passport_number')='string'
+        AND upper(btrim(fields->>'former_passport_number')) ~ '^[A-Z0-9][A-Z0-9./_-]{2,63}$'
+        AND upper(btrim(fields->>'former_passport_number'))<>upper(btrim(fields->>'passport_number'))
+        AND r->'verifiedFields' ? 'former_passport_number'
+        AND jsonb_typeof(confidence#>'{former_passport_number,source_page}')='number'
+        AND confidence#>'{former_passport_number,source_page}'=r#>'{locators,former_passport_number}') IS TRUE
+    WHEN type_code='PASSPORT_COPY' THEN (r->'verifiedFields' ? 'former_passport_number') IS FALSE
+    WHEN type_code='EMIRATES_ID' THEN
+      (fields->>'issuer_country'='AE' AND r->'verifiedFields' ? 'issuer_country'
+        AND confidence#>'{issuer_country,source_page}'='1'::jsonb
+        AND r#>'{locators,issuer_country}'='1'::jsonb) IS TRUE
+    ELSE true
+  END
+$facts$;
+
+-- Bind the receipt before recording a verified verdict, as well as when
+-- consuming it. The Storage client may truncate microseconds to milliseconds.
+CREATE FUNCTION erp_private.dms_r3_review_object_matches(r jsonb, object_id uuid,
+  object_version text, object_updated_at timestamptz)
+RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = '' AS $object$
+DECLARE
+  src jsonb := r->'sourceObject';
+BEGIN
+  RETURN (jsonb_typeof(src)='object' AND src - ARRAY['id','version','lastModified']='{}'::jsonb
+    AND src->'id'=to_jsonb(object_id) AND src->'version'=to_jsonb(object_version)
+    AND src->>'lastModified' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+    AND (src->>'lastModified')::timestamptz
+      IN (object_updated_at,date_trunc('milliseconds',object_updated_at))) IS TRUE;
+EXCEPTION WHEN data_exception THEN RETURN false;
+END;
+$object$;
 
 -- A worker's status alone cannot attest a document. Check the authoritative
 -- upload, object and publication, exact job and independent actor, current
@@ -139,6 +202,7 @@ BEGIN
     AND r.raw_response_json#>>'{preparation,sourceHash}'=p_hash
     AND r.raw_response_json#>'{classification,needs_human_review}'='false'::jsonb
     AND erp_private.dms_r3_receipt_shape(v.receipt,t.type_code)
+    AND erp_private.dms_r3_review_extra_facts(t.type_code,r.extracted_fields_json,r.field_confidence_json,v.receipt)
     AND (t.type_code<>'EMIRATES_ID' OR (
       nullif(btrim(r.extracted_fields_json->>'employer'),'') IS NULL
       AND v.receipt#>>'{physicalEvidence,layout}'='emirates-id/L3-scan-unlinked'
@@ -149,12 +213,8 @@ BEGIN
         'intakeId',s.id,'resultId',r.id,'typeId',t.id,'verifierId',v.actor_id,
         'sourceHash',p_hash,'scopedEvidenceProfileRevision',c.profile_revision,
         'extractionRevision',r.raw_response_json#>>'{dmsFourFill,firstInputDigest}')
-    AND v.receipt#>>'{sourceObject,id}'=src.object_id::text
-    AND v.receipt#>>'{sourceObject,version}'=src.object_version
-    AND (v.receipt#>>'{sourceObject,lastModified}')::timestamptz
-      IN (src.object_updated_at,date_trunc('milliseconds',src.object_updated_at))
-    AND erp_private.dms_r3_fill_coverage(r.raw_response_json->'dmsFourFill',v.receipt)
-    AND (s.mime_type='application/pdf' OR v.receipt#>'{coverage,pageCount}'='1'::jsonb)
+    AND erp_private.dms_r3_review_object_matches(v.receipt,src.object_id,src.object_version,src.object_updated_at)
+    AND erp_private.dms_r3_fill_coverage(r.raw_response_json->'dmsFourFill',v.receipt,s.mime_type)
     AND (r.issue_date_suggestion IS NULL OR (v.receipt->'verifiedFields') ? 'issue_date')
     AND (r.expiry_date_suggestion IS NULL OR (v.receipt->'verifiedFields') ? 'expiry_date')
     AND (t.requires_expiry_tracking IS FALSE OR r.expiry_date_suggestion IS NOT NULL)
@@ -181,7 +241,9 @@ END;
 $gate$;
 
 REVOKE ALL ON FUNCTION erp_private.dms_r3_receipt_shape(jsonb,text),
-  erp_private.dms_r3_fill_coverage(jsonb,jsonb),
+  erp_private.dms_r3_fill_coverage(jsonb,jsonb,text),
+  erp_private.dms_r3_review_extra_facts(text,jsonb,jsonb,jsonb),
+  erp_private.dms_r3_review_object_matches(jsonb,uuid,text,timestamptz),
   erp_private.dms_r3_review_current(bigint,bigint,bigint,bigint,text)
   FROM PUBLIC,anon,authenticated,service_role;
 
@@ -195,11 +257,30 @@ DECLARE
   needle text := 'AND doc_type.requires_approval IS FALSE';
   replacement text := $replacement$AND CASE WHEN p_receipt->>'revision'='dms-intake-review/4' THEN
         erp_private.dms_r3_receipt_shape(p_receipt,doc_type.type_code)
-        AND erp_private.dms_r3_fill_coverage(result.raw_response_json->'dmsFourFill',p_receipt)
+        AND erp_private.dms_r3_review_extra_facts(doc_type.type_code,result.extracted_fields_json,
+          result.field_confidence_json,p_receipt)
         AND p_receipt @> jsonb_build_object('companyId',item.company_id,'branchId',item.branch_id,
-          'verifierId',p_actor,'intakeId',item.intake_id,'resultId',item.result_id,
+          'verifierId',p_actor,'intakeId',item.intake_id,'resultId',item.result_id,'typeId',doc_type.id,
           'scopedEvidenceProfileRevision',result.raw_response_json#>>'{dmsFourFill,profileRevision}',
           'extractionRevision',result.raw_response_json#>>'{dmsFourFill,firstInputDigest}')
+        AND EXISTS (
+          SELECT FROM public.dms_upload_sessions s
+          JOIN erp_private.f07_intake_sources src ON src.upload_session_id=s.id
+            AND src.source=erp_private.f07_intake_source_row(s) AND src.sha256=p_hash
+          JOIN storage.objects obj ON obj.bucket_id='dms-temp' AND obj.name=s.temp_storage_path
+            AND (obj.id,obj.version,obj.updated_at)=(src.object_id,src.object_version,src.object_updated_at)
+            AND obj.metadata->>'size'=s.file_size_bytes::text AND obj.metadata->>'mimetype'=s.mime_type
+          JOIN erp_private.f07_intake_analyses a ON a.upload_session_id=s.id AND a.result_id=result.id
+            AND a.job_id=result.job_id AND a.source_sha256=p_hash AND a.actor_id<>p_actor
+            AND (a.object_id,a.object_version,a.object_updated_at)=(obj.id,obj.version,obj.updated_at)
+            AND a.analysis_digest=erp_private.f07_intake_analysis_digest(result)
+          WHERE s.id=item.intake_id AND s.ai_result_id=result.id AND s.ai_job_id=result.job_id
+            AND s.discarded_at IS NULL AND s.temp_cleaned_at IS NULL AND s.is_duplicate IS FALSE
+            AND (s.expires_at IS NULL OR s.expires_at>clock_timestamp())
+            AND erp_private.dms_r3_fill_coverage(result.raw_response_json->'dmsFourFill',p_receipt,s.mime_type)
+            AND NOT erp_private.dms_intake_agent_has_officer_draft(s.id)
+            AND erp_private.dms_r3_review_object_matches(p_receipt,src.object_id,src.object_version,src.object_updated_at)
+          FOR SHARE OF src,obj,a)
         AND erp_private.dms_r3_archival_allowed(item.company_id,item.branch_id,doc_type.id,'hr')
       ELSE doc_type.requires_approval IS FALSE END$replacement$;
 BEGIN

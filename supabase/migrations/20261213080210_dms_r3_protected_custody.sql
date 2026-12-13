@@ -83,6 +83,52 @@ BEGIN
 END
 $patch$;
 
+-- An acknowledged upload can change hands while the worker is paused.
+-- Apply the same open-upload checks at recovery and at the locked finish.
+-- A lost response may still reconcile its original operation after Graph
+-- source loss. The native finish then blocks Fill as source_unavailable.
+CREATE FUNCTION erp_private.dms_r3_unclaimed_upload(s public.dms_upload_sessions)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path='' AS $fn$
+  SELECT s.intake_status IS NOT DISTINCT FROM 'uploaded' AND s.discarded_at IS NULL
+    AND s.approve_run_id IS NULL AND s.ai_job_id IS NULL AND s.ai_result_id IS NULL
+$fn$;
+REVOKE ALL ON FUNCTION erp_private.dms_r3_unclaimed_upload(public.dms_upload_sessions)
+  FROM PUBLIC,anon,authenticated,service_role;
+
+DO $patch$
+DECLARE
+  step record; body text;
+  recovery constant text:='dms_four_recover_intake(text,bigint,bigint,text,bigint,bigint,bigint,bigint)';
+  target regprocedure:=('public.'||recovery)::regprocedure;
+  inner_recovery regprocedure:=to_regprocedure('erp_private.'||recovery);
+BEGIN
+  -- The storage-only adapter delegates to the original recovery function.
+  -- Keep the public wrapper and all its authority checks intact.
+  IF inner_recovery IS NOT NULL THEN
+    IF position('result:=erp_private.dms_four_recover_intake(p_stage,p_company,p_branch,p_worker,p_control_version,p_job,p_fence,p_actor);'
+      IN pg_get_functiondef(target))=0
+    THEN RAISE EXCEPTION 'Review A18 recovery wrapper'; END IF;
+    target:=inner_recovery;
+  END IF;
+  FOR step IN SELECT * FROM (VALUES
+    (target,
+      $a$WHERE j.id = p_job AND j.effect_pending AND a.acknowledged_at IS NOT NULL$a$,
+      $a$ AND erp_private.dms_pipeline_open_intake(s,p_company,p_branch)
+    AND erp_private.dms_r3_unclaimed_upload(s)$a$),
+    ('public.dms_agent_queue_finish(text,bigint,bigint,text,bigint,bigint,bigint,text,jsonb,bigint,bigint,text,text,timestamptz)'::regprocedure,
+      $a$IF intake.id IS NULL OR NOT erp_private.dms_pipeline_open_intake(intake, p_company, p_branch)$a$,
+      $a$ OR NOT erp_private.dms_r3_unclaimed_upload(intake)$a$)
+  ) AS edits(target,anchor,guard)
+  LOOP
+    body:=pg_get_functiondef(step.target);
+    IF array_length(string_to_array(body,step.anchor),1) IS DISTINCT FROM 2
+      OR position(step.guard IN body)>0
+    THEN RAISE EXCEPTION 'Review A18 recovery dependency %',step.target; END IF;
+    EXECUTE replace(body,step.anchor,step.anchor||step.guard);
+  END LOOP;
+END
+$patch$;
+
 CREATE FUNCTION erp_private.dms_r3_protect_ack() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $fn$
 DECLARE
@@ -124,8 +170,7 @@ BEGIN
       AND o.metadata->>'size'=s.file_size_bytes::text AND o.metadata->>'mimetype'=s.mime_type
     FOR SHARE OF proof,o;
   IF NOT FOUND OR (
-    erp_private.dms_pipeline_open_intake(s,j.company_id,j.branch_id) AND s.intake_status='uploaded'
-    AND s.discarded_at IS NULL AND s.approve_run_id IS NULL AND s.ai_job_id IS NULL AND s.ai_result_id IS NULL
+    erp_private.dms_pipeline_open_intake(s,j.company_id,j.branch_id) AND erp_private.dms_r3_unclaimed_upload(s)
     AND s.uploaded_by=NEW.actor_id AND s.expires_at>clock_timestamp() AND p.retain_until>s.expires_at
     AND c.source_available AND c.intake_id IS NULL AND c.source_item->>'kind'='file'
     AND c.source_item->>'version'=c.source_version AND c.source_item->>'name'=s.original_filename

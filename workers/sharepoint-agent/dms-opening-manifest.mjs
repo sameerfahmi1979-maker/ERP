@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readConnectionConfig } from './connection.mjs';
+import { maxDmsIntakeAncestors, readConnectionConfig } from './connection.mjs';
+import { isOpeningMachineCandidate } from './dms-four-intake.mjs';
 import { bindInventory, makeInventoryGraph, scopedCursor } from './root-inventory.mjs';
 
 const hash = value => createHash('sha256').update(value, 'utf8').digest('hex');
@@ -40,7 +41,10 @@ function restore(checkpoint, binding, scope) {
     cursors.at(-1) === hash(scopedCursor(cursor, scope, terminal)) &&
     digest === hash(JSON.stringify([binding, cursor, terminal, cursors, rows])));
   for (const row of rows) {
-    check(Array.isArray(row) && row.length === 4);
+    // Older checkpoints have no format proof. Keep them in the denominator,
+    // but never infer eligibility from a hash alone.
+    check(Array.isArray(row) && (row.length === 4 ||
+      (row.length === 5 && row[2] === 'file' && typeof row[4] === 'boolean')));
     const [id, parent, kind, version] = row;
     check(sha(id) && !items.has(id) && ['folder', 'file', 'deleted', 'other'].includes(kind) &&
       (id === hash(scope.root) || kind === 'deleted' ? parent === null : sha(parent)) &&
@@ -60,6 +64,7 @@ function summarize(state, { scope, controls, generation }) {
   // Resolve only after the terminal page. A later rename, move or deletion
   // changes the disposition of descendants that did not reappear in delta.
   const locations = new Map([[root, 'inside']]);
+  const depths = new Map([[root, 1]]);
   function location(id) {
     const path = new Set();
     while (!locations.has(id)) {
@@ -73,13 +78,18 @@ function summarize(state, { scope, controls, generation }) {
       id = row[1];
     }
     const result = locations.get(id);
-    for (const ancestor of path) locations.set(ancestor, result);
+    let depth = depths.get(id);
+    for (const ancestor of [...path].reverse()) {
+      locations.set(ancestor, result);
+      if (result === 'inside') depths.set(ancestor, ++depth);
+    }
     return result;
   }
 
   const versions = [];
+  const eligible = new Set();
   const counts = { folders: 0, files: 0, deleted: 0, other: 0, reservedFiles: 0, unavailableFiles: 0, controlFiles: 0 };
-  for (const [itemHash, parent, kind, versionHash] of items.values()) {
+  for (const [itemHash, parent, kind, versionHash, supported] of items.values()) {
     if (kind === 'deleted' || kind === 'other') { counts[kind]++; continue; }
     if (kind === 'folder') { location(itemHash); counts.folders++; continue; }
     counts.files++;
@@ -87,15 +97,38 @@ function summarize(state, { scope, controls, generation }) {
     if (where === 'reserved') counts.reservedFiles++;
     else if (where === 'unavailable') counts.unavailableFiles++;
     else if (controls.has(itemHash + versionHash)) counts.controlFiles++;
-    else versions.push({ itemHash, versionHash });
+    else {
+      versions.push({ itemHash, versionHash });
+      if (supported === true && depths.get(parent) <= maxDmsIntakeAncestors) eligible.add(itemHash);
+    }
   }
   versions.sort((a, b) => a.itemHash < b.itemHash ? -1 : a.itemHash > b.itemHash ? 1 : 0);
   // Fixed-width hex pairs in byte order match SQL aggregation under COLLATE "C".
   const manifestSha256 = hash(versions.map(v => v.itemHash + v.versionHash).join(''));
+  const supportedVersions = versions.filter(v => eligible.has(v.itemHash));
   return { summary: { generation, intakeScopeSha256: scope.intakeScopeSha256,
     sourceKeySha256: hash(scope.sourceKey), exclusionsSha256: scope.exclusionsSha256,
     manifestSha256, terminalCursorSha256: cursors.at(-1), pages: cursors.length, ...counts,
-    includedFiles: versions.length }, versions };
+    includedFiles: versions.length, supportedFiles: supportedVersions.length,
+    supportedSha256: hash(supportedVersions.map(v => v.itemHash + v.versionHash).join('')) }, versions, supportedVersions };
+}
+
+// Produce p_selected for a proposed bounded cohort only. A release lead still
+// has to freeze it against the complete inventory. No metadata-only selection
+// can prove document type, readability, original bytes or filing authority.
+export function selectOpeningCohort({ summary, versions, supportedVersions }, { count = 100, exclude = [] } = {}) {
+  check(positive(count) && count <= 100 && Array.isArray(exclude) && exclude.every(sha), 'opening_cohort_invalid');
+  const validates = (rows, length, expected) => Array.isArray(rows) && rows.length === length &&
+    rows.every((row, i) => sha(row?.itemHash) && sha(row.versionHash) && (!i || rows[i - 1].itemHash < row.itemHash)) &&
+    hash(rows.map(row => row.itemHash + row.versionHash).join('')) === expected;
+  check(sha(summary?.terminalCursorSha256) && validates(versions, summary.includedFiles, summary.manifestSha256) &&
+    validates(supportedVersions, summary.supportedFiles, summary.supportedSha256), 'opening_cohort_manifest_invalid');
+  const all = new Map(versions.map(row => [row.itemHash, row.versionHash]));
+  check(supportedVersions.every(row => all.get(row.itemHash) === row.versionHash), 'opening_cohort_manifest_invalid');
+  const excluded = new Set(exclude);
+  const selected = supportedVersions.map(row => row.itemHash).filter(id => !excluded.has(id)).slice(0, count);
+  check(selected.length === count, 'opening_cohort_insufficient');
+  return selected;
 }
 
 // Observation only. Do not pass an ordinary incremental delta cursor here.
@@ -128,7 +161,7 @@ export async function buildOpeningManifest({
   guard();
   const state = restore(structuredClone(checkpoint), binding, scope);
   if (state.terminal) return summarize(state, bound);
-  const graph = makeInventoryGraph(env, { fetchImpl });
+  const graph = makeInventoryGraph(env, { fetchImpl, openingCandidate: isOpeningMachineCandidate });
   for (;;) {
     guard();
     const deadline = AbortSignal.timeout(75000);
@@ -138,7 +171,9 @@ export async function buildOpeningManifest({
     const cursorHash = hash(cursor);
     check(!state.cursors.includes(cursorHash), 'opening_cursor_repeated');
     state.cursors.push(cursorHash);
-    for (const {id, parent, kind, version} of items) state.items.set(id, [id, parent, kind, version]);
+    for (const {id, parent, kind, version, supported} of items) {
+      state.items.set(id, kind === 'file' ? [id, parent, kind, version, supported] : [id, parent, kind, version]);
+    }
     const rows = [...state.items.values()];
     const digest = hash(JSON.stringify([binding, cursor, terminal, state.cursors, rows]));
     const next = { binding, cursor, terminal, cursors: state.cursors, rows, digest };

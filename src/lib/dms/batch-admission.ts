@@ -8,6 +8,8 @@ const mimeByExtension: Readonly<Record<string, string>> = {
   pdf: "application/pdf", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png",
   tif: "image/tiff", tiff: "image/tiff", webp: "image/webp", doc: "application/msword",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  txt: "text/plain", md: "text/markdown",
   xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 const whitespace = /^[\u0009-\u000d\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*$/u;
@@ -20,6 +22,8 @@ export function effectiveDmsMime(name: string, supplied: string): string | null 
   const canonical = Object.hasOwn(mimeByExtension, extension) ? mimeByExtension[extension] : null;
   if (!canonical) return null;
   const mime = supplied.toLowerCase();
+  // Preserve the registered source MIME even when Graph treats Markdown as plain text.
+  if (extension === "md" && mime === "text/plain") return mime;
   const normalized = mime === "image/jpg" ? "image/jpeg" : mime === "image/x-tiff" ? "image/tiff" : mime;
   return !mime || mime === "application/octet-stream" || normalized === canonical ? canonical : null;
 }

@@ -27,10 +27,11 @@ const eidRelease = claimSchema.shape.release.extend({
   rulesRevision: revision, promptRevision: revision, providerId: id, providerModel: revision,
   providerRevision: z.iso.datetime({ offset: true }),
 });
+const instant = z.iso.datetime({ offset: true });
 const retainedEidRelease = eidRelease.extend({
   reviewRevision: z.literal("dms-intake-review/2"), serviceContract: z.undefined().optional(),
+  expiresAt: instant.optional(),
 });
-const instant = z.iso.datetime({ offset: true });
 const currentEidRelease = eidRelease.extend({
   reviewRevision: z.literal("dms-intake-review/3"), validFrom: instant, expiresAt: instant,
   serviceContract: z.strictObject({
@@ -45,7 +46,8 @@ const currentEidRelease = eidRelease.extend({
 // or /3 receipt and never accepts policy fields supplied by the HTTP caller.
 const machineRelease = z.strictObject({
   subjectLinkMode: z.literal("deferred"), reviewRevision: z.literal("dms-intake-review/4"),
-  validFrom: instant, expiresAt: instant,
+  // Only an explicit null on a standing claim means valid until revoked.
+  validFrom: instant, expiresAt: instant.nullable(),
   serviceContract: currentEidRelease.shape.serviceContract.extend({
     adapter: z.literal("dms-machine-verification/1"), action: z.literal("file"),
     typeCode: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/), authorization: z.literal("standing"),
@@ -71,14 +73,17 @@ function boundInput(value: unknown, claim: Claim, scope: Scope) {
 }
 
 function qualifiedType(claim: Claim, scope: Scope, release: unknown) {
-  if (retainedEidRelease.safeParse(release).success) return "EMIRATES_ID";
+  const retained = retainedEidRelease.safeParse(release);
+  if (retained.success) {
+    return retained.data.expiresAt && Date.parse(retained.data.expiresAt) <= Date.now() ? null : "EMIRATES_ID";
+  }
   const parsed = z.union([currentEidRelease, machineRelease]).safeParse(release);
   if (!parsed.success) return null;
   const { serviceContract: policy, validFrom, expiresAt } = parsed.data;
   const now = Date.now();
   if (policy.authorization === "standing" &&
       (policy.operationId !== claim.operationId || policy.fence !== claim.fence)) return null;
-  if (Date.parse(validFrom) > now || Date.parse(expiresAt) <= now ||
+  if (Date.parse(validFrom) > now || (expiresAt !== null && Date.parse(expiresAt) <= now) ||
       policy.companyId !== scope.companyId || policy.branchId !== scope.branchId ||
       policy.worker !== scope.serviceId || policy.controlVersion !== scope.controlVersion ||
       policy.runId !== scope.runId || policy.profileRevision !== claim.profileRevision ||

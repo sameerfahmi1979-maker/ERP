@@ -6,6 +6,10 @@ const {join} = require('node:path');
 const {PGlite} = require('@electric-sql/pglite');
 
 const migration = readFileSync(join(__dirname,'../migrations/20261213081000_dms_standing_worker_notices.sql'),'utf8');
+// Load the actual ERP target so drift in its branch/legacy gates fails the fixture.
+const inbox = readFileSync(join(__dirname,'../migrations/20261123100933_erp_communications_notifications_v1.sql'),'utf8')
+ .match(/create function erp_private\.notification_erp_target\([\s\S]*?end \$\$;/i)?.[0];
+assert.ok(inbox, 'Missing F10 target definition');
 const op = '00000000-0000-4000-8000-000000000101';
 const uid = '00000000-0000-4000-8000-000000000102';
 const batch = '00000000-0000-4000-8000-000000000103';
@@ -35,7 +39,16 @@ const schema = `
  CREATE TABLE public.dms_document_events(id bigint,document_id bigint,event_type text,performed_by bigint,metadata_json jsonb);
  CREATE TABLE erp_private.notification_events(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,event_key text UNIQUE,
    source_table text,source_id bigint,event_type text,actor_id bigint,source_snapshot jsonb,resolved_at timestamptz);
- CREATE TABLE erp_private.notification_event_recipients(event_id bigint,profile_id bigint,PRIMARY KEY(event_id,profile_id));
+ CREATE TABLE erp_private.notification_event_recipients(event_id bigint,profile_id bigint,
+   notification_id bigint,state text,PRIMARY KEY(event_id,profile_id));
+ CREATE TABLE public.erp_notifications(id bigint PRIMARY KEY,recipient_user_id bigint,deleted_at timestamptz,
+   channel_in_app boolean,status text,scheduled_for timestamptz,metadata_json jsonb,source_module text,
+   source_entity_type text,source_entity_id bigint,notification_type text,channel_email boolean);
+ CREATE FUNCTION public.current_user_profile_id() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT 11::bigint $$;
+ CREATE FUNCTION public.current_user_has_permission(text) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT false $$;
+ CREATE FUNCTION public.f10_notification_target(text,bigint) RETURNS text LANGUAGE sql STABLE AS $$
+   SELECT CASE WHEN $1='dms_documents' THEN '/dms/documents/record/'||$2 END $$;
+ ${inbox}
  CREATE TABLE public.user_profiles(id bigint,status text,must_change_password boolean,auth_user_id uuid);
  CREATE TABLE auth.users(id uuid,deleted_at timestamptz,banned_until timestamptz);
  CREATE FUNCTION erp_private.dms_standing_notice_grants(bigint,bigint,bigint,text) RETURNS boolean LANGUAGE sql STABLE AS $$
@@ -95,8 +108,22 @@ async function main(){
   await db.exec(renewal);
   assert.equal(await value('(SELECT count(*) FROM erp_private.notification_events)'),2);
   assert.equal(await value('(SELECT count(*) FROM erp_private.notification_event_recipients WHERE profile_id=11)'),2);
+  await db.exec(`
+   INSERT INTO public.erp_notifications
+   SELECT e.id,11,NULL,true,'unread',now(),jsonb_build_object('operation_id',e.source_snapshot->>'operation_id',
+     'f10_event_id',e.id),'DMS','dms_documents',9,e.event_type,false FROM erp_private.notification_events e;
+   UPDATE erp_private.notification_event_recipients SET notification_id=event_id,state='created';
+  `);
   for(const [kind,source] of [['numbered_filing',101],['br1_renewal',102]]){
    const id=await value('(SELECT id FROM erp_private.notification_events WHERE source_id='+source+')');
+   const target='erp_private.notification_erp_target('+id+',11)';
+   assert.equal((await value(target)).path,'/dms/documents/record/9');
+   assert.equal(await value('erp_private.notification_erp_target('+id+',12)'),null);
+   for(const [field,mutated,original] of [['channel_email','true','false'],['source_entity_id','8','9']]){
+    await db.exec('UPDATE public.erp_notifications SET '+field+'='+mutated+' WHERE id='+id);
+    assert.equal(await value(target),null);
+    await db.exec('UPDATE public.erp_notifications SET '+field+'='+original+' WHERE id='+id);
+   }
    const lookup='public.f10_'+kind+'_notification_recipient';
    const lock='erp_private.lock_'+kind+'_notification_recipient';
    assert.equal(await value(lookup+'(999,11)'),true);
@@ -106,6 +133,7 @@ async function main(){
    assert.equal(await value(lookup+'('+id+',12)'),false);
    for(const rule of ['scope','subject']){
     await db.exec("SET test."+rule+"='denied'");
+    assert.equal(await value(target),null);
     assert.equal(await value(lookup+'('+id+',11)'),false);
     assert.equal(await value(lock+'('+id+',11)'),false);
     await db.exec("SET test."+rule+"='granted'");
@@ -117,6 +145,15 @@ async function main(){
    assert.equal(await value(lookup+'('+id+',11)'),false);
    await db.exec('UPDATE erp_private.dms_standing_worker_policies SET enabled=true,revoked_at=NULL');
   }
+  // A valid legacy selector still requires the global notification permission.
+  await db.exec(`
+   INSERT INTO erp_private.notification_events(id,event_key,source_table,event_type,source_snapshot)
+    OVERRIDING SYSTEM VALUE VALUES(999,'legacy','dms_document_events','dms_numbered_filing_committed','{}');
+   INSERT INTO erp_private.notification_event_recipients VALUES(999,11,999,'created');
+   INSERT INTO public.erp_notifications VALUES(999,11,NULL,true,'unread',now(),'{"f10_event_id":999}',
+    'DMS','dms_documents',9,'dms_numbered_filing_committed',false);
+  `);
+  assert.equal(await value('erp_private.notification_erp_target(999,11)'),null);
   await db.exec("UPDATE erp_private.notification_events SET source_snapshot=source_snapshot||'{\"leaked\":true}'::jsonb");
   await db.exec("UPDATE erp_private.dms_four_filing_actions SET state='leased'");
   await assert.rejects(db.exec(complete),err=>err.code==='PT409');

@@ -49,14 +49,14 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'package-lock.json':'288a5b2be355c28e7e75f9aa583c1544242fd7943c65cd54ebdfdaf77c6b2a6b',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
- // Verify full digital page coverage using the existing offline PDF.js parser and Node SHA-256.
- 'src/lib/dms/file-content-extractor.ts':'e42f260e0855668aa342ce0cc1f2146a2f8c96d4c021b0e498e29963f7c5f698',
+ // Strict 16-page worker rendering, complete Office/text evidence and bounded intake validation.
+ 'src/lib/dms/file-content-extractor.ts':'9a5c859a5ea4c956b50065360166c2977355682fe34db65ce8d894f0b8d3d559',
  'src/lib/performance/trace.ts':'37e2ba32ae0a94f50b057a12e8bd7d03d482e741f1afa914d58673fcb3865ef6',
- 'src/lib/dms/pdf-to-images.ts':'7e834867a34a3ab93383db987636409bd599874b2f7c3715721eb82117d4f78e',
+ 'src/lib/dms/pdf-to-images.ts':'23f75b1dc073c79d84ef16fff590a84e483c5a19949bb04a9d0172f42a7c0f72',
  'src/lib/dms/pdf-text-quality.ts':'82c743f7785ab87c9a839044f46765d531bebbb75b3167fb10b8606d7438f737',
  'src/lib/logger.ts':'e7d552f81142e3bf6449694b8c14293c4353c0564e2f6c3697824e50a5226067',
  'src/lib/log-context.ts':'8b90e656f51f09d1342febe516ecce239a5f2b3f208da549962cdfd8b464f803',
- 'tooling/dms/validate-intake.cjs':'d524803ef5049bf600ca16e37ef74229b7dd494792df677326a1e7765f1764c6'
+ 'tooling/dms/validate-intake.cjs':'1009a3b13975b84c5199dc84c3f0f2e1feb26e6931460c05ba1f2857c4d026e2'
 };
 // Reviewed npm 10.9.9 graph with the patched ExcelJS archive reader (unzipper 0.12.5).
 export const LOCK_GRAPH_SHA='69a89fcb1dcdd68e54cb347ae9789becdcf15838722c1f97acfdcf92d0938b5d';

@@ -127,7 +127,7 @@ async function boundedJson(response, limit) {
   } finally { reader.releaseLock(); }
 }
 
-export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}={}) {
+export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now,openingCandidate}={}) {
   let cached=null;
   async function fetchJson(url, init, type, limit, assertCurrent) {
     let response;
@@ -165,9 +165,10 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
   }
   return {
     async page(s,signal,assertCurrent) {
+      const itemBase=graphOrigin+'/v1.0/drives/'+s.drive+'/items/';
+      const url=s.cursor===null ? itemBase+s.root+'/delta?$select='+selection : scopedCursor(s.cursor,s);
       const token=await getToken(s,signal,assertCurrent);
       const headers={Authorization:'Bearer '+token,Prefer:'odata.maxpagesize=200'};
-      const itemBase=graphOrigin+'/v1.0/drives/'+s.drive+'/items/';
       // Reverify the exact container and three direct-folder pins before publishing another page.
       for(const key of ['root','pilot','index','catalog']) {
         const row=await fetchJson(itemBase+s[key]+'?$select=id,name,folder,file,remoteItem,package,deleted,parentReference,sharepointIds',
@@ -180,7 +181,6 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
           (key!=='root'||row.name==='Human Resources') && (key!=='index'||row.name?.toLowerCase()==='_agentindex') &&
           (key!=='catalog'||row.name?.toLowerCase()==='_document_catalog'),'source_folder_mismatch');
       }
-      const url=s.cursor===null ? itemBase+s.root+'/delta?$select='+selection : scopedCursor(s.cursor,s);
       const page=await fetchJson(url,{method:'GET',headers,signal},'graph',4194304,assertCurrent);
       const next=page['@odata.nextLink'],final=page['@odata.deltaLink'];
       const terminal=final!=null;
@@ -191,6 +191,7 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
       const latest=new Map();
       for(const item of page.value) {
         const row=toRow(item,s);
+        if (openingCandidate && row.kind==='file') row.supported=openingCandidate(item,s.root)===true;
         latest.set(row.id,row);
       }
       return {cursor,terminal,items:[...latest.values()]};
@@ -200,20 +201,32 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now}
 
 export async function inventoryTick({db,graph,env,signal,makeLease=randomUUID,assertCurrent}) {
   if(signal.aborted) return {state:'stopping'};
-  assertCurrent?.();
+  // A denied dispatch invalidates this lease even if the next check would pass.
+  let revoked=false;
+  function checkPermit() {
+    try {
+      const active=assertCurrent?.();
+      requireThat(active===undefined || active===true,'inventory_permit_expired');
+    } catch(error) {
+      revoked=true;
+      throw error;
+    }
+  }
+  checkPermit();
   const lease=makeLease();
   const read=await db('claim',lease);
   if(read.state!=='claimed') return {state:read.state};
   try {
     const scope=bindInventory(read,env);
-    const page=await graph.page(scope,AbortSignal.any([signal,AbortSignal.timeout(75000)]),assertCurrent);
+    const page=await graph.page(scope,AbortSignal.any([signal,AbortSignal.timeout(75000)]),checkPermit);
     if(signal.aborted) return {state:'stopping'};
-    assertCurrent?.();
+    checkPermit();
     const ack=await db('page',lease,scope.revision,page);
     return {state:ack.state,terminal:ack.terminal===true,items:page.items.length};
   } catch (error) {
     if(signal.aborted) return {state:'stopping'};
-    assertCurrent?.();
+    if(revoked) throw error;
+    checkPermit();
     const code=error instanceof ObservationError ? error.message : 'inventory_operation_unconfirmed';
     // On an uncertain commit the old revision and lease cannot affect the winner.
     const reset=code==='graph_http_410' && read.cursor!==null;

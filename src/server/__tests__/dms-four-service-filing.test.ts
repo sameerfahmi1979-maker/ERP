@@ -104,14 +104,33 @@ describe("fenced Review service filing", () => {
     },
   };
 
-  it("files a verified restricted generic document without Quality or a person link", async () => {
-    take.mockResolvedValueOnce(ok({ ...claim, release: machine }));
+  it.each([machine.expiresAt, null])("files a verified restricted generic document without Quality or a person link, expiry %s", async expiresAt => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, expiresAt } }));
     const generic = { ...snapshot, type: { ...snapshot.type, type_code: "OTHER", default_confidentiality: "internal" } };
     mock.approve.mockReset().mockResolvedValueOnce({ success: false, prepared: { ...prepared, snapshot: generic } })
       .mockResolvedValue({ success: true, data: native });
     expect(await run()).toEqual({ status: "filed" });
     expect(mock.approve).toHaveBeenLastCalledWith({ ...request, prepared: generic }, operationId, 4, "OTHER");
     expect(ack).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ expiresAt: undefined }, { expiresAt: "infinity" }, { expiresAt: machine.validFrom },
+    { expiresAt: null, validFrom: "2099-01-01T00:00:00Z" }])(
+    "holds a standing claim with missing, malformed or inactive validity %#", async patch => {
+      take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, ...patch } }));
+      expect(await run()).toEqual({ status: "held" });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    });
+
+  it("requires current confirmation even for a standing policy without expiry", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, expiresAt: null } }));
+    confirm.mockResolvedValueOnce({ data: null, error: { code: "42501" } });
+    readReceipt.mockReset().mockResolvedValue(ok(null));
+    expect(await run()).toEqual({ status: "denied" });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(mock.approve).not.toHaveBeenCalled();
+    expect(ack).not.toHaveBeenCalled();
   });
 
   it.each([{ batchId: null }, { evidenceDigest: "" }, { fence: 7 }, { operationId: scope.runId },
@@ -164,7 +183,7 @@ describe("fenced Review service filing", () => {
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
-  it.each([{ expiresAt: "2020-01-01T00:00:00Z" }, { validFrom: "2099-01-01T00:00:00Z" },
+  it.each([{ expiresAt: null }, { expiresAt: "2020-01-01T00:00:00Z" }, { validFrom: "2099-01-01T00:00:00Z" },
     { reviewRevision: "dms-intake-review/2" }, { serviceContract: null }])(
     "blocks expired, downgraded or incomplete service authority %#", async patch => {
       take.mockResolvedValue(ok({ ...claim, release: { ...qualified, ...patch } }));
@@ -218,6 +237,7 @@ describe("fenced Review service filing", () => {
 
   it.each([
     { reviewRevision: INTAKE_AGENT_REVIEW_REVISION }, { reviewRevision: undefined },
+    { expiresAt: null }, { expiresAt: "2020-01-01T00:00:00Z" },
     { variant: "unknown" }, { variant: undefined }, { rulesRevision: " " }, { promptRevision: null },
     { evaluationId: 0 }, { datasetId: null }, { datasetRevision: 0 }, { schemaHash: "bad" },
     { profileRulesHash: null }, { providerId: 0 }, { providerRevision: "unverified" }, { providerModel: "" },

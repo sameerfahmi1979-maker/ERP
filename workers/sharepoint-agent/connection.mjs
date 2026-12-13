@@ -5,6 +5,64 @@ const microsoftGraphOrigin = 'https://graph.microsoft.com';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const supportedMime = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+const officeParts = new Map([
+  ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', ['docx', 'word/document.xml']],
+  ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ['xlsx', 'xl/workbook.xml']],
+  ['application/vnd.openxmlformats-officedocument.presentationml.presentation', ['pptx', 'ppt/presentation.xml']],
+]);
+
+export function isMachineDocument(name, mime) {
+  if (typeof name !== 'string') return false;
+  if (mime === 'text/plain') return /\.(?:txt|md)$/i.test(name);
+  if (mime === 'text/markdown') return /\.md$/i.test(name);
+  const part = officeParts.get(mime);
+  return Boolean(part && name.toLowerCase().endsWith('.' + part[0]));
+}
+
+// A bounded signature check before transfer. Never inflate or render Office
+// content here. The isolated ERP parser still has to prove the full structure.
+export function matchesMachineDocument(bytes, mime) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxDmsIntakeBytes) return false;
+  if (mime === 'text/plain' || mime === 'text/markdown') {
+    if (bytes.subarray(0, 1024).includes('%PDF-')) return false;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let start = 0;
+    for (let page = 0; page < 1000; page++) {
+      const stop = bytes.indexOf(12, start);
+      let text;
+      try { text = decoder.decode(bytes.subarray(start, stop < 0 ? bytes.length : stop)); }
+      catch { return false; }
+      if (!text.trim() || /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufffd]/u.test(text)) return false;
+      if (stop < 0) return true;
+      start = stop + 1;
+    }
+    return false;
+  }
+  const part = officeParts.get(mime);
+  if (!part || bytes.length < 22 || bytes.readUInt32LE(0) !== 0x04034b50) return false;
+  let end = bytes.length - 22;
+  const minimum = Math.max(0, end - 65535);
+  while (end >= minimum && (bytes.readUInt32LE(end) !== 0x06054b50 ||
+      end + 22 + bytes.readUInt16LE(end + 20) !== bytes.length)) end--;
+  if (end < minimum || bytes.readUInt32LE(end + 4) !== 0) return false;
+  const count = bytes.readUInt16LE(end + 10);
+  let offset = bytes.readUInt32LE(end + 16);
+  if (count < 2 || count > 10000 || count !== bytes.readUInt16LE(end + 8) ||
+      offset + bytes.readUInt32LE(end + 12) !== end) return false;
+  const names = new Set();
+  for (let i = 0; i < count; i++) {
+    if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50 ||
+        (bytes.readUInt16LE(offset + 8) & 1) !== 0) return false;
+    const start = offset + 46;
+    const stop = start + bytes.readUInt16LE(offset + 28);
+    offset = stop + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32);
+    if (offset > end) return false;
+    const name = bytes.toString('utf8', start, stop);
+    if (!name || names.has(name) || /(?:vbaProject\.bin|ActiveX|embeddings\/)/i.test(name)) return false;
+    names.add(name);
+  }
+  return offset === end && names.has('[Content_Types].xml') && names.has(part[1]);
+}
 const maxApprovedBytes = 3 * 1024 * 1024;
 export const maxDmsIntakeBytes = 50 * 1024 * 1024;
 // Match the gateway's discovery schema only on the release-bound folder feed.
@@ -241,6 +299,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   checkIntakeScope(config, scopedDelta || (fourWorkerIntake && !fixtureOrigin));
   const hrRoot = config.intakeScope === 'hr_root';
   const fullTree = scopedDelta && hrRoot;
+  const acceptsOriginal = (name, mime) => supportedMime.has(mime) ||
+    (fullTree && config.machineIntake === true && isMachineDocument(name, mime));
   const ancestryLimit = fullTree ? maxDmsIntakeAncestors : 32;
   if (scopedDelta && hrRoot && (typeof config.isRegisteredControlVersion !== 'function' ||
       !Array.isArray(config.registeredControlVersions))) throw new ConnectionError('source_exclusion_registry_required');
@@ -652,7 +712,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     const deadline = AbortSignal.timeout(45_000);
     const signal = shutdown ? AbortSignal.any([shutdown, deadline]) : deadline;
     const item = await readItem(id, signal);
-    if ((config.machineIntake ? !supportedMime.has(item?.file?.mimeType) : item?.file?.mimeType !== 'application/pdf') ||
+    if ((config.machineIntake ? !acceptsOriginal(item?.name, item?.file?.mimeType) : item?.file?.mimeType !== 'application/pdf') ||
         item.folder || item.remoteItem || item.package) return null;
     const ancestors = await resolveAncestry(item, new Map(), signal, true);
     if (!ancestors?.includes(rootId)) return null;
@@ -827,7 +887,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
           record.ancestors.at(-1) !== config.sourceId || record.ancestors.some(ancestor => reserved.has(ancestor)))) ||
         typeof version !== 'string' || !/^[ce]:[^\u0000-\u001f\u007f]{1,510}$/u.test(version) ||
         typeof etag !== 'string' || !etag.trim() || etag === '*' || etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(etag) ||
-        !supportedMime.has(mime) || !Number.isSafeInteger(size) || size < 1 || size > reconciliationLimit) {
+        !acceptsOriginal(record.name, mime) || !Number.isSafeInteger(size) || size < 1 || size > reconciliationLimit) {
       throw new ConnectionError('reconciliation_file_binding_invalid');
     }
     const deepSource = fullTree && record.ancestors.length > 32;
@@ -836,7 +896,7 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
 
     async function readBoundFile() {
       const item = await readItem(id, signal);
-      if (item?.file?.mimeType !== mime || item.folder || item.remoteItem || item.package ||
+      if (item?.file?.mimeType !== mime || !acceptsOriginal(item.name, mime) || item.folder || item.remoteItem || item.package ||
           item.eTag !== etag || item.size !== size) return null;
       const ancestors = await resolveAncestry(item, new Map(), signal, true);
       if (!ancestors?.includes(folderId) || (hrRoot && (ancestors.length !== record.ancestors.length ||
@@ -855,7 +915,8 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     }
     const signature = imageSignatures.get(mime);
     const matchesSignature = signature ? bytes.subarray(0, signature.length).equals(signature)
-      : /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) && bytes.subarray(-8192).includes('%%EOF');
+      : mime === 'application/pdf' ? /%PDF-\d\.\d/.test(bytes.subarray(0, 1024).toString('latin1')) && bytes.subarray(-8192).includes('%%EOF')
+      : matchesMachineDocument(bytes, mime);
     if (!matchesSignature) throw new ConnectionError('reconciliation_file_signature_invalid');
     return { name: first.name, bytes };
   }

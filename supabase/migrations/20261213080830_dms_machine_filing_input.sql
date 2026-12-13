@@ -108,7 +108,11 @@ BEGIN
     'owningCompanyId',a.company_id,'owningBranchId',a.branch_id,
     'metadataValues',metadata,'tagIds',tags,'links','[]'::jsonb,'allowDuplicate',false);
   PERFORM erp_private.validate_ai_approval_request(request,false);
-  PERFORM erp_private.ai_approval_metadata(request);
+  -- Apply the same configured constraints as the native completion trigger
+  -- before claiming a slot. Parsing alone misses patterns, options and ranges.
+  PERFORM erp_private.f07_validate_metadata_value(
+    (item.value->>'definition_id')::bigint,item.value-'definition_id')
+  FROM jsonb_array_elements(erp_private.ai_approval_metadata(request)) AS item(value);
   RETURN request;
 EXCEPTION WHEN no_data_found OR too_many_rows OR data_exception OR foreign_key_violation THEN RETURN NULL;
 END;

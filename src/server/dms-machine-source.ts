@@ -2,10 +2,10 @@ import "server-only";
 import { createHash } from "node:crypto";
 import { BATCH_MAX_BYTES } from "@/lib/dms/batch-admission";
 import type { ExtractedContent } from "@/lib/dms/file-content-extractor";
-import { loadLocalPdf, verifyDigitalPdfText } from "@/lib/dms/pdf-to-images";
+import { COMPLETE_PDF_MAX_PAGES, loadLocalPdf, verifyDigitalPdfText } from "@/lib/dms/pdf-to-images";
+import { readMachineText } from "@/lib/dms/machine-text";
 import { readIndependentScanPages } from "./dms-labelled-scan";
 
-const maxPages = 16;
 const maxPixels = 25_000_000;
 const comparable = (value: string) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
 const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(text);
@@ -23,6 +23,16 @@ export async function readMachineSourcePages(
       createHash("sha256").update(bytes).digest("hex") !== sourceHash) return;
   let task: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
   try {
+    if (content.documentTextCoverage) {
+      const pin = content.documentTextCoverage;
+      if (pin.method !== content.method || content.images.length || content.pdfTextCoverage ||
+          pin.sourceSha256 !== sourceHash || content.pageCount !== pin.originalPages ||
+          pin.processedPages !== pin.originalPages) return;
+      const source = await readMachineText(bytes, pin.method, signal);
+      if (signal.aborted || !source || source.text !== content.text || source.pages.length !== content.pageCount ||
+          source.documentTextCoverage.textSha256 !== pin.textSha256) return;
+      return source.pages;
+    }
     if (content.method === "image-direct") {
       const image = content.images[0];
       if (content.images.length !== 1 || (content.pageCount ?? 1) !== 1 || content.text ||
@@ -34,7 +44,7 @@ export async function readMachineSourcePages(
     const digital = content.method === "pdf-text-layer";
     const count = content.pageCount;
     if ((!digital && content.method !== "pdf-rendered-images") || !count || !Number.isSafeInteger(count) ||
-        count < 1 || count > maxPages || (digital ? content.images.length !== 0 : content.images.length !== count)) return;
+        count < 1 || count > COMPLETE_PDF_MAX_PAGES || (digital ? content.images.length !== 0 : content.images.length !== count)) return;
     if (digital) {
       const proof = await verifyDigitalPdfText(bytes, content.text, count);
       if (signal.aborted || proof?.sourceSha256 !== sourceHash || proof.originalPages !== count ||

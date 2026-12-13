@@ -535,7 +535,7 @@ export async function runDmsFourWorker({ mode, env, signal, report }) {
   const machine = config.auth === 'machine-v1';
   const pilot = machine && config.identity.agent !== 'intake' ? undefined : createDmsPilotClient(config.credentials, {
     shutdown: signal, erpOrigin: config.endpoint.origin, storageOrigin,
-    fourWorkerIntake: config.identity.agent === 'intake',
+    fourWorkerIntake: config.identity.agent === 'intake', machineIntake: machine,
     allowCanonicalLiveOrigins: config.allowCanonicalLiveOrigins,
   });
   let handler;

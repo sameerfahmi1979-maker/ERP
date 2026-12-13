@@ -13,7 +13,8 @@
  * Never throws — callers must handle the empty case gracefully.
  */
 
-import { convertPdfPagesToImages, isPdfTextEmpty, verifyDigitalPdfText, type DigitalPdfTextCoverage } from "./pdf-to-images";
+import { COMPLETE_PDF_MAX_PAGES, convertPdfPagesToImages, isPdfTextEmpty, verifyDigitalPdfText, type DigitalPdfTextCoverage } from "./pdf-to-images";
+import type { DocumentTextCoverage } from "./machine-text";
 import { logger } from "@/lib/logger";
 import { pdfTextNeedsVisualOcr } from "./pdf-text-quality";
 import { traceSpan } from '@/lib/performance/trace';
@@ -39,6 +40,8 @@ export interface ExtractedContent {
   pageCount?: number;
   /** Available only for a fully verified local text layer. */
   pdfTextCoverage?: DigitalPdfTextCoverage;
+  /** Strict local extraction from a complete Office or UTF-8 original. */
+  documentTextCoverage?: DocumentTextCoverage;
   /** Opt-in embedded PDF text for a caller verifying specific printed labels. */
   pdfEmbeddedText?: string;
 }
@@ -137,7 +140,8 @@ export interface ExtractFileContentOptions {
   skipPdfPageRendering?: boolean;
   /** Require independent per-page verification before automated worker review. */
   verifyPdfTextCoverage?: boolean;
-  /** Autonomous Review may use the printed pages when native text is incomplete. */
+  /** Require complete machine evidence. PDFs may fall back to full rendered pages.
+   * Office and text originals use the bounded reader rather than preview extraction. */
   requireCompletePdfText?: boolean;
   /** Explicit user request to ignore the embedded layer and read page images. */
   forcePdfVision?: boolean;
@@ -158,6 +162,20 @@ export async function extractFileContent(
 ): Promise<ExtractedContent> {
   const mime = normalizeMime(mimeType);
 
+  if (options?.requireCompletePdfText && !PDF_MIMES.has(mime) && !VISION_IMAGE_MIMES.has(mime)) {
+    try {
+      const { machineTextMethod, readMachineText } = await import("./machine-text");
+      const method = machineTextMethod(mime);
+      if (!method) return { ...EMPTY, method: "unsupported-machine-format" };
+      const result = await readMachineText(buffer, method);
+      if (!result) return { ...EMPTY, method: "document-incomplete" };
+      return { text: result.text, images: [], hasContent: true, method,
+        pageCount: result.pages.length, documentTextCoverage: result.documentTextCoverage };
+    } catch {
+      return { ...EMPTY, method: "document-incomplete" };
+    }
+  }
+
   // ── PDF ──────────────────────────────────────────────────────────────────
   if (PDF_MIMES.has(mime)) {
     // Try text layer first
@@ -174,6 +192,9 @@ export async function extractFileContent(
       } catch { /* fall through to image conversion */ }
     }
 
+    if (options?.requireCompletePdfText && pageCount && pageCount > COMPLETE_PDF_MAX_PAGES) {
+      return { ...EMPTY, method: "pdf-incomplete", pageCount };
+    }
     const pdfTextRejected = !!options?.forcePdfVision || pdfTextNeedsVisualOcr(text);
     const retainedText = options?.retainPdfTextForVerification && text
       ? { pdfEmbeddedText: text.slice(0, 100_000) }
@@ -188,7 +209,7 @@ export async function extractFileContent(
       }
       // A mixed PDF can look digital while omitting entire scanned pages.
       // Never give a worker a partial transcription or sample of a larger file.
-      if (!pageCount || pageCount > 4 || text.length > 48_000) return { ...EMPTY, method: "pdf-incomplete" };
+      if (!pageCount || text.length > 48_000) return { ...EMPTY, method: "pdf-incomplete" };
     }
 
     // No text layer — scanned PDF.
@@ -198,7 +219,7 @@ export async function extractFileContent(
 
     // Render pages to images for vision
     const pages = await traceSpan('dms.pdf.render', () => options?.requireCompletePdfText
-      ? convertPdfPagesToImages(buffer, 4, { requireCompletePages: true })
+      ? convertPdfPagesToImages(buffer, COMPLETE_PDF_MAX_PAGES, { requireCompletePages: true })
       : convertPdfPagesToImages(buffer, 4));
     if (options?.requireCompletePdfText && (!pages.length || pages.length !== pages[0].totalPages ||
         (pageCount && pageCount !== pages.length))) return { ...EMPTY, method: "pdf-incomplete" };

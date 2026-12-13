@@ -25,8 +25,11 @@ export interface PdfPageImage {
 /** Scale factor for rendering — 3.0 gives ~216 DPI for sharper small-print (IDs, stamps). */
 const RENDER_SCALE = 3.0;
 
-/** Max pages to convert per call (keep AI payload small). */
+/** Interactive previews may sample pages. The machine reader must see every page. */
 const DEFAULT_MAX_PAGES = 4;
+export const COMPLETE_PDF_MAX_PAGES = 16;
+const SOURCE_IMAGE_PIXEL_LIMIT = 40_000_000;
+const MAX_ENCODED_LENGTH = 16 * 1024 * 1024;
 const VERIFICATION_TEXT_LIMIT = 100_000;
 const VERIFICATION_ITEM_LIMIT = 20_000;
 const VERIFICATION_PIXEL_LIMIT = 25_000_000;
@@ -65,7 +68,7 @@ export async function verifyDigitalPdfText(
   if (!Number.isSafeInteger(pageCount) || pageCount < 1 || !text.trim() || text.length > 48_000) return;
   let loadingTask: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
   try {
-    loadingTask = await loadLocalPdf(buffer, true);
+    loadingTask = await loadLocalPdf(buffer, true, SOURCE_IMAGE_PIXEL_LIMIT);
     const pdf = await loadingTask.promise;
     if (pdf.numPages !== pageCount || pdf.isPureXfa) return;
     const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -174,51 +177,63 @@ export async function readSinglePdfPageForVerification(buffer: Buffer): Promise<
   }
 }
 
-/**
- * Converts the first N pages of a PDF buffer to PNG images.
- * Returns an empty array on failure (callers must handle gracefully).
- */
+/** Detect a uniformly blank scan before sending anything to the provider.
+ * Visible variation alone cannot establish readability. OCR must still verify each page. */
+function hasVisibleContent(pixels: Buffer, pixelCount: number): boolean {
+  if (pixels.length !== pixelCount * 4) return false;
+  const first = pixels.readUInt32LE(0);
+  for (let i = 4; i < pixels.length; i += 4) {
+    if (pixels.readUInt32LE(i) !== first) return true;
+  }
+  return false;
+}
+
+/** Returns a preview, or all original pages in order for strict verification.
+ * A strict result is empty whenever any page cannot be rendered. */
 export async function convertPdfPagesToImages(
   buffer: Buffer,
-  maxPages: number = DEFAULT_MAX_PAGES,
+  maxPages?: number,
   options?: { requireSinglePage?: boolean; requireCompletePages?: boolean },
 ): Promise<PdfPageImage[]> {
   let loadingTask: Awaited<ReturnType<typeof loadLocalPdf>> | undefined;
+  const strict = options?.requireSinglePage === true || options?.requireCompletePages === true;
+  const limit = maxPages ?? (strict ? COMPLETE_PDF_MAX_PAGES : DEFAULT_MAX_PAGES);
+  if (!Number.isSafeInteger(limit) || limit < 1 || (strict && buffer.length > 50 * 1024 * 1024)) return [];
   try {
     const { createCanvas } = await import("@napi-rs/canvas");
-    const strict = options?.requireSinglePage === true || options?.requireCompletePages === true;
-    loadingTask = await loadLocalPdf(buffer, strict);
+    loadingTask = await loadLocalPdf(buffer, strict, strict ? SOURCE_IMAGE_PIXEL_LIMIT : undefined);
 
     const pdf = await loadingTask.promise;
     if (options?.requireSinglePage && pdf.numPages !== 1) return [];
-    if (options?.requireCompletePages && (pdf.numPages < 1 || pdf.numPages > Math.min(maxPages, DEFAULT_MAX_PAGES))) return [];
-    const numPages = Math.min(pdf.numPages, maxPages);
+    if (strict && (pdf.isPureXfa || pdf.numPages < 1 || pdf.numPages > Math.min(limit, COMPLETE_PDF_MAX_PAGES))) return [];
+    const numPages = Math.min(pdf.numPages, limit);
     const images: PdfPageImage[] = [];
     let encodedLength = 0;
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       try {
         const page = await pdf.getPage(pageNum);
+        // Preserve PDF.js's intrinsic page rotation, including quarter-turn scans.
         const viewport = page.getViewport({ scale: RENDER_SCALE });
         const width = Math.ceil(viewport.width);
         const height = Math.ceil(viewport.height);
-        if (strict && (!Number.isFinite(width * height) || width < 1 || height < 1
+        if (strict && (page.pageNumber !== pageNum || !Number.isSafeInteger(width * height) || width < 1 || height < 1
           || width * height > VERIFICATION_PIXEL_LIMIT)) return [];
 
         const canvas = createCanvas(width, height);
-        // pdfjs-dist v6 RenderParameters requires `canvas` (the element itself)
-        const renderTask = page.render({
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          canvas: canvas as any,
-          viewport,
-        });
-
-        await renderTask.promise;
-        page.cleanup();
-
-        const pngBuffer = canvas.toBuffer("image/png");
+        let pngBuffer: Buffer;
+        try {
+          await page.render({ canvas: canvas as unknown as HTMLCanvasElement, viewport }).promise;
+          if (strict && !hasVisibleContent(canvas.data(), width * height)) return [];
+          pngBuffer = canvas.toBuffer("image/png");
+        } finally {
+          page.cleanup();
+          // Release the native surface before allocating the next page.
+          canvas.width = 1;
+          canvas.height = 1;
+        }
         encodedLength += Math.ceil(pngBuffer.byteLength / 3) * 4;
-        if (options?.requireCompletePages && encodedLength > 16 * 1024 * 1024) return [];
+        if (strict && encodedLength > MAX_ENCODED_LENGTH) return [];
         images.push({
           fileName: `page-${pageNum}.png`,
           base64: pngBuffer.toString("base64"),
@@ -227,13 +242,15 @@ export async function convertPdfPagesToImages(
           totalPages: pdf.numPages,
         });
       } catch (pageErr) {
-        // Skip individual bad pages rather than failing the whole document
+        if (strict) return [];
+        // Only previews can skip individual bad pages.
         logger.warn(`[pdf-to-images] Failed to render page ${pageNum}:`, pageErr);
       }
     }
 
-    return options?.requireCompletePages && images.length !== pdf.numPages ? [] : images;
+    return strict && images.length !== pdf.numPages ? [] : images;
   } catch (err) {
+    if (strict) return [];
     logger.error("[pdf-to-images] PDF rendering failed:", err);
     return [];
   } finally {

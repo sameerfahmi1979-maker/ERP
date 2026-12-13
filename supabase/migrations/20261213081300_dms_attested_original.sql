@@ -23,6 +23,9 @@ BEGIN
   -- again here, without trusting the worker or changing storage metadata.
   SELECT proof.verified_at INTO attested_at
   FROM erp_private.dms_four_filing_actions a
+  JOIN public.dms_upload_sessions s ON s.id=a.intake_id AND s.file_size_bytes=NEW.file_size_bytes
+    AND lower(s.sha256_hash)=a.original_hash AND s.deleted_at IS NULL AND s.discarded_at IS NULL
+    AND (s.owning_company_id,s.owning_branch_id)=(a.company_id,a.branch_id)
   JOIN erp_private.ai_approval_plans p ON (p.actor_id,p.operation_id,p.upload_session_id)=
       (a.actor_id,a.operation_id,a.intake_id)
     AND p.request_hash=permit.request_hash AND p.result IS NULL AND p.document_id=NEW.document_id
@@ -42,7 +45,7 @@ BEGIN
     AND a.lease_until>clock_timestamp() AND a.original_hash=NEW.sha256_hash AND a.actor_id=NEW.created_by
     AND NEW.storage_bucket='dms-documents' AND NEW.file_role='original' AND NEW.deleted_at IS NULL
     AND NEW.file_size_bytes>0 AND NEW.integrity_status='pending'
-  FOR SHARE OF a,p,proof,o,v;
+  FOR SHARE OF a,s,p,proof,o,v;
   IF NOT FOUND OR attested_at IS NULL THEN
     RAISE EXCEPTION 'The standing filing requires the attested current original' USING ERRCODE='PT409';
   END IF;

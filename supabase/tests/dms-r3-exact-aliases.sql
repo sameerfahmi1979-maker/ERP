@@ -124,6 +124,21 @@ INSERT INTO erp_private.f07_single_upload_admissions
 SELECT pg_temp.verify(public.dms_agent_queue_finish('intake',9101,9111,'fixture-intake',1,j.id,1,'uploaded',
  jsonb_build_object('originalHash',repeat('a',64),'byteCount',128,'mime','application/pdf'),77),'winner acknowledged')
  FROM erp_private.dms_pipeline_jobs j WHERE effect_pending;
+\echo Refusing a paused or superseded source before alias creation
+UPDATE erp_private.dms_pipeline_agent_controls SET paused=true WHERE company_id=9101 AND stage_key='intake';
+SELECT pg_temp.verify(v IS NULL,'no alias while paused')
+ FROM dblink('alias_b',pg_temp.prepare_call(9101,'copy',repeat('a',64))) r(v jsonb);
+UPDATE erp_private.dms_pipeline_agent_controls SET paused=false WHERE company_id=9101 AND stage_key='intake';
+UPDATE erp_private.dms_pipeline_cases SET source_available=false,source_unavailable_reason='source_version_replaced'
+ WHERE company_id=9101 AND source_item->>'id'='copy';
+SELECT pg_temp.verify(v IS NULL,'no alias for superseded version')
+ FROM dblink('alias_b',pg_temp.prepare_call(9101,'copy',repeat('a',64))) r(v jsonb);
+SELECT pg_temp.verify(NOT EXISTS (SELECT FROM erp_private.dms_r3_exact_aliases)
+ AND (SELECT count(*)=1 FROM erp_private.dms_pipeline_jobs j JOIN erp_private.dms_pipeline_cases c ON j.case_id=c.id
+   WHERE c.company_id=9101 AND c.source_item->>'id'='copy' AND j.status='processing' AND NOT j.effect_pending),
+ 'denied attempts did not complete or initiate upload');
+UPDATE erp_private.dms_pipeline_cases SET source_available=true,source_unavailable_reason=NULL
+ WHERE company_id=9101 AND source_item->>'id'='copy';
 SELECT pg_temp.verify(v->>'status'='duplicate' AND v->>'reason'='intake_exact_existing_intake'
  AND (v-'status'-'reason')='{}'::jsonb,'redacted alias proof')
  FROM dblink('alias_b',pg_temp.prepare_call(9101,'copy',repeat('a',64))) r(v jsonb);
@@ -133,7 +148,6 @@ SELECT pg_temp.verify((SELECT count(*)=1 FROM erp_private.dms_r3_exact_aliases W
  AND (SELECT count(*)=1 FROM storage.objects) AND (SELECT count(*)=1 FROM erp_private.f07_single_upload_admissions)
  AND (SELECT count(*)=1 FROM erp_private.dms_pipeline_jobs WHERE stage_key='ai_fill')
  AND NOT EXISTS (SELECT FROM erp_private.dms_four_fill_dispatches)
- AND NOT EXISTS (SELECT FROM erp_private.dms_machine_charges)
  AND NOT EXISTS (SELECT FROM public.dms_documents),'one alias, one admission, one Fill job, no dispatch or number');
 SELECT pg_temp.verify(NOT has_table_privilege('authenticated','erp_private.dms_r3_exact_aliases','SELECT')
  AND NOT has_table_privilege('service_role','erp_private.dms_r3_exact_aliases','UPDATE'),'aliases stay private');
@@ -167,4 +181,12 @@ BEGIN
   AND (SELECT count(*)=1 FROM erp_private.dms_pipeline_jobs WHERE company_id=9101 AND stage_key='intake'
    AND status='processing' AND NOT effect_pending),'failed alias rolled back completion');
 END $$;
+\echo A superseded canonical document cannot win a new match
+UPDATE storage.objects SET metadata='{"size":128,"mimetype":"application/pdf"}' WHERE name='filed';
+UPDATE public.dms_documents SET superseded_by_document_id=702 WHERE id=701;
+SELECT pg_temp.verify(v->>'status'='authorized','superseded canonical document is ineligible')
+ FROM dblink('alias_b',pg_temp.prepare_call(9101,'uncertain',repeat('b',64))) r(v jsonb);
+SELECT pg_temp.verify((SELECT count(*)=2 FROM erp_private.dms_r3_exact_aliases)
+ AND (SELECT count(*)=1 FROM erp_private.f07_single_upload_admissions)
+ AND NOT EXISTS (SELECT FROM erp_private.dms_four_fill_dispatches),'no additional alias, upload or Fill call');
 SELECT dblink_disconnect(label) FROM unnest(ARRAY['alias_a','alias_b']) label;

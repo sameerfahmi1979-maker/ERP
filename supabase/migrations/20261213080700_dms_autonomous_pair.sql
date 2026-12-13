@@ -85,7 +85,8 @@ BEGIN
     (c.intake_id,c.result_id,c.company_id,c.branch_id) AND v.actor_id=a.actor_id AND v.state='verified'
     AND v.exact_source_sha256=c.original_hash AND v.receipt->>'revision'='dms-intake-review/4'
   JOIN erp_private.dms_pipeline_jobs j ON j.case_id=c.id AND j.stage_key='lifecycle'
-    AND j.status='completed' AND j.outcome='clear' AND j.revision_id=c.result_id
+    AND j.revision_id=c.result_id
+    AND ((j.status='completed' AND j.outcome='clear') OR (j.status='blocked' AND j.outcome='renewal_candidate'))
   JOIN erp_private.f07_intake_sources src ON src.upload_session_id=s.id AND src.sha256=c.original_hash
   JOIN storage.objects original ON original.id=src.object_id AND original.version=src.object_version
     AND original.updated_at=src.object_updated_at AND original.bucket_id='dms-temp'
@@ -94,15 +95,22 @@ BEGIN
     (a.case_id,a.intake_id,a.result_id,a.company_id,a.branch_id,a.source_version,a.original_hash,a.profile_revision)
     AND c.source_available
   FOR UPDATE OF s FOR SHARE OF c,r,f,v,j,src,original;
-  IF erp_private.dms_intake_agent_has_officer_draft(a.intake_id) IS TRUE
-    OR erp_private.dms_r3_review_current(a.company_id,a.branch_id,a.intake_id,a.result_id,a.original_hash) IS NOT TRUE
-    OR erp_private.dms_r3_comparison_current(a.company_id,a.branch_id,a.intake_id,a.result_id,a.original_hash) IS NOT TRUE
-    OR EXISTS (SELECT FROM erp_private.ai_approval_plans p WHERE p.upload_session_id=a.intake_id AND
+  -- Each diagnostic is a constant. Never log source, identifiers or metadata.
+  -- A candidate renewal must also pass the current independent comparison.
+  IF erp_private.dms_intake_agent_has_officer_draft(a.intake_id) IS NOT FALSE
+  THEN RAISE DEBUG 'DMS filing rejected: officer draft'; RETURN NULL; END IF;
+  IF erp_private.dms_r3_review_current(a.company_id,a.branch_id,a.intake_id,a.result_id,a.original_hash) IS NOT TRUE
+  THEN RAISE DEBUG 'DMS filing rejected: independent review'; RETURN NULL; END IF;
+  IF erp_private.dms_r3_comparison_current(a.company_id,a.branch_id,a.intake_id,a.result_id,a.original_hash) IS NOT TRUE
+  THEN RAISE DEBUG 'DMS filing rejected: lifecycle comparison'; RETURN NULL; END IF;
+  IF EXISTS (SELECT FROM erp_private.ai_approval_plans p WHERE p.upload_session_id=a.intake_id AND
       (p.operation_id IS DISTINCT FROM a.operation_id OR p.actor_id IS DISTINCT FROM a.actor_id
         OR p.result IS NOT NULL OR a.input_hash IS DISTINCT FROM encode(sha256(convert_to((p.request_json-'prepared')::text,'UTF8')),'hex')))
-  THEN RETURN NULL; END IF;
+  THEN RAISE DEBUG 'DMS filing rejected: approval plan'; RETURN NULL; END IF;
   RETURN proof;
-EXCEPTION WHEN no_data_found OR too_many_rows THEN RETURN NULL;
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+  RAISE DEBUG 'DMS filing rejected: evidence cardinality';
+  RETURN NULL;
 END;
 $body$;
 
@@ -114,30 +122,33 @@ DECLARE
 BEGIN
   IF a.standing_revision IS NULL OR a.enrollment_id IS NOT NULL OR a.batch_id IS NULL OR a.evidence_digest IS NULL
     OR a.state IS DISTINCT FROM 'leased' OR a.lease_until IS NULL OR a.lease_until<=clock_timestamp()
-    OR a.actor_auth_user_id IS DISTINCT FROM auth.uid() OR a.actor_id IS DISTINCT FROM public.current_user_profile_id()
+  THEN RAISE DEBUG 'DMS filing rejected: lease'; RETURN false; END IF;
+  IF a.actor_auth_user_id IS DISTINCT FROM auth.uid() OR a.actor_id IS DISTINCT FROM public.current_user_profile_id()
     OR public.f03_current_session_valid() IS NOT TRUE OR public.current_user_is_global_admin() IS DISTINCT FROM false
     OR public.current_user_has_permission_any_scope('numbering.rules.generate') IS DISTINCT FROM false
-    OR erp_private.dms_four_filing_review_run(a.company_id,a.branch_id,a.worker_id,a.control_version,a.run_id,a.run_token) IS NULL
+  THEN RAISE DEBUG 'DMS filing rejected: session or scope'; RETURN false; END IF;
+  IF erp_private.dms_four_filing_review_run(a.company_id,a.branch_id,a.worker_id,a.control_version,a.run_id,a.run_token) IS NULL
     OR erp_private.dms_four_service_hr_grant(a.company_id,a.branch_id) IS NOT TRUE
     OR NOT EXISTS(SELECT FROM erp_private.dms_pipeline_agent_runs r WHERE r.id=a.run_id AND r.trigger_kind='scheduled')
-  THEN RETURN false; END IF;
+  THEN RAISE DEBUG 'DMS filing rejected: scheduled authority'; RETURN false; END IF;
   SELECT erp_private.dms_r3_case_context(c) INTO manifest FROM erp_private.dms_pipeline_cases c
     WHERE (c.id,c.company_id,c.branch_id,c.intake_id,c.result_id,c.original_hash,c.profile_revision,c.source_version)=
       (a.case_id,a.company_id,a.branch_id,a.intake_id,a.result_id,a.original_hash,a.profile_revision,a.source_version)
       AND c.source_available FOR SHARE;
   IF manifest IS NULL OR manifest->>'batchId' IS DISTINCT FROM a.batch_id::text
     OR (manifest->>'mode'='pair') IS DISTINCT FROM (a.pair_slot IS NOT NULL)
-    OR erp_private.dms_r3_archival_allowed(a.company_id,a.branch_id,a.type_id,'hr') IS NOT TRUE
+  THEN RAISE DEBUG 'DMS filing rejected: batch'; RETURN false; END IF;
+  IF erp_private.dms_r3_archival_allowed(a.company_id,a.branch_id,a.type_id,'hr') IS NOT TRUE
     OR erp_private.dms_four_fill_profile_revision(a.type_id) IS DISTINCT FROM a.profile_revision
     OR a.no_unique_field IS DISTINCT FROM (NOT EXISTS (SELECT FROM public.dms_metadata_definitions d
       WHERE d.document_type_id=a.type_id AND d.is_active AND d.deleted_at IS NULL AND d.is_unique))
-  THEN RETURN false; END IF;
+  THEN RAISE DEBUG 'DMS filing rejected: archival profile'; RETURN false; END IF;
   authority:=erp_private.dms_standing_worker_policy(a.company_id,a.branch_id,manifest->>'sourceKey',
     a.worker_id,'file','hr',a.standing_revision);
   IF authority IS NULL OR authority->>'actorId' IS DISTINCT FROM a.actor_id::text
     OR authority->>'authUserId' IS DISTINCT FROM a.actor_auth_user_id::text
     OR authority->>'revision' IS DISTINCT FROM a.standing_revision::text
-  THEN RETURN false; END IF;
+  THEN RAISE DEBUG 'DMS filing rejected: standing policy'; RETURN false; END IF;
   IF p_completion IS TRUE THEN
     -- At the completion trigger, intake and lifecycle are no longer pending.
     -- Require the exact finish permit from this transaction. Its mint already
@@ -146,7 +157,9 @@ BEGIN
       WHERE p.operation_id=a.operation_id AND p.fence=a.fence AND p.phase='finish'
         AND p.subject_link_mode='deferred' AND p.employee_id IS NULL);
   END IF;
-  RETURN a.evidence_digest=erp_private.dms_r3_filing_digest(a);
+  IF a.evidence_digest IS DISTINCT FROM erp_private.dms_r3_filing_digest(a)
+  THEN RAISE DEBUG 'DMS filing rejected: evidence digest'; RETURN false; END IF;
+  RETURN true;
 END;
 $body$;
 
@@ -185,6 +198,11 @@ BEGIN
       OR a.actor_id IS DISTINCT FROM public.current_user_profile_id() OR a.actor_auth_user_id IS DISTINCT FROM auth.uid()
     THEN RETURN reconcile; END IF;
     IF a.state='completed' THEN
+      -- Revalidate before disclosing even a recovery claim. A committed
+      -- operation never falls through into a new claim on lost authority.
+      IF public.dms_four_read_filing_receipt(a.operation_id)
+        IS DISTINCT FROM (a.receipt||jsonb_build_object('replayed',true))
+      THEN RETURN reconcile; END IF;
       RETURN jsonb_build_object('receiptOnly',true,'operationId',a.operation_id,'fence',a.fence,
         'intakeId',a.intake_id,'resultId',a.result_id,'typeId',a.type_id,'sourceHash',a.original_hash,
         'profileRevision',a.profile_revision,'release',jsonb_build_object('subjectLinkMode','deferred'));
@@ -208,7 +226,8 @@ BEGIN
       JOIN erp_private.dms_intake_agent_reviews v ON v.intake_id=c.intake_id AND v.result_id=c.result_id
         AND v.actor_id=public.current_user_profile_id() AND v.state='verified' AND v.receipt->>'revision'='dms-intake-review/4'
       JOIN erp_private.dms_pipeline_jobs j ON j.case_id=c.id AND j.stage_key='lifecycle'
-        AND j.revision_id=c.result_id AND j.status='completed' AND j.outcome='clear'
+        AND j.revision_id=c.result_id
+        AND ((j.status='completed' AND j.outcome='clear') OR (j.status='blocked' AND j.outcome='renewal_candidate'))
       WHERE c.company_id=p_company AND c.branch_id=p_branch AND c.source_available
         AND c.profile_revision IS NOT NULL AND c.original_hash IS NOT NULL
         AND NOT EXISTS(SELECT FROM erp_private.dms_four_filing_actions act WHERE act.intake_id=c.intake_id)
@@ -302,7 +321,8 @@ BEGIN
   IF auth.uid() IS NULL$old$,
       $new$BEGIN
   IF EXISTS(SELECT FROM erp_private.dms_standing_worker_policies s
-    WHERE s.worker_uid=auth.uid() AND s.publisher_id IS NOT NULL) THEN
+    WHERE s.worker_uid=auth.uid() AND s.publisher_id IS NOT NULL)
+    OR EXISTS(SELECT FROM erp_private.dms_machine_sessions m WHERE m.auth_user_id=auth.uid()) THEN
     RETURN erp_private.dms_r3_claim(p_company,p_branch,p_worker,p_control_version,p_run,p_run_token);
   END IF;
   IF auth.uid() IS NULL$new$),

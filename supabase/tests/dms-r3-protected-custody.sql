@@ -93,6 +93,18 @@ BEGIN
     EXCEPTION WHEN SQLSTATE 'PT409' OR insufficient_privilege THEN NULL;
     END;
   END LOOP;
+  BEGIN
+    UPDATE erp_private.dms_pipeline_cases SET source_available=false,source_unavailable_reason='source_version_replaced' WHERE id=1;
+    PERFORM pg_temp.ack(1);
+    RAISE EXCEPTION 'First custody accepted for superseded source';
+  EXCEPTION WHEN SQLSTATE 'PT409' OR insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    UPDATE erp_private.dms_pipeline_agent_controls SET paused=true WHERE stage_key='intake';
+    PERFORM pg_temp.ack(1);
+    RAISE EXCEPTION 'First custody accepted while paused';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
   IF (pg_temp.ack(1)->>'acknowledged') IS DISTINCT FROM 'true'
   THEN RAISE EXCEPTION 'Missing acknowledgment'; END IF;
   IF (pg_temp.ack(1)->>'acknowledged') IS DISTINCT FROM 'true'
@@ -149,6 +161,51 @@ BEGIN
   EXECUTE replace(body,'s.expires_at > clock_timestamp()',$test$s.expires_at > (now()+interval '15 days')$test$);
 END
 $clock$;
+\echo A lost response cannot reattach an upload taken over or discarded in the meantime
+SAVEPOINT before_concurrent_edit;
+DO $edits$
+DECLARE marker text; receipt jsonb;
+BEGIN
+  SELECT effect_receipt INTO STRICT receipt FROM erp_private.dms_pipeline_jobs WHERE id=1;
+  FOREACH marker IN ARRAY ARRAY['discarded_at','ai_job_id','approve_run_id'] LOOP
+    UPDATE public.dms_upload_sessions SET
+      discarded_at=CASE WHEN marker='discarded_at' THEN now() END,
+      ai_job_id=CASE WHEN marker='ai_job_id' THEN 42 END,
+      approve_run_id=CASE WHEN marker='approve_run_id' THEN 43 END
+    WHERE id=1;
+    IF public.dms_four_recover_intake('intake',9101,9111,'custody',1,1,1,9511) IS NOT NULL
+    THEN RAISE EXCEPTION 'Recovered after concurrent %',marker; END IF;
+    IF public.dms_agent_queue_finish('intake',9101,9111,'custody',1,1,1,'uploaded',receipt,1) IS NOT FALSE
+    THEN RAISE EXCEPTION 'Reattached after concurrent %',marker; END IF;
+  END LOOP;
+END
+$edits$;
+ROLLBACK TO before_concurrent_edit;
+
+\echo A superseded source can reconcile the acknowledged operation but cannot start Fill
+SAVEPOINT before_source_loss;
+UPDATE erp_private.dms_pipeline_cases SET source_available=false,source_unavailable_reason='source_version_replaced' WHERE id=1;
+DO $lost$
+DECLARE old_operation uuid; receipt jsonb; response jsonb;
+BEGIN
+  SELECT operation_id,effect_receipt INTO STRICT old_operation,receipt FROM erp_private.dms_pipeline_jobs WHERE id=1;
+  response:=public.dms_four_recover_intake('intake',9101,9111,'custody',1,1,1,9511);
+  IF response->>'intakeId' IS DISTINCT FROM '1' OR response->>'originalHash' IS DISTINCT FROM repeat('1',64)
+  THEN RAISE EXCEPTION 'Could not reconcile original operation after source loss'; END IF;
+  FOR i IN 1..2 LOOP
+    IF public.dms_agent_queue_finish('intake',9101,9111,'custody',1,1,1,'uploaded',receipt,1) IS NOT TRUE
+    THEN RAISE EXCEPTION 'Lost-response replay failed'; END IF;
+  END LOOP;
+  IF (SELECT count(*) FROM erp_private.dms_pipeline_jobs WHERE case_id=1)<>2
+    OR NOT EXISTS (SELECT FROM erp_private.dms_pipeline_jobs WHERE case_id=1 AND operation_id=old_operation
+      AND status='completed' AND outcome='uploaded' AND NOT effect_pending)
+    OR NOT EXISTS (SELECT FROM erp_private.dms_pipeline_jobs WHERE case_id=1 AND stage_key='ai_fill'
+      AND status='blocked' AND outcome='source_unavailable')
+    OR NOT EXISTS (SELECT FROM erp_private.dms_r3_custody_receipts WHERE operation_id=old_operation AND intake_id=1)
+  THEN RAISE EXCEPTION 'Source loss duplicated work or let Fill proceed'; END IF;
+END
+$lost$;
+ROLLBACK TO before_source_loss;
 DO $resume$
 DECLARE result jsonb;
 BEGIN

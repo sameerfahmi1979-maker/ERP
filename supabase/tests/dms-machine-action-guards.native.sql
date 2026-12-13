@@ -27,7 +27,8 @@ END;
 $check$;
 
 CREATE TEMP TABLE test_actions AS TABLE erp_private.dms_four_filing_actions WITH NO DATA;
-CREATE TEMP TABLE test_policies(worker_uid uuid,enabled boolean);
+CREATE TEMP TABLE test_policies(worker_uid uuid,enabled boolean,stage text);
+CREATE TEMP TABLE test_machines(auth_user_id uuid,enabled boolean,stage text);
 CREATE TEMP TABLE test_enrollments(actor_auth_user_id uuid);
 CREATE TEMP TABLE verdict(allowed boolean);
 INSERT INTO verdict VALUES(false);
@@ -43,6 +44,7 @@ BEGIN
   def:=pg_get_functiondef('erp_private.dms_four_is_filing_actor()'::regprocedure);
   def:=replace(def,'erp_private.dms_four_is_filing_actor','pg_temp.is_machine');
   def:=replace(def,'erp_private.dms_standing_worker_policies','pg_temp.test_policies');
+  def:=replace(def,'erp_private.dms_machine_sessions','pg_temp.test_machines');
   def:=replace(def,'erp_private.dms_four_filing_enrollments','pg_temp.test_enrollments');
   def:=replace(def,'auth.uid()','pg_temp.worker_uid()');
   EXECUTE def;
@@ -60,7 +62,12 @@ DO $test$
 DECLARE op uuid:=gen_random_uuid();
 BEGIN
   IF pg_temp.is_machine() IS NOT FALSE THEN RAISE EXCEPTION 'ordinary user classified as worker'; END IF;
-  INSERT INTO pg_temp.test_policies VALUES(pg_temp.worker_uid(),false);
+  INSERT INTO pg_temp.test_machines VALUES(pg_temp.worker_uid(),false,'review');
+  IF pg_temp.is_machine() IS NOT TRUE THEN RAISE EXCEPTION 'disabled reviewer bypassed safeguards'; END IF;
+  UPDATE pg_temp.test_machines SET stage='intake';
+  INSERT INTO pg_temp.test_policies VALUES(pg_temp.worker_uid(),true,'intake');
+  IF pg_temp.is_machine() IS NOT FALSE THEN RAISE EXCEPTION 'intake treated as Review'; END IF;
+  INSERT INTO pg_temp.test_policies VALUES(pg_temp.worker_uid(),false,'review');
   IF pg_temp.is_machine() IS NOT TRUE THEN RAISE EXCEPTION 'disabled worker bypassed safeguards'; END IF;
   DELETE FROM pg_temp.test_policies;
   INSERT INTO pg_temp.test_enrollments VALUES(pg_temp.worker_uid());

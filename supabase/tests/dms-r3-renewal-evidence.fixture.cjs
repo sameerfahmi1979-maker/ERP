@@ -34,7 +34,7 @@ async function run() {
     await db.exec(sql('20261211121200'));
     await db.exec(qa('native'));
     assert.deepEqual((await db.query("SELECT (select count(*)::int from erp_private.f07_renewal_receipts) as renewals,count(*)::int as pending from public.dms_expiry_reminders where status='pending'")).rows,[{renewals:1,pending:6}]);
-    await db.exec(sql('20261213080300','CREATE FUNCTION erp_private.dms_r3_compare_pair','-- No raw metadata'));
+    await db.exec(sql('20261213080300','CREATE FUNCTION erp_private.dms_r3_valid_date','-- No raw metadata'));
     await db.exec(sql('20261213080500','CREATE FUNCTION erp_private.dms_r3_receipt_shape','-- Fill and Review'));
     const specimen=(number,serial,issue,expiry)=> {
       const sourceHash=String(number).repeat(64);

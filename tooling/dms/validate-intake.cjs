@@ -10,15 +10,20 @@ function decodeXml(b){
  const encoding=b.length>=2&&(b[0]===0xff&&b[1]===0xfe||b[0]===0x3c&&b[1]===0)?'utf-16le':b.length>=2&&(b[0]===0xfe&&b[1]===0xff||b[0]===0&&b[1]===0x3c)?'utf-16be':'utf-8';
  return new TextDecoder(encoding,{fatal:true}).decode(b);
 }
-function xml(b,expected){
+function xml(b,expected,visit){
  const {SaxesParser}=require('saxes');
  const p=new SaxesParser({xmlns:true});let root;let nodes=0;
  p.on('error',()=>{throw Error('Malformed XML');});p.on('doctype',()=>{throw Error('DTD not accepted');});
- p.on('opentag',n=>{if(!root)root=n;if(++nodes>1000000)throw Error('XML complexity limit');});
+ const stack=[];
+ p.on('opentag',n=>{
+  if(!root)root=n;if(++nodes>1000000)throw Error('XML complexity limit');
+  if(visit){requireValid(stack.length<256);visit(n,root,stack);stack.push(n);}
+ });
+ if(visit)p.on('closetag',()=>stack.pop());
  p.write(decodeXml(b)).close();
  requireValid(root&&(!expected||root.local===expected));
 }
-function officeZip(b,required){
+function officeZip(b,required,inspect){
  requireValid(b.length>=22&&b.readUInt32LE(0)===0x04034b50);let end=-1;
  for(let i=b.length-22;i>=Math.max(0,b.length-65557);i--)if(b.readUInt32LE(i)===0x06054b50&&i+22+b.readUInt16LE(i+20)===b.length){end=i;break;}
  requireValid(end>=0&&b.readUInt16LE(end+4)===0&&b.readUInt16LE(end+6)===0);
@@ -37,12 +42,83 @@ function officeZip(b,required){
   const data=method===0?packed:inflateRawSync(packed,{maxOutputLength:MEMBER});
   requireValid(data.length===expanded&&crc32(data)===crc);
   files.set(name,data);
-  if(/\.(?:xml|rels)$/i.test(name))xml(data,name==='[Content_Types].xml'?'Types':name===required?(required.startsWith('word/')?'document':'workbook'):null);
+  if(/\.(?:xml|rels)$/i.test(name)){
+   const main=required==='ppt/presentation.xml'?'presentation':required.startsWith('word/')?'document':'workbook';
+   xml(data,name==='[Content_Types].xml'?'Types':name===required?main:null,inspect&&((node,root,stack)=>inspect(name,node,root,stack)));
+  }
   cursor+=46+ns+extra+comment;
  }
  ranges.sort((a,b)=>a[0]-b[0]);requireValid(ranges.every((r,i)=>!i||r[0]>=ranges[i-1][1]));
  requireValid(cursor===end&&files.has('[Content_Types].xml')&&files.has(required));
  return files;
+}
+function textDocument(b){
+ const text=new TextDecoder('utf-8',{fatal:true}).decode(b);
+ // A form feed is a page break. Markdown is plain input, never rendered.
+ requireValid(!/(?:^|\f)[^\S\f]*(?:\f|$)/u.test(text)&&!b.subarray(0,1024).includes('%PDF-')&&
+  !/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufffd]/u.test(text));
+}
+function presentation(b){
+ const main='ppt/presentation.xml',types='[Content_Types].xml',rels='ppt/_rels/presentation.xml.rels';
+ const ns='http://schemas.openxmlformats.org/presentationml/2006/main';
+ const relNs='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+ const packageNs='http://schemas.openxmlformats.org/package/2006/';
+ const typePrefix='application/vnd.openxmlformats-officedocument.presentationml.';
+ const overrides=new Map(),slides=new Map(),references=new Set(),ids=new Set(),parts=new Set();
+ let office=false,slideList=false,relationshipIds;
+ const files=officeZip(b,main,(name,node,root,stack)=>{
+  const a=node.attributes;
+  if(name===types){
+   requireValid(node.uri===packageNs+'content-types');
+   if(node!==root){
+    const type=a.ContentType?.value;
+    requireValid(stack.length===1&&type&&!/macroEnabled|vbaProject|activeX|oleObject/i.test(type));
+    if(node.local==='Override'){
+     const part=a.PartName?.value;
+     requireValid(part&&!overrides.has(part));
+     overrides.set(part,type);
+    }
+   }
+  }else if(/\.rels$/i.test(name)){
+   requireValid(node.uri===packageNs+'relationships'&&root.local==='Relationships');
+   if(node===root){relationshipIds=new Set();return;}
+   const id=a.Id?.value,target=a.Target?.value,type=a.Type?.value;
+   requireValid(stack.length===1&&node.local==='Relationship'&&id&&!relationshipIds.has(id)&&
+    target&&target===target.trim()&&type&&(!a.TargetMode||a.TargetMode.value==='Internal'));
+   relationshipIds.add(id);
+   requireValid(!/^(?:[a-z][a-z0-9+.-]*:|\/\/)|[\\\u0000-\u001f]/i.test(target)&&
+    !/\/(?:vbaProject|activeXControl|oleObject|package|control)$/i.test(type));
+   if(name==='_rels/.rels'&&type===relNs+'/officeDocument'){
+    requireValid(!office&&(target===main||target==='/'+main));office=true;
+   }
+   if(name===rels&&type===relNs+'/slide'){
+    const path=target.startsWith('/')?target.slice(1):'ppt/'+target;
+    requireValid(/^ppt\/slides\/slide[1-9]\d*\.xml$/.test(path)&&!slides.has(id)&&!parts.has(path));
+    slides.set(id,path);parts.add(path);
+   }
+  }else if(name===main){
+   requireValid(root.uri===ns);
+   if(node.uri===ns&&node.local==='sldIdLst'){
+    requireValid(stack.length===1&&!slideList);slideList=true;
+   }
+   if(node.uri===ns&&node.local==='sldId'){
+    requireValid(stack.length===2&&stack[1].uri===ns&&stack[1].local==='sldIdLst');
+    const ref=Object.values(a).find(attr=>attr.uri===relNs&&attr.local==='id')?.value;
+    const id=a.id?.value;
+    requireValid(ref&&!references.has(ref)&&/^[1-9]\d*$/.test(id)&&!ids.has(id)&&references.size<1000);
+    references.add(ref);ids.add(id);
+   }
+  }else if(node===root&&/^ppt\/slides\/[^/]+\.xml$/i.test(name)){
+   requireValid(root.uri===ns&&root.local==='sld');
+  }
+ });
+ requireValid(office&&overrides.get('/'+main)===typePrefix+'presentation.main+xml'&&
+  references.size>0&&references.size===slides.size);
+ for(const ref of references){
+  const path=slides.get(ref);
+  requireValid(files.has(path)&&overrides.get('/'+path)===typePrefix+'slide+xml');
+ }
+ for(const name of files.keys())if(/^ppt\/slides\/[^/]+\.xml$/i.test(name))requireValid(parts.has(name));
 }
 function compound(b){
  const {CFB}=require('xlsx');const c=CFB.read(b,{type:'buffer'});
@@ -79,6 +155,10 @@ async function validate(b,mime){
   const sharp=require('sharp');sharp.cache(false);sharp.concurrency(1);
   const image=sharp(b,{animated:true,limitInputPixels:40000000,failOn:'warning'}),m=await image.metadata();
   requireValid(m.width>0&&m.height>0&&(m.pages??1)<=16);await image.stats();
+ }else if(mime==='text/plain'||mime==='text/markdown'){
+  textDocument(b);
+ }else if(mime==='application/vnd.openxmlformats-officedocument.presentationml.presentation'){
+  presentation(b);
  }else if(mime==='application/vnd.openxmlformats-officedocument.wordprocessingml.document'){
   const files=officeZip(b,'word/document.xml');
   // Reuse the bounded, CRC-checked entries. Mammoth's default ZIP adapter forces

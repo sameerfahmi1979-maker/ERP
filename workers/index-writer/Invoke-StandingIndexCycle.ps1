@@ -30,10 +30,72 @@ function Invoke-IndexPoll {
   }
 }
 
+function Assert-IndexResponse($Action,$Reply) {
+  # Keep arrays from being unwrapped into a valid-looking scalar receipt.
+  if($Action -ceq 'ack'){
+    if($Reply -isnot [string]){throw 'Invalid index acknowledgment.'}
+    return
+  }
+  if($Reply -isnot [Collections.IDictionary] -or $Reply.state -isnot [string]){
+    throw 'Invalid index operation.'
+  }
+  if($Reply.state -ceq 'unchanged'){
+    if($Reply.bytes -isnot [long] -or $Reply.bytes -lt 0 -or $Reply.bytes -gt 4194304 -or
+      $Reply.sha256 -isnot [string] -or $Reply.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+      $Reply.etag -isnot [string] -or $Reply.etag -cnotmatch '\A"[!#-~]{1,1024}"\z'){
+      throw 'Invalid confirmed index binding.'
+    }
+    return
+  }
+  # A failed begin can return just the reconcile state. A poll returning
+  # reconcile includes the complete operation for physical read-back.
+  if($Reply.state -cne 'prepared' -and ($Reply.state -cne 'reconcile' -or $Action -ceq 'begin')){return}
+  if($Reply.payload -isnot [string] -or $Reply.payload.Length -gt 4194304 -or
+    $Reply.bytes -isnot [long] -or $Reply.policyRevision -isnot [long] -or
+    $Reply.operation -isnot [string] -or $Reply.baseEtag -isnot [string]){
+    throw 'Invalid index operation binding.'
+  }
+  foreach($name in 'sha256','baseSha256','scopeProof','eligibleSha256'){
+    if($Reply[$name] -isnot [string] -or $Reply[$name] -cnotmatch '\A[0-9a-f]{64}\z'){
+      throw 'Invalid index operation hash.'
+    }
+  }
+  if($Action -ceq 'begin'){return}
+  # The enrolled cycle checks the closed schema, hashes, scope and renewal
+  # graph. Check the *wire* image too: a repeated key can hide a different
+  # value from a parser, and PowerShell comparisons coerce arrays and booleans.
+  $p=ConvertFrom-Json -InputObject $Reply.payload -AsHashtable -DateKind String -NoEnumerate -Depth 6
+  if($p -isnot [Collections.IDictionary] -or $p.schema_version -isnot [long] -or
+    $p.company_id -isnot [long] -or $p.branch_id -isnot [long] -or $p.revision -isnot [long] -or
+    $p.connection_id -isnot [string] -or $p.generated_at -isnot [string] -or $p.generated_at -cmatch '[^\x20-\x7e]' -or
+    -not [string]::Equals($Reply.payload,(ConvertTo-Json -InputObject $p -Compress -Depth 6),[StringComparison]::Ordinal)){
+    throw 'Invalid index projection encoding.'
+  }
+  foreach($key in 'files','renewals'){
+    if(!$p.Contains($key)){continue}
+    if($p[$key] -isnot [array]){throw 'Invalid index collection.'}
+    foreach($row in $p[$key]){
+      if($row -isnot [Collections.IDictionary]){throw 'Invalid index row.'}
+      foreach($value in $row.Values){
+        if($value -isnot [string] -or $value -cmatch '[^\x20-\x7e]'){throw 'Invalid index field.'}
+      }
+    }
+  }
+}
+
+function Invoke-IndexPublication($Poll,$Ack,$Read,$Put,$Begin) {
+  $plan=& $Poll
+  if($plan.state -ceq 'access_review_due'){
+    # An expired access attestation must not trigger even a Graph read.
+    return [pscustomobject]@{state=$plan.state;writes=0}
+  }
+  Invoke-StandingIndexCycle { $plan }.GetNewClosure() $Ack $Read $Put $Begin
+}
+
 function Write-IndexResult($Result) {
   # Only these states have verified remote bytes. Never serialize a raw receipt.
-  $verified=$Result.state -cin @('published','recovered','unchanged','access_review_due')
-  $known=$verified -or $Result.state -cin @('disabled','source_conflict','prior_source_changed',
+  $verified=$Result.state -cin @('published','recovered','unchanged')
+  $known=$verified -or $Result.state -cin @('disabled','access_review_due','source_conflict','prior_source_changed',
     'qualified_transport_size_exceeded','reconcile','replanned','authority_changed',
     'precondition_failed','unconfirmed','ack_pending')
   if($Result.state -cnotmatch '\A[a-z_]+\z' -or -not $known -or $Result.state -isnot [string] -or $Result.writes -notin @(0,1)){
@@ -52,7 +114,8 @@ $service='__SERVICE__'
 if($env:ALGT_INDEX_STANDING_PUBLICATION -cne '1'){Write-IndexResult ([pscustomobject]@{state='disabled';writes=0});return}
 if($env:RAILWAY_PROJECT_ID -ne '__PROJECT__' -or $env:RAILWAY_ENVIRONMENT_ID -ne '__ENVIRONMENT__' -or
   $env:RAILWAY_SERVICE_ID -ne $service -or $env:ALGT_INDEX_WRITER_RAILWAY_SERVICE_ID -ne $service -or $env:RAILWAY_SERVICE_NAME -cne 'algt-dms-index-writer'){throw 'Unregistered index service.'}
-if((Get-FileHash -LiteralPath (Join-Path $AuthDirectory 'AlgtIndexWriterAuth.psm1')).Hash -ne '3e0c03698a5702a799a49da2339c6df6785be12ef9c86056ee22f659287ac150' -or
+if((Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'StandingIndexCycle.psm1')).Hash -ne '044123e45172f67910ec434a2028799c4a69cb33fef29989b623bf11ec9e790d' -or
+  (Get-FileHash -LiteralPath (Join-Path $AuthDirectory 'AlgtIndexWriterAuth.psm1')).Hash -ne '3e0c03698a5702a799a49da2339c6df6785be12ef9c86056ee22f659287ac150' -or
   (Get-FileHash -LiteralPath (Join-Path $AuthDirectory 'AlgtIndexWriterHosted.psm1')).Hash -ne '6142f009dcd7161b5bb880b54de92e01e76b0c4148ab5bc5d9c29fea19d6c538'){throw 'Index identity adapter differs from the enrolled release.'}
 $publicKey=$env:ALGT_INDEX_SUPABASE_PUBLISHABLE_KEY
 $publicCredential=$publicKey -cmatch '^sb_publishable_[A-Za-z0-9_-]{10,256}$'
@@ -112,7 +175,10 @@ function Invoke-IndexNative([hashtable]$Request) {
       while(($n=$stream.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()) -gt 0){
         if($sink.Length+$n -gt 11000000){throw 'Native operation exceeds the qualified transport bound.'};$sink.Write($buffer,0,$n)
       }
-      return [Text.Encoding]::UTF8.GetString($sink.GetBuffer(),0,[int]$sink.Length)|ConvertFrom-Json -AsHashtable -DateKind String
+      $json=[Text.UTF8Encoding]::new($false,$true).GetString($sink.GetBuffer(),0,[int]$sink.Length)
+      $reply=ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String -Depth 8 -NoEnumerate
+      Assert-IndexResponse $Request.p_action $reply
+      return $reply
     }finally{$deadline.Dispose();[Array]::Clear($buffer);[Array]::Clear($sink.GetBuffer())}
   }finally{if($stream){$stream.Dispose()};if($sink){$sink.Dispose()};if($response){$response.Dispose()};$m.Dispose()}
 }
@@ -124,8 +190,8 @@ try{
   $session=Invoke-AlgtHostedIndexWriterAuthentication -DedicatedServiceId $service -Resource Graph -ReturnSession
   $client=New-AlgtIndexWriterGraphClient -Session $session -EnableConditionalSave
   $read={$script:step='witness';Read-StandingGraphWitness $client};$put={param($bytes,$etag) $script:step='put';$client.WriteConditional($bytes,$etag)}
-  $result=Invoke-StandingIndexCycle $poll $ack $read $put $begin
-  if($result.state -ceq 'replanned'){$result=Invoke-StandingIndexCycle $poll $ack $read $put $begin}
+  $result=Invoke-IndexPublication $poll $ack $read $put $begin
+  if($result.state -ceq 'replanned'){$result=Invoke-IndexPublication $poll $ack $read $put $begin}
   Write-IndexResult $result
   if($result.state -cnotin @('published','recovered','unchanged','disabled')){exit 2}
 }catch{

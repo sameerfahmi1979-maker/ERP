@@ -136,6 +136,9 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path='' AS $$
    JOIN auth.users u ON u.id=officer.auth_user_id AND u.deleted_at IS NULL
       AND (u.banned_until IS NULL OR u.banned_until<=statement_timestamp())
    WHERE e.id=p_event AND e.source_table='dms_document_events' AND e.event_type=p_kind AND b.officer_id=p_profile
+     AND e.resolved_at IS NOT NULL
+     AND (SELECT array_agg(recipient.profile_id)
+          FROM erp_private.notification_event_recipients recipient WHERE recipient.event_id=e.id)=ARRAY[p_profile]
  );
 $$;
 
@@ -176,8 +179,12 @@ BEGIN
     'erp_private.lock_br1_renewal_notification_recipient(bigint,bigint)'::regprocedure,'dms_br1_renewal_committed')
  ) AS targets(lookup,locker,kind) LOOP
    definition:=pg_get_functiondef(item.lookup);
+   -- A failed standing receipt must never fall through to a legacy selector.
    changed:=replace(definition,'SELECT EXISTS (',format(
-     'SELECT erp_private.dms_standing_notice_allowed(p_event,p_profile,%L) OR EXISTS (',item.kind));
+     'SELECT erp_private.dms_standing_notice_allowed(p_event,p_profile,%L)
+       OR NOT EXISTS (SELECT FROM erp_private.notification_events current_event
+         WHERE current_event.id=p_event AND current_event.source_snapshot->>''route''=''dms-four/1'')
+       AND EXISTS (',item.kind));
    IF changed=definition OR regexp_count(changed,'dms_standing_notice_allowed')<>1 THEN
      RAISE EXCEPTION 'Unexpected F10 lookup definition';
    END IF;
@@ -194,4 +201,38 @@ BEGIN
    EXECUTE changed;
  END LOOP;
 END $extend$;
+
+-- The shared inbox normally requires a global notifications.view grant.
+-- For a standing operation only, use its live, branch-scoped officer checks.
+-- Preserve the session, recipient, inbox state and native document route checks.
+DO $inbox$
+DECLARE
+  target regprocedure:='erp_private.notification_erp_target(bigint,bigint)'::regprocedure;
+  body text:=pg_get_functiondef(target);
+  step record;
+BEGIN
+  FOR step IN SELECT * FROM (VALUES
+    ($old$if p is distinct from public.current_user_profile_id() or public.current_user_has_permission('notifications.view') is not true then return null;end if;$old$,
+     $new$if p is distinct from public.current_user_profile_id() then return null;end if;$new$),
+    ($old$path:=public.f10_notification_target(n.source_entity_type,n.source_entity_id);$old$,
+     $new$if e.source_snapshot->>'route' is distinct from 'dms-four/1'
+   and public.current_user_has_permission('notifications.view') is not true then return null;end if;
+ path:=public.f10_notification_target(n.source_entity_type,n.source_entity_id);$new$),
+    ($old$if e.source_snapshot ? 't19_policy_id' then$old$,
+     $new$if e.source_snapshot->>'route'='dms-four/1' then
+  matches:=n.source_module='DMS' and n.source_entity_type='dms_documents'
+    and n.source_entity_id::text=e.source_snapshot->>'document_id'
+    and n.metadata_json->>'operation_id'=e.source_snapshot->>'operation_id'
+    and n.notification_type=e.event_type and not n.channel_email
+    and e.event_type in ('dms_numbered_filing_committed','dms_br1_renewal_committed')
+    and erp_private.dms_standing_notice_allowed(e.id,p,e.event_type);
+ elsif e.source_snapshot ? 't19_policy_id' then$new$)
+  ) AS edits(anchor,replacement) LOOP
+    IF array_length(string_to_array(body,step.anchor),1) IS DISTINCT FROM 2 THEN
+      RAISE EXCEPTION 'Unexpected ERP inbox definition';
+    END IF;
+    body:=replace(body,step.anchor,step.replacement);
+  END LOOP;
+  EXECUTE body;
+END $inbox$;
 COMMIT;

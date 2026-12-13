@@ -106,3 +106,10 @@ it("keeps a truncated hybrid out of the independent review request", async () =>
   expect(source).toMatchObject({ hasContent: false, images: [], text: "" });
   expect(ocr).not.toHaveBeenCalled();
 }, 30_000);
+
+it("holds even a fully readable digital layer above the Review page limit", async () => {
+  const bytes = pdf(Array.from({ length: 17 }, () => lines[0]));
+  const source = await extractFileContent(bytes, "application/pdf", "original", { requireCompletePdfText: true });
+  expect(source).toMatchObject({ hasContent: false, method: "pdf-incomplete", images: [], text: "", pageCount: 17 });
+  expect(ocr).not.toHaveBeenCalled();
+});

@@ -18,6 +18,17 @@ export function matchesDmsSignature(bytes:Buffer,mime:string):boolean{
   case 'application/vnd.ms-excel':return starts('d0cf11e0a1b11ae1')&&(bytes.includes(Buffer.from('Workbook','utf16le'))||bytes.includes(Buffer.from('Book','utf16le')));
   case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':return officeZip(bytes,'word/document.xml');
   case 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':return officeZip(bytes,'xl/workbook.xml');
+  case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':return officeZip(bytes,'ppt/presentation.xml');
+  case 'text/plain':
+  case 'text/markdown':{
+   // Admit real UTF-8 only. Plain text never goes through an HTML renderer.
+   if(starts('504b0304')||starts('4d5a90')||starts('255044462d'))return false;
+   try{
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+    return /\S/u.test(text)&&!/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/u.test(text)
+     &&!/^\s*<(?:!doctype\s+html|html|script|svg|\?xml)\b/i.test(text);
+   }catch{return false;}
+  }
   default:return false;
  }
 }

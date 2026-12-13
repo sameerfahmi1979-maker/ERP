@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { buildOpeningManifest } from './dms-opening-manifest.mjs';
+import { buildOpeningManifest, selectOpeningCohort } from './dms-opening-manifest.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const tenant = '11111111-1111-4111-8111-111111111111', client = '22222222-2222-4222-8222-222222222222';
@@ -175,4 +175,36 @@ test('source drift during a durable page write or the final receipt blocks relea
       assert.equal(f.requests.length,6);
     }
   }
+});
+
+test('terminal selection proposes exactly 100 supported machine originals, preserving the full denominator', async () => {
+  const document = (id, parent = 'hr', edits = {}) =>
+    ({ ...file(id, parent), file: { mimeType: 'application/pdf' }, ...edits });
+  const originals = Array.from({ length: 100 }, (_, i) => document('ordinary-' + i));
+  const first = fixture([page([...pins, ...originals, document('pair-one'), document('pair-two'),
+    document('control'), document('reserved', 'index'), document('moved', 'child'), folder('child'),
+    document('empty', 'hr', { size: 0 }), document('large', 'hr', { size: 52428801 }),
+    document('unsupported', 'hr', { name: 'desktop.ini', file: { mimeType: 'text/plain' } }),
+    document('changed')], next), 429]);
+  await assert.rejects(first.run(), /graph_http_429/);
+  assert.doesNotMatch(JSON.stringify(first.saves[0].rows), /private-name|ordinary|\.ini|application\/pdf/);
+  const last = fixture([page([folder('child', 'catalog'),
+    document('changed', 'hr', { name: 'other.zip', cTag: 'v2' }),
+    document('note', 'pilot', { name: 'README.md', file: { mimeType: 'text/plain' } })])], { checkpoint: first.saves[0] });
+  const result = await last.run();
+  assert.deepEqual([result.summary.files, result.summary.reservedFiles, result.summary.controlFiles,
+    result.summary.includedFiles, result.summary.supportedFiles], [110, 2, 1, 107, 103]);
+  assert.deepEqual(result.supportedVersions.map(row => row.itemHash),
+    [...originals.map(row => hash(row.id)), hash('pair-one'), hash('pair-two'), hash('note')].sort());
+  const exclude = ['pair-one','pair-two','note'].map(hash);
+  const selected = selectOpeningCohort(result, { exclude });
+  assert.deepEqual(selected, originals.map(row => hash(row.id)).sort());
+  const replay = fixture([], { checkpoint: last.saves[0] });
+  assert.deepEqual(selectOpeningCohort(await replay.run(), { exclude }), selected);
+  assert.equal(replay.requests.length, 0);
+  assert.throws(() => selectOpeningCohort(result, { exclude: [...exclude, selected[0]] }), /insufficient/);
+  for (const count of [0, 1.5, 101]) assert.throws(() => selectOpeningCohort(result, { count }), /cohort_invalid/);
+  const corrupted = structuredClone(result);
+  corrupted.supportedVersions[0].versionHash = hash('other');
+  assert.throws(() => selectOpeningCohort(corrupted), /manifest_invalid/);
 });

@@ -154,3 +154,43 @@ describe("ADNOC induction source proof", () => {
     expect(readInductionLayout([unlabelledOverlay], "ADNOC_OPITO")).toBeNull();
   });
 });
+
+describe("GTSC ordered page with detached native captions", () => {
+  const native = [holder, "Who has completed a one day course in", gtscTitle,
+    "001777", "12 Oct 2024", "11 Oct 2026", "10 Oct 2024",
+    "Attended Day(s)", ": ...", "Certificate No", ": ...", "Date of Issue", ": ...",
+    "Date of Expiry", ": ..."].join("\n");
+  const physical = [holder, "Who has completed a one day course in", gtscTitle,
+    "Certificate No", "001777", "Date of Issue", "12 Oct 2024", "Date of Expiry",
+    "11 Oct 2026", "Attended Day(s) :10 Oct 2024", "GTSC F-10.1"].join("\n");
+  const read = (page: string, layer = native) =>
+    readInductionLayout([original(layer), rendered(page)], typeCode);
+  it("requires visual roles with values present in the native page", () => {
+    expect(read(physical)).toMatchObject({ reasons: [], fields: {
+      provider: { value: "GTSC" }, participant_name: { value: holder },
+      certificate_number: { value: "001777", page: 1, method: "tesseract-training-page-ocr" },
+      course_date: { value: "2024-10-10" }, issue_date: { value: "2024-10-12" },
+      expiry_date: { value: "2026-10-11" },
+    } });
+  });
+  it.each([
+    physical.replace("001777", "001778"),
+    physical.replace(holder, "OTHER EXAMPLE"),
+    physical.replace("GTSC", "OTHER"),
+    physical.replace("10 Oct 2024", "11 Oct 2026"),
+    physical.replace("12 Oct 2024", "10 Oct 2024"),
+    physical + "\nCertificate No\n001777",
+    physical + "\nDate of Expiry\n12 Oct 2024",
+    physical.replace("11 Oct 2026", "12 Oct 2024"),
+    physical.replace("10 Oct 2024", "31 Feb 2024"),
+    physical.replace("Attended Day(s) :10 Oct 2024", ""),
+  ])("rejects incomplete or conflicting visual evidence %#", page => {
+    expect(read(page)?.reasons?.length).toBeGreaterThan(0);
+  });
+  it("does not infer the attendance date from issue", () => {
+    const p = read(physical.replace("Attended Day(s) :10 Oct 2024", ""),
+      native.replace("Attended Day(s)", "").replace("10 Oct 2024",""));
+    expect(p?.reasons).toEqual([]);
+    expect(p?.fields.course_date).toBeUndefined();
+  });
+});

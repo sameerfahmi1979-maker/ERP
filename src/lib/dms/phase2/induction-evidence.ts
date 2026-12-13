@@ -160,6 +160,59 @@ const gtscDates = {
   course_date: /^(Attended Day\(s\))\s*:\s*\.*\s*(.+)$/iu,
 };
 
+// A GTSC overlay may store the values first and the empty captions last.
+// Preserve the physical reading order of the rendered page. Each dynamic
+// value must also occur independently in the native overlay on that page.
+function readSeparatedGtsc(original: Row[], printed: Row[]): SourceLayoutProof | undefined {
+  const heading = printed.findIndex(r => gtscTitle.test(plain(r.raw)));
+  const nativeHeading = original.findIndex(r => gtscTitle.test(plain(r.raw)));
+  if (heading < 2 || nativeHeading < 2 || printed.filter(r => gtscTitle.test(plain(r.raw))).length !== 1 ||
+      !gtscCompletion.test(plain(printed[heading - 1].raw)) ||
+      !gtscCompletion.test(plain(original[nativeHeading - 1].raw)) ||
+      folded(printed[heading - 2].raw) !== folded(original[nativeHeading - 2].raw) ||
+      !subjectShape.test(printed[heading - 2].raw)) return;
+  const issuer = printed.find(row => /^(?:\W+\s*)?GTSC(?:\s+[A-Z]-\d+\.\d+(?:\s|$)|$)/iu.test(plain(row.raw)));
+  if (!issuer) return;
+  const fields: SourceLayoutProof["fields"] = {
+    course_title: evidence(printed[heading], "Printed course title"),
+    training_scope: evidence(printed[heading], "Printed induction scope", printed[heading].raw, "offshore"),
+    participant_name: evidence(printed[heading - 2], "Printed certificate holder"),
+    printed_outcome: evidence(printed[heading - 1], "Printed completion statement", printed[heading - 1].raw, "completed"),
+    provider: evidence(issuer, "Printed provider mark", "GTSC", "GTSC"),
+  };
+  // Bind repeated dates by multiplicity. An issue value cannot silently
+  // substitute for a different attendance date in the rendered page.
+  const nativeValues = original.map(r => folded(r.raw));
+  const labels = [
+    ["certificate_number", "Certificate No"], ["issue_date", "Date of Issue"],
+    ["expiry_date", "Date of Expiry"], ["course_date", "Attended Day(s)"],
+  ] as const;
+  for (const [key, label] of labels) {
+    const matches = (r: Row) => folded(r.raw).startsWith(folded(label));
+    const native = original.filter(matches);
+    const candidates = printed.filter(matches);
+    if (key === "course_date" && !native.length && !candidates.length) continue;
+    if (native.length !== 1 || candidates.length !== 1 ||
+        !/^[\s.:]*$/u.test(plain(native[0].raw).slice(label.length))) return;
+    const row = candidates[0];
+    const suffix = plain(row.raw).slice(label.length);
+    if (suffix && !/^[\s.:]/u.test(suffix)) return;
+    const inline = suffix.replace(/^[\s.:]+/u, "");
+    const line = inline ? row : printed[printed.indexOf(row) + 1];
+    if (!line) return;
+    const raw = inline || plain(line.raw).replace(/^[.: ]+/u, "");
+    const id = key === "certificate_number";
+    const value = id ? (/^\d{4,18}$/u.test(raw) ? raw : null) : namedDate(raw);
+    const slot = nativeValues.indexOf(folded(raw));
+    if (!value || slot === -1) return;
+    nativeValues.splice(slot, 1);
+    fields[key] = evidence(line, label, raw, value);
+  }
+  if (fields.issue_date.value >= fields.expiry_date.value ||
+      (fields.course_date && fields.course_date.value > fields.issue_date.value)) return;
+  return { profileId: "offshore-induction", fields, reasons: [], limitToProofFields: true };
+}
+
 function readGtsc(title: Title, original: readonly Row[], supplemental: readonly Row[]): SourceLayoutProof {
   const fields: SourceLayoutProof["fields"] = {
     course_title: evidence(title.row, "Printed course title"),
@@ -243,7 +296,7 @@ export function readInductionLayout(pages: readonly InductionPage[], typeCode: s
 
   const proof = kind === "academy"
     ? readAcademy(original, overlay, [...academyRasters.values()], renders[0])
-    : readGtsc(anchor[0], overlay, attachments.flatMap(rows));
+    : (renders.length === 1 ? readSeparatedGtsc(overlay, rows(renders[0])) : undefined) ?? readGtsc(anchor[0], overlay, attachments.flatMap(rows));
   if (proof?.fields.issue_date && proof.fields.expiry_date
     && proof.fields.issue_date.value > proof.fields.expiry_date.value) {
     const fields = { ...proof.fields };

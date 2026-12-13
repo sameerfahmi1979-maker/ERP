@@ -30,7 +30,8 @@ function labelCodes(caption: string, labels: Map<string, Set<string>>) {
 }
 
 // A page OCR pass independent of the model. Keep exact values local, and
-// require a unique registered label and a single, complete printed line.
+// require a unique registered label and a complete printed value. A table
+// may put the value immediately below its caption on the same page.
 export function labelledWitnesses(pages: string[], definitions: Label[], observed: Reading[]) {
   const labels = new Map<string, Set<string>>();
   for (const field of definitions) {
@@ -44,18 +45,24 @@ export function labelledWitnesses(pages: string[], definitions: Label[], observe
   }
   const found = new Map<string, Witness | null>();
   for (const [page, text] of pages.entries()) {
-    for (const [line, raw] of text.split(/\r\n?|\n/u).entries()) {
-      const parts = /^([^:：#]{1,100})[:：#](.*)$/u.exec(raw);
-      if (!parts) continue;
-      const codes = labelCodes(parts[1], labels);
-      if (!codes) continue;
+    const rows = text.split(/\r\n?|\n/u);
+    for (const [line, raw] of rows.entries()) {
+      const parts = /^([^:：#\t]{1,100})[:：#\t](.*)$/u.exec(raw);
+      const codes = labelCodes(parts?.[1] ?? raw, labels);
+      if (!codes?.size) continue;
+      const stacked = !parts?.[2].trim();
+      const next = rows[line + 1]?.trim() ?? "";
+      const quoted = stacked ? raw + "\n" + next : raw;
+      // Never consume another caption or combine the end of one page with
+      // the next. The model must independently quote both lines verbatim.
+      const adjacent = next && !/[:：#\t]/u.test(next) && !labelCodes(next, labels)?.size ? next : "";
       for (const code of codes) {
         const matches = observed.filter(item => item.fieldCode === code);
         const field = matches[0];
-        const printed = parts[2].trim();
+        const printed = stacked ? adjacent : parts?.[2].trim() ?? "";
         const isDate = definitions.find(item => item.fieldCode === code)?.fieldType === "date";
-        if (matches.length !== 1 || !printed || codes.size !== 1 || found.has(code) || unsafeDirection.test(raw) ||
-            !field.sourceSnippet || clean(field.sourceSnippet) !== clean(raw)) {
+        if (matches.length !== 1 || !printed || codes.size !== 1 || found.has(code) || unsafeDirection.test(quoted) ||
+            !field.sourceSnippet || clean(field.sourceSnippet.replace(/\r\n?/gu, "\n")) !== clean(quoted)) {
           found.set(code, null);
           continue;
         }
@@ -64,7 +71,7 @@ export function labelledWitnesses(pages: string[], definitions: Label[], observe
         const value = isDate ? printedDateValue(printed) : clean(field.value) === clean(printed)
           ? printed : printed.replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15));
         found.set(code, value && clean(value) === clean(field.value)
-          ? { value, ...(value !== printed && { raw: printed }), page: page + 1, line: line + 1 }
+          ? { value, ...(value !== printed && { raw: printed }), page: page + 1, line: line + (stacked ? 2 : 1) }
           : null);
       }
     }

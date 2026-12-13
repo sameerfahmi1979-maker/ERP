@@ -72,6 +72,21 @@ it("requires explicit date roles and an exact quotation to corroborate an ISO va
     expect(labelledWitnesses([line], defs, fields)).toEqual({});
   }
 });
+it("binds a bilingual stacked caption to its quoted value on the same page only", () => {
+  const quote = "رقم التصريح / Permit ID:\n٠١٢٣";
+  const observed = [{ ...review[0], sourceSnippet: quote }];
+  expect(labelledWitnesses(["cover", quote], labels, observed)).toEqual({
+    permit: { value: "٠١٢٣", page: 2, line: 2 },
+  });
+  for (const pages of [quote.split("\n"), [quote + "\nPermit ID: 99"], [quote + "\n" + quote],
+    [quote.replace("٠١٢٣", "٠١٢٣٤")], [quote.replace("\n", "\n\n")]]) {
+    expect(labelledWitnesses(pages, labels, observed)).toEqual({});
+  }
+  expect(labelledWitnesses([quote], labels, [{ ...observed[0], sourceSnippet: "٠١٢٣" }])).toEqual({});
+  expect(labelledWitnesses(["Permit ID\nValid until"], labels,
+    [{ fieldCode: "permit", value: "Valid until", sourceSnippet: "Permit ID\nValid until" }])).toEqual({});
+});
+
 it("never accepts partial PDF coverage, empty rasters or aborted reads", async () => {
   const input = { method: "pdf-rendered-images", text: "", images: [{ fileName: "", base64: "", mimeType: "image/png" }],
     hasContent: true, pageCount: 2 };

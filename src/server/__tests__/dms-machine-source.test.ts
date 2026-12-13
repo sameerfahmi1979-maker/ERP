@@ -50,6 +50,20 @@ it("holds changed, incomplete, unverified and interrupted native evidence", asyn
   expect(ocr).not.toHaveBeenCalled();
 }, 30_000);
 
+it("verifies a printed PDF header above scanned content and refuses a hidden layer", async () => {
+  const bytes = pdf(lines);
+  const visual = await vision(bytes);
+  const raster = [lines[0] + "\nName: Sample", "رقم التصريح: ٠١٢٣\n" + lines[1]];
+  for (const text of raster) ocr.mockResolvedValueOnce([text]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal)).toEqual(raster);
+  for (const text of raster) ocr.mockResolvedValueOnce([text.replace("0000123", "00001234")]);
+  const reason = vi.fn();
+  expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal, reason)).toBeUndefined();
+  expect(reason).toHaveBeenCalledExactlyOnceWith("original_layer_not_corroborated");
+  for (const text of raster) ocr.mockResolvedValueOnce([text]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), native(lines), signal)).toBeUndefined();
+}, 30_000);
+
 it("refuses an invisible or conflicting number even on the last page", async () => {
   const bytes = pdf(lines);
   ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce([lines[1].replace("0000123", "0000124")]);
@@ -63,7 +77,9 @@ it("requires the exact rendered images and a non-blank read of every page", asyn
   expect(await readMachineSourcePages(bytes, hash(bytes), { ...content, images: [...content.images].reverse() }, signal)).toBeUndefined();
   expect(ocr).not.toHaveBeenCalled();
   ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce(["   "]);
-  expect(await readMachineSourcePages(bytes, hash(bytes), content, signal)).toBeUndefined();
+  const reason = vi.fn();
+  expect(await readMachineSourcePages(bytes, hash(bytes), content, signal, reason)).toBeUndefined();
+  expect(reason).toHaveBeenCalledExactlyOnceWith("original_page_ocr_unavailable");
   ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce([lines[1]]);
   expect(await readMachineSourcePages(bytes, hash(bytes), content, signal)).toEqual(lines);
 }, 30_000);

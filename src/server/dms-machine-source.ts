@@ -10,6 +10,24 @@ const maxPixels = 25_000_000;
 const comparable = (value: string) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
 const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(text);
 
+// Mixed PDFs can contain a text-only header or footer alongside scanned
+// content. A rendered page uses only the independent pixel read. Require
+// every embedded line to be visible in that same read, in order and whole.
+// Never match a bare number inside a longer identifier, move a label to
+// another page, or use an invisible text layer to supply evidence.
+function coversPrintedLayer(text: string, scan: string, digital: boolean) {
+  if (comparable(text) === comparable(scan)) return true;
+  if (digital) return false;
+  const lines = scan.split(/\r\n?|\n/u).map(comparable).filter(Boolean);
+  let cursor = 0;
+  for (const part of text.split(/\r\n?|\n/u).map(comparable).filter(Boolean)) {
+    while (cursor < lines.length && lines[cursor] !== part) cursor++;
+    if (cursor >= lines.length) return false;
+    cursor++;
+  }
+  return true;
+}
+
 /**
  * Review receives only the bytes read between the two storage identity checks.
  * Neither provider text nor a page count by itself is evidence. Re-render each
@@ -18,6 +36,7 @@ const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e
  */
 export async function readMachineSourcePages(
   bytes: Buffer, sourceHash: string, content: ExtractedContent, signal: AbortSignal,
+  onHold?: (reason: "original_page_ocr_unavailable" | "original_layer_not_corroborated") => void,
 ): Promise<string[] | undefined> {
   if (signal.aborted || !content.hasContent || !bytes.length || bytes.length > BATCH_MAX_BYTES ||
       createHash("sha256").update(bytes).digest("hex") !== sourceHash) return;
@@ -98,9 +117,17 @@ export async function readMachineSourcePages(
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],
         }, signal);
-        if (signal.aborted || scan?.length !== 1 || !usable(scan[0])) return;
+        if (signal.aborted) return;
+        if (scan?.length !== 1 || !usable(scan[0])) {
+          onHold?.("original_page_ocr_unavailable");
+          return;
+        }
         totalOcr += Buffer.byteLength(scan[0]);
-        if (totalOcr > 1024 * 1024 || (text.trim() && comparable(text) !== comparable(scan[0]))) return;
+        if (totalOcr > 1024 * 1024) return;
+        if (text.trim() && !coversPrintedLayer(text, scan[0], digital)) {
+          onHold?.("original_layer_not_corroborated");
+          return;
+        }
         pages.push(digital ? text.trim() : scan[0]);
       } finally {
         page.cleanup();

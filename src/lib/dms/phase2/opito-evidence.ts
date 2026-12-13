@@ -49,3 +49,25 @@ export function readOpitoAward(native: string, raster: string): Record<string, E
     learner_reference: extra(learner[1], "OPITO Learner No", source[last]),
   };
 }
+
+// Preserve the printed spelling. Only prose may vary in case, spacing or
+// hyphen glyph. Do not fold identifiers, invent missing values or change
+// confidence. The caller re-reads both native text and rendered evidence.
+export function reconcileOpitoReading(
+  proof: Record<string, Evidence>, reading: { fieldCode: string; value: string }[],
+) {
+  const prose = new Set(["holder_name","course_title","issuing_authority","printed_outcome"]);
+  const witnesses = new Map<string, string>();
+  for (const {fieldCode: code, value} of reading) {
+    if (!value?.trim()) continue;
+    if (!Object.hasOwn(proof, code) || witnesses.has(code)) return;
+    const key = (v: string) => {
+      if (!prose.has(code)) return v.trim();
+      const words = v.normalize("NFC").replace(/[‐‑]/gu, "-").trim().replace(/\s+/gu, " ").toLowerCase();
+      return code === "printed_outcome" ? words.replace(/^and /u, "").replace(/:$/u, "") : words;
+    };
+    if (key(proof[code].value) !== key(value)) return;
+    witnesses.set(code, proof[code].value);
+  }
+  return witnesses;
+}

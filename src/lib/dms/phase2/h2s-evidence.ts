@@ -29,6 +29,20 @@ function rasterEvidence(page: H2sPage, pattern: RegExp, value: string, label: st
   };
 }
 
+/** Keep the model's quotation but compare against the same normalized outcome
+ * as Fill. Only a verified Academy raster can support this conversion. */
+export function academyReviewValue(code: string, value: string, fields: Record<string, Evidence>) {
+  const outcome = fields.printed_outcome;
+  const title = fields.course_title;
+  if (!outcome || !title || !course.test(title.value) || outcome.page !== title.page ||
+      outcome.method !== rasterMethod || outcome.region !== "h2s-outcome" ||
+      !validBounds(outcome.bounds) || outcome.value !== "completed" || !outcome.raw || !completion.test(outcome.raw)) return value;
+  if (code === "printed_outcome" && completion.test(value.trim())) return outcome.value;
+  if (code === "certificate_level" && /^(?:level[ \t]+)?2$/iu.test(value.trim())) return "Level 2";
+  if (code === "training_type" && course.test(value.trim()) && fold(value) === fold(title.value)) return title.value;
+  return value;
+}
+
 /** Reconcile the exact Academy Level 2 overlay with independently rendered static page regions. */
 export function readH2sLayout(pages: readonly H2sPage[], typeCode: string): SourceLayoutProof | null {
   if (typeCode !== "H2S_TRAINING_CERTIFICATE") return null;

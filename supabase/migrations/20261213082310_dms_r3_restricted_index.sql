@@ -60,7 +60,12 @@ BEGIN
  ) expected(name,digest) LOOP
    IF NOT EXISTS (SELECT FROM pg_class c WHERE c.oid=to_regclass('erp_private.'||item.name)
      AND c.relowner='postgres'::regrole AND c.reloptions=ARRAY['security_invoker=true']
-     AND md5(pg_get_viewdef(c.oid,true))=item.digest)
+     AND (md5(pg_get_viewdef(c.oid,true))=item.digest
+       -- PostgreSQL 17.6 restores add redundant "AS text" labels to the
+       -- second column of UNION ALL arms 2-13. Arm 1 names it "reason".
+       -- Pin both exact renderings. No other definition drift is allowed.
+       OR (item.name='dms_index_positive_alias_faults'
+           AND md5(pg_get_viewdef(c.oid,true))='d3d3729b5990a7a24291b7644562e8a6')))
    THEN RAISE EXCEPTION 'Unexpected restricted projection %',item.name; END IF;
  END LOOP;
  IF NOT EXISTS (SELECT FROM pg_proc WHERE oid='erp_index_runtime.poll()'::regprocedure

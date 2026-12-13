@@ -14,8 +14,9 @@ type FourReviewOutcome = {
 };
 
 export async function runDmsFourReview(
-  ctx: AuthContext, target: ReviewTarget, signal: AbortSignal,
+  ctx: AuthContext, target: ReviewTarget, signal: AbortSignal, machine = false,
 ): Promise<FourReviewOutcome> {
+  if (machine) return { status: "disabled", reasons: ["metered_reader_required"] };
   const exact = exactReviewTargetSchema.safeParse(target);
   if (!exact.success) return { status: "refused", reasons: ["invalid_review_target"] };
 

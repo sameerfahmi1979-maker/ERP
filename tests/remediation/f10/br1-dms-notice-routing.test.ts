@@ -110,3 +110,48 @@ it('preserves the released fleet expiry lease-based routing',async()=>{
  expect(result.results).toEqual([{id:21,outcome:'complete'}]);
  expect(state.rpc).toHaveBeenLastCalledWith('t19_expiry_recipients',{p_event:21,p_lease:fleet.lease_token,p_candidate:19});
 });
+
+const standing = {
+ route:'dms-four/1',operation_id:operation,standing_revision:4,document_id:128,
+ company_id:1,branch_id:1,document_type_id:92,recipient_profile_id:11,
+};
+const automatedFiling:NotificationEvent={
+ ...event,actor_id:13,event_key:`dms-numbered-filing:${operation}`,event_type:'dms_numbered_filing_committed',
+ source_snapshot:{...standing,document_no:'SYNTHETIC-FILE',upload_session_id:2,approve_run_id:3},
+};
+const automatedRenewal:NotificationEvent={
+ ...event,actor_id:13,event_key:`dms-standing-renewal:${operation}:7`,
+ source_snapshot:{...standing,renewal_request_id:7},
+};
+
+it.each([
+ [automatedFiling,'f10_numbered_filing_notification_recipient'],
+ [automatedRenewal,'f10_br1_renewal_notification_recipient'],
+] as const)('routes a standing worker receipt only after current native delivery checks ($1)',async(notice,rpc)=>{
+ expect(await resolve({candidateIds:[11]},notice)).toEqual([11]);
+ expect(state.rpc).toHaveBeenLastCalledWith(rpc,{p_event:20,p_profile:11});
+ expect(state.subjects).toHaveBeenCalledExactlyOnceWith(context,128);
+ state.rpc.mockResolvedValue({data:false,error:null});
+ expect(await resolve(undefined,notice)).toEqual([]);
+ expect(state.context).toHaveBeenCalledTimes(1);
+});
+
+it('rejects mismatched or over-disclosing standing receipts before resolving a recipient',async()=>{
+ for(const notice of [automatedFiling,automatedRenewal]){
+  for(const mismatch of [{route:'dms-four/0'},{standing_revision:0},{document_type_id:null},{holder:'Synthetic'}]){
+   expect(await resolve(undefined,{...notice,source_snapshot:{...notice.source_snapshot,...mismatch}})).toEqual([]);
+  }
+  expect(await resolve(undefined,{...notice,event_key:'another-operation'})).toEqual([]);
+  expect(await resolve(undefined,{...notice,actor_id:11})).toEqual([]);
+  expect(await resolve({candidateIds:[12]},notice)).toEqual([]);
+ }
+ expect(state.rpc).not.toHaveBeenCalled();
+});
+
+it('rechecks the current document branch and company before delivery',async()=>{
+ for(const scope of [{branch_id:2},{company_id:2}]){
+  const shifted={...automatedFiling,source_snapshot:{...automatedFiling.source_snapshot,...scope}};
+  expect(await resolve({candidateIds:[11]},shifted)).toEqual([]);
+ }
+ expect(state.subjects).not.toHaveBeenCalled();
+});

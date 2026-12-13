@@ -44,7 +44,11 @@ export function matchesSearchText(text:string,query:string):boolean {
   return terms.every(term=>haystack.includes(term));
 }
 /** Semantic wording is soft; explicit identifiers/standards remain hard terms. */
-export function semanticHardText(text:string):string{return textLiterals(text).filter(term=>/[0-9@]/.test(term)).join(" ");}
+export function semanticHardText(text:string):string {
+  // Directional marks can surround separators in copied RTL identifiers.
+  // Keep every printed decimal script, leading zero and identifier separator.
+  return textLiterals(text.replace(/[\u061c\u200e\u200f]/gu,"")).filter(term=>/[\p{Nd}@]/u.test(term)).join(" ");
+}
 export function documentMeaning(query:string,types:AiSearchLookup[]) {
   let remainder=query.trim(), typeIds:number[]=[], typeHint:string|null=null;
   const alias=aliases.find(a=>a.pattern.test(query));

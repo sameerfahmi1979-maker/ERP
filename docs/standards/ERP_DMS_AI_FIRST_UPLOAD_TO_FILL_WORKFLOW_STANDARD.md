@@ -2,38 +2,105 @@
 
 **Document:** `docs/standards/ERP_DMS_AI_FIRST_UPLOAD_TO_FILL_WORKFLOW_STANDARD.md`  
 **Status:** APPROVED STANDARD (DMS.10A)  
-**Applies to:** Interactive DMS document intake, upload dialogs and AI-assisted creation
-**Version:** 1.0 — 2026-06-15  
+**Applies to:** Interactive DMS intake and the separate Release 3 scheduled filing path
+
+**Interactive baseline:** 1.0 — 2026-06-15
+
+**Scheduled filing amendment:** Release 3 candidate — 2026-12-13
 
 ---
 
 ## 1. Core Principle
 
-### Scope of interactive confirmation and scheduled filing
+### Interactive confirmation
 
 Interactive AI suggestions require explicit confirmation. Queue visibility, a
 worker switch, an administrator role and an extraction score do not grant
 filing authority. The interactive path may never impersonate a service.
 
-The separate scheduled path defined in DMS revision 3 requires a published
-standing policy with independent authorization, an eligible service identity,
-verified source and evidence revisions, a duplicate and renewal verdict,
-company and branch checks, and a current lease and operation ID at the native
-commit. Recheck revocation and stop state before committing. A missing optional
-employee link does not establish company ownership. Archival filing cannot
-authorize a business transaction such as a leave or payroll change.
-
-The ERP simplification releases preserve the deployed checks. The scheduled
-exception takes effect only after its separate DMS release passes the evidence,
-replay and authority tests. This standard grants no worker permission.
-
 > In the ALGT ERP DMS, the primary document creation path is **Upload-First, AI-Fills, User-Reviews, then Save**. Manual data entry before upload is the fallback path, not the default.
+
+### Release 3 scheduled filing
+
+Only an authenticated Global System Administrator with a valid ERP session
+and an active global `system_admin` assignment may grant or revoke standing
+authorization. One administrator grants it once for a specific DMS service
+and registered source. The grant remains in force until revoked, independent
+of the administrator's subsequent session or assignment. It requires no
+second approver, periodic reauthorization or per-file AI Quality approval.
+Workers cannot grant themselves authority or act as administrators.
+
+Grant Intake, AI Fill, Review and Lifecycle separately for the registered HR
+source. Each service may perform only its assigned stage. Only Review may
+file a document. Its default grant allows `file` alone. Duplicate linking
+remains outside this grant. HR access confers no finance, legal or executive
+access.
+
+Use the authenticated administrator operations for each company and branch.
+
+| Operation | Required scope and result |
+|---|---|
+| `dms_list_standing_worker_policies` | Inspect the policies for the actual company and branch before changing authority. |
+| `dms_grant_standing_worker_policy` | Match the registered source, root and exclusions by binding digest. Supply the stage, worker ID, machine profile and Auth user. Only Review requires an eligible filing notice officer. Pass null for other stages. Retain the returned revision. |
+| `dms_revoke_standing_worker_policy` | Revoke the exact revision in that company and branch. Confirm the result before issuing a replacement. |
+
+**Optional document renewal.** Only for Review, the administrator may set
+the tenth argument of `dms_grant_standing_worker_policy`, `p_allow_renewal`,
+to `true`. It defaults to `false`. The service must also hold both
+`dms.renewals.manage` and `dms.documents.edit` in the exact company and
+branch. Changing this option requires a new grant revision.
+
+Verify the predecessor and replacement before completing a renewal. All
+native F07 checks still apply, including document access, matching scope,
+type and subject, replacement eligibility, required approvals, expiry and
+`dms.expiry.manage` where applicable. Two missing employee links cannot
+establish a match. Hold any unresolved case for review.
+
+Record each grant and revocation with its administrator, scope, revision
+and time. To change the scope, revoke the old revision and issue a new one.
+Use the candidate's current `priorRevision` as `p_prior_revision` when
+granting authority. The first grant uses zero. A request from before a
+revocation cannot reissue the grant. Keep previous revisions and filing
+receipts for audit.
+
+### Preparing dedicated service roles
+
+Before the first ALGT BR1 rollout, enroll the four service identities and
+verify the registered HR source. Pause all four queues and drain active
+leases. Only the database operator may run the private provisioning step
+`erp_private.dms_provision_registered_worker_permissions`. It adds missing
+HR document access to the existing dedicated Intake, AI Fill and Lifecycle
+roles. The optional second argument enables provisioning of the two Review
+renewal permissions. It defaults to false.
+
+Check the returned count and retain the rollout ID with the release record.
+Each added permission has a private receipt tied to the exact role, assignment
+and service identity. Remove the affected permission before repurposing a
+role. Provisioning neither grants standing authority nor changes schedules.
+
+### Runtime checks
+
+Each service uses its own short-lived credentials. Refresh them separately
+from the grant. Invalid credentials stop execution. Refreshing credentials
+cannot restore a revoked grant or expand its scope.
+
+At the native filing commit, recheck the pinned grant revision, service
+identity, current permissions, source binding, company, branch,
+confidentiality, pause state, lease and operation ID. Require verified
+source and evidence revisions, duplicate and renewal checks and an eligible
+notice recipient. Resolve uncertain commits by their original operation ID.
+Never infer ownership from a missing employee link.
+
+This exception covers scheduled DMS archival actions only. Approval rules
+for leave, payroll and other business transactions remain unchanged. Release
+acceptance still requires evidence, replay and authority tests. This standard
+does not activate a worker or grant access.
 
 ---
 
 ## 2. The AI-First Intake Flow
 
-Every new DMS document created from a file upload MUST follow this sequence:
+Every interactive AI-assisted file upload MUST follow this sequence:
 
 ```
 1. User uploads file (dropzone / scan)
@@ -109,7 +176,8 @@ Use manual path when:
 
 ## 6. Prohibited Patterns
 
-The following MUST NEVER occur in the DMS intake flow:
+The following MUST NEVER occur in interactive intake. The audit and API key
+restrictions also apply to scheduled workers.
 
 ```
 ❌ AI auto-saves document type, category, title, or metadata without user confirmation.
@@ -173,6 +241,7 @@ Do NOT use:
 
 | Document | Path |
 |---|---|
+| Administrator scope | [ERP administrator scope standard](ERP_ADMINISTRATOR_SCOPE_STANDARD.md) |
 | DMS standard | `.cursor/rules/erp-dms-standard.mdc` |
 | AI-first upload rule | `.cursor/rules/erp-dms-ai-first-upload-standard.mdc` |
 | AI settings standard | `.cursor/rules/erp-ai-settings-standard.mdc` |

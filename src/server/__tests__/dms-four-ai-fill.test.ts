@@ -101,3 +101,11 @@ describe("fenced native AI Fill adapter", () => {
     expect(mocks.retry).toHaveBeenCalledExactlyOnceWith(25, updatedAt);
   });
 });
+
+it("refuses a scheduled machine call if the metered reader is absent", async () => {
+  vi.clearAllMocks();
+  const result = await runDmsFourAiFill(claim, true);
+  expect(result).toEqual({ status: "held", reason: "metered_reader_required" });
+  expect(mocks.start).not.toHaveBeenCalled();
+  expect(mocks.retry).not.toHaveBeenCalled();
+});

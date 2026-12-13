@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readDmsIntakePilotPolicy } from './dms-pilot.mjs';
-import { ConnectionError, createSharePointConnection, maxDmsIntakeAncestors, maxDmsIntakeBytes, readConnectionConfig } from './connection.mjs';
+import { ConnectionError, createSharePointConnection, isMachineDocument, maxDmsIntakeAncestors, maxDmsIntakeBytes, readConnectionConfig } from './connection.mjs';
 
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -19,23 +19,39 @@ const maxPendingFolders = 5000;
 const reconcileIntervalMs = 24 * 60 * 60 * 1000;
 const incompleteRetryMs = 15 * 60 * 1000;
 
-function supported(file) {
-  return formats.get(file.mime)?.test(file.name) && validId(file.size) && file.size <= maxDmsIntakeBytes;
+function supported(file, machineDocuments) {
+  return validId(file.size) && file.size <= maxDmsIntakeBytes &&
+    (formats.get(file.mime)?.test(file.name) || (machineDocuments && isMachineDocument(file.name, file.mime)));
 }
 
-function readDiscoveryFile(file, sourceId) {
-  if (!itemId.test(file?.id ?? '') || file.id === sourceId || !validName(file.name) ||
-      !sourceVersion.test(file.version ?? '') || typeof file.etag !== 'string' ||
-      !file.etag.trim() || file.etag === '*' || file.etag.length > 512 || /[\u0000-\u001f\u007f]/u.test(file.etag) ||
-      typeof file.mime !== 'string' || !file.mime || file.mime.length > 255 ||
-      !Number.isSafeInteger(file.size) || file.size < 0 || !Array.isArray(file.ancestors) ||
+function validMetadata(file, sourceId) {
+  return typeof file?.id === 'string' && itemId.test(file.id) && file.id !== sourceId &&
+    validName(file.name) && file.name.length <= 500 &&
+    typeof file.version === 'string' && sourceVersion.test(file.version) && Buffer.byteLength(file.version) <= 512 &&
+    typeof file.etag === 'string' && file.etag.trim() && file.etag !== '*' && Buffer.byteLength(file.etag) <= 512 &&
+    typeof file.mime === 'string' && file.mime.trim() && Buffer.byteLength(file.mime) <= 255 &&
+    !/[\u0000-\u001f\u007f]/u.test(file.etag + file.mime) && Number.isSafeInteger(file.size) && file.size >= 0;
+}
+
+function readDiscoveryFile(file, sourceId, machineDocuments) {
+  if (!validMetadata(file, sourceId) || !Array.isArray(file.ancestors) ||
       file.ancestors.length > maxDmsIntakeAncestors || file.ancestors.at(-1) !== sourceId ||
       new Set(file.ancestors).size !== file.ancestors.length ||
-      file.ancestors.some(id => !itemId.test(id ?? '') || id === file.id)) {
+      file.ancestors.some(id => typeof id !== 'string' || !itemId.test(id) || id === file.id)) {
     throw new ConnectionError('dms_intake_discovery_binding_invalid');
   }
   const { id, name, version, etag, mime, size, ancestors } = file;
-  return { kind: supported(file) ? 'file' : 'unsupported', id, name, version, etag, mime, size, ancestors };
+  return { kind: supported(file, machineDocuments) ? 'file' : 'unsupported', id, name, version, etag, mime, size, ancestors };
+}
+
+// Classify metadata before the opening observer drops all names and tags.
+// Resolve the real ancestor chain only after the terminal delta page.
+export function isOpeningMachineCandidate(item, sourceId) {
+  const tag = item.cTag || item.eTag;
+  if (typeof tag !== 'string') return false;
+  const version = (item.cTag ? 'c:' : 'e:') + tag;
+  const file = { id: item.id, name: item.name, version, etag: item.eTag, mime: item.file?.mimeType, size: item.size };
+  return Boolean(validMetadata(file, sourceId) && supported(file, true));
 }
 
 function readCheckpoint(checkpoint) {
@@ -103,6 +119,7 @@ function enqueueFolders(existing, ids) {
 
 export function createDmsFourIntakeAdapter({ graph, client, config, signal, now = Date.now }) {
   const { sourceId, authUserId, companyId, branchId, pilot } = config;
+  const readSource = file => readDiscoveryFile(file, sourceId, config.machineIntake === true && config.scopedDelta === true);
   const reserved = new Set([config.indexId, config.catalogId].filter(Boolean));
   if (!itemId.test(sourceId ?? '') || !uuid.test(authUserId ?? '') || !validId(companyId) ||
       (branchId !== null && !validId(branchId))) throw new ConnectionError('dms_intake_configuration_invalid');
@@ -112,7 +129,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
   }
 
   function addDiscoveryFile(changes, record) {
-    const file = readDiscoveryFile(record, sourceId);
+    const file = readSource(record);
     if (graph.isRegisteredControlVersion?.(file.id, file.version)) return;
     if (pilot?.reason(file)) file.kind = 'unsupported';
     // Retire any earlier discovery after a move without publishing protected metadata.
@@ -140,7 +157,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
           changes.push({ kind: 'unavailable', id: record.id, reason: record.reason });
           continue;
         }
-        const file = readDiscoveryFile(record, sourceId);
+        const file = readSource(record);
         const pinned = graph.isRegisteredControlVersion(file.id, file.version);
         if (inReservedFolder(file) || (!pinned && (!sourceVersion.test(record.registeredVersion ?? '') ||
             !graph.isRegisteredControlVersion(file.id, record.registeredVersion)))) {
@@ -247,8 +264,15 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
           // Re-list this folder after its queued siblings. The original change-feed anchor
           // and the native item/version keys still cover moves and repeated discoveries.
           const restart = { id: folder.id, cursor: null };
-          if (config.scopedDelta && folder.id !== sourceId) restart.restarted = true;
+          if (config.scopedDelta) restart.restarted = true;
           return { checkpoint: inventoryCheckpoint([...rest, restart]), changes: [], more: true };
+        }
+        if (config.scopedDelta && folder.id === sourceId && folder.restarted && folder.cursor !== null &&
+            error instanceof ConnectionError && error.message === 'reconciliation_children_http_410') {
+          // A repeatedly expiring root continuation must not starve live
+          // deltas. Keep the original anchor and suppress the missing sweep.
+          await ensureCurrent(fence);
+          return finish(inventoryCheckpoint(rest, true), []);
         }
         if (folder.id === sourceId || !(error instanceof ConnectionError) || ![
           'reconciliation_folder_out_of_scope', 'reconciliation_folder_changed',
@@ -319,7 +343,13 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       if (reserved.has(change.id)) continue;
       if (change.kind === 'folder') folders.push(change.id);
       else if (change.kind === 'unavailable') changes.push({ kind: 'unavailable', id: change.id, ...(change.reason ? { reason: change.reason } : {}) });
-      else if (change.kind === 'file') addDiscoveryFile(changes, change);
+      else if (change.kind === 'file') {
+        // A new version may later revert to the excluded control. Retire its
+        // predecessor immediately without publishing control metadata.
+        if (config.machineIntake && graph.isRegisteredControlVersion?.(change.id, change.version)) {
+          changes.push({ kind: 'unavailable', id: change.id, reason: 'source_registered_control' });
+        } else addDiscoveryFile(changes, change);
+      }
       else throw new ConnectionError('dms_intake_delta_entry_invalid');
     }
     await ensureCurrent(fence);
@@ -342,7 +372,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     admitIntake, ackIntake, sourceAvailable = true,
   }) {
     if (checkpointRejected) throw new ConnectionError('delta_cursor_invalid');
-    const file = readDiscoveryFile(item, sourceId);
+    const file = readSource(item);
     const registered = graph.isRegisteredControlVersion?.(file.id, file.version) === true;
     if (inReservedFolder(file)) sourceAvailable = false;
     if (!uuid.test(operationId ?? '')) throw new ConnectionError('dms_intake_operation_invalid');
@@ -395,9 +425,24 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     await ensureCurrent(fence);
     await graph.verifySource(signal);
     await ensureCurrent(fence);
+    let readTarget = file;
+    // An uncertain admission retains its original request, including the
+    // filename. A rename may change the eTag or ancestors while preserving
+    // the cTag. Re-resolve that exact version inside the registered tree,
+    // then verify it again on both sides of the download and by byte hash.
+    if (config.machineIntake && reconcile && file.version.startsWith('c:')) {
+      const current = await graph.readReconciliationMetadata(sourceId, file.id, file.version, signal);
+      await ensureCurrent(fence);
+      if (!current) return { outcome: 'reconcile', receipt: { reason: 'reconciliation_file_unverified' } };
+      readTarget = readSource(current);
+      if (readTarget.id !== file.id || readTarget.version !== file.version || readTarget.mime !== file.mime ||
+          readTarget.size !== file.size || readTarget.kind !== 'file' || inReservedFolder(readTarget)) {
+        return { outcome: 'reconcile', receipt: { reason: 'native_intake_recovery_source_changed' } };
+      }
+    }
     let source;
     try {
-      source = await graph.readReconciliationFile(file, sourceId, signal);
+      source = await graph.readReconciliationFile(readTarget, sourceId, signal);
     } catch (error) {
       if (!(error instanceof ConnectionError) || ![
         'reconciliation_file_unverified', 'reconciliation_file_changed', 'reconciliation_file_signature_invalid',
@@ -412,7 +457,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       }
       return { outcome: 'held', receipt: { reason: error.message } };
     }
-    if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== file.name) {
+    if (!Buffer.isBuffer(source?.bytes) || source.bytes.length !== file.size || source.name !== readTarget.name) {
       return { outcome: 'held', receipt: { reason: 'source_binding_changed' } };
     }
     const originalHash = createHash('sha256').update(source.bytes).digest('hex');
@@ -449,6 +494,9 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
         return { outcome: decision.status, receipt: { ...effect, reason: decision.reason } };
       }
       if (decision?.status !== 'authorized') throw new ConnectionError('dms_intake_effect_unavailable');
+      // The claim can be superseded while the reservation is in flight.
+      // Recovery must keep the same operation ID if dispatch stops here.
+      await ensureCurrent(fence);
     }
     const receipt = await admitIntake(request);
     if (!validId(receipt?.id) || !sessionCode.test(receipt.code ?? '') ||
@@ -531,7 +579,7 @@ function watchIntakeScope(env, intakeScopeSha256) {
     'DMS_FOUR_INTAKE_PILOT_SOURCE_SHA256', 'DMS_FOUR_INTAKE_PILOT_OPERATION_SHA256',
     'DMS_FOUR_INTAKE_PILOT_ORIGINAL_SHA256', 'DMS_FOUR_WORKER_SCOPED_DELTA', 'DMS_FOUR_INTAKE_REANCHOR',
     'DMS_HR_INVENTORY_ENABLED', 'DMS_FOUR_WORKER_GRAPH_ORIGIN', 'DMS_FOUR_WORKER_LIVE_ORIGINS',
-    'AGENT_MODE', 'DMS_FOUR_WORKER_BUILD_REVISION', 'GRAPH_CLIENT_SECRET',
+    'AGENT_MODE', 'DMS_FOUR_WORKER_BUILD_REVISION', 'GRAPH_CLIENT_SECRET', 'DMS_FOUR_WORKER_AUTH',
     'DMS_FOUR_WORKER_COMPANY_ID', 'DMS_FOUR_WORKER_BRANCH_ID', 'GRAPH_TENANT_ID', 'GRAPH_CLIENT_ID',
     'GRAPH_SITE_ID', 'GRAPH_DRIVE_ID', 'GRAPH_SOURCE_FOLDER_ID', 'GRAPH_HR_ROOT_FOLDER_ID',
     'GRAPH_INDEX_FOLDER_ID', 'GRAPH_CATALOG_FOLDER_ID', 'GRAPH_PILOT_FOLDER_ID',
@@ -558,7 +606,8 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, loopbackOrigin: allowCanonicalLiveOrigins ? undefined : graphOrigin });
   const adapter = createDmsFourIntakeAdapter({ graph, client, signal,
     config: { sourceId: graphConfig.sourceId, indexId: graphConfig.indexId, catalogId: graphConfig.catalogId,
-      companyId, branchId, authUserId, pilot, reanchor, scopedDelta: graphConfig.scopedDelta === true } });
+      companyId, branchId, authUserId, pilot, reanchor, scopedDelta: graphConfig.scopedDelta === true,
+      machineIntake: graphConfig.machineIntake === true } });
   function guarded(action) {
     if (!binding || typeof action !== 'function') return action;
     return async (...args) => {
@@ -569,8 +618,8 @@ export function createDmsFourIntakeHandler({ env, signal, companyId, branchId, a
     };
   }
   const fence = assertCurrent => guarded(async () => {
-    await assertCurrent();
-    return true;
+    const current = await assertCurrent();
+    return current === undefined || current === true;
   });
   return {
     ...(binding && { assertIntakeScope: binding.assertIntakeScope }),

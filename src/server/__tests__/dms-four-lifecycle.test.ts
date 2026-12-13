@@ -507,16 +507,43 @@ describe("unlinked generic single-document comparison", () => {
   const snapshot = { typeCode, preparation: { sourceHash: originalHash, typeCode, bundle: "single" } };
   const binding = { intakeId: input.intakeId, resultId: input.resultId, originalHash };
 
-  it.each(["clear", "likely_duplicate", "exact_duplicate"])("uses only the claim-bound %s disposition", async comparison => {
+  const current = { ...binding, version: 3, companyId: 10, branchId: 4, typeId: 26,
+    evidenceHash: priorHash, populationHash: originalHash };
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each(["EMIRATES_ID", "PASSPORT_COPY"])("uses the machine comparison for %s and never downgrades on denial", async code => {
+    vi.stubEnv("DMS_FOUR_SERVICE_FILING", "enabled");
+    vi.stubEnv("DMS_FOUR_WORKER_AUTH", "machine-v1");
+    const calls = fixture({ unbound: true, snapshot: {
+      typeCode: code, preparation: { sourceHash: originalHash, typeCode: code, bundle: "single" },
+    } });
+    const verdict = { ...current, comparison: "clear" };
+    mocks.generic.mockResolvedValueOnce(success(verdict)).mockResolvedValueOnce(success(null));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "clear", verdict });
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "held" });
+    expect(mocks.compare).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["historical_candidate", "unresolved"])("holds the %s receipt instead of approving", async comparison => {
+    fixture({ unbound: true, snapshot });
+    mocks.generic.mockResolvedValueOnce(success({ ...current, comparison }));
+    await expect(evaluateDmsFourLifecycle(ctx, input)).resolves.toMatchObject({ outcome: "held", verdict: { comparison } });
+  });
+
+  it.each(["clear", "likely_duplicate", "exact_duplicate", "renewal_candidate"])("uses only the claim-bound %s disposition", async comparison => {
     const calls = fixture({ unbound: true, snapshot });
-    mocks.generic.mockResolvedValueOnce(success({ ...binding, comparison }));
+    mocks.generic.mockResolvedValueOnce(success({ ...current, comparison }));
     const decision = await evaluateDmsFourLifecycle(ctx, input);
-    expect(decision.outcome).toBe(comparison);
+    expect(decision).toMatchObject({ outcome: comparison, verdict: { ...current, comparison } });
     expect(decision).not.toHaveProperty("documentId");
     expect(mocks.generic).toHaveBeenCalledExactlyOnceWith(mocks.readClaim.mock.calls[0][0], false);
     expect(calls).toEqual([]);
   });
-  it.each([null, { ...binding, comparison: "clear", resultId: 300 },
+  it.each([null, { ...binding, comparison: "clear" }, { ...current, comparison: "clear", resultId: 300 },
+    { ...current, comparison: "clear", typeId: 27 }, { ...current, comparison: "clear", companyId: 12 },
+    { ...current, comparison: "clear", branchId: 7 }, { ...current, comparison: "clear", version: 2 },
+    { ...current, comparison: "clear", evidenceHash: null }, { ...current, comparison: "clear", populationHash: "invalid" },
     { ...binding, comparison: "clear", originalHash: priorHash }, { ...binding, comparison: "clear", documentId: 8 },
     { ...binding, comparison: "renewal_candidate" }])("holds invalid or incomplete comparison %#", async reply => {
     const calls = fixture({ unbound: true, snapshot });

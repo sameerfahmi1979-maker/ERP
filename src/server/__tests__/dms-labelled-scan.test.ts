@@ -25,6 +25,53 @@ it("rejects a label shared by two roles and a snippet that only gives the value"
   expect(labelledWitnesses(dates, [...labels, { fieldCode: "passport_expiry", labelEn: "Valid until" }], review)).toEqual({});
   expect(labelledWitnesses(dates, labels, [{ ...review[1], sourceSnippet: review[1].value }])).toEqual({});
 });
+it("accepts two printed labels for one field and keeps Arabic spelling and digit forms", () => {
+  const caption = "\u200fرَقــم التصريح / Permit ID";
+  const line = caption + ": ٠٠۱/٠٧";
+  const fields = [{ fieldCode: "permit", value: "٠٠۱/٠٧", sourceSnippet: line }];
+  expect(labelledWitnesses([line], labels, fields)).toEqual({ permit: { value: "٠٠۱/٠٧", page: 1, line: 1 } });
+  expect(labelledWitnesses([line], labels, [{ ...fields[0], value: "001/07" }]))
+    .toEqual({ permit: { value: "001/07", raw: "٠٠۱/٠٧", page: 1, line: 1 } });
+  expect(labelledWitnesses([line], labels, [{ ...fields[0], value: "001/07", sourceSnippet: caption + ": 001/07" }]))
+    .toEqual({});
+  for (const value of ["1/07", "٠٠۱\\٠٧", "۱/٠٧", "001-07"]) {
+    expect(labelledWitnesses([line], labels, [{ ...fields[0], value }])).toEqual({});
+  }
+  expect(labelledWitnesses([line], labels, [...fields, ...fields])).toEqual({});
+  expect(labelledWitnesses([line], [...labels, { fieldCode: "serial", labelEn: "Serial", labelAr: "رقم التصريح" }], fields)).toEqual({});
+});
+it("keeps holder and sponsor, Arabic and English printed names separate", () => {
+  const fields = [
+    { fieldCode: "name_ar", value: "ليلى حَسَن", sourceSnippet: "الاسم: ليلى حَسَن" },
+    { fieldCode: "name_en", value: "Laila Hasan", sourceSnippet: "Name: Laila Hasan" },
+  ];
+  const defs = [
+    { fieldCode: "name_ar", labelEn: "Name in Arabic", labelAr: "الاسم" },
+    { fieldCode: "name_en", labelEn: "Name" },
+    { fieldCode: "sponsor", labelEn: "Sponsor", labelAr: "الكفيل" },
+  ];
+  const page = fields.map(field => field.sourceSnippet).join("\n") + "\nالكفيل: شركة المثال";
+  expect(labelledWitnesses([page], defs, fields)).toEqual({
+    name_ar: { value: "ليلى حَسَن", page: 1, line: 1 },
+    name_en: { value: "Laila Hasan", page: 1, line: 2 },
+  });
+  for (const caption of ["Name / الاسم", "الكفيل | Name", "Name / مجهول", "Name"]) {
+    const value = caption === "Name" ? "Laila \u202eHasan" : "Laila Hasan";
+    const line = caption + ": " + value;
+    expect(labelledWitnesses([line], defs, [{fieldCode: "name_en", value, sourceSnippet: line}])).toEqual({});
+  }
+});
+it("requires explicit date roles and an exact quotation to corroborate an ISO value", () => {
+  const defs = [{ fieldCode: "expiry_date", labelEn: "Valid until", labelAr: "تاريخ الانتهاء", fieldType: "date" }];
+  const sourceSnippet = "Valid until / تاريخ الانتهاء: ٣٠ يوليو ٢٠٢٧";
+  const fields = [{ ...review[1], sourceSnippet }];
+  expect(labelledWitnesses([sourceSnippet], defs, fields)).toEqual({
+    expiry_date: { value: "2027-07-30", raw: "٣٠ يوليو ٢٠٢٧", page: 1, line: 1 },
+  });
+  for (const line of ["تاريخ الانتهاء: ٣٠ يوليو ٢٠٢٧", "تاريخ الإصدار: ٣٠ يوليو ٢٠٢٧", "تاريخ الانتهاء: ١٠/٠٧/٢٠٢٧"]) {
+    expect(labelledWitnesses([line], defs, fields)).toEqual({});
+  }
+});
 it("never accepts partial PDF coverage, empty rasters or aborted reads", async () => {
   const input = { method: "pdf-rendered-images", text: "", images: [{ fileName: "", base64: "", mimeType: "image/png" }],
     hasContent: true, pageCount: 2 };

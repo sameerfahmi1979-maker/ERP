@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {bindInventory,createInventoryDatabase,inventoryTick,makeInventoryGraph,scopedCursor,startRootInventory} from './root-inventory.mjs';
 
 const site='33333333-3333-4333-8333-333333333333',web='44444444-4444-4444-8444-444444444444';
@@ -227,6 +228,110 @@ test('revocation blocks each subsequent OAuth or Graph dispatch and the database
    assert.equal(requests.length,Math.max(0,stopAt-1));
    assert.deepEqual(calls,stopAt===0?[]:['claim']);
  }
+});
+
+test('an explicit negative permit stops the tick before claim, network or publication',async()=>{
+ for(let stopAt=0;stopAt<=7;stopAt++){
+   const {graph,requests}=mockGraph();
+   const calls=[];
+   let checks=0;
+   const db=async op=>{calls.push(op);return {...s,state:'claimed'};};
+   await assert.rejects(inventoryTick({db,graph,env:hr,signal,assertCurrent:()=>checks++!==stopAt}),
+     /inventory_permit_expired/);
+   assert.equal(requests.length,Math.max(0,stopAt-1));
+   assert.deepEqual(calls,stopAt===0?[]:['claim']);
+ }
+});
+
+test('a mismatched durable cursor is rejected before OAuth or any folder reads',async()=>{
+ for(const cursor of [origin.replace('/root/','/sibling/')+'token=before',origin+'token=latest',undefined]){
+   const {graph,requests}=mockGraph();
+   const calls=[];
+   const db=async op=>{calls.push(op);return {...s,cursor,state:'claimed'};};
+   assert.deepEqual(await inventoryTick({db,graph,env:hr,signal}),
+     {state:'deferred',reason:'bound_delta_cursor_invalid'});
+   assert.deepEqual(calls,['claim','retry']);
+   assert.equal(requests.length,0);
+ }
+});
+
+test('new folder and changed version survive a lost page response and a fresh observer process',async()=>{
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const start=origin+'token=opening',next=origin+'$skiptoken=next',end=origin+'token=updated';
+ const folder={id:'new-folder',name:'private-folder',folder:{},parentReference:{driveId:'drive',id:'root'}};
+ const child={...file('changed'),parentReference:{driveId:'drive',id:folder.id},cTag:'new-bytes'};
+ for(const lostAfterCommit of [false,true]){
+   const rows=new Map(),reads=[];
+   let revision='7',cursor=start,lose=true;
+   const db=async(op,lease,expected,page)=>{
+     if(op==='claim')return {...s,state:'claimed',cursor,revision};
+     if(op==='retry')return {state:expected===revision?'deferred':'stale'};
+     assert.equal(op,'page');
+     assert.equal(expected,revision);
+     if(lose && !lostAfterCommit){lose=false;throw Error('connection interrupted');}
+     for(const item of page.items)rows.set(item.id,item);
+     cursor=page.cursor;
+     revision=String(Number(revision)+1);
+     if(lose){lose=false;throw Error('acknowledgement lost');}
+     return {state:'committed',terminal:page.terminal};
+   };
+   async function tick(){
+     const {fetchImpl}=mockGraph(cursor===start?{value:[folder,file('changed')],next,final:null}:
+       {value:[{...child,cTag:'superseded'},child,{id:'removed',deleted:{}}],final:end});
+     const graph=makeInventoryGraph(hr,{fetchImpl:(url,init)=>{
+       if(url.startsWith(origin))reads.push(url);
+       return fetchImpl(url,init);
+     }});
+     return inventoryTick({db,graph,env:hr,signal,assertCurrent:()=>true});
+   }
+   assert.deepEqual(await tick(),{state:'deferred',reason:'inventory_operation_unconfirmed'});
+   assert.equal(cursor,lostAfterCommit?next:start);
+   if(!lostAfterCommit)assert.deepEqual(await tick(),{state:'committed',terminal:false,items:2});
+   assert.deepEqual(await tick(),{state:'committed',terminal:true,items:2});
+   assert.deepEqual(reads,lostAfterCommit?[start,next]:[start,start,next]);
+   assert.equal(cursor,end);
+   assert.equal(revision,'9');
+   assert.equal(rows.size,3);
+   assert.equal(rows.get(hash(folder.id)).parent,hash('root'));
+   assert.equal(rows.get(hash(child.id)).parent,hash(folder.id));
+   assert.equal(rows.get(hash(child.id)).version,hash('c:new-bytes'));
+   assert.equal(rows.get(hash('removed')).kind,'deleted');
+   assert.doesNotMatch(JSON.stringify([...rows.values()]),/private|changed|new-folder|new-bytes/);
+ }
+});
+
+test('expired continuation reopens only the registered root after the resync lease commits',async()=>{
+ const expired=origin+'$skiptoken=expired',final=origin+'token=recovered';
+ let cursor=expired,revision='7';
+ const reads=[],operations=[];
+ const db=async(op,lease,expected,page)=>{
+   operations.push(op);
+   if(op==='claim')return {...s,state:'claimed',cursor,revision};
+   assert.equal(expected,revision);
+   revision=String(Number(revision)+1);
+   if(op==='resync'){
+     assert.equal(page.error,'graph_http_410');
+     cursor=null;
+     return {state:'deferred'};
+   }
+   assert.equal(op,'page');
+   cursor=page.cursor;
+   return {state:'committed',terminal:page.terminal};
+ };
+ for(const options of [{graphCode:410},{value:[file('recovered')],final}]){
+   const {fetchImpl}=mockGraph(options);
+   const graph=makeInventoryGraph(hr,{fetchImpl:(url,init)=>{
+     if(url.includes('/delta'))reads.push(url);
+     return fetchImpl(url,init);
+   }});
+   await inventoryTick({db,graph,env:hr,signal});
+ }
+ assert.deepEqual(operations,['claim','resync','claim','page']);
+ assert.equal(reads.length,2);
+ assert.equal(reads[0],expired);
+ assert.ok(reads[1].startsWith(origin+'$select='));
+ assert.doesNotMatch(reads[1],/token|latest/i);
+ assert.equal(cursor,final);
 });
 
 test('a paused control or a missing dispatch guard produces no Graph or gateway traffic',async t=>{

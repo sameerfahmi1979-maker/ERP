@@ -3,7 +3,7 @@ import { INTAKE_AGENT_REVIEW_REVISION } from "@/lib/dms/intake-agent-review";
 import type { AiApprovalInput, AiApprovalReceipt } from "@/lib/dms/numbered-ai-approval";
 
 const mock = vi.hoisted(() => ({
-  calls: vi.fn(), approve: vi.fn(),
+  calls: vi.fn(), approve: vi.fn(), attest: vi.fn(), admin: vi.fn(),
   methods: {
     dms_four_claim_service_filing: vi.fn(),
     dms_four_read_filing_receipt: vi.fn(),
@@ -13,6 +13,8 @@ const mock = vi.hoisted(() => ({
   },
 }));
 vi.mock("server-only", () => ({}));
+vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: mock.admin }));
+vi.mock("@/server/dms-intake-source-attestation", () => ({ verifyAndAttestIntakeSource: mock.attest }));
 vi.mock("@/lib/supabase/server", () => ({
   createClient: async () => ({
     rpc: (name: keyof typeof mock.methods, params: unknown) => ({
@@ -82,8 +84,12 @@ const qualified = {
   },
 };
 
+const attestedSource = { id: claim.intakeId, company: scope.companyId, branch: scope.branchId, owner: 80, sha256: sourceHash, size: 120 };
+const attested = { plan: { actorId: 44, source: attestedSource }, proof: { sha256: sourceHash, size: 120 } };
 beforeEach(() => {
   vi.resetAllMocks();
+  mock.admin.mockReturnValue({ storage: {} });
+  mock.attest.mockResolvedValue(attested);
   take.mockResolvedValue(ok(claim));
   readReceipt.mockResolvedValueOnce(ok(null)).mockResolvedValue(ok(native));
   ack.mockResolvedValue(ok(true));
@@ -94,6 +100,92 @@ beforeEach(() => {
 });
 
 describe("fenced Review service filing", () => {
+  const machine = {
+    subjectLinkMode: "deferred", reviewRevision: "dms-intake-review/4",
+    validFrom: qualified.validFrom, expiresAt: qualified.expiresAt,
+    serviceContract: {
+      ...qualified.serviceContract, adapter: "dms-machine-verification/1", action: "file",
+      typeCode: "OTHER", authorization: "standing", operationId, fence: claim.fence,
+      batchId: "88888888-8888-4888-8888-888888888888", evidenceDigest: "e".repeat(64),
+    },
+  };
+
+  it.each([machine.expiresAt, null])("files a verified restricted generic document without Quality or a person link, expiry %s", async expiresAt => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, expiresAt } }));
+    const generic = { ...snapshot, type: { ...snapshot.type, type_code: "OTHER", default_confidentiality: "internal" } };
+    mock.approve.mockReset().mockResolvedValueOnce({ success: false, prepared: { ...prepared, snapshot: generic } })
+      .mockResolvedValue({ success: true, data: native });
+    expect(await run()).toEqual({ status: "filed" });
+    expect(mock.attest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rpc: expect.any(Function) }),
+      mock.admin.mock.results[0].value, claim.intakeId);
+    expect(readInput.mock.invocationCallOrder[0]).toBeLessThan(mock.attest.mock.invocationCallOrder[0]);
+    expect(mock.attest.mock.invocationCallOrder[0]).toBeLessThan(readInput.mock.invocationCallOrder[1]);
+    expect(readInput.mock.invocationCallOrder[1]).toBeLessThan(confirm.mock.invocationCallOrder[0]);
+    expect(mock.approve).toHaveBeenLastCalledWith({ ...request, prepared: generic }, operationId, 4, "OTHER");
+    expect(ack).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ...[{ id: 42 }, { company: 8 }, { branch: 9 }, { owner: 44 }, { sha256: null }, { sha256: "b".repeat(64) }, { size: 121 }]
+      .map(change => ({ ...attested, plan: { ...attested.plan, source: { ...attestedSource, ...change } } })),
+    { ...attested, proof: { ...attested.proof, sha256: "c".repeat(64) } },
+  ])("holds a changed or unbound source before confirmation %#", async evidence => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: machine }));
+    mock.attest.mockResolvedValueOnce(evidence);
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("does not confirm or reserve after a failed source attestation", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: machine }));
+    mock.attest.mockRejectedValueOnce(new Error("Attestation failed"));
+    expect(await run()).toEqual({ status: "unconfirmed" });
+    expect(mock.attest).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a completed standing operation without reopening the temporary original", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, receiptOnly: true, release: machine }));
+    readReceipt.mockReset().mockResolvedValue(ok(native));
+    expect(await run()).toEqual({ status: "filed" });
+    expect(mock.admin).not.toHaveBeenCalled();
+    expect(mock.attest).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+  });
+
+  it.each([{ expiresAt: undefined }, { expiresAt: "infinity" }, { expiresAt: machine.validFrom },
+    { expiresAt: null, validFrom: "2099-01-01T00:00:00Z" }])(
+    "holds a standing claim with missing, malformed or inactive validity %#", async patch => {
+      take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, ...patch } }));
+      expect(await run()).toEqual({ status: "held" });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    });
+
+  it("requires current confirmation even for a standing policy without expiry", async () => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, expiresAt: null } }));
+    confirm.mockResolvedValueOnce({ data: null, error: { code: "42501" } });
+    readReceipt.mockReset().mockResolvedValue(ok(null));
+    expect(await run()).toEqual({ status: "denied" });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(mock.approve).not.toHaveBeenCalled();
+    expect(ack).not.toHaveBeenCalled();
+  });
+
+  it.each([{ batchId: null }, { evidenceDigest: "" }, { fence: 7 }, { operationId: scope.runId },
+    { branchId: 3 }, { action: "renew" }, { adapter: "unknown" }, { typeCode: " " }])(
+    "rejects a mismatched scheduled machine authorization %#", async patch => {
+      take.mockResolvedValueOnce(ok({ ...claim, release: {
+        ...machine, serviceContract: { ...machine.serviceContract, ...patch },
+      } }));
+      expect(await run()).toEqual({ status: "held" });
+      expect(readInput).not.toHaveBeenCalled();
+      expect(mock.approve).not.toHaveBeenCalled();
+    });
+
   it("processes two independently reviewed originals under one qualified policy with separate native operations", async () => {
     take.mockResolvedValueOnce(ok({ ...claim, release: qualified }));
     expect(await run()).toEqual({ status: "filed" });
@@ -133,7 +225,7 @@ describe("fenced Review service filing", () => {
     expect(mock.approve).not.toHaveBeenCalled();
   });
 
-  it.each([{ expiresAt: "2020-01-01T00:00:00Z" }, { validFrom: "2099-01-01T00:00:00Z" },
+  it.each([{ expiresAt: null }, { expiresAt: "2020-01-01T00:00:00Z" }, { validFrom: "2099-01-01T00:00:00Z" },
     { reviewRevision: "dms-intake-review/2" }, { serviceContract: null }])(
     "blocks expired, downgraded or incomplete service authority %#", async patch => {
       take.mockResolvedValue(ok({ ...claim, release: { ...qualified, ...patch } }));
@@ -187,6 +279,7 @@ describe("fenced Review service filing", () => {
 
   it.each([
     { reviewRevision: INTAKE_AGENT_REVIEW_REVISION }, { reviewRevision: undefined },
+    { expiresAt: null }, { expiresAt: "2020-01-01T00:00:00Z" },
     { variant: "unknown" }, { variant: undefined }, { rulesRevision: " " }, { promptRevision: null },
     { evaluationId: 0 }, { datasetId: null }, { datasetRevision: 0 }, { schemaHash: "bad" },
     { profileRulesHash: null }, { providerId: 0 }, { providerRevision: "unverified" }, { providerModel: "" },

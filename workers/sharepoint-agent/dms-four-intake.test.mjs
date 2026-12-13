@@ -123,7 +123,7 @@ test('explicit pilot scope still runs without any HR release or source-key pins'
   assert.equal(Object.hasOwn(source, 'intakeScopeSha256'), false);
 });
 
-function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot } = {}) {
+function fixture({ graph: graphOverrides, client: clientOverrides, now = () => scanTime, pilot, machineIntake = false } = {}) {
   const calls = [];
   const graph = {
     isDeltaCursor: () => true,
@@ -157,7 +157,7 @@ function fixture({ graph: graphOverrides, client: clientOverrides, now = () => s
     ...clientOverrides,
   };
   return {
-    adapter: createDmsFourIntakeAdapter({ graph, client, config: { ...config, pilot }, now }),
+    adapter: createDmsFourIntakeAdapter({ graph, client, config: { ...config, pilot, machineIntake, indexId: 'index' }, now }),
     calls,
     intakeArgs: { item, operationId, fence: async () => true, beginEffect: async proof => {
       calls.push(['begin', proof]);
@@ -669,6 +669,55 @@ test('replays the exact native operation after interruption before admission or 
   assert.deepEqual(changed.calls, ['verify']);
 });
 
+test('machine recovery follows a stable cTag after a rename without changing the native request or uploading twice', async () => {
+  const moved = { ...item, name: 'renamed.pdf', etag: 'new-metadata', ancestors: ['moved', config.sourceId] };
+  const recovery = { reconcile: true, effectReceipt: { originalHash, byteCount: bytes.length, mime: item.mime },
+    recoverIntake: async () => ({ status: 'unconfirmed' }), beginEffect: async () => assert.fail('already reserved') };
+  const f = fixture({ machineIntake: true, graph: {
+    readReconciliationMetadata: async (root, id, version) => {
+      assert.deepEqual([root, id, version], [config.sourceId, item.id, item.version]);
+      return moved;
+    },
+    readReconciliationFile: async file => {
+      assert.deepEqual(file, { ...moved, kind: 'file' });
+      return { name: moved.name, bytes };
+    },
+  }, client: { admit: async request => {
+    assert.equal(request.operationId, operationId);
+    assert.equal(request.metadata.original_filename, item.name);
+    assert.equal(request.metadata.sha256_hash, originalHash);
+    return { id: 42, code, uploadUrl: null, duplicate: true };
+  } } });
+  assert.equal((await f.adapter.intake({ ...f.intakeArgs, ...recovery })).outcome, 'uploaded');
+  assert.equal(f.calls.some(call => call[0] === 'upload'), false);
+  for (const changed of [null, { ...moved, id: 'other' }, { ...moved, version: 'c:changed' },
+    { ...moved, ancestors: ['index', config.sourceId] }, { ...moved, size: moved.size + 1 }]) {
+    const blocked = fixture({ machineIntake: true, graph: {
+      readReconciliationMetadata: async () => changed, readReconciliationFile: async () => assert.fail('outside binding'),
+    } });
+    assert.equal((await blocked.adapter.intake({ ...blocked.intakeArgs, ...recovery })).outcome, 'reconcile');
+    assert.deepEqual(blocked.calls, ['verify']);
+  }
+});
+
+test('machine Intake refuses broad or foreign Graph identity before the first source read', async () => {
+  const reader = { tid: hrVector[4], appid: hrVector[5], aud: 'https://graph.microsoft.com',
+    roles: ['Files.SelectedOperations.Selected'] };
+  for (const invalid of [{ tid: hrVector[5] }, { azp: hrVector[4] }, { roles: ['Files.Read.All'] },
+    { scp: 'Files.Read' }, { aud: 'other' }, { roles: [...reader.roles, 'Files.Read.All'] }]) {
+    const graph = createSharePointConnection({
+      tenantId: reader.tid, clientId: reader.appid, sourceId: 'root', driveId: 'drive', siteId: hrVector[6],
+      intakeScope: 'hr_root', pinnedRootId: 'root', indexId: 'index', catalogId: 'catalog',
+      machineIntake: true, scopedDelta: true, registeredControlVersions: [], isRegisteredControlVersion: () => false,
+    }, { fourWorkerIntake: true, fetch: async url => {
+      assert.ok(url.startsWith('https://login.microsoftonline.com/'));
+      const payload = Buffer.from(JSON.stringify({ ...reader, ...invalid })).toString('base64url');
+      return Response.json({ token_type: 'Bearer', access_token: 'fixture.' + payload + '.fixture', expires_in: 900 });
+    } });
+    await assert.rejects(graph.verifySource(), /graph_identity_mismatch/);
+  }
+});
+
 test('temporary metadata interruptions retry before dispatch without reserving an effect', async () => {
   for (const reason of ['reconciliation_file_unverified', 'reconciliation_file_changed']) {
     const interrupted = fixture({ graph: { readReconciliationFile: async () => { throw new ConnectionError(reason); } } });
@@ -725,6 +774,117 @@ test('a repeatedly expired scoped child continuation cannot starve siblings or a
   assert.equal(end.checkpoint.mode, 'delta');
   assert.equal(end.checkpoint.fullInventoryIncomplete, true);
   assert.deepEqual(end.changes, []);
+});
+
+test('a repeatedly expired root continuation defers the sweep and drains the original delta after restart', async () => {
+  const graph = {
+    isDeltaCursor: cursor => ['original-cursor', 'next'].includes(cursor),
+    isReconciliationCursor: (folder, cursor) => folder === config.sourceId && cursor === 'expired',
+    verifySource: async () => {},
+    readReconciliationPage: async (_, folder, cursor) => {
+      assert.equal(folder, config.sourceId);
+      if (cursor) throw new ConnectionError('reconciliation_children_http_410');
+      return { entries: [], next: 'expired' };
+    },
+    inventoryWindowUnchanged: async () => assert.fail('the root was not fully listed'),
+    readChangePage: async cursor => {
+      assert.equal(cursor, checkpoint.deltaCursor);
+      return { cursor: 'next', more: false, changes: [{ ...item, kind: 'file' }] };
+    },
+  };
+  const step = saved => createDmsFourIntakeAdapter({ config: { ...config, scopedDelta: true }, graph, now: () => scanTime })
+    .scan({ checkpoint: structuredClone(saved), fence: async () => true });
+  const restarted = await step({ ...checkpoint, mode: 'inventory', fullInventory: true,
+    folders: [{ id: config.sourceId, cursor: 'expired' }] });
+  assert.deepEqual(restarted.checkpoint.folders, [{ id: config.sourceId, cursor: null, restarted: true }]);
+  const first = await step(restarted.checkpoint);
+  const interrupted = await step(first.checkpoint);
+  assert.deepEqual(interrupted.checkpoint, { ...checkpoint, lastReconciledAt: scanTime, fullInventoryIncomplete: true });
+  assert.deepEqual(interrupted.changes, []);
+  const delta = await step(interrupted.checkpoint);
+  assert.deepEqual(delta.changes, [{ ...item, kind: 'file' }]);
+  assert.equal(delta.checkpoint.fullInventoryIncomplete, true);
+});
+
+test('scheduled delta resumes a committed folder after lost reply and pause, then drains the next version', async () => {
+  let active = true, lostReply = true, interrupt = true;
+  let durable = { checkpoint, checkpointVersion: 8 };
+  const committed = [];
+  const source = { ...item, id: 'new-document', ancestors: ['new-child', 'new-folder', config.sourceId] };
+  const changed = { ...source, version: 'c:content-2', etag: 'metadata-2' };
+  const graph = {
+    verifySource: async () => {},
+    isDeltaCursor: value => ['original-cursor', 'page2', 'terminal'].includes(value),
+    readChangePage: async cursor => {
+      if (cursor === checkpoint.deltaCursor) return { cursor: 'page2', more: true,
+        changes: ['new-folder', 'index', 'catalog'].map(id => ({ id, kind: 'folder' })) };
+      assert.equal(cursor, 'page2');
+      return { cursor: 'terminal', more: false, changes: [{ ...changed, kind: 'file' }] };
+    },
+    readReconciliationPage: async (root, folder) => {
+      assert.equal(root, config.sourceId);
+      if (folder === 'new-folder') return { entries: [{ folder: 'new-child' }], next: null };
+      assert.equal(folder, 'new-child');
+      if (interrupt) { active = false; interrupt = false; }
+      return { entries: [{ file: source }], next: null };
+    },
+  };
+  const request = async (action, payload) => {
+    if (action === 'scan_claim') return structuredClone({ ...durable, controlVersion: 3, runId: 'scheduled', leaseToken: 'lease' });
+    if (action === 'scan_check') return { status: active ? 'authorized' : 'superseded' };
+    assert.equal(action, 'scan_commit');
+    assert.equal(active, true);
+    assert.equal(payload.checkpointVersion, durable.checkpointVersion);
+    durable = { checkpoint: structuredClone(payload.checkpoint), checkpointVersion: durable.checkpointVersion + 1 };
+    committed.push(...payload.changes);
+    if (lostReply) { lostReply = false; throw new Error('lost_commit_reply'); }
+    return { checkpointVersion: durable.checkpointVersion };
+  };
+  const scan = ({ job, assertCurrent }) => createDmsFourIntakeAdapter({
+    graph, config: { ...config, scopedDelta: true, indexId: 'index', catalogId: 'catalog' }, now: () => scanTime,
+  }).scan({ checkpoint: job.checkpoint, fence: async () => { await assertCurrent(); return true; } });
+  const step = continuation => runDmsFourIntakeScan({ request, signal: new AbortController().signal, scan, continuation });
+  await assert.rejects(step(), /lost_commit_reply/);
+  assert.deepEqual(durable.checkpoint.folders, [{ id: 'new-folder', cursor: null }]);
+  const folder = await step();
+  await assert.rejects(step(folder.continuation), /claim_superseded/);
+  assert.deepEqual(durable.checkpoint.folders, [{ id: 'new-child', cursor: null }]);
+  assert.deepEqual(committed, []);
+  active = true;
+  const resumed = await step();
+  assert.equal(resumed.continuation.checkpoint.deltaCursor, 'page2');
+  assert.equal((await step(resumed.continuation)).continuation, null);
+  assert.deepEqual(committed, [source, changed].map(row => ({ ...row, kind: 'file' })));
+  assert.equal(durable.checkpoint.deltaCursor, 'terminal');
+  assert.equal(durable.checkpointVersion, 12);
+});
+
+test('a negative lease assertion and a pause during reservation block further dispatch', async () => {
+  const job = { ...config, stage: 'intake', reconcile: true, sourceItem: item, sourceVersion: item.version,
+    operationId, effectReceipt: { originalHash, byteCount: item.size, mime: item.mime } };
+  await assert.rejects(boundIntake(hrSettings()).intake({ job, assertCurrent: async () => false,
+    recoverIntake: async () => assert.fail('inactive claim') }), /dms_intake_claim_unavailable/);
+  let active = true;
+  const f = fixture();
+  await assert.rejects(f.adapter.intake({ ...f.intakeArgs, fence: async () => active,
+    beginEffect: async () => { active = false; return { status: 'authorized' }; } }), /dms_intake_claim_unavailable/);
+  assert.ok(!f.calls.some(call => ['admit', 'upload', 'complete'].includes(call[0])));
+});
+
+test('a pinned control restored after a new version retires the predecessor without disclosing metadata', async () => {
+  const graph = {
+    verifySource: async () => {}, isDeltaCursor: () => true,
+    isRegisteredControlVersion: (id, version) => id === item.id && version === item.version,
+    readChangePage: async cursor => ({ changes: [{ ...item, kind: 'file',
+      version: cursor === checkpoint.deltaCursor ? 'c:updated' : item.version }], more: false, cursor: 'next' }),
+  };
+  const adapter = createDmsFourIntakeAdapter({ graph, now: () => scanTime,
+    config: { ...config, machineIntake: true, scopedDelta: true } });
+  const step = checkpoint => adapter.scan({ checkpoint, fence: async () => true });
+  const updated = await step(checkpoint);
+  assert.equal(updated.changes[0].version, 'c:updated');
+  assert.deepEqual((await step(updated.checkpoint)).changes,
+    [{ id: item.id, kind: 'unavailable', reason: 'source_registered_control' }]);
 });
 
 test('a temporary Graph verification failure after PUT preserves the original operation for recovery', async () => {

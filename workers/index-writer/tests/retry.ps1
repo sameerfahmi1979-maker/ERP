@@ -8,7 +8,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Writer parse failed: $($errors[0].Message)" }
-foreach ($name in 'Invoke-IndexPoll','Write-IndexResult') {
+foreach ($name in 'Invoke-IndexPoll','Write-IndexResult','Assert-IndexResponse','Invoke-IndexPublication') {
     $defs = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -65,7 +65,7 @@ Assert-Poll 'permission revoked during retry' @((New-HttpFailure 429), (New-Http
 Assert-Poll 'other failure' @([InvalidOperationException]::new('bad data')) 1 -Fails
 
 foreach ($state in 'published','recovered','unchanged','access_review_due','ack_pending','reconcile','precondition_failed','disabled') {
-    $expectsBytes = $state -in 'published','recovered','unchanged','access_review_due'
+    $expectsBytes = $state -in 'published','recovered','unchanged'
     $json = Write-IndexResult ([pscustomobject]@{state=$state; writes=0; bytes=31; raw='synthetic confidential content'})
     $record = $json | ConvertFrom-Json -AsHashtable
     if ($record.Count -ne 4 -or $record.state -cne $state -or $record.writes -ne 0 -or
@@ -86,6 +86,42 @@ foreach ($bad in @(
     if (!$rejected) { throw 'Untrusted result was accepted' }
     $script:passed++
 }
+# No private module or Graph client should be reached on expired access.
+$expired = Invoke-IndexPublication { @{state='access_review_due'} } $null { throw 'unexpected read' } $null $null
+if ($expired.state -cne 'access_review_due' -or $expired.writes -ne 0) { throw 'Expired access used' }
+$script:passed++
+& {
+    function Invoke-StandingIndexCycle($poll,$ack,$read,$put,$begin) { & $poll }
+    $script:polls = 0
+    $disabled = Invoke-IndexPublication { $script:polls++; @{state='disabled'} } $null $null $null $null
+    if ($disabled.state -cne 'disabled' -or $script:polls -ne 1) { throw 'Plan lost or polled twice' }
+    $script:passed++
+}
+
+# The projection is sent byte-for-byte after validation. Protect it against
+# duplicate fields, implicit scalar conversions and non-printable suffixes.
+$digest = 'a' * 64
+$sample = '{"schema_version":1,"company_id":1,"branch_id":1,"revision":2,"connection_id":"example","generated_at":"example","files":[{"outcome":"filed"}]}'
+$op = @{state='prepared'; payload=$sample; bytes=[long]$sample.Length; policyRevision=1L;
+    operation='example'; baseEtag='"a"'; sha256=$digest; baseSha256=$digest; scopeProof=$digest; eligibleSha256=$digest}
+Assert-IndexResponse poll $op
+$script:passed++
+foreach ($payload in @(
+    $sample.Replace('"outcome":','"outcome":"concealed","outcome":')
+    $sample.Replace('"branch_id":1','"branch_id":true')
+    $sample.Replace('"revision":2','"revision":[2]')
+    $sample.Replace('"filed"','["filed"]')
+    $sample.Replace('"filed"','"filed\n"')
+    $sample.Replace('"filed"','null')
+    $sample.Replace('{"outcome":"filed"}','false')
+    $sample.Replace('[{"outcome":"filed"}]','"wrong"')
+)) {
+    $op.payload = $payload
+    $rejected = $false
+    try { Assert-IndexResponse poll $op } catch { $rejected = $true }
+    if (!$rejected) { throw 'Ambiguous payload accepted' }
+    $script:passed++
+}
 # Exercise the native response decoder with a fake client and synthetic headers only.
 & {
     $native = @($ast.FindAll({
@@ -97,11 +133,11 @@ foreach ($bad in @(
     . ([scriptblock]::Create($source))
     $service = 'synthetic'
     $endpoint = 'https://example.invalid/'
-    $http = [pscustomobject]@{ body = ''; calls = 0 }
+    $http = [pscustomobject]@{ body = ''; calls = 0; status = 500 }
     Add-Member -InputObject $http -MemberType ScriptMethod -Name Send -Value {
         param($message,$completion)
         $this.calls++
-        $res = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::InternalServerError)
+        $res = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]$this.status)
         $res.Content = [Net.Http.StringContent]::new($this.body, [Text.Encoding]::UTF8, 'application/json')
         return $res
     }
@@ -121,5 +157,23 @@ foreach ($bad in @(
         }
         $script:passed++
     }
+    $http.status = 200
+    foreach ($case in @(
+        ,@('ack','["confirmed"]')
+        ,@('poll','[{"state":"prepared"}]')
+        ,@('poll','{"state":["disabled"]}')
+        ,@('poll','{"state":"unchanged","bytes":true,"sha256":"invalid","etag":"bad"}')
+        ,@('poll','{"state":"prepared","payload":"{}"}')
+        ,@('begin','{"state":"prepared","operation":["one"]}')
+    )) {
+        $http.body = $case[1]
+        $rejected = $false
+        try { $null = Invoke-IndexNative @{p_action=$case[0]} } catch { $rejected = $true }
+        if (!$rejected) { throw 'Ambiguous native receipt accepted' }
+        $script:passed++
+    }
+    $http.body = '"confirmed"'
+    if ((Invoke-IndexNative @{p_action='ack'}) -cne 'confirmed') { throw 'Single ack lost' }
+    $script:passed++
 }
 Write-Output "PASS $script:passed synthetic index retry and result checks"

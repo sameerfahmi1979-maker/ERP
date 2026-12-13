@@ -1,0 +1,115 @@
+import { createHash } from "node:crypto";
+import { jsPDF } from "jspdf";
+import { beforeEach, expect, it, vi } from "vitest";
+import { convertPdfPagesToImages } from "@/lib/dms/pdf-to-images";
+import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
+import { readIndependentScanPages } from "../dms-labelled-scan";
+import { readMachineSourcePages } from "../dms-machine-source";
+
+vi.mock("../dms-labelled-scan", () => ({ readIndependentScanPages: vi.fn() }));
+const ocr = vi.mocked(readIndependentScanPages);
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const signal = new AbortController().signal;
+const lines = ["Training certificate of completion for example only", "Reference: 0000123 issued for synthetic testing"];
+function pdf(pages: string[]) {
+  const document = new jsPDF({ format: [100, 120] });
+  document.setFontSize(8);
+  pages.forEach((line, page) => {
+    if (page) document.addPage();
+    if (line) document.text(line, 8, 15);
+  });
+  return Buffer.from(document.output("arraybuffer"));
+}
+const native = (pages: string[]): ExtractedContent => ({
+  text: pages.join("\n"), hasContent: true, method: "pdf-text-layer", pageCount: pages.length, images: [],
+});
+const vision = async (bytes: Buffer): Promise<ExtractedContent> => {
+  const images = await convertPdfPagesToImages(bytes);
+  return { text: "", hasContent: true, method: "pdf-rendered-images", pageCount: images[0].totalPages, images };
+};
+beforeEach(() => ocr.mockReset());
+
+it("re-reads every actual PDF page in order and binds the digital layer to the original", async () => {
+  const pages = [...lines, ...lines, lines[0]];
+  const bytes = pdf(pages);
+  for (const text of pages) ocr.mockResolvedValueOnce([text]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), native(pages), signal)).toEqual(pages);
+  expect(ocr).toHaveBeenCalledTimes(5);
+  const rendered = ocr.mock.calls[0][0].images[0];
+  expect(Buffer.from(rendered.base64, "base64").subarray(1, 4).toString()).toBe("PNG");
+}, 30_000);
+
+it("holds changed, incomplete, unverified and interrupted native evidence", async () => {
+  const bytes = pdf(lines);
+  const source = native(lines);
+  for (const candidate of [{...source, pageCount: 1}, {...source, text: lines[1]}, {...source, pageCount: 17}]) {
+    expect(await readMachineSourcePages(bytes, hash(bytes), candidate, signal)).toBeUndefined();
+  }
+  expect(await readMachineSourcePages(bytes, "0".repeat(64), source, signal)).toBeUndefined();
+  expect(await readMachineSourcePages(bytes, hash(bytes), source, AbortSignal.abort())).toBeUndefined();
+  expect(ocr).not.toHaveBeenCalled();
+}, 30_000);
+
+it("refuses an invisible or conflicting number even on the last page", async () => {
+  const bytes = pdf(lines);
+  ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce([lines[1].replace("0000123", "0000124")]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), native(lines), signal)).toBeUndefined();
+  expect(ocr).toHaveBeenCalledTimes(2);
+}, 30_000);
+
+it("requires the exact rendered images and a non-blank read of every page", async () => {
+  const bytes = pdf(lines);
+  const content = await vision(bytes);
+  expect(await readMachineSourcePages(bytes, hash(bytes), { ...content, images: [...content.images].reverse() }, signal)).toBeUndefined();
+  expect(ocr).not.toHaveBeenCalled();
+  ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce(["   "]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), content, signal)).toBeUndefined();
+  ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce([lines[1]]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), content, signal)).toEqual(lines);
+}, 30_000);
+
+it("binds direct images to the exact source, preserving Arabic spelling but rejecting overrides", async () => {
+  const image = (await vision(pdf([lines[0]]))).images[0];
+  const bytes = Buffer.from(image.base64, "base64");
+  const source = { hasContent: true, method: "image-direct", images: [image], text: "" };
+  const text = "رقم المرجع: ٠٠٠١٢٣";
+  const other = Buffer.from("changed");
+  expect(await readMachineSourcePages(other, hash(other), source, signal)).toBeUndefined();
+  expect(ocr).not.toHaveBeenCalled();
+  ocr.mockResolvedValueOnce([text]).mockResolvedValueOnce([text + "\u202e"]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), source, signal)).toEqual([text]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), source, signal)).toBeUndefined();
+}, 30_000);
+
+it("renders a hybrid as a full visual document without accepting its partial native layer", async () => {
+  const document = new jsPDF({ format: [100, 120] });
+  document.setFontSize(8);
+  document.text(lines[0], 8, 15);
+  document.addPage();
+  const printedImage = (await vision(pdf([lines[1]]))).images[0];
+  document.addImage(Buffer.from(printedImage.base64, "base64"), "PNG", 0, 0, 100, 120);
+  const bytes = Buffer.from(document.output("arraybuffer"));
+  const displayed = await extractFileContent(bytes, "application/pdf", "original", { verifyPdfTextCoverage: true });
+  expect(displayed.method).toBe("pdf-text-layer");
+  expect(displayed.pdfTextCoverage).toBeUndefined();
+  const source = await extractFileContent(bytes, "application/pdf", "original", { requireCompletePdfText: true });
+  expect(source).toMatchObject({ method: "pdf-rendered-images", pageCount: 2, text: "" });
+  ocr.mockResolvedValueOnce([lines[0]]).mockResolvedValueOnce([lines[1]]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), source, signal)).toEqual(lines);
+  ocr.mockResolvedValueOnce(["conflicting visible content"]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), source, signal)).toBeUndefined();
+}, 30_000);
+
+it("keeps a truncated hybrid out of the independent review request", async () => {
+  const bytes = pdf([lines[0], "", "", "", ""]);
+  const source = await extractFileContent(bytes, "application/pdf", "original", { requireCompletePdfText: true });
+  expect(source).toMatchObject({ hasContent: false, images: [], text: "" });
+  expect(ocr).not.toHaveBeenCalled();
+}, 30_000);
+
+it("holds even a fully readable digital layer above the Review page limit", async () => {
+  const bytes = pdf(Array.from({ length: 17 }, () => lines[0]));
+  const source = await extractFileContent(bytes, "application/pdf", "original", { requireCompletePdfText: true });
+  expect(source).toMatchObject({ hasContent: false, method: "pdf-incomplete", images: [], text: "", pageCount: 17 });
+  expect(ocr).not.toHaveBeenCalled();
+});

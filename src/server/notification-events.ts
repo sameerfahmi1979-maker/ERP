@@ -34,6 +34,14 @@ const numberedFilingSnapshot=z.discriminatedUnion('document_type_id',[
  z.strictObject({...numberedFilingFields,document_type_id:z.literal(10),enrollment_id:positive}),
 ]);
 const br1RenewalSnapshot=z.strictObject({...configuredDmsNoticeFields,renewal_request_id:positive});
+// This separately versioned shape retains the closed legacy type/branch contracts.
+// F10 rebinds its fields to the native action and current officer on every attempt.
+const standingDmsFields={
+ ...configuredDmsNoticeFields,route:z.literal('dms-four/1'),standing_revision:positive,
+ company_id:positive,branch_id:positive,document_type_id:positive,
+};
+const standingFilingSnapshot=z.strictObject({...numberedFilingFields,...standingDmsFields});
+const standingRenewalSnapshot=z.strictObject({...standingDmsFields,renewal_request_id:positive});
 export type NotificationEvent=z.infer<typeof eventSchema>;
 type Recipient={profile_id:number;state:'pending'|'created'|'held';outcome?:string|null};
 type DB=ReturnType<typeof createAdminClient>;
@@ -54,10 +62,11 @@ async function candidates(db:DB):Promise<number[]>{
  return z.array(positive).max(20000).parse(r.data);
 }
 type RoutingOptions={discoverOnly?:boolean;candidateIds?:readonly number[]};
-async function documentAllowed(db:DB,ctx:AuthContext,id:number,requiredRole:string|null,needsAction:boolean){
+async function documentAllowed(db:DB,ctx:AuthContext,id:number,requiredRole:string|null,needsAction:boolean,scope?:{company_id:number;branch_id:number}){
  const r=await boundedQuery(db.from('dms_documents').select('id,owning_company_id,owning_branch_id,confidentiality_level,status,is_archived').eq('id',id).is('deleted_at',null).maybeSingle());
  if(r.error)throw Error('Document authority unavailable');
  const doc=r.data;if(!doc||doc.is_archived||['archived','superseded','deleted'].includes(doc.status))return false;
+ if(scope&&(doc.owning_company_id!==scope.company_id||doc.owning_branch_id!==scope.branch_id))return false;
  if(!eligibleApprovalRecipient(ctx,doc,requiredRole,needsAction))return false;
  if(doc.owning_company_id===null){if(!isGlobalAdmin(ctx))return false;}
  else try{requireDmsNoticeAccess(ctx,{...doc,owning_company_id:doc.owning_company_id});}catch{return false;}
@@ -158,9 +167,18 @@ async function configuredDmsNoticeRecipients(
 ):Promise<number[]> {
  if(event.source_table!=='dms_document_events')return [];
  const renewal=event.event_type==='dms_br1_renewal_committed';
- const snapshot=(renewal?br1RenewalSnapshot:numberedFilingSnapshot).safeParse(event.source_snapshot);
+ const standing=event.source_snapshot.route==='dms-four/1';
+ const schema=standing?(renewal?standingRenewalSnapshot:standingFilingSnapshot)
+  :(renewal?br1RenewalSnapshot:numberedFilingSnapshot);
+ const snapshot=schema.safeParse(event.source_snapshot);
  if(!snapshot.success)return [];
  const {recipient_profile_id:profileId,document_id:documentId}=snapshot.data;
+ const scope='route' in snapshot.data?snapshot.data:undefined;
+ if(scope){
+  const key='renewal_request_id' in scope?`dms-standing-renewal:${scope.operation_id}:${scope.renewal_request_id}`
+   :`dms-numbered-filing:${scope.operation_id}`;
+  if(!event.actor_id||event.actor_id===profileId||event.event_key!==key)return [];
+ }
  if(options.candidateIds&&!options.candidateIds.includes(profileId))return [];
  considered?.add(profileId);
 
@@ -173,7 +191,7 @@ async function configuredDmsNoticeRecipients(
  if(options.discoverOnly)return [profileId];
  const ctx=await recipientContext(profileId);
  if(!ctx||!canUseApplication(ctx)||!hasPermission(ctx,'notifications.view'))return [];
- return await documentAllowed(db,ctx,documentId,null,false)?[profileId]:[];
+ return await documentAllowed(db,ctx,documentId,null,false,scope)?[profileId]:[];
 }
 
 const exceptionObserverSnapshot = z.strictObject({

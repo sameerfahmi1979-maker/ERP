@@ -21,6 +21,7 @@ type LifecycleInput = {
   originalHash: string;
 };
 type LifecycleDecision = {
+  verdict?: z.infer<typeof genericComparisonSchema>;
   outcome: "clear" | "exact_duplicate" | "likely_duplicate" | "renewal_candidate" | "held" | "retry";
   reason: string;
   documentId?: number;
@@ -52,7 +53,9 @@ const serviceComparisonSchema = z.discriminatedUnion("comparison", [
   z.strictObject({ comparison: z.literal("not_applicable"), ...serviceComparisonBinding }),
 ]);
 const genericComparisonSchema = z.strictObject({
-  comparison: z.enum(["clear", "exact_duplicate", "likely_duplicate"]), ...serviceComparisonBinding,
+  version: z.literal(3), companyId: id, branchId: id, typeId: id, ...serviceComparisonBinding,
+  comparison: z.enum(["clear", "exact_duplicate", "likely_duplicate", "renewal_candidate", "historical_candidate", "unresolved"]),
+  evidenceHash: hash, populationHash: hash,
 });
 const snapshotSchema = z.object({
   intakeId: id, resultId: id, originalHash: hash, fileSize: id,
@@ -174,7 +177,9 @@ async function compareLifecycle(
   const typeCode = preparation.data.typeCode;
   const profile = (typeCode === "PASSPORT_COPY" || typeCode === "EMIRATES_ID") && preparation.data.bundle === "single" &&
     snapshot.typeCode === typeCode ? typeCode : null;
-  if (process.env.DMS_FOUR_SERVICE_FILING === "enabled" && profile === "EMIRATES_ID" &&
+  const machineComparison = process.env.DMS_FOUR_WORKER_AUTH === "machine-v1" &&
+    process.env.DMS_FOUR_SERVICE_FILING === "enabled";
+  if (!machineComparison && process.env.DMS_FOUR_SERVICE_FILING === "enabled" && profile === "EMIRATES_ID" &&
       snapshot.originType === null && snapshot.originId === null) {
     if (snapshot.duplicateDocumentId !== null) return hold("lifecycle_exact_original_unconfirmed");
     // The authenticated RPC verifies the original and compares company-wide evidence without inferring an HR link.
@@ -193,7 +198,7 @@ async function compareLifecycle(
   }
   // A type without a credential adapter must not inherit passport or HR
   // assumptions. Only the scoped database comparison can establish clearance.
-  if (!profile && typeCode !== "PASSPORT_COPY" && typeCode !== "EMIRATES_ID" &&
+  if ((machineComparison || (!profile && typeCode !== "PASSPORT_COPY" && typeCode !== "EMIRATES_ID")) &&
       snapshot.typeCode === typeCode && typeCode.trim() && preparation.data.bundle === "single" &&
       snapshot.originType === null && snapshot.originId === null) {
     if (snapshot.duplicateDocumentId !== null) return hold("lifecycle_exact_original_unconfirmed");
@@ -203,12 +208,21 @@ async function compareLifecycle(
     if (reply.error) return unavailable(reply.error);
     const verdict = genericComparisonSchema.safeParse(reply.data);
     if (!verdict.success || verdict.data.intakeId !== intakeId || verdict.data.resultId !== resultId ||
-        verdict.data.originalHash !== originalHash) return hold("lifecycle_comparison_incomplete");
-    switch (verdict.data.comparison) {
-      case "exact_duplicate": return { outcome: "exact_duplicate", reason: "lifecycle_scoped_original_matches" };
-      case "likely_duplicate": return { outcome: "likely_duplicate", reason: "lifecycle_unique_reference_matches" };
-      case "clear": return { outcome: "clear", reason: "lifecycle_no_company_reference_match_unlinked" };
-    }
+        verdict.data.originalHash !== originalHash || verdict.data.companyId !== companyId ||
+        verdict.data.branchId !== branchId || verdict.data.typeId !== typeId) return hold("lifecycle_comparison_incomplete");
+    // No raw identifier or peer value escapes the comparison boundary. Only
+    // a current, rechecked verdict can authorize a subsequent filing.
+    const reasons = {
+      exact_duplicate: "lifecycle_scoped_original_matches",
+      likely_duplicate: "lifecycle_matching_issuance",
+      renewal_candidate: "lifecycle_replacement_evidence_required",
+      historical_candidate: "lifecycle_historical_credential",
+      unresolved: "lifecycle_comparison_incomplete",
+      clear: "lifecycle_no_company_reference_match_unlinked",
+    } as const;
+    const outcome = verdict.data.comparison;
+    return { outcome: outcome === "historical_candidate" || outcome === "unresolved" ? "held" : outcome,
+      reason: reasons[outcome], verdict: verdict.data };
   }
   const fields = sourceFields(snapshot);
   const candidate = profile ? credential(fields, profile) : null;
@@ -386,7 +400,8 @@ async function compareLifecycle(
       return hold("lifecycle_existing_credential_conflicts");
     }
 
-    const relationship = credentialRelationship({ profile, candidate, prior, former, document });
+    const relationship = credentialRelationship({ profile, candidate, prior, former, document,
+      priorFormer: profile === "PASSPORT_COPY" ? identifier(existingFields.former_passport_number) : null });
     if (!relationship) return hold("lifecycle_credential_relationship_unresolved");
     const renewal = relationship === "renewal_candidate";
     const original = document.current_version_id === null ? null : await readOriginal(documentId, document.current_version_id);
@@ -398,6 +413,7 @@ async function compareLifecycle(
         refreshed.documentTypeId !== typeId || refreshed.source.sourceHash !== metadata.source.sourceHash || refreshed.snapshot !== metadata.snapshot) {
       return hold("lifecycle_current_credential_changed");
     }
+    if (relationship === "historical_candidate") return hold("lifecycle_historical_credential");
     if (advisoryOnly) {
       // The single visible reference is a lead only. Both outcomes block
       // filing and deliberately omit the document and any employee identity.

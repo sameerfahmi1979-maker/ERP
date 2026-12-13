@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ConnectionError, maxDmsIntakeBytes, readLoopbackOrigin } from './connection.mjs';
+import { ConnectionError, matchesMachineDocument, maxDmsIntakeBytes, readLoopbackOrigin } from './connection.mjs';
 
 const erpEndpoint = 'https://erp.algt.net/api/mobile/dms/v1';
 const storageOrigin = 'https://mmiefuieduzdiiwnqpie.supabase.co';
@@ -165,7 +165,7 @@ export function readDmsPilotConfig(env) {
 
 export function createDmsPilotClient(config, {
   fetch = globalThis.fetch, shutdown, erpOrigin, storageOrigin: boundStorageOrigin, allowCanonicalLiveOrigins = false,
-  fourWorkerIntake = false,
+  fourWorkerIntake = false, machineIntake = false,
 } = {}) {
   // Bind the ceiling once. Neither the admission nor credentials can raise it.
   const uploadMaxBytes = fourWorkerIntake === true ? maxDmsIntakeBytes : maxBytes;
@@ -285,7 +285,9 @@ export function createDmsPilotClient(config, {
         }
       }
 
-      if (!Buffer.isBuffer(bytes) || bytes.length > uploadMaxBytes || !matchesUploadSignature(bytes, mime)) {
+      if (!Buffer.isBuffer(bytes) || bytes.length > uploadMaxBytes ||
+          !(matchesUploadSignature(bytes, mime) ||
+            (fourWorkerIntake === true && machineIntake === true && matchesMachineDocument(bytes, mime)))) {
         throw new ConnectionError('pilot_invalid_upload_content');
       }
       let response;

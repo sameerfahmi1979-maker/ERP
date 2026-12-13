@@ -38,21 +38,26 @@ export async function approveNumberedAiIntake(input:unknown,contract?:WorkspaceS
 
 /** Server-only, inside the authenticated worker request. The caller retains the
  * claim across both passes. Only the fenced RPCs may authorize this operation. */
-export async function approveDmsFourNumberedIntake(input:unknown,operationId:string,fence:number):Promise<AiApprovalResult>{
- if(!mobileAccessToken()||!Number.isSafeInteger(fence)||fence<1)return failure('42501');
- return approveIntake(input,{operationId,revision:null},{fence});
+export async function approveDmsFourNumberedIntake(input:unknown,operationId:string,fence:number,claimedTypeCode?:string):Promise<AiApprovalResult>{
+ if(!mobileAccessToken()||!Number.isSafeInteger(fence)||fence<1||
+  (claimedTypeCode!==undefined&&!z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/).safeParse(claimedTypeCode).success))return failure('42501');
+ return approveIntake(input,{operationId,revision:null},{fence,claimedTypeCode});
 }
 
-function matchesFilingSource(request:z.infer<typeof aiApprovalInputSchema>,snapshot:z.infer<typeof aiApprovalSnapshotSchema>,actor:number){
+function matchesFilingSource(request:z.infer<typeof aiApprovalInputSchema>,snapshot:z.infer<typeof aiApprovalSnapshotSchema>,actor:number,claimedTypeCode?:string){
  const {source}=snapshot;
- return snapshot.type.type_code==='EMIRATES_ID'&&snapshot.type.default_confidentiality==='hr'
+ // Only the scoped service supplies a type bound to its current claim.
+ // Older callers retain the ID-only contract. A machine filing never downgrades a protected type.
+ return snapshot.type.type_code===(claimedTypeCode??'EMIRATES_ID')&&request.confidentialityLevel==='hr'
+  &&(snapshot.type.default_confidentiality==='hr'||(claimedTypeCode!==undefined&&
+      (snapshot.type.default_confidentiality==='internal'||snapshot.type.default_confidentiality==='company')))
   &&source.id===request.uploadSessionId&&snapshot.type.id===request.documentTypeId&&!!snapshot.analysis_fingerprint
   &&source.uploaded_by!==actor&&source.owning_company_id===request.owningCompanyId&&source.owning_branch_id===request.owningBranchId
   &&request.aiResultId!=null&&source.ai_result_id===request.aiResultId&&snapshot.analysis_result_id===request.aiResultId
   &&source.sha256_hash!=null&&(!request.prepared||source.sha256_hash.toLowerCase()===request.prepared.content_sha256);
 }
 
-async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefined,worker:{fence:number}|null):Promise<AiApprovalResult>{
+async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefined,worker:{fence:number;claimedTypeCode?:string}|null):Promise<AiApprovalResult>{
  const c=aiApprovalContractSchema.safeParse(contract),parsed=aiApprovalInputSchema.safeParse(input);
  if(!c.success)return {success:false,error:'Reopen this intake before approving. Its request identity is missing.'};
  if(!parsed.success)return worker?failure('22023'):{success:false,error:parsed.error.issues[0]?.message??'Invalid approval request.'};
@@ -71,7 +76,7 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
     !request.owningCompanyId||!request.owningBranchId||!request.aiResultId||request.allowDuplicate||
     request.confidentialityLevel!=='hr'||request.links.length!==0||request.partyId!=null||
     !['dms.documents.upload','dms.documents.view','dms.documents.preview','dms.documents.review_ai','dms.documents.view.hr'].every(code=>grants.includes(code))||
-    (request.prepared&&!matchesFilingSource(request,request.prepared,ctx.profile.id)))return preparationFailure(failure('42501'));
+    (request.prepared&&!matchesFilingSource(request,request.prepared,ctx.profile.id,worker.claimedTypeCode)))return preparationFailure(failure('42501'));
   }
   const client=await createClient();
   if(!request.prepared){
@@ -91,7 +96,7 @@ async function approveIntake(input:unknown,contract:WorkspaceSaveContract|undefi
    }
    const snapshot=aiApprovalSnapshotSchema.safeParse(prepared.data);
    if(!snapshot.success||snapshot.data.source.id!==request.uploadSessionId||snapshot.data.type.id!==request.documentTypeId)return {success:false,error:'The approval context could not be verified.'};
-   if(worker&&!matchesFilingSource(request,snapshot.data,ctx.profile.id))return preparationFailure(failure('42501'));
+   if(worker&&!matchesFilingSource(request,snapshot.data,ctx.profile.id,worker.claimedTypeCode))return preparationFailure(failure('42501'));
    if(request.standardFileName&&!validateStandardFileName(request.standardFileName,{requiresExpiryTracking:snapshot.data.type.requires_expiry_tracking}).valid)return preparationFailure({success:false,error:'Standard file name is incomplete. Review it before approving.'});
    const storage=createAdminClient(),source=snapshot.data.source;
    let original:Awaited<ReturnType<typeof verifiedApprovalBytes>>;

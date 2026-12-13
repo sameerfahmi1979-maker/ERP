@@ -75,8 +75,8 @@ BEGIN
   IF erp_private.dms_pipeline_guard(j.stage_key,j.company_id,j.branch_id,j.lease_owner,j.control_version,j.id,j.fence,NULL::bigint)
     IS NOT TRUE THEN RETURN denied; END IF;
   SELECT * INTO c FROM erp_private.dms_pipeline_cases
-    WHERE id=j.case_id AND company_id=j.company_id AND branch_id=j.branch_id AND intake_id IS NOT NULL;
-  IF NOT FOUND OR c.original_hash IS NULL THEN RETURN denied; END IF;
+    WHERE id=j.case_id AND company_id=j.company_id AND branch_id=j.branch_id AND intake_id IS NOT NULL FOR SHARE;
+  IF NOT FOUND OR c.source_available IS NOT TRUE OR c.original_hash IS NULL THEN RETURN denied; END IF;
   info:=erp_private.dms_r3_case_context(c);
   SELECT * INTO m FROM erp_private.dms_machine_sessions
     WHERE (company_id,branch_id,source_key,worker_id,stage)=(j.company_id,j.branch_id,info->>'sourceKey',j.lease_owner,j.stage_key)

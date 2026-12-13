@@ -4,7 +4,7 @@ const db=new PGlite()
 await db.exec(`create role anon; create role authenticated;create role service_role;create schema auth; create schema erp_private;
 create function auth.jwt() returns jsonb language sql as $$select '{"role":"service_role"}'::jsonb$$;
 create table erp_private.dms_pipeline_jobs(id bigint, company_id bigint,branch_id bigint,case_id bigint,operation_id uuid,stage_key text,lease_owner text,fence bigint,control_version bigint,status text,lease_until timestamptz);
-create table erp_private.dms_pipeline_cases(id bigint,company_id bigint,branch_id bigint,original_hash text,intake_id bigint);
+create table erp_private.dms_pipeline_cases(id bigint,company_id bigint,branch_id bigint,original_hash text,intake_id bigint,source_available boolean not null default true);
 create table erp_private.dms_machine_sessions(company_id bigint,branch_id bigint,source_key text,worker_id text,stage text,enabled boolean,access_expires_at timestamptz,auth_user_id uuid);
 create function erp_private.dms_machine_principal_current(erp_private.dms_machine_sessions) returns boolean language sql as $$select true$$;
 create function erp_private.dms_r3_case_context(erp_private.dms_pipeline_cases) returns jsonb language sql as $$select '{"sourceKey":"pilot"}'::jsonb$$;
@@ -26,11 +26,15 @@ let pair=await Promise.all([call(req),call(req)]);assert.equal(pair.filter(x=>x.
 assert.equal(first.operationId,ops[0]);assert.equal(first.phase,'analysis_first')
 assert.equal((await call({...req,phase:'analysis_second'})).ok,true)
 for(const operationId of ops.slice(1)) assert.equal((await call({...req,operationId})).ok,true)
+await db.exec("update erp_private.dms_pipeline_cases set source_available=false where id=1")
+// A replacement must block even an unused phase without losing in-flight usage.
+assert.equal((await call({...req,phase:'completion_image'})).ok,false)
 let settle={reservation:first.reservation,requestId:'req-test001',inputTokens:250000,outputTokens:21000}
 assert.equal((await call({...settle,inputTokens:-1},'settle')).ok,false)
 assert.equal((await call(settle,'settle')).ok,true)
 assert.equal((await call(settle,'settle')).ok,true)
 assert.equal((await call({...settle,inputTokens:0},'settle')).ok,false)
+await db.exec("update erp_private.dms_pipeline_cases set source_available=true where id=1")
 assert.equal((await call(req)).reason,'dispatch_already_reserved')
 assert.equal((await db.query('select count(*)::int n from erp_private.dms_machine_dispatches')).rows[0].n,5)
 await db.exec("update erp_private.dms_machine_provider_bindings set enabled=false")

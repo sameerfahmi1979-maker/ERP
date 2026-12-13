@@ -5,6 +5,27 @@
 BEGIN;
 SET LOCAL search_path='';
 SET LOCAL lock_timeout='4s';
+SET LOCAL timezone='UTC';
+
+-- The immutable F07 source contains an expiry timestamp. Serialize the
+-- same instant identically for Fill, Review and service-role attestations.
+-- Never rewrite a retained proof or change the meaning of an open plan.
+LOCK TABLE erp_private.f07_intake_sources,erp_private.f07_batch_finalizations IN SHARE MODE;
+DO $source$
+BEGIN
+  IF EXISTS (
+    SELECT FROM (
+      SELECT source FROM erp_private.f07_intake_sources
+      UNION ALL
+      SELECT source FROM erp_private.f07_batch_finalizations WHERE receipt IS NULL
+    ) retained
+    WHERE source->>'expiry' IS NOT NULL
+      AND source->'expiry' IS DISTINCT FROM to_jsonb((source->>'expiry')::timestamptz)
+  ) THEN RAISE EXCEPTION 'Reconcile non-UTC F07 source evidence before enabling standing filing'; END IF;
+END;
+$source$;
+ALTER FUNCTION erp_private.f07_intake_source_row(public.dms_upload_sessions) SET timezone='UTC';
+
 
 CREATE FUNCTION erp_private.dms_r3_bind_verified_original()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $body$

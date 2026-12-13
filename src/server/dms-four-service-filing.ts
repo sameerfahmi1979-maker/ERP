@@ -5,6 +5,8 @@ import {
   aiApprovalInputSchema, aiApprovalPreparationSchema, aiApprovalReceiptSchema, type AiApprovalResult,
 } from "@/lib/dms/numbered-ai-approval";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { verifyAndAttestIntakeSource } from "@/server/dms-intake-source-attestation";
 import { approveDmsFourNumberedIntake } from "@/server/numbered-ai-approval";
 
 const id = z.int().positive();
@@ -183,7 +185,18 @@ export async function runDmsFourServiceFiling(input: Scope, signal: AbortSignal)
       return boundInput(await rpc("dms_four_read_filing_input", lease), claim, scope.data);
     };
     const request = await readInput();
-    if (!request || !isDeepStrictEqual(request, await readInput()) ||
+    if (!request) return held;
+    if (release.reviewRevision === "dms-intake-review/4") {
+      // F07 binds confirmation to this Review session. Fill's earlier
+      // attestation and the review receipt cannot attest the current bytes.
+      signal.throwIfAborted();
+      const { plan, proof } = await verifyAndAttestIntakeSource(client, createAdminClient(), claim.intakeId);
+      const { source } = plan;
+      if (source.id !== claim.intakeId || source.company !== companyId || source.branch !== branchId ||
+          source.owner === plan.actorId || source.sha256?.toLowerCase() !== claim.sourceHash ||
+          proof.sha256 !== claim.sourceHash || proof.size !== source.size) return held;
+    }
+    if (!isDeepStrictEqual(request, await readInput()) ||
         qualifiedType(claim, scope.data, release) !== typeCode) return held;
     signal.throwIfAborted();
     try {

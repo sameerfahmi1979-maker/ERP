@@ -10,35 +10,30 @@ create function erp_private.dms_machine_principal_current(erp_private.dms_machin
 create function erp_private.dms_r3_case_context(erp_private.dms_pipeline_cases) returns jsonb language sql as $$select '{"sourceKey":"pilot"}'::jsonb$$;
 create function erp_private.dms_pipeline_guard(text,bigint,bigint,text,bigint,bigint,bigint,bigint) returns boolean language sql as $$select true$$;
 create table public.erp_ai_provider_configs(id bigint,updated_at timestamptz,model_id text,provider_type text,purpose text, secret_ref text,is_active boolean,is_enabled boolean,deleted_at timestamptz,requires_human_review boolean);
-create table public.erp_ai_model_cost_rates(id bigint,updated_at timestamptz,model_id text,provider_type text,rate_type text,is_active boolean,requires_confirmation boolean,input_cost_per_1m_tokens numeric,output_cost_per_1m_tokens numeric,currency_code text,effective_from date,effective_to date);
 insert into public.erp_ai_provider_configs values(1,'2026-12-01Z','mock','openai','classification','fake',true,true,null,false);
-insert into public.erp_ai_model_cost_rates values(1,'2026-12-01Z','mock','openai','token',true,false,10,10,'USD','2026-01-01',null);
 insert into erp_private.dms_machine_sessions values(1,1,'pilot','worker','ai_fill',true,now()+interval '5 minutes',gen_random_uuid());
 insert into erp_private.dms_pipeline_cases select i,1,1,repeat(i::text,64),i from generate_series(1,4)i;
 insert into erp_private.dms_pipeline_jobs select i,1,1,i,gen_random_uuid(),'ai_fill','worker',1,1,'processing',now()+interval '1 day' from generate_series(1,4)i;`)
 for(const prefix of ['20261213080600','20261213080650']){let f=fs.readdirSync('supabase/migrations').find(n=>n.startsWith(prefix));if(!f)throw Error('Missing '+prefix);await db.exec(fs.readFileSync('supabase/migrations/'+f,'utf8'))}
 let ops=(await db.query('select operation_id from erp_private.dms_pipeline_jobs order by id')).rows.map(x=>x.operation_id);
-let call=async (p,mode='reserve')=>(await db.query('select public.dms_machine_billing($1,$2::jsonb) r',[mode,JSON.stringify(p)])).rows[0].r;
-let req={operationId:ops[0],phase:'analysis_first',fence:1,maxInputTokens:10000,fillMaxInputTokens:10000,reviewMaxInputTokens:10000,maxOutputTokens:16000};
+let call=async (p,mode='reserve')=>(await db.query('select public.dms_machine_dispatch($1,$2::jsonb) r',[mode,JSON.stringify(p)])).rows[0].r;
+let req={operationId:ops[0],phase:'analysis_first',fence:1};
 for(let prefix of ['fill','review','']){req[prefix?prefix+'ProviderId':'providerId']=1;req[prefix?prefix+'ProviderRevision':'providerRevision']='2026-12-01T00:00:00Z';req[prefix?prefix+'Model':'model']='mock'}
 assert.equal((await call(req)).ok,false);
-await db.exec(`insert into erp_private.dms_machine_limits(company_id,branch_id,source_key,approval_ref,currency,per_file,daily,fill_config,review_config,fill_revision,review_revision,fill_rate,review_rate,fill_rate_revision,review_rate_revision,fill_input,review_input,enabled) values(1,1,'pilot','synthetic','USD',0.30,0.55,1,1,'2026-12-01','2026-12-01',1,1,'2026-12-01','2026-12-01',10000,10000,true)`);
-for(let o of [{fence:0},{reviewModel:'wrong'},{maxInputTokens:1},{phase:'review'},{providerId:2}])assert.equal((await call({...req,...o})).ok,false)
+await db.exec("insert into erp_private.dms_machine_provider_bindings values (1,1,'pilot',1,1,'2026-12-01','2026-12-01',true)");
+for(let o of [{fence:0},{reviewModel:'wrong'},{reviewProviderRevision:'2026-12-02Z'},{phase:'review'},{providerId:2}])assert.equal((await call({...req,...o})).ok,false)
 let pair=await Promise.all([call(req),call(req)]);assert.equal(pair.filter(x=>x.ok).length,1);let first=pair.find(x=>x.ok)
-assert.equal((await call({...req,phase:'analysis_second'})).reason,'file_budget_exhausted')
-assert.equal((await call({...req,operationId:ops[1]})).ok,true)
-assert.equal((await call({...req,operationId:ops[2]})).reason,'daily_budget_exhausted')
-let settle={reservation:first.reservation,requestId:'req-test001',inputTokens:120,outputTokens:600}
-assert.equal((await call({...settle,inputTokens:20000},'settle')).ok,false)
+assert.equal(first.operationId,ops[0]);assert.equal(first.phase,'analysis_first')
+assert.equal((await call({...req,phase:'analysis_second'})).ok,true)
+for(const operationId of ops.slice(1)) assert.equal((await call({...req,operationId})).ok,true)
+let settle={reservation:first.reservation,requestId:'req-test001',inputTokens:250000,outputTokens:21000}
+assert.equal((await call({...settle,inputTokens:-1},'settle')).ok,false)
 assert.equal((await call(settle,'settle')).ok,true)
 assert.equal((await call(settle,'settle')).ok,true)
 assert.equal((await call({...settle,inputTokens:0},'settle')).ok,false)
-assert.equal((await call({...req,operationId:ops[2]})).ok,true)
-await db.exec("update erp_private.dms_machine_charges set billing_day=billing_day-1")
-assert.equal((await call({...req,operationId:ops[3]})).ok,true)
-assert.equal((await call({...req,operationId:ops[1],phase:'analysis_second'})).reason,'file_budget_exhausted')
 assert.equal((await call(req)).reason,'dispatch_already_reserved')
-await db.exec("update public.erp_ai_model_cost_rates set requires_confirmation=true")
-assert.equal((await call({...req,phase:'analysis_second'})).ok,false)
-console.log('A12 synthetic DB checks passed');await db.close()
+assert.equal((await db.query('select count(*)::int n from erp_private.dms_machine_dispatches')).rows[0].n,5)
+await db.exec("update erp_private.dms_machine_provider_bindings set enabled=false")
+assert.equal((await call({...req,phase:'ocr'})).ok,false)
+console.log('A12 provider-managed spend and dispatch checks passed');await db.close()
 })().catch(e=>{console.error(String(e).slice(0,500),e.where,e.position);process.exit(1)})

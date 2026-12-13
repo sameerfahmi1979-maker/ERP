@@ -25,9 +25,6 @@ const controlInput = z.object({
 const scheduleInput = z.object({
   runId: z.uuid(), leaseToken: z.uuid(), controlVersion: z.int().nonnegative(),
 });
-const deferredBudget = z.object({
-  reason: z.literal("daily_budget_exhausted"), retryAt: z.iso.datetime({ offset: true }),
-});
 const intakePreparation = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("authorized") }),
   z.strictObject({ status: z.literal("duplicate"),
@@ -321,8 +318,6 @@ async function advance(
         p_policy_revision: "recommend-only-v1",
       });
     }
-    const deferral = deferredBudget.safeParse(fill);
-    if (fill.status === "retryable" && deferral.success) return finish("retry", deferral.data);
     return finish(fill.status === "held" ? "held" : "retry", { reason: fill.reason });
   }
   if (job.resultId === null) throw new WorkerError(409);
@@ -331,10 +326,6 @@ async function advance(
       ...target, sessionId: job.intakeId, resultId: job.resultId, sourceHash: job.originalHash,
     }, signal, Boolean(machineUserId));
     if (review.status === "superseded") throw new WorkerError(409);
-    if (review.status === "unconfirmed" && review.reasons.length === 1 && "retryAt" in review) {
-      const deferral = deferredBudget.safeParse({ reason: review.reasons[0], retryAt: review.retryAt });
-      if (deferral.success) return finish("retry", deferral.data);
-    }
     return finish(review.status === "verified" ? "accepted" : review.status === "unconfirmed" ? "reconcile" : "held",
       { reasons: review.reasons, reviewId: review.reviewId ?? null });
   }

@@ -164,14 +164,14 @@ describe("DMS worker route authorization", () => {
 
 describe("machine-v1 worker route", () => {
   const retryAt = "2026-12-14T00:00:00+04:00";
-  const reason = "daily_budget_exhausted";
+  const reason = "native_intake_unconfirmed";
   it.each([
     ["ai_fill", { status: "retryable", reason, retryAt }, "retry"],
-    ["review", { status: "unconfirmed", reasons: [reason], retryAt }, "retry"],
+    ["review", { status: "unconfirmed", reasons: [reason], retryAt }, "reconcile"],
     ["review", { status: "unconfirmed", reasons: [reason, "provider_outcome_unconfirmed"], retryAt }, "reconcile"],
     ["review", { status: "unconfirmed", reasons: ["dispatch_already_reserved"], retryAt }, "reconcile"],
     ["review", { status: "unconfirmed", reasons: [reason], retryAt: "invalid" }, "reconcile"],
-  ] as const)("preserves budget evidence for %s and leaves unknown outcomes in reconciliation (%o)",
+  ] as const)("ignores untrusted retry times for %s and reconciles uncertain outcomes (%o)",
     async (agent, result, outcome) => {
       const codes = ["dms.documents.view", "dms.documents.upload", "dms.documents.preview", "dms.documents.review_ai"];
       mocks.adminRpc.mockResolvedValue({ data: { ...graph,
@@ -187,7 +187,7 @@ describe("machine-v1 worker route", () => {
         intakeScopeSha256: undefined, intakeExclusionsSha256: undefined, intakeSourceKey: undefined });
       expect(res.status).toBe(200);
       expect(mocks.workerRpc).toHaveBeenLastCalledWith("dms_agent_queue_finish", expect.objectContaining({
-        p_outcome: outcome, p_receipt: outcome === "retry" ? { reason, retryAt } : expect.not.objectContaining({ retryAt }),
+        p_outcome: outcome, p_receipt: expect.not.objectContaining({ retryAt }),
       }));
     });
   const path = "/api/internal/dms/agent-worker";

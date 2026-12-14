@@ -177,6 +177,8 @@ async function run() {
     await db.exec('ROLLBACK');
     const finish = `UPDATE erp_private.dms_pipeline_agent_controls c SET last_run_at=r.finished_at
       FROM erp_private.dms_pipeline_agent_runs r WHERE r.stage_key=c.stage_key AND c.stage_key='intake'`;
+    await require('./dms-rollout-index.fixture.cjs')({ db, sql, scalar, finish });
+    await require('./dms-rollout-recheck.fixture.cjs')({ db, sql, scalar, finish });
     for (const [fault, expected] of [
       ["SET LOCAL fixture.catalog='off'", 'worker_authority'],
       ["UPDATE erp_private.dms_pipeline_agent_controls SET worker_build='stale' WHERE stage_key='review'", 'worker_authority'],

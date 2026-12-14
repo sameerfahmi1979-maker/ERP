@@ -155,17 +155,27 @@ async function readPage(png: Buffer, signal: AbortSignal, mode: "0" | "6" | "3",
   });
 }
 
-function orientation(report: string | undefined) {
+function orientation(report: string | undefined, threshold: number) {
   if (!report) return 0;
-  const rotate = /^Rotate: (90|180|270)\r?$/mu.exec(report);
-  const confidence = /^Orientation confidence: (\d+(?:\.\d+)?)\r?$/mu.exec(report);
-  return rotate && confidence && Number(confidence[1]) >= 15 ? Number(rotate[1]) : 0;
+  const rotate = /^Rotate:[ \t]+(90|180|270)[ \t]*\r?$/mu.exec(report);
+  const confidence = /^Orientation confidence:[ \t]+(\d+(?:\.\d+)?)[ \t]*\r?$/mu.exec(report);
+  return rotate && confidence && Number(confidence[1]) >= threshold ? Number(rotate[1]) : 0;
 }
+
+// A bilingual reader can emit only boundary direction marks, with no
+// visible text. Do not strip them from a page that contains actual values.
+const emptyScan = /^[ \t\r\n\u061c\u200e\u200f]*$/u;
 
 // OCR every raster in order, including when there is an embedded PDF text
 // layer. The caller can compare both readers. Never return a partial prefix.
-export async function readIndependentScanPages(content: ExtractedContent, signal: AbortSignal): Promise<string[] | undefined> {
+// "layout" is a single bounded PDF page re-read for caller-side corroboration.
+// It does not consult the embedded layer, choose a winner or retry itself.
+export async function readIndependentScanPages(
+  content: ExtractedContent, signal: AbortSignal, mode: "block" | "layout" = "block",
+): Promise<string[] | undefined> {
   if (process.platform !== "linux" || signal.aborted || !content.hasContent || !content.images.length || content.images.length > 16 ||
+      (mode === "layout" && (content.method !== "pdf-rendered-images" || content.images.length !== 1 ||
+        content.images[0]?.mimeType !== "image/png")) ||
       (content.method === "pdf-rendered-images" ? content.pageCount !== content.images.length :
         content.method !== "image-direct" || content.images.length !== 1 || (content.pageCount ?? 1) !== 1)) return;
   const pages: string[] = [];
@@ -177,7 +187,8 @@ export async function readIndependentScanPages(content: ExtractedContent, signal
     for (const image of content.images) {
       // The long-scan prepass allows 9s per page. Carry forward time saved
       // on prior pages, without consuming the remaining pages' allowance.
-      const deadline = content.images.length >= 4 ? started + (pages.length + 1) * 8900 : Infinity;
+      const deadline = mode === "layout" ? started + 4500 :
+        content.images.length >= 4 ? started + (pages.length + 1) * 8900 : Infinity;
       if (signal.aborted || !image.base64 || image.base64.length > 4 * Math.ceil(50 * 1024 * 1024 / 3) ||
           !["image/png", "image/jpeg"].includes(image.mimeType)) return;
       const bytes = Buffer.from(image.base64, "base64");
@@ -190,24 +201,28 @@ export async function readIndependentScanPages(content: ExtractedContent, signal
       // Apply EXIF once. For scans without useful orientation metadata, use
       // a small local preview to choose a single full-resolution reading.
       const upright = raster.rotate().flatten({ background: "white" });
-      let correction = 0;
+      let report: string | undefined;
       if (Math.min(meta.width, meta.height) >= 256) {
         const preview = await upright.clone().resize(1400, 1400, { fit: "inside", withoutEnlargement: true })
-          .greyscale().png().toBuffer();
-        correction = orientation(await readPage(preview, signal, "0", deadline));
+          .greyscale().png({ compressionLevel: 1 }).toBuffer();
+        report = await readPage(preview, signal, "0", deadline);
       }
       if (signal.aborted) return;
-      let png = await upright.png().toBuffer();
-      if (correction) png = await sharp(png).rotate(correction).png().toBuffer();
-      let page = await readPage(png, signal, "6", deadline);
+      const correction = orientation(report, 15);
+      let png = await upright.png({ compressionLevel: 1 }).toBuffer();
+      if (correction) png = await sharp(png).rotate(correction).png({ compressionLevel: 1 }).toBuffer();
+      let page = await readPage(png, signal, mode === "layout" ? "3" : "6", deadline);
       // A blank single-block read can be a sparse or multicolumn scan.
       // Retry only a complete absence of text, never conflicting evidence.
-      if (!signal.aborted && performance.now() < deadline && page !== undefined && /^[ \t\r\n]*$/u.test(page)) {
-        const alternate = await sharp(png).resize(1800, 1800, { fit: "inside", withoutEnlargement: true })
-          .greyscale().normalize().png().toBuffer();
+      if (mode === "block" && !signal.aborted && performance.now() < deadline && page !== undefined && emptyScan.test(page)) {
+        // A weaker orientation hint is useful only after the untouched
+        // raster yielded nothing. Never apply an angle twice.
+        const alternate = await sharp(png).rotate(correction ? 0 : orientation(report, 5))
+          .resize(1800, 1800, { fit: "inside", withoutEnlargement: true })
+          .greyscale().normalize().png({ compressionLevel: 1 }).toBuffer();
         page = await readPage(alternate, signal, "3", deadline);
       }
-      if (signal.aborted || !page?.trim() || /[\f\u0000\uFFFD]/u.test(page) || unsafeDirection.test(page)) return;
+      if (signal.aborted || !page?.trim() || emptyScan.test(page) || /[\f\u0000\uFFFD]/u.test(page) || unsafeDirection.test(page)) return;
       textBytes += Buffer.byteLength(page);
       if (textBytes > 1024 * 1024) return;
       pages.push(page);

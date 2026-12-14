@@ -15,10 +15,14 @@ describe("catalog-wide document headings", () => {
     "Issuer: Fixture\nشَهادة اختبـار الرافعة / Crane Load Test Certificate",
     "مكتب الاختبار\nCrane Load Test Certificate | شهادة اختبار الرافعة",
     "Document Type:\nCrane Load Test Certificate",
+    "Document Type / نوع المستند: Crane Load Test Certificate (شهادة اختبار الرافعة)",
+    "Crane Load Test Certificate\tالرافعة اختبار شهادة",
   ])("corroborates a whole header without relying on the first line", text => {
     expect(verifiedPrintedHeading(types, text, aliases)).toMatchObject({ state: "match", type: types[7] });
   });
   it("distinguishes unknown titles from references, ambiguity and contradictions", () => {
+    const collision = { ...types[1], name_ar: "الرافعة اختبار شهادة" };
+    expect(verifiedPrintedHeading([...types, collision], "شهادة اختبار الرافعة", aliases).state).toBe("conflict");
     expect(verifiedPrintedHeading(types, "Document Title: Unregistered", aliases))
       .toEqual({ state: "absent", unregistered: true });
     for (const text of ["Type 0\nType 1", "Document type: Type 0\nDocument title: Unregistered",

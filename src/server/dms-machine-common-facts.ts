@@ -16,7 +16,8 @@ for (const [role, names] of Object.entries({
 })) for (const name of names) roles.set(name, role);
 const clean = (value: string) => value.normalize("NFC").replace(/[ \t]+/gu, " ").trim();
 function roleOf(label: string) {
-  const parts = catalogLabelKey(label).split(/\s*[/|]\s*/u);
+  const parts = catalogLabelKey(label).replace(/\s*\(([^()]+)\)$/u, " | $1")
+    .split(/\s*[/|]\s*|(?<=\p{Script=Arabic})\s+(?=\p{Script=Latin})|(?<=\p{Script=Latin})\s+(?=\p{Script=Arabic})/u);
   const role = roles.get(parts[0]);
   if (parts.length === 1 || (parts.length === 2 && role && roles.get(parts[1]) === role)) return role;
   if (parts.some(part => roles.has(part))) return "conflict";
@@ -63,7 +64,17 @@ export function verifyMachineCommonFacts(
   // Only a printed title, never the original filename or a translated guess.
   if (verifiedHeading && !facts.has("title") && !facts.has("type") && !rows.slice(0, 8).some((line, n) =>
     line === heading || (line && rows[n + 1] && line + " " + rows[n + 1] === heading))) return false;
-  if (title !== (facts.get("title") ?? facts.get("type") ?? heading) || title !== clean(extraction.suggestedTitle ?? "")) return false;
+  const printed = facts.get("title") ?? facts.get("type") ?? heading;
+  if (title !== clean(extraction.suggestedTitle ?? "")) return false;
+  if (title !== printed) {
+    // Both readers must pick exactly the same complete printed language.
+    // Only the catalog-verified bilingual heading permits this comparison.
+    if (!verifiedHeading || printed !== heading) return false;
+    const parts = printed.replace(/\s*\(([^()]+)\)$/u, " | $1").split(/\s*[/|]\s*/u);
+    if (parts.length !== 2 || !parts.includes(title) ||
+        !parts.some(part => /\p{Script=Latin}/u.test(part) && !/\p{Script=Arabic}/u.test(part)) ||
+        !parts.some(part => /\p{Script=Arabic}/u.test(part) && !/\p{Script=Latin}/u.test(part))) return false;
+  }
   for (const [role, suggestion] of [["issue", extraction.issueDateSuggestion], ["expiry", extraction.expiryDateSuggestion]] as const) {
     const original = facts.get(role);
     if (original && (!suggestion || printedDateValue(original) !== suggestion)) return false;

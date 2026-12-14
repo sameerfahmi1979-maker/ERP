@@ -12,6 +12,14 @@ function read(title: string, label: string, value: string): DmsAiOutput {
 }
 const title = "Attendance memorandum";
 const first = title + "\nReference: 0001/09";
+it("accepts exactly one printed language only when both readers agree on a verified bilingual title", () => {
+  const heading = title + " / إشعار الحضور";
+  const source = "Document type / نوع المستند: " + heading + "\nReference (رقم المرجع): 0001/09";
+  const result = read(title, "Reference", "0001/09");
+  expect(verifyMachineCommonFacts([source], "EXAMPLE", 1, title, result, heading)).toBe(true);
+  expect(verifyMachineCommonFacts([source], "EXAMPLE", 1, title, result)).toBe(false);
+  expect(verifyMachineCommonFacts([source], "EXAMPLE", 1, "إشعار الحضور", result, heading)).toBe(false);
+});
 const verify = (pages: string[], result = read(title, "Reference number", "0001/09")) =>
   verifyMachineCommonFacts(pages, "EXAMPLE", 1, title, result);
 

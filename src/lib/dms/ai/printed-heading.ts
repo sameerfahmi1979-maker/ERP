@@ -10,7 +10,19 @@ export function catalogLabelKey(label: string) {
 
 export const printedTypeLabel = /^(?:document (?:type|title)|type of document|نوع (?:الوثيقة|المستند)|عنوان (?:الوثيقة|المستند))$/iu;
 
-const headingKey = (s: string) => catalogLabelKey(s).replace(/^[•·* ]+|[•·*:： ]+$/gu, "");
+// Lookup keys only. Keep the cited text unchanged, including Arabic spelling.
+const headingKey = (s: string) => catalogLabelKey(s).replace(/^[•·* ]+|[•·*:： ]+$/gu, "")
+  .replace(/[أإآٱ]/gu, "ا").replace(/^\(([^()]+)\)$/u, "$1").trim();
+function bilingualParts(key: string) {
+  return key.replace(/\s*\(([^()]+)\)$/u, " | $1")
+    .split(/\s*[/|]\s*|(?<=\p{Script=Arabic})\s+(?=\p{Script=Latin})|(?<=\p{Script=Latin})\s+(?=\p{Script=Arabic})/u);
+}
+function explicitTitleCaption(value: string) {
+  const label = catalogLabelKey(value);
+  if (printedTypeLabel.test(label)) return true;
+  const parts = bilingualParts(label);
+  return parts.length === 2 && parts.every(part => printedTypeLabel.test(part));
+}
 const caption = /^([^:：\t]{1,100})[:：\t](.*)$/u;
 const issuer = /^(?:issuer|issued by|issuing authority|جهة الإصدار|الجهة المصدرة)$/iu;
 const reference = /^(?:see|references?|attachments?|enclosures?|appendix|annex|please attach|supporting documents?|المرفقات|المراجع)(?:\s|$)/iu;
@@ -26,7 +38,12 @@ export function verifiedPrintedHeading<T extends DocumentTypeScoreInput>(
   for (const type of types) {
     for (const name of [type.type_code, type.name_en, type.name_ar, ...aliases(type.type_code)]) {
       const key = name && headingKey(name);
-      if (key && /\p{L}/u.test(key)) names.set(key, names.has(key) && names.get(key)?.id !== type.id ? null : type);
+      if (!key || !/\p{L}/u.test(key)) continue;
+      const keys = [key];
+      // Some RTL text layers emit the words in the opposite visual order.
+      // Index the complete Arabic heading only. A collision stays ambiguous.
+      if (/^\p{Script=Arabic}+(?: \p{Script=Arabic}+)+$/u.test(key)) keys.push(key.split(" ").reverse().join(" "));
+      for (const item of keys) names.set(item, names.has(item) && names.get(item)?.id !== type.id ? null : type);
     }
   }
   function lookup(title: string) {
@@ -35,7 +52,7 @@ export function verifiedPrintedHeading<T extends DocumentTypeScoreInput>(
     // A bilingual heading may contain two printed names in either order.
     // Never select just the convenient half of a contradictory pair.
     if (!/\p{Script=Arabic}/u.test(key) || !/\p{Script=Latin}/u.test(key)) return;
-    const parts = key.split(/\s*[/|]\s*|(?<=\p{Script=Arabic})\s+(?=\p{Script=Latin})|(?<=\p{Script=Latin})\s+(?=\p{Script=Arabic})/u);
+    const parts = bilingualParts(key);
     if (parts.length !== 2) return;
     const [first, second] = parts.map(part => names.get(part));
     if (first === undefined && second === undefined) return;
@@ -50,11 +67,11 @@ export function verifiedPrintedHeading<T extends DocumentTypeScoreInput>(
     const row = rows[i];
     if (!row) continue;
     const pair = caption.exec(row);
-    const explicit = pair && printedTypeLabel.test(catalogLabelKey(pair[1]));
+    const explicit = pair && explicitTitleCaption(pair[1]);
     if (!explicit) {
       if (!inHeader || i >= 8) continue;
       if (pair && issuer.test(catalogLabelKey(pair[1]))) continue;
-      if (pair || reference.test(row) || row.length > 160) {
+      if ((pair && !(/^[^\t]+\t[^\t]+$/u.test(row) && lookup(row) !== undefined)) || reference.test(row) || row.length > 160) {
         inHeader = false;
         continue;
       }

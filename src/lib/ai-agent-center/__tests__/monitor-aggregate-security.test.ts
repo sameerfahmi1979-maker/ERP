@@ -88,7 +88,7 @@ describe("Agent Center aggregate monitor authorization", () => {
     const result = await readAgentCenterSnapshot(scope);
 
     expect(rpc).toHaveBeenNthCalledWith(2, "dms_agent_center_monitor", {
-      p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false, p_activity: true,
+      p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false, p_activity: true, p_business: true,
     });
     expect(result).toMatchObject({
       success: true,
@@ -152,10 +152,11 @@ describe("Agent Center aggregate monitor authorization", () => {
     const snapshot = workflowSnapshot();
     readResult(snapshot);
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
 
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: true, data: snapshot });
-    expect(rpc).toHaveBeenCalledTimes(3);
+    expect(rpc).toHaveBeenCalledTimes(4);
   });
 
   it("falls back to the older scoped monitor without inventing worker completions", async () => {
@@ -163,9 +164,37 @@ describe("Agent Center aggregate monitor authorization", () => {
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     readResult(telemetry());
     const result = await readAgentCenterSnapshot(scope);
-    expect(rpc.mock.calls[2][1]).not.toHaveProperty("p_activity");
+    expect(rpc.mock.calls[2][1]).not.toHaveProperty("p_business");
+    expect(rpc.mock.calls[2][1]).toHaveProperty("p_activity", true);
+    expect(result.success && result.data.monitor?.business).toBeUndefined();
     expect(result.success && result.data.monitor?.runtimes[0].lastWorkAt).toBeUndefined();
   });
+
+  const business = {
+    reviewed: 76, approved: 1, recovered: 1, exceptions: 3, pendingRecovery: 95,
+    categoriesCreated: 1, typesCreated: 2, metadataCreated: 25, tagsCreated: 4, tagsAssigned: 5,
+  };
+  const measured = {
+    ...telemetry(), business,
+    counts: { ...telemetry().counts, discovered: 100, uploaded: 99, aiFilled: 76, held: 98, duplicates: 1, filed: 1 },
+  };
+
+  it("returns scoped document totals independently of overlapping worker holds", async () => {
+    readResult(workflowSnapshot());
+    readResult(measured);
+    await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({
+      success: true, data: { monitor: { business } },
+    });
+  });
+
+  it.each([{ pendingRecovery: 170 }, { exceptions: -1 }, { rawReceipt: "private" }, { approved: 101 }])(
+    "rejects malformed document totals without falling back to legacy telemetry (%o)", async invalid => {
+      readResult(workflowSnapshot());
+      readResult({ ...measured, business: { ...business, ...invalid } });
+      await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({ success: false });
+      expect(rpc).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("never exposes aggregate telemetry as authority to control any worker", async () => {
     readResult(workflowSnapshot());

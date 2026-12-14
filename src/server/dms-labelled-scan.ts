@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import type { DmsAiMetadataField, DmsExtractedField } from "@/lib/dms/ai/types";
 import type { ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { printedDateValue } from "@/lib/dms/phase2/printed-date";
+import { normalizePassportIssuer, verifyPassportMrz } from "@/lib/dms/phase2/passport";
 
 type Label = Pick<DmsAiMetadataField, "fieldCode" | "labelEn" | "labelAr" | "aiPossibleLabelsEn" | "aiPossibleLabelsAr">
   & { fieldType?: string };
@@ -29,10 +30,7 @@ function labelCodes(caption: string, labels: Map<string, Set<string>>) {
   return codes;
 }
 
-// A page OCR pass independent of the model. Keep exact values local, and
-// require a unique registered label and a complete printed value. A table
-// may put the value immediately below its caption on the same page.
-export function labelledWitnesses(pages: string[], definitions: Label[], observed: Reading[]) {
+function registeredLabels(definitions: Label[]) {
   const labels = new Map<string, Set<string>>();
   for (const field of definitions) {
     for (const name of [field.labelEn, field.labelAr, ...field.aiPossibleLabelsEn ?? [], ...field.aiPossibleLabelsAr ?? []]) {
@@ -43,11 +41,30 @@ export function labelledWitnesses(pages: string[], definitions: Label[], observe
       labels.set(id, codes.add(field.fieldCode));
     }
   }
+  return labels;
+}
+
+function printedPair(raw: string, labels: Map<string, Set<string>>) {
+  const pair = /^([^:：#\t]{1,100})[:：#\t](.*)$/u.exec(raw);
+  if (pair || labelCodes(raw, labels)?.size || /[:：#\t]/u.test(raw)) return pair;
+  // A fixed-width table may use a blank gutter. Never split ordinary
+  // prose, overlapping captions or multiple columns into inferred values.
+  const columns = raw.trim().split(/ {2,}| +[–—-] +/u);
+  if (columns.length !== 2 || !labelCodes(columns[0], labels)?.size ||
+      labelCodes(columns[1], labels)?.size || /^[|/]/u.test(columns[1])) return null;
+  return [raw, ...columns];
+}
+
+// A page OCR pass independent of the model. Keep exact values local, and
+// require a unique registered label and a complete printed value. A table
+// may put the value immediately below its caption on the same page.
+export function labelledWitnesses(pages: string[], definitions: Label[], observed: Reading[]) {
+  const labels = registeredLabels(definitions);
   const found = new Map<string, Witness | null>();
   for (const [page, text] of pages.entries()) {
     const rows = text.split(/\r\n?|\n/u);
     for (const [line, raw] of rows.entries()) {
-      const parts = /^([^:：#\t]{1,100})[:：#\t](.*)$/u.exec(raw);
+      const parts = printedPair(raw, labels);
       const codes = labelCodes(parts?.[1] ?? raw, labels);
       if (!codes?.size) continue;
       const stacked = !parts?.[2].trim();
@@ -55,7 +72,7 @@ export function labelledWitnesses(pages: string[], definitions: Label[], observe
       const quoted = stacked ? raw + "\n" + next : raw;
       // Never consume another caption or combine the end of one page with
       // the next. The model must independently quote both lines verbatim.
-      const adjacent = next && !/[:：#\t]/u.test(next) && !labelCodes(next, labels)?.size ? next : "";
+      const adjacent = next && !/[:：#\t]/u.test(next) && !labelCodes(next, labels)?.size && !printedPair(next, labels) ? next : "";
       for (const code of codes) {
         const matches = observed.filter(item => item.fieldCode === code);
         const field = matches[0];
@@ -79,15 +96,70 @@ export function labelledWitnesses(pages: string[], definitions: Label[], observe
   return Object.fromEntries([...found].filter((item): item is [string, Witness] => item[1] !== null));
 }
 
-function readPage(png: Buffer, signal: AbortSignal) {
-  return new Promise<string>((resolve) => {
-    const child = execFile("/usr/bin/tesseract", ["stdin", "stdout", "-l", "eng+ara", "--psm", "6"], {
-      encoding: "utf8", shell: false, signal, timeout: 8000, maxBuffer: 256 * 1024, killSignal: "SIGKILL",
+/** A unique, checksum-verified TD3 zone can corroborate a quoted field.
+ * Dates need separate four-digit year evidence. Defer to the regular
+ * label reader when there is also a printed caption for the same role. */
+export function passportMrzWitnesses(pages: string[], observed: Reading[], definitions: Label[]) {
+  const witnesses: Record<string, Witness> = {};
+  const labels = registeredLabels(definitions);
+  const printedRoles = new Set<string>();
+  let zones = 0;
+  for (const page of pages) {
+    for (const row of page.split(/\r\n?|\n/u)) {
+      if (/^P[A-Z<][A-Z][A-Z<]{41}$/u.test(row.replace(/\s+/gu, "").toUpperCase())) zones++;
+      const caption = printedPair(row, labels)?.[1] ?? row;
+      for (const code of labelCodes(caption, labels) ?? []) printedRoles.add(code);
+    }
+  }
+  if (zones !== 1) return witnesses;
+  for (const [page, text] of pages.entries()) {
+    const rows = text.split(/\r\n?|\n/u);
+    const zone = verifyPassportMrz(rows.join("\n"));
+    if (!zone) continue;
+    for (const code of ["full_name", "issuing_country", "passport_number"]) {
+      if (!definitions.some(def => def.fieldCode === code) || printedRoles.has(code)) continue;
+      const readings = observed.filter(field => field.fieldCode === code);
+      if (readings.length !== 1) continue;
+      const { value, sourceSnippet } = readings[0];
+      const line = code === "passport_number" ? zone.secondLine : zone.firstLine;
+      if (!sourceSnippet || clean(sourceSnippet) !== clean(rows[line - 1]) || unsafeDirection.test(value)) continue;
+      const agrees = code === "passport_number" ? value === zone.passportNumber :
+        code === "full_name" ? zone.surname && zone.givenNames &&
+          [zone.surname + " " + zone.givenNames, zone.givenNames + " " + zone.surname].includes(clean(value).toUpperCase()) :
+        value === zone.issuingCountry || value === normalizePassportIssuer(zone.issuingCountry);
+      if (agrees) witnesses[code] = { page: page + 1, line, value };
+    }
+  }
+  return witnesses;
+}
+
+// An orientation probe supplies only a rotation. Its output is never used
+// as text evidence. Keep every local process within the caller's deadline.
+async function readPage(png: Buffer, signal: AbortSignal, mode: "0" | "6" | "3", deadline: number) {
+  const remaining = Math.floor(deadline - performance.now());
+  if (signal.aborted || remaining <= 0) return;
+  return new Promise<string | undefined>((resolve) => {
+    const language = mode === "0" ? "osd" : "eng+ara";
+    const timeout = Math.min(remaining, mode === "0" ? 1200 : mode === "6" ? 8000 : 4500);
+    const child = execFile("/usr/bin/tesseract", ["stdin", "stdout", "-l", language, "--psm", mode], {
+      encoding: "utf8", shell: false, signal, timeout, maxBuffer: 256 * 1024, killSignal: "SIGKILL",
       env: { NODE_ENV: "production", OMP_THREAD_LIMIT: "1", LANG: "C.UTF-8" },
-    }, (error, result) => resolve(error ? "" : result));
-    child.stdin?.on("error", () => resolve(""));
+    }, (error, result) => {
+      // A timed-out read with no output may be retried. Never replace a
+      // partial response, overflow, missing executable, or cancelled read.
+      const emptyTimeout = error?.killed && error.signal === "SIGKILL" && !result && !signal.aborted;
+      resolve(!error ? result : emptyTimeout ? "" : undefined);
+    });
+    child.stdin?.on("error", () => resolve(undefined));
     child.stdin?.end(png);
   });
+}
+
+function orientation(report: string | undefined) {
+  if (!report) return 0;
+  const rotate = /^Rotate: (90|180|270)\r?$/mu.exec(report);
+  const confidence = /^Orientation confidence: (\d+(?:\.\d+)?)\r?$/mu.exec(report);
+  return rotate && confidence && Number(confidence[1]) >= 15 ? Number(rotate[1]) : 0;
 }
 
 // OCR every raster in order, including when there is an embedded PDF text
@@ -101,7 +173,11 @@ export async function readIndependentScanPages(content: ExtractedContent, signal
   let textBytes = 0;
   try {
     const { default: sharp } = await import("sharp");
+    const started = performance.now();
     for (const image of content.images) {
+      // The long-scan prepass allows 9s per page. Carry forward time saved
+      // on prior pages, without consuming the remaining pages' allowance.
+      const deadline = content.images.length >= 4 ? started + (pages.length + 1) * 8900 : Infinity;
       if (signal.aborted || !image.base64 || image.base64.length > 4 * Math.ceil(50 * 1024 * 1024 / 3) ||
           !["image/png", "image/jpeg"].includes(image.mimeType)) return;
       const bytes = Buffer.from(image.base64, "base64");
@@ -111,11 +187,29 @@ export async function readIndependentScanPages(content: ExtractedContent, signal
       const raster = sharp(bytes, { limitInputPixels: 25_000_000, failOn: "warning" });
       const meta = await raster.metadata();
       if (signal.aborted || image.mimeType !== "image/" + meta.format || (meta.pages ?? 1) !== 1) return;
-      const png = await raster.rotate().flatten({ background: "white" }).png().toBuffer();
+      // Apply EXIF once. For scans without useful orientation metadata, use
+      // a small local preview to choose a single full-resolution reading.
+      const upright = raster.rotate().flatten({ background: "white" });
+      let correction = 0;
+      if (Math.min(meta.width, meta.height) >= 256) {
+        const preview = await upright.clone().resize(1400, 1400, { fit: "inside", withoutEnlargement: true })
+          .greyscale().png().toBuffer();
+        correction = orientation(await readPage(preview, signal, "0", deadline));
+      }
       if (signal.aborted) return;
-      const page = await readPage(png, signal);
+      let png = await upright.png().toBuffer();
+      if (correction) png = await sharp(png).rotate(correction).png().toBuffer();
+      let page = await readPage(png, signal, "6", deadline);
+      // A blank single-block read can be a sparse or multicolumn scan.
+      // Retry only a complete absence of text, never conflicting evidence.
+      if (!signal.aborted && performance.now() < deadline && page !== undefined && /^[ \t\r\n]*$/u.test(page)) {
+        const alternate = await sharp(png).resize(1800, 1800, { fit: "inside", withoutEnlargement: true })
+          .greyscale().normalize().png().toBuffer();
+        page = await readPage(alternate, signal, "3", deadline);
+      }
+      if (signal.aborted || !page?.trim() || /[\f\u0000\uFFFD]/u.test(page) || unsafeDirection.test(page)) return;
       textBytes += Buffer.byteLength(page);
-      if (signal.aborted || !page.trim() || /[\f\u0000\uFFFD]/u.test(page) || textBytes > 1024 * 1024) return;
+      if (textBytes > 1024 * 1024) return;
       pages.push(page);
     }
     return pages;

@@ -14,6 +14,8 @@ CREATE TABLE public.dms_ai_extraction_results(
 ALTER TABLE public.dms_document_metadata_values ADD COLUMN value_date date;
 \ir ../migrations/20261213080300_dms_r3_lifecycle.sql
 
+\ir ../migrations/20261214085100_dms_cited_comparisons.sql
+
 BEGIN;
 -- Real catalog shape without business records. The remaining optional fields
 -- never become uniqueness constraints.
@@ -198,6 +200,50 @@ BEGIN
     THEN RAISE EXCEPTION 'Receipt negatives incomplete or baseline lost'; END IF;
 END
 $test$;
+-- A retained scan must not block the first independently verified issuance.
+-- Keep both original hashes. Neither an officer draft nor a mismatched
+-- issuance may be ignored simply because the peer arrived later.
+SAVEPOINT duplicate_cases;
+INSERT INTO public.dms_document_types(id,type_code) VALUES (80,'TRAINING_AWARD');
+INSERT INTO public.dms_metadata_definitions
+SELECT row_number() over(order by k)+300,80,k,false,true,NULL
+FROM unnest(ARRAY['participant_name','provider','certificate_number','issue_date','expiry_date']) k;
+SELECT pg_temp.sample(80,'{"participant_name":"Sample User","provider":"Academy","certificate_number":"CRT-123","issue_date":"2024-01-01","expiry_date":"2027-01-01"}');
+SELECT pg_temp.cover('cited participant and provider','clear');
+UPDATE erp_private.dms_pipeline_jobs SET receipt=jsonb_set(receipt,'{verdict}',erp_private.dms_r3_compare_document(7,8,100,101,repeat('a',64)));
+DO $test$ BEGIN
+ IF erp_private.dms_r3_comparison_current(7,8,100,101,repeat('a',64)) IS NOT TRUE
+   THEN RAISE EXCEPTION 'Fresh training comparison was not accepted'; END IF;
+END $test$;
+INSERT INTO public.dms_upload_sessions VALUES (103,7,8,104,NULL,repeat('d',64));
+INSERT INTO public.dms_ai_extraction_results SELECT 104,103,80,extracted_fields_json,field_confidence_json,
+  jsonb_set(raw_response_json,'{preparation,sourceHash}',to_jsonb(repeat('d',64))),raw_ocr_text
+  FROM public.dms_ai_extraction_results WHERE id=101;
+SELECT pg_temp.cover('earlier of two alternate scans','clear');
+DO $test$
+BEGIN
+  IF erp_private.dms_r3_compare_document(7,8,103,104,repeat('d',64))->>'comparison' IS DISTINCT FROM 'likely_duplicate'
+    THEN RAISE EXCEPTION 'Both alternate scans obtained clearance'; END IF;
+  IF erp_private.dms_r3_comparison_current(7,8,100,101,repeat('a',64)) IS NOT FALSE
+    THEN RAISE EXCEPTION 'Unchanged receipt accepted changed peer population'; END IF;
+END $test$;
+UPDATE erp_private.r3_fixture_flags SET has_draft=true;
+SELECT pg_temp.cover('officer edits protected','likely_duplicate');
+UPDATE erp_private.r3_fixture_flags SET has_draft=false;
+UPDATE public.dms_upload_sessions SET owning_branch_id=7 WHERE id=103;
+SELECT pg_temp.cover('cross-branch alternate opaque','unresolved');
+UPDATE public.dms_upload_sessions SET owning_branch_id=8 WHERE id=103;
+UPDATE public.dms_ai_extraction_results SET field_confidence_json='{}' WHERE id=104;
+SELECT pg_temp.cover('missing peer citations never clearance','unresolved');
+UPDATE public.dms_ai_extraction_results SET field_confidence_json=pg_temp.cite(extracted_fields_json),
+ extracted_fields_json=extracted_fields_json||'{"certificate_number":"CRT ١٢٣","participant_name":"Other Party"}' WHERE id=104;
+SELECT pg_temp.cover('digit and separator variant never clearance','likely_duplicate');
+UPDATE public.dms_ai_extraction_results SET extracted_fields_json=extracted_fields_json||'{"certificate_number":"CRT-987"}' WHERE id=104;
+SELECT pg_temp.cover('unrelated cited participant and certificate','clear');
+UPDATE public.dms_ai_extraction_results SET field_confidence_json='{}' WHERE id=101;
+SELECT pg_temp.cover('missing candidate citations never clearance',NULL);
+ROLLBACK TO duplicate_cases;
+
 -- Machine credentials use the manifest source binding, never the per-item key.
 ALTER TABLE erp_private.dms_pipeline_jobs ADD COLUMN id bigint DEFAULT 10;
 CREATE SCHEMA auth;

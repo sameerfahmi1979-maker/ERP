@@ -110,6 +110,26 @@ describe("fenced Review service filing", () => {
     },
   };
 
+  it("preserves database-selected tags through attestation, confirmation and numbered filing", async () => {
+    const tagged = { ...request, tagIds: [21, 31, 41] };
+    const release = { ...machine, serviceContract: { ...machine.serviceContract, typeCode: snapshot.type.type_code } };
+    take.mockResolvedValueOnce(ok({ ...claim, release }));
+    readInput.mockResolvedValue(ok(tagged));
+    expect(await run()).toEqual({ status: "filed" });
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ p_operation: operationId, p_fence: claim.fence, p_request: tagged });
+    expect(mock.approve).toHaveBeenLastCalledWith({ ...tagged, prepared: snapshot }, operationId, claim.fence, snapshot.type.type_code);
+    expect(ack).toHaveBeenCalledOnce();
+  });
+
+  it.each([[21], [21, 22], [21, 21], [21, -1]])("holds a changed or invalid tag set before numbering %#", async (...tagIds) => {
+    take.mockResolvedValueOnce(ok({ ...claim, release: machine }));
+    readInput.mockResolvedValueOnce(ok({ ...request, tagIds: [21, 31] })).mockResolvedValueOnce(ok({ ...request, tagIds }));
+    expect(await run()).toEqual({ status: "held" });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mock.approve).not.toHaveBeenCalled();
+    expect(ack).not.toHaveBeenCalled();
+  });
+
   it.each([machine.expiresAt, null])("files a verified restricted generic document without Quality or a person link, expiry %s", async expiresAt => {
     take.mockResolvedValueOnce(ok({ ...claim, release: { ...machine, expiresAt } }));
     const generic = { ...snapshot, type: { ...snapshot.type, type_code: "OTHER", default_confidentiality: "internal" } };

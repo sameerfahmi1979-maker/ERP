@@ -4,20 +4,27 @@ import { readIndependentScanPages, readLabelledScan } from "../dms-labelled-scan
 
 // Exercise real image decoding. Stub the Linux OCR binary only, so this test
 // never starts a process or submits a document to a provider.
-const ocr = vi.hoisted(() => vi.fn<() => string>());
+const ocr = vi.hoisted(() => vi.fn<(mode: string, png: Buffer) => string>());
+const failures = vi.hoisted(() => new Map<number, Error>());
 vi.mock("node:child_process", async importOriginal => ({
   ...await importOriginal<typeof import("node:child_process")>(),
   execFile(path: string, args: string[], options: { shell: boolean }, done: (error: Error | null, value: string) => void) {
     expect(path).toBe("/usr/bin/tesseract");
-    expect(args).toEqual(["stdin", "stdout", "-l", "eng+ara", "--psm", "6"]);
+    const mode = args[5];
+    expect(["0", "6", "3"]).toContain(mode);
+    expect(args).toEqual(["stdin", "stdout", "-l", mode === "0" ? "osd" : "eng+ara", "--psm", mode]);
     expect(options.shell).toBe(false);
-    return { stdin: { on() {}, end() { done(null, ocr()); } } };
+    return { stdin: { on() {}, end(png: Buffer) {
+      const value = ocr(mode, png);
+      done(failures.get(ocr.mock.calls.length) ?? null, value);
+    } } };
   },
 }));
 
 beforeEach(() => {
   vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
   ocr.mockReset();
+  failures.clear();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -43,11 +50,12 @@ it("reads a complete five-page render independently of its embedded text and kee
 it("does not silently skip blank, corrupt, extra, aborted or mismatched pages", async () => {
   const input = await sample(2);
   const control = new AbortController();
-  for (const last of ["", "  ", "partial\fsecond", "text\uFFFD"]) {
+  for (const last of ["", "  ", "partial\fsecond", "text\uFFFD", "text\u202Ereversed"]) {
     ocr.mockReturnValueOnce("first").mockReturnValueOnce(last);
+    if (!last.trim()) ocr.mockReturnValueOnce("");
     expect(await readIndependentScanPages(input, control.signal)).toBeUndefined();
   }
-  expect(ocr).toHaveBeenCalledTimes(8);
+  expect(ocr).toHaveBeenCalledTimes(12);
   ocr.mockImplementationOnce(() => { control.abort(); return "partial"; });
   expect(await readIndependentScanPages(input, control.signal)).toBeUndefined();
   const signal = new AbortController().signal;
@@ -55,7 +63,49 @@ it("does not silently skip blank, corrupt, extra, aborted or mismatched pages", 
   expect(await readIndependentScanPages(await sample(17), signal)).toBeUndefined();
   input.images[0].mimeType = "image/jpeg";
   expect(await readIndependentScanPages(input, signal)).toBeUndefined();
-  expect(ocr).toHaveBeenCalledTimes(9);
+  expect(ocr).toHaveBeenCalledTimes(13);
+});
+
+it.each([90, 180, 270])("rotates the full raster by a confident %i degrees before reading", async angle => {
+  const input = await sample(1);
+  const original = await sharp({ create: { width: 1600, height: 300, channels: 3, background: "white" } })
+    .composite([{ input: { create: { width: 30, height: 30, channels: 3, background: "black" } }, top: 0, left: 0 }])
+    .png().toBuffer();
+  input.images[0].base64 = original.toString("base64");
+  const observed = "Reference / الرقم\n٠٠۷/٢٣\n";
+  ocr.mockReturnValueOnce("Rotate: " + angle + "\nOrientation confidence: 16.00\n").mockReturnValueOnce(observed);
+  expect(await readIndependentScanPages(input, new AbortController().signal)).toEqual([observed]);
+  expect(ocr.mock.calls.map(([mode]) => mode)).toEqual(["0", "6"]);
+  expect((await sharp(ocr.mock.calls[0][1]).metadata()).width).toBe(1400);
+  const actual = await sharp(ocr.mock.calls[1][1]).raw().toBuffer();
+  expect(actual.equals(await sharp(original).flatten({ background: "white" }).rotate(angle).raw().toBuffer())).toBe(true);
+});
+
+it("does not rotate on weak orientation confidence or select an alternate nonempty reading", async () => {
+  const input = await sample(1);
+  input.images[0].base64 = (await sharp({ create: { width: 400, height: 300, channels: 3, background: "white" } })
+    .png().toBuffer()).toString("base64");
+  ocr.mockReturnValueOnce("Rotate: 90\nOrientation confidence: 4.10\n").mockReturnValueOnce("Issue: ١٢/٣")
+    .mockReturnValueOnce("Issue: ١٣/٣");
+  expect(await readIndependentScanPages(input, new AbortController().signal)).toEqual(["Issue: ١٢/٣"]);
+  expect(ocr).toHaveBeenCalledTimes(2);
+  expect((await sharp(ocr.mock.calls[1][1]).metadata()).width).toBe(400);
+});
+
+it.each(["blank", "timeout"])("recovers only the %s page while preserving source order and qualifiers", async kind => {
+  const input = await sample(3);
+  const original = "الاسم / Name:\nمستند (مؤقت)\n";
+  ocr.mockReturnValueOnce("First").mockReturnValueOnce("").mockReturnValueOnce(original).mockReturnValueOnce("Last");
+  if (kind === "timeout") failures.set(2, Object.assign(new Error(), { killed: true, signal: "SIGKILL" }));
+  expect(await readIndependentScanPages(input, new AbortController().signal)).toEqual(["First", original, "Last"]);
+  expect(ocr.mock.calls.map(([mode]) => mode)).toEqual(["6", "6", "3", "6"]);
+});
+
+it("never replaces a failed partial read with a different answer", async () => {
+  failures.set(1, Object.assign(new Error(), { killed: true, signal: "SIGKILL" }));
+  ocr.mockReturnValueOnce("Reference: 050").mockReturnValueOnce("Reference: 060");
+  expect(await readIndependentScanPages(await sample(1), new AbortController().signal)).toBeUndefined();
+  expect(ocr).toHaveBeenCalledOnce();
 });
 
 it("does not pass a truncated OCR prefix when aggregate output exceeds the evidence limit", async () => {

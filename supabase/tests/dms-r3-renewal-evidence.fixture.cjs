@@ -90,6 +90,91 @@ async function run() {
     await db.exec('ROLLBACK');
     console.log('PASS two-sided EID candidate, ten negative controls, unbound F07 subject denied.');
     console.log('PASS native F07 linked renewal, one receipt and six pending reminders.');
+    await db.exec(require('./dms-r3-renewal-schedule.setup.cjs'));
+    await db.exec(sql('20261031115821','CREATE OR REPLACE FUNCTION erp_private.ai_mod04_reconcile_reminders','CREATE OR REPLACE FUNCTION public.ai_mod04_schedule_reminders'));
+    await db.exec(sql('20261213080300','CREATE FUNCTION erp_private.dms_r3_lifecycle_facts','-- Validate real calendar').replaceAll('\r',''));
+    await db.exec(sql('20261213080300','CREATE FUNCTION erp_private.dms_r3_compare_document','CREATE OR REPLACE FUNCTION public.dms_four_generic_comparison').replaceAll('\r',''));
+    await db.exec(sql('20261214085100').replaceAll('\r',''));
+    await db.exec(sql('20261213080500','CREATE FUNCTION erp_private.dms_r3_review_extra_facts','-- Bind the receipt'));
+    await db.exec(sql('20261213082300','CREATE FUNCTION erp_private.dms_r3_registered_credential','CREATE FUNCTION erp_private.dms_r3_renewal_eligible'));
+    for (const [id,digit] of [[10,'a'],[11,'b']]) {
+      const {receipt}=specimen(digit);
+      await db.query('UPDATE erp_private.dms_intake_agent_reviews SET receipt=$1::jsonb WHERE intake_id=$2',[JSON.stringify(receipt),id]);
+    }
+    const baseline=sql('20261213082300').replaceAll('\r','');
+    // Apply only the production F07 subject exception. This fixture has no
+    // separate general filing-actor trigger to patch.
+    const [before,after]=['old','new'].map(tag=>baseline.split('$'+tag+'$')[1]);
+    assert.ok(before && after);
+    await db.exec(sql('20261213082300','CREATE FUNCTION erp_private.dms_r3_renewal_eligible','CREATE FUNCTION erp_private.dms_r3_pin_renewal')+
+      sql('20261213082300','CREATE FUNCTION erp_private.dms_r3_rollover_permitted','-- Keep all other F07')+
+      sql('20261211121200','CREATE OR REPLACE FUNCTION erp_private.f07_renewal_replacement_eligibility','REVOKE ALL ON FUNCTION erp_private.f07_renewal_replacement_eligibility').replace(before,after)+
+      sql('20261213082300','CREATE FUNCTION erp_private.dms_r3_finish_renewal','REVOKE ALL ON FUNCTION erp_private.dms_r3_registered_credential'));
+    await db.exec(sql('20261214085200'));
+    const eligible=async()=> (await db.query(`SELECT erp_private.dms_r3_renewal_eligible(1,1,11,11,original_hash,
+      renewal_verdict||jsonb_build_object('companyId',1,'branchId',1,'typeId',4,'intakeId',11,'resultId',11,'originalHash',original_hash))
+      AS ok FROM erp_private.dms_four_filing_actions WHERE intake_id=11`)).rows[0].ok;
+    assert.equal(await eligible(),true);
+    await db.exec('BEGIN; UPDATE public.dms_documents SET reminder_policy_id=1 WHERE id=10;');
+    assert.equal(await eligible(),false);
+    await db.exec('ROLLBACK');
+    const finish="UPDATE erp_private.dms_four_filing_actions SET state='completed' WHERE intake_id=11";
+    const offsets=async()=> (await db.query("SELECT reminder_days_before n FROM public.dms_expiry_reminders WHERE document_id=11 AND status='pending' ORDER BY n DESC")).rows.map(r=>r.n);
+    for(const [change,reason] of [
+      ["UPDATE storage.objects SET version=2 WHERE id=10",/Replacement changed/],
+      ["UPDATE erp_private.dms_intake_agent_reviews SET receipt=receipt-'sourceHash' WHERE intake_id=11",/Replacement changed/],
+      ["SELECT set_config('qa.fenced','yes',true)",/authority unavailable/],
+      ["UPDATE public.dms_documents SET reminder_policy_id=1 WHERE id=10",/Replacement changed/],
+      ["UPDATE public.dms_documents SET qa_fields=qa_fields||'{\"card_number\":\"1000010\"}' WHERE id=11",/Replacement changed/],
+      ["UPDATE public.dms_expiry_reminders SET status='dismissed' WHERE document_id=11 AND reminder_days_before=7",/schedule incomplete/],
+      ["UPDATE public.dms_expiry_reminders SET notification_status='sent' WHERE document_id=11 AND reminder_days_before=1",/schedule incomplete/],
+    ]) {
+      await db.exec('BEGIN;'+change+';SAVEPOINT attempt;');
+      await assert.rejects(db.exec(finish),reason);
+      await db.exec('ROLLBACK TO attempt;');
+      assert.deepEqual((await db.query("SELECT status FROM public.dms_documents WHERE id=10")).rows,[{status:'active'}]);
+      assert.equal((await db.query("SELECT count(*)::int n FROM erp_private.notification_events")).rows[0].n,0);
+      await db.exec('ROLLBACK');
+    }
+    await db.exec('BEGIN;'+finish);
+    assert.deepEqual(await offsets(),[14,7,1]);
+    assert.deepEqual((await db.query("SELECT status FROM public.dms_expiry_reminders WHERE document_id=10 ORDER BY reminder_days_before")).rows,[{status:'dismissed'},{status:'sent'}]);
+    assert.deepEqual((await db.query("SELECT status,superseded_by_document_id::int successor FROM public.dms_documents WHERE id=10")).rows,[{status:'superseded',successor:11}]);
+    await db.exec('ROLLBACK');
+    // A passport must cite the actual former number. A newer issue date
+    // and the same holder are not enough to release a replacement.
+    await db.exec(`
+      UPDATE public.dms_document_types SET type_code='PASSPORT_COPY' WHERE id=4;
+      INSERT INTO public.dms_metadata_definitions(document_type_id,field_code)
+        SELECT 4,code FROM unnest(ARRAY['full_name','passport_number','issuing_country']) code;
+      UPDATE public.dms_documents SET qa_fields=
+        (qa_fields-ARRAY['full_name_en','issuer_country','emirates_id_number','card_number'])||
+        jsonb_build_object('full_name','Synthetic','issuing_country','QA','passport_number','TEST'||id)||
+        CASE WHEN id=11 THEN '{"former_passport_number":"TEST10"}'::jsonb ELSE '{}'::jsonb END
+        WHERE id IN (10,11);
+      SELECT erp_private.qa_metadata();
+      UPDATE erp_private.dms_intake_agent_reviews v SET receipt=
+        (receipt-ARRAY['physicalEvidence','eidRoleCitationRevision'])||jsonb_build_object(
+        'verifiedFields',(SELECT jsonb_agg(k) FROM jsonb_object_keys(d.qa_fields) k),
+        'locators',(SELECT jsonb_object_agg(k,1) FROM jsonb_object_keys(d.qa_fields) k))
+        FROM public.dms_documents d WHERE d.id=v.intake_id;
+    `);
+    assert.equal(await eligible(),true);
+    await db.exec(`BEGIN; UPDATE public.dms_documents SET qa_fields=qa_fields||'{"former_passport_number":"TEST99"}' WHERE id=11;`);
+    assert.equal(await eligible(),false);
+    await assert.rejects(db.exec(finish),/Replacement changed/);
+    await db.exec('ROLLBACK');
+    const profile={status:'active',reminders:{policies:[
+      {companyId:null,branchId:null,days:[9]},
+      {companyId:1,branchId:null,days:[8]},
+      {companyId:1,branchId:2,days:[6]},
+      {companyId:1,branchId:1,days:[15,14,4,0]},
+    ]}};
+    await db.query("SELECT set_config('qa.profile',$1,false)",[JSON.stringify(profile)]);
+    await db.exec(finish);
+    assert.deepEqual(await offsets(),[14,4,0]);
+    assert.equal((await db.query("SELECT count(*)::int n FROM erp_private.notification_events")).rows[0].n,1);
+    console.log('PASS unlinked EID and passport F07 rollovers, scoped and default schedules, elapsed offsets, former number check, seven rollback controls.');
   } finally { await db.close(); }
 }
 run().catch(e=>{ console.error(e.message,e.where); process.exitCode=1; });

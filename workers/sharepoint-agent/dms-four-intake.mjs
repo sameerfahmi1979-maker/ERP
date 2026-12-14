@@ -353,15 +353,21 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
       else throw new ConnectionError('dms_intake_delta_entry_invalid');
     }
     await ensureCurrent(fence);
+    // Graph may never repeat a change after a transient permission, metadata or
+    // ancestry lookup failure. Persist the need to recheck it alongside the
+    // advanced cursor. Confirmed removals and excluded controls need no retry.
+    const incomplete = current.fullInventoryIncomplete === true || (config.scopedDelta === true &&
+      changes.some(change => change.kind === 'unavailable' &&
+        ['access_unconfirmed', 'source_location_unconfirmed', 'source_metadata_unconfirmed'].includes(change.reason)));
     // SQL uses the last walk's finish time and incomplete flag together. Open the
     // next generation only on an empty terminal page, never on a delta change.
-    const due = current.fullInventoryIncomplete && !page.more &&
+    const due = incomplete && !page.more &&
       now() - (current.lastReconciledAt ?? 0) >= incompleteRetryMs;
     if (due && page.changes.length === 0) {
       return { checkpoint: startInventory(page.cursor), changes, more: true };
     }
     const next = nextCheckpoint(page.cursor, enqueueFolders([], folders), current.lastReconciledAt,
-      false, current.fullInventoryIncomplete === true);
+      false, incomplete);
     // A busy feed may never produce an empty terminal page. Commit its changes
     // under the old generation and drain moved folders before reopening the root.
     if (due && config.scopedDelta) next.retryInventory = true;

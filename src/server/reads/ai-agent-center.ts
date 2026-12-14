@@ -70,7 +70,13 @@ export async function readAgentCenterSnapshot(input: unknown): Promise<ReadResul
     ...monitorArgs,
     p_company_only: query.companyOnly,
     p_activity: true,
+    p_business: true,
   });
+  if (monitor.error?.code === "PGRST202") {
+    monitor = await supabase.rpc("dms_agent_center_monitor", {
+      ...monitorArgs, p_company_only: query.companyOnly, p_activity: true,
+    });
+  }
   // Degrade only for a missing overload. A denied or malformed read must stay denied.
   if (monitor.error?.code === "PGRST202") {
     monitor = await supabase.rpc("dms_agent_center_monitor", { ...monitorArgs, p_company_only: query.companyOnly });

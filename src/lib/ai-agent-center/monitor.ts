@@ -78,12 +78,21 @@ export const agentCenterMonitorSchema = z.strictObject({
     runtimes,
   })).optional(),
   counts: z.record(monitorOutcomeSchema, count),
+  // Older monitor overloads cannot confirm these outcomes. Never synthesize zeros.
+  business: z.strictObject({
+    reviewed: count, approved: count, recovered: count, exceptions: count, pendingRecovery: count,
+    categoriesCreated: count, typesCreated: count, metadataCreated: count, tagsCreated: count, tagsAssigned: count,
+  }).optional(),
   events: z.array(event).max(50),
   attention: z.array(event).max(10),
   selectedCase: monitorCase.nullable(),
   selectedEvents: z.array(event).max(100),
   hasMore: z.boolean(),
-}).refine(({ scopeCoverage, scopeRuntimes }) => {
+}).refine(({ counts, business }) => !business || (
+  business.reviewed <= counts.uploaded && business.approved <= counts.uploaded
+  && business.recovered <= counts.filed + counts.renewals
+  && business.pendingRecovery + business.exceptions <= counts.discovered
+)).refine(({ scopeCoverage, scopeRuntimes }) => {
   if (!scopeCoverage || !scopeRuntimes) return !scopeCoverage && !scopeRuntimes;
   return scopeCoverage.scoped === scopeRuntimes.length
     && scopeCoverage.observed === scopeRuntimes.filter(scope => scope.runtimes.some(runtime => runtime.heartbeatAt !== null)).length

@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { convertPdfPagesToImages } from "@/lib/dms/pdf-to-images";
 import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { readIndependentScanPages } from "../dms-labelled-scan";
-import { readMachineSourcePages } from "../dms-machine-source";
+import { coversPrintedLayer, readMachineSourcePages } from "../dms-machine-source";
 
 vi.mock("../dms-labelled-scan", () => ({ readIndependentScanPages: vi.fn() }));
 const ocr = vi.mocked(readIndependentScanPages);
@@ -28,6 +28,48 @@ const vision = async (bytes: Buffer): Promise<ExtractedContent> => {
   return { text: "", hasContent: true, method: "pdf-rendered-images", pageCount: images[0].totalPages, images };
 };
 beforeEach(() => ocr.mockReset());
+
+it("verifies a complete digital reading with reflow, stacked fields and dates while keeping the native wording", async () => {
+  const original = "Certificate of completion\nHolder: Demo Person\nReference: AB-000123\nIssue date: 14 August 2025";
+  const physical = "Certiﬁcate of\ncompletion\nIssue date：١٤ / ٠٨ / ٢٠٢٥\nReference:\nAB-٠٠٠١٢٣\nHolder: Demo Person";
+  const bytes = pdf([original]);
+  ocr.mockResolvedValueOnce([physical]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), native([original]), signal)).toEqual([original]);
+  expect(coversPrintedLayer(original, physical + "\nDisclaimer", true)).toBe(false);
+  expect(coversPrintedLayer(original, physical + "\nDisclaimer", false)).toBe(true);
+  expect(coversPrintedLayer(original, physical + "\nStatus: active", true)).toBe(false);
+}, 30_000);
+
+it("matches reversed bilingual captions and Arabic presentation forms only with both original roles", () => {
+  const original = "اسم / Name: علي\nتاريخ الإصدار / Issue date: ١٤ أغسطس ٢٠٢٥\nرقم: ۰۰۰۷";
+  const physical = "Name/اسم：ﻋﻠﻲ\nIssue date / تاريخ الإصدار: 2025-08-14\nرقم: 0007";
+  for (const digital of [true, false]) {
+    expect(coversPrintedLayer(original, physical, digital)).toBe(true);
+    for (const altered of [
+      physical.replace("Name/اسم", "Name"), physical.replace("الإصدار", "الانتهاء"),
+      physical.replace("Issue", "Expiry"), physical.replace("0007", "7"),
+      physical.replace("0007", "000⑦"), physical.replace("0007", "00\u200f07"),
+      physical.replace("ﻋﻠﻲ", "عمر"), physical + "\nاسم / Name: Person",
+    ]) expect(coversPrintedLayer(original, altered, digital)).toBe(false);
+  }
+});
+
+it("never guesses dates, normalizes identifiers as dates, drops qualifiers or borrows across headings", () => {
+  for (const [layer, scan] of [
+    ["Date: 03/04/2025", "Date: 2025-04-03"],
+    ["Issue date: 31/02/2025", "Issue date: 2025-03-03"],
+    ["Reference: 14/08/2025", "Reference: 2025-08-14"],
+    ["Expiry date: 14/08/2025", "Expiry date: 2025-08-14 provisional"],
+    ["Issue date: 14/08/2025\nExpiry date: 14/08/2026", "Issue date: 2026-08-14\nExpiry date: 2025-08-14"],
+    ["Role: Fitter / Welder", "Role: Fitter Welder"],
+    ["Permit: ABC-123", "Permit:\n\nABC-123"],
+    ["Permit: ABC-123", "Permit: ABC-\u202e123"],
+    ["Issued by Authority\nID: 0001", "Issued by\nID: 0001\nAuthority"],
+    ["Earlier\nID: 0001\nCurrent\nPassport: 0002", "Earlier\nPassport: 0002\nCurrent\nID: 0001"],
+  ]) {
+    for (const digital of [true, false]) expect(coversPrintedLayer(layer, scan, digital)).toBe(false);
+  }
+});
 
 it("re-reads every actual PDF page in order and binds the digital layer to the original", async () => {
   const pages = [...lines, ...lines, lines[0]];

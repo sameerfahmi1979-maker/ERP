@@ -39,6 +39,16 @@ it("accepts a corroborating issuing entity only in the same role", () => {
   expect(verify([title + "\nSubject: Example Office"], result)).toBe(false);
 });
 
+it("binds a verified wrapped title below an issuer and bilingual stacked reference", () => {
+  const source = "Example authority\nAttendance\nmemorandum\nReference / رقم المرجع:\n٠٠٠١/٠٩";
+  const check = (page: string) => verifyMachineCommonFacts([page], "EXAMPLE", 1, title, read(title, "Reference", "0001/09"), title);
+  expect(check(source)).toBe(true);
+  expect(check(source.replace("Attendance", "Training"))).toBe(false);
+  expect(check(source.replace("رقم المرجع", "الموضوع"))).toBe(false);
+  expect(check(source.replace("٠٠٠١", "٠٠١"))).toBe(false);
+  expect(check(source.replace(":\n", ":\n\n"))).toBe(false);
+});
+
 it("refuses duplicate claims, partial pages, missing witnesses and role changes", () => {
   const result = read(title, "Reference", "0001/09");
   result.extraction.additionalFields[0].confidenceScore = Number.NaN;

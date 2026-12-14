@@ -4,11 +4,17 @@ import { BATCH_MAX_BYTES } from "@/lib/dms/batch-admission";
 import type { ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { COMPLETE_PDF_MAX_PAGES, loadLocalPdf, verifyDigitalPdfText } from "@/lib/dms/pdf-to-images";
 import { readMachineText } from "@/lib/dms/machine-text";
+import { printedDateValue } from "@/lib/dms/phase2/printed-date";
 import { readIndependentScanPages } from "./dms-labelled-scan";
 
 const maxPixels = 25_000_000;
-const comparable = (value: string) => value.normalize("NFC").replace(/\s+/gu, " ").trim();
-const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(text);
+// Only fold presentation glyphs with known equivalents. Applying NFKC to
+// whole values can turn superscripts or circled numbers into identifiers.
+const comparable = (value: string) => value
+  .replace(/[\ufb00-\ufb06\ufb50-\ufd3d\ufe80-\ufefc]/gu, glyph => glyph.normalize("NFKC"))
+  .normalize("NFC").replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15))
+  .replace(/\s+/gu, " ").trim();
+const usable = (text: string) => !!text.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(text);
 
 // Tesseract can surround a bilingual line or value with direction marks.
 // Only strip boundary marks for comparison. Never edit the actual OCR or
@@ -16,27 +22,55 @@ const usable = (text: string) => !!text.trim() && !/[\f\u0000\uFFFD\u202a-\u202e
 const printed = (s: string) => comparable(s).replace(/^[\u061c\u200e\u200f]+|[\u061c\u200e\u200f]+$/gu, "").trim();
 const caption = /^([^:：#\t]{1,100})([:：#\t])(.*)$/u;
 
+function captionKey(label: string) {
+  const parts = label.replace(/ـ/gu, "").split(/\s*([/|])\s*/u);
+  // PDF text extraction can reverse the runs of a bilingual label. Both
+  // halves and the separator must be present, with the same value.
+  if (parts.length === 3 && /^\p{Script=Arabic}[\p{Script=Arabic} ]*$/u.test(parts[0]) &&
+      /^[a-z][a-z ]*$/iu.test(parts[2])) return parts[2] + parts[1] + parts[0];
+  return parts.join("");
+}
+
+function comparisonValue(role: string, value: string) {
+  if (/(?:\bdate\b|\bexpiry\b|\bissued on\b|\bvalid (?:from|until|to)\b|تاريخ)/u.test(role) &&
+      !/[\u061c\u200e\u200f]/u.test(value)) {
+    // No day/month guessing, arithmetic correction or parsing dates from
+    // within a longer field. The registered role must independently match.
+    const iso = printedDateValue(value.replace(/(\d) ?([./-]) ?(?=\d)/gu, "$1$2"));
+    if (iso) return iso;
+  }
+  return value;
+}
+
 // A PDF's text objects can be emitted in a different column order from the
 // physical scan. Match complete caption/value pairs on this page, independently
 // of that order. No inferred aliases or translation. Repeated roles cannot
 // select a convenient value and an unpaired caption cannot borrow a value
 // through an intervening caption, blank line or page boundary.
-function printedRows(text: string) {
+function printedRows(text: string, joinProse: boolean) {
   const rows = text.split(/\r\n?|\n/u);
   const facts = new Map<string, { pair: string; precedingLines: number }>();
   const other: string[] = [];
+  let previousWasProse = false;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i].trim();
-    if (!row) continue;
+    if (!row) {
+      previousWasProse = false;
+      continue;
+    }
     const pair = caption.exec(row);
     if (!pair) {
       const line = printed(row);
-      if (line) other.push(line);
+      if (!line) return;
+      if (joinProse && previousWasProse) other[other.length - 1] += " " + line;
+      else other.push(line);
+      previousWasProse = true;
       continue;
     }
-    const label = printed(pair[1]);
+    previousWasProse = false;
+    const label = captionKey(printed(pair[1]));
     const role = label.toLowerCase();
-    if (!label || facts.has(role)) return;
+    if (!role || facts.has(role)) return;
     let value = printed(pair[3]);
     if (!value) {
       const next = rows[++i]?.trim();
@@ -44,10 +78,8 @@ function printedRows(text: string) {
       value = printed(next);
     }
     if (!value) return;
-    // Same digit mapping as labelledWitnesses. Keep punctuation, case and
-    // leading zeroes, including on date strings and compound identifiers.
-    const digits = value.replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15));
-    facts.set(role, { pair: label + (pair[2] === "#" ? "#" : ":") + digits, precedingLines: other.length });
+    const field = label + (pair[2] === "#" ? "#" : ":") + comparisonValue(role, value);
+    facts.set(role, { pair: field, precedingLines: other.length });
   }
   return { facts, other };
 }
@@ -55,11 +87,11 @@ function printedRows(text: string) {
 // No percentage or substring match: a single missing number, instruction,
 // name or heading must still veto a rendered read. Only the pixel read can
 // supply evidence to downstream classification and required-field checks.
-function coversPrintedLayer(text: string, scan: string, digital: boolean) {
-  if (digital) return comparable(text) === comparable(scan);
-  const layer = printedRows(text);
-  const raster = printedRows(scan);
+function coversRows(text: string, scan: string, digital: boolean, joinProse: boolean) {
+  const layer = printedRows(text, joinProse);
+  const raster = printedRows(scan, joinProse);
   if (!layer || !raster || (!layer.facts.size && !layer.other.length)) return false;
+  if (digital && (layer.facts.size !== raster.facts.size || layer.other.length !== raster.other.length)) return false;
   const anchors: number[] = [];
   let cursor = 0;
   for (const part of layer.other) {
@@ -76,6 +108,16 @@ function coversPrintedLayer(text: string, scan: string, digital: boolean) {
         (precedingLines < anchors.length && observed.precedingLines > anchors[precedingLines])) return false;
   }
   return true;
+}
+
+export function coversPrintedLayer(text: string, scan: string, digital: boolean) {
+  if (!usable(text) || !usable(scan)) return false;
+  const exactLines = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(comparable).join("\n");
+  if (digital && exactLines(text) === exactLines(scan)) return true;
+  // On hybrid pages the scan can contain more than the partial layer.
+  // Digital pages must account for every row in BOTH readings. Reflow
+  // adjacent prose only, never across a caption, blank line or page.
+  return coversRows(text, scan, digital, false) || coversRows(text, scan, digital, true);
 }
 
 /**
@@ -133,7 +175,26 @@ export async function readMachineSourcePages(
         const viewport = page.getViewport({ scale: 3 });
         const width = Math.ceil(viewport.width), height = Math.ceil(viewport.height);
         if (page.pageNumber !== index + 1 || !Number.isSafeInteger(width * height) ||
-            width < 1 || height < 1 || width * height > maxPixels) return;
+            width < 1 || height < 1 || width > 16_384 || height > 16_384 || width * height > maxPixels) return;
+        // Match the strict renderer's operation order before asking PDF.js for its text layer.
+        const canvas = createCanvas(width, height);
+        const render = page.render({ canvas: canvas as unknown as HTMLCanvasElement, viewport });
+        const cancel = () => render.cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+        let png: Buffer;
+        try {
+          await render.promise;
+          if (signal.aborted) return;
+          png = canvas.toBuffer("image/png");
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+        totalBytes += png.byteLength;
+        if (png.byteLength > BATCH_MAX_BYTES || totalBytes > 100 * 1024 * 1024) return;
+        const base64 = png.toString("base64");
+        if (!digital && (content.images[index].mimeType !== "image/png" || content.images[index].base64 !== base64)) return;
         const layer = await page.getTextContent();
         totalItems += layer.items.length;
         if (totalItems > 20_000 || signal.aborted) return;
@@ -148,21 +209,6 @@ export async function readMachineSourcePages(
           y = item.hasEOL ? undefined : item.transform[5];
         }
         if ((digital || text.trim()) && !usable(text)) return;
-        const canvas = createCanvas(width, height);
-        const render = page.render({ canvas: canvas as unknown as HTMLCanvasElement, viewport });
-        const cancel = () => render.cancel();
-        signal.addEventListener("abort", cancel, { once: true });
-        try {
-          await render.promise;
-        } finally {
-          signal.removeEventListener("abort", cancel);
-        }
-        if (signal.aborted) return;
-        const png = canvas.toBuffer("image/png");
-        totalBytes += png.byteLength;
-        if (png.byteLength > BATCH_MAX_BYTES || totalBytes > 100 * 1024 * 1024) return;
-        const base64 = png.toString("base64");
-        if (!digital && (content.images[index].mimeType !== "image/png" || content.images[index].base64 !== base64)) return;
         const scan = await readIndependentScanPages({
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],

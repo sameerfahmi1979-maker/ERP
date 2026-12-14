@@ -37,6 +37,42 @@ assert.equal((await call({...settle,inputTokens:0},'settle')).ok,false)
 await db.exec("update erp_private.dms_pipeline_cases set source_available=true where id=1")
 assert.equal((await call(req)).reason,'dispatch_already_reserved')
 assert.equal((await db.query('select count(*)::int n from erp_private.dms_machine_dispatches')).rows[0].n,5)
+await db.exec(fs.readFileSync('supabase/migrations/20261214085700_dms_machine_request_receipts.sql','utf8'));
+const traced=async (action,data)=>(await db.query('select public.dms_machine_dispatch_traced($1,$2::jsonb) r',
+  [action,JSON.stringify(data)])).rows[0].r;
+assert.equal((await db.query("select has_table_privilege('service_role','erp_private.dms_machine_request_receipts','UPDATE') as allowed")).rows[0].allowed,false);
+assert.equal((await db.query("select has_function_privilege('authenticated','public.dms_machine_dispatch_traced(text,jsonb)','EXECUTE') as allowed")).rows[0].allowed,false);
+assert.equal((await db.query("select count(*)::int n from erp_private.dms_machine_request_receipts")).rows[0].n,0);
+const fresh={...req,phase:'completion_image'};
+assert.equal((await db.query("select has_function_privilege('service_role','erp_private.dms_machine_dispatch(text,jsonb)','EXECUTE') as allowed")).rows[0].allowed,false);
+assert.equal((await call(fresh)).ok,false);
+assert.equal((await traced('reserve',fresh)).reason,'dispatch_already_reserved'); // original still has an uncertain second pass
+assert.equal((await db.query('select count(*)::int n from erp_private.dms_machine_dispatches')).rows[0].n,5);
+const previous=(await db.query("select reservation from erp_private.dms_machine_dispatches where phase='analysis_second'")).rows[0];
+assert.equal((await call({...settle,...previous,requestId:'req-test002'},'settle')).ok,true);
+assert.equal((await traced('reserve',{...fresh,fence:0})).ok,false);
+const ticket=await traced('reserve',fresh);
+assert.equal(ticket.ok,true);
+assert.notEqual(ticket.clientRequestId,ticket.reservation);
+assert.equal((await traced('reserve',fresh)).ok,false);
+const bind={reservation:ticket.reservation,clientRequestId:ticket.clientRequestId};
+const obs={...bind,httpStatus:200,requestId:'req-test003'};
+const receipt={...settle,...bind,requestId:obs.requestId};
+assert.equal((await call(receipt,'settle')).ok,false);
+assert.equal((await traced('observe',obs)).ok,true);
+assert.equal((await traced('observe',obs)).ok,true);
+assert.equal((await traced('observe',{...obs,httpStatus:429})).ok,false);
+assert.equal((await traced('confirm',receipt)).ok,false);
+assert.equal((await traced('settle',{...receipt,requestId:'req-test004'})).ok,false);
+assert.equal((await traced('settle',receipt)).ok,true);
+assert.equal((await traced('confirm',receipt)).ok,true);
+for(const bad of [{requestId:'req-wrong'}, {inputTokens:20}, {outputTokens:0}, {clientRequestId:ticket.reservation}, {reservation:first.reservation}])
+  assert.equal((await traced('confirm',{...receipt,...bad})).ok,false);
+const refused=await traced('reserve',{...req,phase:'ocr'});
+assert.equal(refused.ok,true);
+assert.equal((await traced('observe',{...refused,httpStatus:429,requestId:'req-test004'})).ok,true);
+assert.equal((await traced('settle',{...settle,...refused,requestId:'req-test004'})).ok,false);
+assert.equal((await db.query("select count(*)::int n from erp_private.dms_machine_dispatches where phase='ocr' and settled_at is null")).rows[0].n,1);
 await db.exec("update erp_private.dms_machine_provider_bindings set enabled=false")
 assert.equal((await call({...req,phase:'ocr'})).ok,false)
 console.log('A12 provider-managed spend and dispatch checks passed');await db.close()

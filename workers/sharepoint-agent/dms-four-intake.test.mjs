@@ -726,6 +726,60 @@ test('temporary metadata interruptions retry before dispatch without reserving a
   }
 });
 
+test('scoped delta retries an inconclusive lookup after restart without replaying healthy changes', async () => {
+  for (const reason of ['access_unconfirmed', 'source_location_unconfirmed', 'source_metadata_unconfirmed']) {
+    const unavailable = { kind: 'unavailable', id: 'pending', reason };
+    const recovered = { ...item, id: unavailable.id, ancestors: [config.sourceId] };
+    const cursors = [];
+    const graph = {
+      isDeltaCursor: () => true, verifySource: async () => {},
+      readChangePage: async cursor => {
+        cursors.push(cursor);
+        return cursor === checkpoint.deltaCursor
+          ? { cursor: 'continue', more: true, changes: [unavailable, { kind: 'file', ...item }] }
+          : { cursor: 'final', more: false, changes: [] };
+      },
+      readReconciliationPage: async (_, folder) => {
+        assert.equal(folder, config.sourceId);
+        return { entries: [{ file: recovered }], next: null };
+      },
+      inventoryWindowUnchanged: async cursor => cursor === 'final',
+    };
+    const step = (saved, now) => createDmsFourIntakeAdapter({ config: { ...config, scopedDelta: true }, graph, now: () => now })
+      .scan({ checkpoint: structuredClone(saved), fence: async () => true });
+    const partial = await step(checkpoint, scanTime);
+    assert.deepEqual(partial.changes, [unavailable, { kind: 'file', ...item }]);
+    assert.equal(partial.checkpoint.fullInventoryIncomplete, true);
+    const early = await step(partial.checkpoint, checkpoint.lastReconciledAt + 899_999);
+    assert.equal(early.more, false);
+    assert.equal(early.checkpoint.fullInventoryIncomplete, true);
+    const due = checkpoint.lastReconciledAt + 900_000;
+    const retry = await step(early.checkpoint, due);
+    assert.deepEqual(cursors, [checkpoint.deltaCursor, 'continue', 'final']);
+    assert.equal(retry.checkpoint.fullInventory, true);
+    const finished = await step(retry.checkpoint, due + 1);
+    assert.deepEqual(finished.changes, [{ kind: 'file', ...recovered }]);
+    assert.deepEqual(finished.checkpoint, { ...checkpoint, deltaCursor: 'final', lastReconciledAt: due + 1 });
+  }
+});
+
+test('a confirmed deletion or a registered control does not schedule a retry walk', async () => {
+  const graph = {
+    verifySource: async () => {}, isDeltaCursor: () => true,
+    isRegisteredControlVersion: id => id === item.id,
+    readChangePage: async () => ({ more: false, cursor: 'final', changes: [
+      { kind: 'unavailable', id: 'gone', reason: 'source_removed' }, { kind: 'file', ...item },
+    ] }),
+  };
+  const adapter = createDmsFourIntakeAdapter({ graph, now: () => scanTime,
+    config: { ...config, machineIntake: true, scopedDelta: true } });
+  const saved = { ...checkpoint, lastReconciledAt: scanTime - 900_000 };
+  const result = await adapter.scan({ checkpoint: saved, fence: async () => true });
+  assert.deepEqual(result.changes.map(change => change.reason), ['source_removed', 'source_registered_control']);
+  assert.deepEqual(result.checkpoint, { ...saved, deltaCursor: 'final' });
+  assert.equal(result.more, false);
+});
+
 test('scoped busy terminal pages drain moved folders and resume an overdue incomplete inventory after restart', async () => {
   const overdue = { ...checkpoint, fullInventoryIncomplete: true, lastReconciledAt: scanTime - 900_000 };
   const listed = [];

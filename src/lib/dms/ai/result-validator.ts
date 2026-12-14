@@ -49,8 +49,27 @@ function extractJson(text: string): string {
 }
 
 function safeConfidence(val: unknown): number {
-  const n = typeof val === "number" ? val : parseFloat(String(val ?? "0"));
-  return isNaN(n) ? 0 : Math.max(0, Math.min(1, n));
+  const n = typeof val === "string" ? Number(val) : val;
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0;
+}
+
+// Providers occasionally emit a printed identifier as a JSON number. Use
+// the token itself before JavaScript rounding changes digits or drops zeros.
+function preservePrintedNumbers(key: string, value: unknown, context?: { source?: string }): unknown {
+  if ((key !== "value" && key !== "identifier") || typeof value !== "number") return value;
+  if (context?.source) return context.source;
+  // Older engines have no reviver source. Never guess a rounded identifier.
+  return Number.isSafeInteger(value) ? String(value) : null;
+}
+
+// Check for visible content without changing the original bilingual text.
+function printedText(value: unknown, limit: number): string | null {
+  return typeof value === "string" && value.length <= limit && /[^\s\p{Cf}]/u.test(value) ? value : null;
+}
+
+function fieldText(value: unknown): string {
+  if (typeof value === "boolean") return String(value);
+  return printedText(value, 16_000) ?? "";
 }
 
 function safeConfidenceLabel(val: unknown, score: number): ConfidenceLabel {
@@ -114,8 +133,11 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
 
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(jsonStr) as Record<string, unknown>;
-  } catch (e) {
+    parsed = JSON.parse(jsonStr, preservePrintedNumbers) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Expected an AI result object.", rawText };
+    }
+  } catch {
     // Before giving up: attempt to salvage full_text_transcription from the raw text.
     // This rescues OCR results when the JSON is truncated by token limits.
     const salvaged = salvageTranscription(rawText);
@@ -128,7 +150,7 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
     }
     return {
       ok: false,
-      error: `JSON parse failed: ${String(e).slice(0, 200)}`,
+      error: "AI response JSON parse failed.",
       rawText,
     };
   }
@@ -161,19 +183,25 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
 
   // ── Field extraction ──────────────────────────────────────────────────────
   const rawFields = Array.isArray(parsed.fields) ? parsed.fields : [];
+  // A structured or oversized value must not be coerced into a plausible
+  // identifier or silently dropped from a conflicting pair of readings.
+  if (rawFields.some(f => f?.value != null && (typeof f.value === "object" ||
+      (typeof f.value === "string" && f.value.length > 16_000)))) {
+    return { ok: false, error: "Invalid AI metadata value.", rawText };
+  }
   const fields: DmsExtractedField[] = rawFields
     .filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
     .map((f) => {
       const score = safeConfidence(f.confidence_score);
       return {
         fieldCode: typeof f.field_code === "string" ? f.field_code : "",
-        value: typeof f.value === "string" ? f.value : String(f.value ?? ""),
+        value: fieldText(f.value),
         confidenceScore: score,
         confidenceLabel: safeConfidenceLabel(f.confidence_label, score),
-        sourceSnippet: typeof f.source_snippet === "string" ? f.source_snippet.slice(0, 300) : null,
+        sourceSnippet: printedText(f.source_snippet, 2_000),
       };
     })
-    .filter((f) => f.fieldCode.length > 0);
+    .filter((f) => f.fieldCode.trim().length > 0 && f.value.length > 0);
 
   /** Attempt to parse a YYYY-MM-DD date from various formats the AI might return. */
   function parseDate(val: unknown): string | null {
@@ -199,8 +227,8 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
   const additionalFields: DmsAdditionalField[] = rawAdditional
     .filter((a): a is Record<string, unknown> => typeof a === "object" && a !== null)
     .map((a) => ({
-      label: typeof a.label === "string" ? a.label.slice(0, 120) : "",
-      value: typeof a.value === "string" ? a.value.slice(0, 500) : String(a.value ?? ""),
+      label: printedText(a.label, 120) ?? "",
+      value: fieldText(a.value),
       confidenceScore: safeConfidence(a.confidence_score),
     }))
     .filter((a) => a.label.length > 0 && a.value.length > 0)
@@ -247,14 +275,15 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
   const rawLinks = Array.isArray(parsed.suggested_links) ? parsed.suggested_links : [];
   const suggestedLinks: DmsSuggestedLink[] = rawLinks
     .filter((l): l is Record<string, unknown> => typeof l === "object" && l !== null)
-    .slice(0, 5)
     .map((l) => ({
       entityType: typeof l.entity_type === "string" ? l.entity_type : "unknown",
-      entityId: typeof l.entity_id === "number" ? l.entity_id : null,
-      entityName: typeof l.entity_name === "string" ? l.entity_name : null,
+      entityId: typeof l.entity_id === "number" && Number.isSafeInteger(l.entity_id) && l.entity_id > 0 ? l.entity_id : null,
+      entityName: printedText(l.entity_name, 200),
       confidenceScore: safeConfidence(l.confidence_score),
       reason: typeof l.reason === "string" ? l.reason.slice(0, 200) : "",
-    }));
+    }))
+    .filter(l => l.entityId !== null || l.entityName !== null)
+    .slice(0, 5);
 
   // ── Detected entities (persons / companies for DB matching) ────────────────
   const rawEntities = Array.isArray(parsed.detected_entities) ? parsed.detected_entities : [];
@@ -262,9 +291,9 @@ export function validateAiOutput(rawText: string, dateEvidenceMode?: DmsAiDateEv
     .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
     .map((e) => ({
       entityType: typeof e.entity_type === "string" ? e.entity_type.slice(0, 40) : "unknown",
-      name: typeof e.name === "string" ? e.name.slice(0, 200) : "",
-      nameAr: typeof e.name_ar === "string" && e.name_ar ? e.name_ar.slice(0, 200) : null,
-      identifier: typeof e.identifier === "string" && e.identifier ? e.identifier.slice(0, 100) : null,
+      name: printedText(e.name, 200) ?? "",
+      nameAr: printedText(e.name_ar, 200),
+      identifier: printedText(e.identifier, 100),
       role: typeof e.role === "string" && e.role ? e.role.slice(0, 60) : null,
     }))
     .filter((e) => e.name.length > 0)

@@ -23,6 +23,29 @@ const visible: Parameters<typeof readH2sLayout>[0] = [
 ];
 
 describe("readH2sLayout", () => {
+  it("preserves wrapped roles, identifier separators and Arabic date evidence separately from normalized values", () => {
+    const text = overlay.replace("H2S", "H ₂ S").replace("ATA-TEST-2025", "ATA‑TEST‑٢٠٢٥")
+      .replace("5 February 2025", "٥ فبراير ٢٠٢٥").replace("4 February 2027", "٤ فبراير ٢٠٢٧");
+    const proof = readH2sLayout([original(text), { ...visible[0], text: "Certificate of\nCompletion" },
+      { ...visible[1], text: "has attended\nand completed" }, { ...visible[2], text: "ADNOC Technical\nAcademy" }], typeCode);
+    expect(proof?.reasons ?? []).toEqual([]);
+    expect(proof?.fields).toMatchObject({
+      certificate_number: { value: "ATA-TEST-2025", raw: "ATA‑TEST‑٢٠٢٥" },
+      issue_date: { value: "2025-02-05", raw: "٥ فبراير ٢٠٢٥" },
+      expiry_date: { value: "2027-02-04", raw: "٤ فبراير ٢٠٢٧" },
+      printed_outcome: { value: "completed", raw: "has attended\nand completed" },
+    });
+    expect(academyReviewValue("training_type", "H2S Training Level 2", proof!.fields)).toBe("H ₂ S Training Level 2");
+    expect(academyReviewValue("holder_name", "Sample Learner", proof!.fields)).toBe("SAMPLE LEARNER");
+    expect(academyReviewValue("issue_date", "5 February 2025", proof!.fields)).toBe("2025-02-05");
+    expect(academyReviewValue("expiry_date", "5 February 2025", proof!.fields)).toBe("5 February 2025");
+    expect(academyReviewValue("certificate_number", "ATA‑TEST‑٢٠٢٥", proof!.fields)).toBe("ATA-TEST-2025");
+    for (const different of ["ATA/TEST/2025", "ATA-TEST-025", "ATA-test-2025", "ATA-TEST-2026"]) {
+      expect(academyReviewValue("certificate_number", different, proof!.fields)).toBe(different);
+    }
+    const conflict = { ...visible[0], region: "h2s-labelled-overlay", text: "Certificate of attendance" };
+    expect(readH2sLayout([original(), ...visible, conflict], typeCode)?.reasons).toContain("h2s_completion_conflicts_with_assessment_or_attendance");
+  });
   it("compares the complete printed statement without conflating attendance and completion", () => {
     const fields = readH2sLayout([original(), ...visible], typeCode)!.fields;
     const raw = "has attended and completed";

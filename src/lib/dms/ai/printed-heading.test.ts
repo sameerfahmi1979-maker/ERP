@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildClassificationCandidates } from "./classification-candidate-builder";
-import { uniquePrintedCandidate } from "./printed-heading";
+import { uniquePrintedCandidate, verifiedPrintedHeading } from "./printed-heading";
 
 const types = Array.from({ length: 8 }, (_, index) => ({
   id: index + 1, type_code: "REPORT_" + index,
@@ -10,6 +10,26 @@ const types = Array.from({ length: 8 }, (_, index) => ({
 const aliases = () => [] as string[];
 
 describe("catalog-wide document headings", () => {
+  it.each([
+    "Example authority\nCrane Load Test\nCertificate\nReference: A",
+    "Issuer: Fixture\nشَهادة اختبـار الرافعة / Crane Load Test Certificate",
+    "مكتب الاختبار\nCrane Load Test Certificate | شهادة اختبار الرافعة",
+    "Document Type:\nCrane Load Test Certificate",
+  ])("corroborates a whole header without relying on the first line", text => {
+    expect(verifiedPrintedHeading(types, text, aliases)).toMatchObject({ state: "match", type: types[7] });
+  });
+  it("distinguishes unknown titles from references, ambiguity and contradictions", () => {
+    expect(verifiedPrintedHeading(types, "Document Title: Unregistered", aliases))
+      .toEqual({ state: "absent", unregistered: true });
+    for (const text of ["Type 0\nType 1", "Document type: Type 0\nDocument title: Unregistered",
+      "Type 0 / شهادة اختبار الرافعة", "Type 1\fType 0", "Type 0\u202e"]) {
+      expect(verifiedPrintedHeading(types, text, aliases).state).toBe("conflict");
+    }
+    expect(verifiedPrintedHeading(types, "Type 1", () => ["Type 1"]).state).toBe("conflict");
+    for (const text of ["See\nType 1", "Reference:\nType 1", "Type 10", "Issuer: Type 0", "Attach Type 1"]) {
+      expect(verifiedPrintedHeading(types, text, aliases).state).toBe("absent");
+    }
+  });
   it("includes a printed type outside the six best filename matches without selecting it for filing", async () => {
     const result = await buildClassificationCandidates(
       {} as Parameters<typeof buildClassificationCandidates>[0],

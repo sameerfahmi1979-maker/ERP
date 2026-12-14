@@ -1,3 +1,5 @@
+import { printedDateValue } from "./printed-date";
+
 type SourcePage = { page: number; text: string; method?: string; region?: string; bounds?: readonly [number, number, number, number] };
 type Row = { raw: string; line: number };
 type TrainingField = { value: string; raw: string; page: number; line: number; label: string; method?: string; bounds?: SourcePage["bounds"] };
@@ -12,7 +14,7 @@ type Layout = {
 
 const rasterMethod = "tesseract-training-raster-ocr";
 const academyTitle = /^(Onshore|Offshore) Induction\s*\+\s*ADNOC Life(?:[ -])Saving Rules$/iu;
-const levelTwo = /^H[2₂]S Training Level 2$/iu;
+const levelTwo = /^H[ \t]*[2₂][ \t]*S[ \t]+Training[ \t]+Level[ \t]+2$/iu;
 const offshoreTitle = /^ADNOC Offshore HSE Induction$/iu;
 const opitoTitle = /^Tropical Basic Offshore Safety Induction and Emergency Training(?:\s*\(\s*T[‐‑–-]?BOSIET\s*\))?$/iu;
 const opitoBasicH2sTitle = /^Basic H[2₂]S Training$/iu;
@@ -368,15 +370,17 @@ export function readTrainingLayout(pages: readonly SourcePage[], typeCode: strin
       if (qualification && /\d/u.test(qualification[2])) set("qualification_number", row, qualification[1], qualification[2]);
     }
 
-    const ref = certificateLabel.exec(row.raw);
-    if (ref && /\d/u.test(ref[2])) set("certificate_number", row, ref[1], ref[2]);
+    const academy = layout.kind === "academy";
+    const reference = academy ? row.raw.replace(/[٠-٩۰-۹]/gu, d => String(d.charCodeAt(0) & 15)).replace(/[‐‑‒–−]/gu, "-") : row.raw;
+    const ref = certificateLabel.exec(reference);
+    if (ref && /\d/u.test(ref[2])) set("certificate_number", row, ref[1], row.raw.slice(-ref[2].length), ref[2]);
     const learner = learnerLabel.exec(row.raw);
     if (layout.kind === "opito" && learner) set("learner_reference", row, learner[1], learner[2]);
     for (const [key, pattern] of Object.entries(dateLabels)) {
       const match = pattern.exec(row.raw);
       if (!match) continue;
       const raw = isInline && key === "issue_date" ? match[2].replace(/\s+Signature\s*:\s*$/iu, "").trim() : match[2].trim();
-      const value = printedDate(raw, isNumero || isInline);
+      const value = academy ? printedDateValue(raw.replace(/[ \t]*([./-])[ \t]*/gu, "$1")) : printedDate(raw, isNumero || isInline);
       if (value) set(key, row, match[1], raw, value);
     }
 

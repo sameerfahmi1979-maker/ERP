@@ -1,5 +1,6 @@
 import "server-only";
 import type { DmsAiOutput } from "@/lib/dms/ai/types";
+import { catalogLabelKey } from "@/lib/dms/ai/printed-heading";
 import { printedDateValue } from "@/lib/dms/phase2/printed-date";
 
 const roles = new Map<string, string>();
@@ -14,7 +15,12 @@ for (const [role, names] of Object.entries({
   expiry: ["expiry date", "expiration date", "date of expiry", "تاريخ الانتهاء"],
 })) for (const name of names) roles.set(name, role);
 const clean = (value: string) => value.normalize("NFC").replace(/[ \t]+/gu, " ").trim();
-const roleOf = (label: string) => roles.get(clean(label).toLowerCase());
+function roleOf(label: string) {
+  const parts = catalogLabelKey(label).split(/\s*[/|]\s*/u);
+  const role = roles.get(parts[0]);
+  if (parts.length === 1 || (parts.length === 2 && role && roles.get(parts[1]) === role)) return role;
+  if (parts.some(part => roles.has(part))) return "conflict";
+}
 const comparable = (value: string) => clean(value).replace(/[٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15));
 
 /**
@@ -24,6 +30,7 @@ const comparable = (value: string) => clean(value).replace(/[٠-٩۰-۹]/gu, dig
  */
 export function verifyMachineCommonFacts(
   pages: string[], typeCode: string, commonPage: number, suggestedTitle: string | null, observed: DmsAiOutput,
+  verifiedHeading?: string,
 ): boolean {
   if (!Number.isSafeInteger(commonPage) || commonPage < 1 || commonPage > pages.length || !pages.length ||
       pages.length > 16 || pages.some(page => !page.trim() || /[\u0000\f\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(page)) ||
@@ -32,21 +39,30 @@ export function verifyMachineCommonFacts(
 
   const { extraction } = observed;
   const title = clean(suggestedTitle);
-  const heading = clean(pages[commonPage - 1].split(/\r?\n/u).find(line => line.trim()) ?? "");
+  const rows = pages[commonPage - 1].split(/\r\n?|\n/u).map(clean);
+  const heading = clean(verifiedHeading ?? rows.find(Boolean) ?? "");
   const facts = new Map<string, string>();
   for (const [index, page] of pages.entries()) {
-    for (const line of page.split(/\r\n?|\n/u)) {
-      const pair = /^([^:：#]{1,80})[:：#](.*)$/u.exec(line);
+    const lines = page.split(/\r\n?|\n/u);
+    for (let n = 0; n < lines.length; n++) {
+      const pair = /^([^:：#\t]{1,80})[:：#\t](.*)$/u.exec(lines[n]);
       if (!pair) continue;
       const role = roleOf(pair[1]);
       if (!role) continue;
-      const value = clean(pair[2]);
+      if (role === "conflict") return false;
+      let value = clean(pair[2]);
+      if (!value) {
+        value = clean(lines[++n] ?? "");
+        if (/[:：#\t]/u.test(value) || roleOf(value)) return false;
+      }
       if (!value || value.length > 500 || !/[\p{L}\p{N}]/u.test(value) || facts.has(role) ||
           ((role === "title" || role === "type") && index + 1 !== commonPage)) return false;
       facts.set(role, value);
     }
   }
   // Only a printed title, never the original filename or a translated guess.
+  if (verifiedHeading && !facts.has("title") && !facts.has("type") && !rows.slice(0, 8).some((line, n) =>
+    line === heading || (line && rows[n + 1] && line + " " + rows[n + 1] === heading))) return false;
   if (title !== (facts.get("title") ?? facts.get("type") ?? heading) || title !== clean(extraction.suggestedTitle ?? "")) return false;
   for (const [role, suggestion] of [["issue", extraction.issueDateSuggestion], ["expiry", extraction.expiryDateSuggestion]] as const) {
     const original = facts.get(role);
@@ -55,6 +71,7 @@ export function verifyMachineCommonFacts(
   const confirmed = new Set<string>();
   for (const extra of extraction.additionalFields) {
     const role = roleOf(extra.label);
+    if (role === "conflict") return false;
     if (!role || !["issuer", "reference", "subject", "purpose"].includes(role)) continue;
     const printed = facts.get(role);
     if (!printed || comparable(extra.value) !== comparable(printed) || confirmed.has(role) ||

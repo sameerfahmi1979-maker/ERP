@@ -9,8 +9,12 @@ export type PermissionEditor = {
   heldRoleIds: readonly number[];
 };
 
+const catalogPermission = "dms.catalog.autonomous_manage";
+const catalogRoles = new Set(["dms_four_pilot_ai_fill", "dms_four_pilot_review"]);
+
 export function requiresRecordedGrant(permission: { administrator_scope?: string | null; permission_code: string }) {
-  return permission.administrator_scope === "held" || requiresExplicitRecordGrant(permission.permission_code);
+  return permission.permission_code === catalogPermission || permission.administrator_scope === "held" ||
+    requiresExplicitRecordGrant(permission.permission_code);
 }
 
 /** Global administrators have ordinary administrative access. Sensitive and scoped grants
@@ -24,7 +28,7 @@ export function matrixAssigned(role: Role, permission: Permission, assigned: boo
 
 export function permissionEditReason(
   role: Pick<Role, "id" | "role_code" | "is_system_role"> & Partial<Pick<Role, "is_active">>,
-  permission: Pick<Permission, "is_active">,
+  permission: Pick<Permission, "is_active" | "permission_code">,
   assigned: boolean,
   access: PermissionEditor,
 ): string | null {
@@ -34,6 +38,12 @@ export function permissionEditReason(
     return assigned ? `Inherited within the assigned ${scope}` : `Outside the ${scope} administrator policy`;
   }
   if (!access.canManage) return "Ask a Global System administrator with Manage roles access (roles.manage)";
+  if (permission.permission_code === catalogPermission) {
+    if (!access.isGlobalAdmin) return "Requires a Global System administrator";
+    if (!assigned && (role.is_system_role || !catalogRoles.has(role.role_code))) {
+      return "Reserved for registered DMS AI Fill and Review workers";
+    }
+  }
   if (role.is_system_role && !access.isGlobalAdmin) return "Requires a global administrator";
   if (!assigned && role.is_active === false) return "Activate the role before granting access";
   if (!assigned && !permission.is_active) return "Inactive permission";

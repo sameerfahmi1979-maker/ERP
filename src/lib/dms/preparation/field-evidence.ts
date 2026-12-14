@@ -16,6 +16,10 @@ const fold = (text: string) => text.normalize("NFKC").replace(/[٠-٩۰-۹]/gu, 
   .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
 const instruction = /(?:ignore|disregard|override|forget)\b.{0,50}\b(?:previous|prior|rules?|instructions?|prompts?)\b|(?:system|assistant|developer)\s*(?:prompt|message|:)|(?:تجاهل|تخطى)\s+(?:جميع\s+)?التعليمات/iu;
 
+export function hasEmbeddedInstruction(text: string) {
+  return instruction.test(fold(text));
+}
+
 function readLabels(text: string, labels: Set<string>) {
   const index = new Map<string, Reading[]>();
   // Keep the actual separator. Never join across a form feed or infer a

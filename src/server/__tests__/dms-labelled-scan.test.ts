@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { labelledWitnesses, readLabelledScan } from "../dms-labelled-scan";
+import { labelledWitnesses, passportMrzWitnesses, readLabelledScan } from "../dms-labelled-scan";
 
 vi.mock("server-only", () => ({}));
 const labels = [
@@ -85,6 +85,37 @@ it("binds a bilingual stacked caption to its quoted value on the same page only"
   expect(labelledWitnesses([quote], labels, [{ ...observed[0], sourceSnippet: "٠١٢٣" }])).toEqual({});
   expect(labelledWitnesses(["Permit ID\nValid until"], labels,
     [{ fieldCode: "permit", value: "Valid until", sourceSnippet: "Permit ID\nValid until" }])).toEqual({});
+});
+
+it("binds a complete fixed-width quoted row to a single physical page", () => {
+  const field = { fieldCode: "permit", value: "TEST-123", sourceSnippet: "Permit ID   TEST-123" };
+  expect(labelledWitnesses(["cover", "Header\n" + field.sourceSnippet], labels, [field]))
+    .toEqual({ permit: { page: 2, line: 2, value: field.value } });
+  for (const row of ["Permit ID TEST-123", "Permit ID   TEST-123   9", "Permit ID   TEST-123\nPermit ID: other"]) {
+    expect(labelledWitnesses([row], labels, [{ ...field, sourceSnippet: row }])).toEqual({});
+  }
+});
+
+it("checks a unique TD3 passport zone without overriding a labelled conflict or inferring a century", () => {
+  const first = "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<";
+  const second = "L898902C36UTO7408122F1204159ZE184226B<<<<<10";
+  const page = first + "\n" + second;
+  const fields = [
+    { fieldCode: "passport_number", value: "L898902C3", sourceSnippet: second },
+    { fieldCode: "full_name", value: "Anna Maria Eriksson", sourceSnippet: first },
+    { fieldCode: "issuing_country", value: "UTO", sourceSnippet: first },
+    { fieldCode: "expiry_date", value: "2012-04-15", sourceSnippet: second },
+  ];
+  const defs = fields.map(({ fieldCode }) => ({ fieldCode, labelEn: fieldCode.replaceAll("_", " ") }));
+  expect(passportMrzWitnesses(["cover", page], fields, defs)).toEqual({
+    passport_number: { value: "L898902C3", page: 2, line: 2 },
+    full_name: { value: "Anna Maria Eriksson", page: 2, line: 1 },
+    issuing_country: { value: "UTO", page: 2, line: 1 },
+  });
+  for (const pages of [[first, second], [page, page], ["Passport number: OTHER", page], [page.slice(0, -1) + "9"]]) {
+    expect(passportMrzWitnesses(pages, fields, defs)).not.toHaveProperty("passport_number");
+  }
+  expect(passportMrzWitnesses([page], [{ ...fields[0], sourceSnippet: fields[0].value }], defs)).toEqual({});
 });
 
 it("never accepts partial PDF coverage, empty rasters or aborted reads", async () => {

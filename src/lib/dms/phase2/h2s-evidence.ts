@@ -1,18 +1,23 @@
 import type { SourcePage } from "./batch";
 import type { Evidence, SourceLayoutProof } from "./provider-evidence";
 import { readTrainingLayout } from "./training-evidence";
+import { printedDateValue } from "./printed-date";
 
 type H2sPage = Pick<SourcePage, "page" | "text" | "method" | "bounds"> & { region?: string };
 
 const profileId = "h2s-training";
 const rasterMethod = "tesseract-training-raster-ocr";
-const course = /^[ \t]*H[2₂]S Training Level 2[ \t]*$/imu;
-const completion = /^has attended and completed$/iu;
-const academy = /^ADNOC Technical Academy$/iu;
+const course = /^[ \t]*H[ \t]*[2₂][ \t]*S[ \t]+Training[ \t]+Level[ \t]+2[ \t]*$/imu;
+const completion = /^has\s+attended\s+and\s+completed$/iu;
+const academy = /^ADNOC\s+Technical\s+Academy$/iu;
 const conflictingOutcome = /\b(?:certificate of attendance|attendance only|successfully passed an assessment|has been assessed|assessment of competence)\b/iu;
 const academyRegions = new Set(["h2s-heading", "h2s-provider", "h2s-outcome"]);
 const labelledFields = ["participant_name", "certificate_number", "issue_date", "expiry_date"] as const;
 const fold = (text: string) => text.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase();
+// Preserve the case, separator type and all leading zeroes of the certificate.
+export const trainingCertificateKey = (text: string) => text.trim()
+  .replace(/[٠-٩۰-۹]/gu, d => String(d.charCodeAt(0) & 15))
+  .replace(/[‐‑‒–−]/gu, "-").replace(/ *([./-]) */gu, "$1");
 
 function validBounds(bounds?: SourcePage["bounds"]) {
   return !!bounds && bounds.length === 4 && bounds.every(x => Number.isFinite(x) && x >= 0)
@@ -20,8 +25,13 @@ function validBounds(bounds?: SourcePage["bounds"]) {
 }
 
 function rasterEvidence(page: H2sPage, pattern: RegExp, value: string, label: string): Evidence | null {
-  const matches = page.text.split(/\r?\n/u).map((text, index) => ({ raw: text.trim(), line: index + 1 }))
-    .filter(({ raw }) => pattern.test(raw));
+  const lines = page.text.split(/\r?\n/u).map(text => text.trim());
+  const matches = lines.flatMap((text, index) => {
+    if (pattern.test(text)) return [{ raw: text, line: index + 1 }];
+    if (!text || !lines[index + 1]) return [];
+    const raw = text + "\n" + lines[index + 1];
+    return pattern.test(raw) ? [{ raw, line: index + 1 }] : [];
+  });
   if (matches.length !== 1) return null;
   return {
     ...matches[0], page: page.page, value, label,
@@ -39,7 +49,16 @@ export function academyReviewValue(code: string, value: string, fields: Record<s
       !validBounds(outcome.bounds) || outcome.value !== "completed" || !outcome.raw || !completion.test(outcome.raw)) return value;
   if (code === "printed_outcome" && completion.test(value.trim())) return outcome.value;
   if (code === "certificate_level" && /^(?:level[ \t]+)?2$/iu.test(value.trim())) return "Level 2";
-  if (code === "training_type" && course.test(value.trim()) && fold(value) === fold(title.value)) return title.value;
+  const key = code === "holder_name" ? "participant_name" : code === "issuing_authority" ? "provider" : code;
+  const printed = Object.hasOwn(fields, key) ? fields[key] : undefined;
+  if (printed?.page === title.page && printed.raw) {
+    if (key === "certificate_number" && trainingCertificateKey(printed.value) === trainingCertificateKey(value)) return printed.value;
+    if ((key === "issue_date" || key === "expiry_date") && printedDateValue(value) === printed.value) return printed.value;
+    const prose = (text: string) => text.normalize("NFC").trim().toLowerCase().replace(/\s+/gu, " ");
+    if ((key === "participant_name" || key === "provider") && prose(printed.value) === prose(value)) return printed.value;
+  }
+  if (["training_type", "course_title"].includes(code) && course.test(value.trim()) &&
+      fold(value).replace(/^h\s*2\s*s /u, "h2s ") === fold(title.value).replace(/^h\s*2\s*s /u, "h2s ")) return title.value;
   return value;
 }
 
@@ -67,7 +86,7 @@ export function readH2sLayout(pages: readonly H2sPage[], typeCode: string): Sour
   }
   const printedProvider = rasterEvidence(provider, academy, "ADNOC Technical Academy", "Printed Academy provider");
   const printedOutcome = rasterEvidence(outcome, completion, "completed", "Printed completion statement");
-  if (!/^CERTIFICATE\s+OF COMPLETION$/iu.test(heading.text.trim()) || !printedProvider || !printedOutcome) return null;
+  if (!/^CERTIFICATE\s+OF\s+COMPLETION$/iu.test(heading.text.trim()) || !printedProvider || !printedOutcome) return null;
 
   const overlay = readTrainingLayout([original], typeCode);
   if (!overlay || overlay.profileId !== profileId) return null;
@@ -81,6 +100,7 @@ export function readH2sLayout(pages: readonly H2sPage[], typeCode: string): Sour
   const labelled = pages.filter(page => page.method === rasterMethod && page.region === "h2s-labelled-overlay"
     && page.page === original.page && validBounds(page.bounds));
   if (labelled.length > 1) reasons.push("h2s_labelled_overlay_ambiguous");
+  if (labelled.some(page => conflictingOutcome.test(page.text))) reasons.push("h2s_completion_conflicts_with_assessment_or_attendance");
   if (labelled.length === 1 && !conflictingOutcome.test(labelled[0].text) && course.test(labelled[0].text)) {
     const visible = readTrainingLayout([{ ...labelled[0], method: "tesseract-training-page-ocr" }], typeCode);
     const nativeLines = original.text.split(/\r?\n/u).map(fold);

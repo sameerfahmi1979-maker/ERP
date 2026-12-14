@@ -15,6 +15,7 @@ ALTER TABLE public.dms_document_metadata_values ADD COLUMN value_date date;
 \ir ../migrations/20261213080300_dms_r3_lifecycle.sql
 
 \ir ../migrations/20261214085100_dms_cited_comparisons.sql
+\ir ../migrations/20261214112000_dms_visual_comparison.sql
 
 BEGIN;
 -- Real catalog shape without business records. The remaining optional fields
@@ -243,6 +244,63 @@ SELECT pg_temp.cover('unrelated cited participant and certificate','clear');
 UPDATE public.dms_ai_extraction_results SET field_confidence_json='{}' WHERE id=101;
 SELECT pg_temp.cover('missing candidate citations never clearance',NULL);
 ROLLBACK TO duplicate_cases;
+
+-- Only source-bound, complete renders with exact printed field quotations
+-- can supply provisional facts. A quote never creates a page locator.
+SAVEPOINT visual_cases;
+INSERT INTO public.dms_document_types(id,type_code) VALUES (81,'VISA');
+INSERT INTO public.dms_metadata_definitions
+ SELECT row_number() over(order by k)+400,81,k,false,true,NULL
+ FROM unnest(ARRAY['visa_holder_name','entry_permit_number','passport_number']) k;
+CREATE FUNCTION pg_temp.visual_sample(n bigint, i bigint, h text, party text, code text)
+RETURNS void LANGUAGE plpgsql AS $fixture$
+DECLARE values_json jsonb:=jsonb_build_object('visa_holder_name',party,'entry_permit_number',code);
+BEGIN
+ INSERT INTO public.dms_ai_extraction_results
+ SELECT n,i,81,values_json,
+   (SELECT jsonb_object_agg(k,jsonb_build_object('source_snippet',v,'label','high','score',0.96))
+      FROM jsonb_each_text(values_json) fs(k,v)),
+   jsonb_build_object('preparation',jsonb_build_object('sourceHash',h,'typeCode','VISA','bundle','single'),
+     'dmsFourFill',jsonb_build_object('visualCoverage',jsonb_build_object('sourceSha256',h,
+       'originalPages',1,'processedPages',1,'pageSha256',jsonb_build_array(repeat('e',64))))),
+   'Entry permit for travel and temporary stay. Registered holder: '||party||' Permit Number: '||code;
+END $fixture$;
+SELECT pg_temp.sample(81,'{}');
+DELETE FROM public.dms_ai_extraction_results WHERE id=101;
+SELECT pg_temp.visual_sample(101,100,repeat('a',64),'Demo Holder','DEMO-98765');
+SELECT pg_temp.cover('complete rendered standalone','clear');
+INSERT INTO public.dms_upload_sessions VALUES (103,7,8,104,NULL,repeat('d',64));
+SELECT pg_temp.visual_sample(104,103,repeat('d',64),'Other Holder','DEMO-12345');
+SELECT pg_temp.cover('two different printed identities','clear');
+DO $test$
+DECLARE mutation text;
+BEGIN
+ FOREACH mutation IN ARRAY ARRAY[
+   'UPDATE public.dms_ai_extraction_results SET raw_response_json=raw_response_json #- ''{dmsFourFill,visualCoverage,pageSha256}''',
+   'UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_set(raw_response_json,''{dmsFourFill,visualCoverage,sourceSha256}'',''"wrong"'')',
+   'UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_set(raw_response_json,''{dmsFourFill,visualCoverage,originalPages}'',''2'')',
+   'UPDATE public.dms_ai_extraction_results SET raw_response_json=jsonb_set(raw_response_json,''{dmsFourFill,holdReasons}'',''["held"]'')',
+   'UPDATE public.dms_ai_extraction_results SET field_confidence_json=''{}''',
+   'UPDATE public.dms_ai_extraction_results SET raw_ocr_text=replace(raw_ocr_text,''DEMO-'',''ZZ-DEMO-'')',
+   'UPDATE public.dms_ai_extraction_results SET field_confidence_json=jsonb_set(field_confidence_json,''{entry_permit_number,source_snippet}'',''"other"'')',
+   'UPDATE public.dms_ai_extraction_results SET field_confidence_json=jsonb_set(field_confidence_json,''{entry_permit_number,score}'',''0.3'')'
+ ] LOOP
+   BEGIN
+     EXECUTE mutation;
+     IF erp_private.dms_r3_compare_document(7,8,100,101,repeat('a',64))->>'comparison'='clear'
+     THEN RAISE EXCEPTION 'Unsafe visual comparison %',mutation; END IF;
+     RAISE SQLSTATE 'ZX001';
+   EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL;
+   END;
+ END LOOP;
+END $test$;
+DELETE FROM public.dms_ai_extraction_results WHERE id=104;
+SELECT pg_temp.visual_sample(104,103,repeat('d',64),'Demo Holder','DEMO-98765');
+SELECT pg_temp.cover('alternate scan with quotation only','likely_duplicate');
+DELETE FROM public.dms_ai_extraction_results WHERE id=104;
+SELECT pg_temp.visual_sample(104,103,repeat('d',64),'Demo Holder','DEMO-98766');
+SELECT pg_temp.cover('provisional same holder cannot renew','unresolved');
+ROLLBACK TO visual_cases;
 
 -- Machine credentials use the manifest source binding, never the per-item key.
 ALTER TABLE erp_private.dms_pipeline_jobs ADD COLUMN id bigint DEFAULT 10;

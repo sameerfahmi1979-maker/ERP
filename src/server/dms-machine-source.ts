@@ -8,6 +8,10 @@ import { printedDateValue } from "@/lib/dms/phase2/printed-date";
 import { readIndependentScanPages } from "./dms-labelled-scan";
 
 const maxPixels = 25_000_000;
+function safeRaster({ width, height }: { width: number; height: number }) {
+  return width > 0 && height > 0 && width <= 16_384 && height <= 16_384 &&
+    Math.ceil(width) * Math.ceil(height) <= maxPixels;
+}
 // Only fold presentation glyphs with known equivalents. Applying NFKC to
 // whole values can turn superscripts or circled numbers into identifiers.
 const comparable = (value: string) => value
@@ -22,21 +26,31 @@ const usable = (text: string) => !!text.trim() && !/[\u0000-\u0008\u000b\u000c\u
 const printed = (s: string) => comparable(s).replace(/^[\u061c\u200e\u200f]+|[\u061c\u200e\u200f]+$/gu, "").trim();
 const caption = /^([^:：#\t]{1,100})([:：#\t])(.*)$/u;
 
+function bilingualParts(label: string) {
+  const parts = label.split(/([/|])/u);
+  if (parts.length !== 3) return;
+  const left = printed(parts[0]), right = printed(parts[2]);
+  const arabic = /^[\p{Script=Arabic}][\p{Script=Arabic}\p{M} .()،-]*$/u;
+  const latin = /^[a-z][a-z .()-]*$/iu;
+  if (arabic.test(left) && latin.test(right)) return [right, parts[1], left];
+  if (arabic.test(right) && latin.test(left)) return [left, parts[1], right];
+}
+
 function captionKey(label: string) {
-  const parts = label.replace(/ـ/gu, "").split(/\s*([/|])\s*/u);
-  // PDF text extraction can reverse the runs of a bilingual label. Both
-  // halves and the separator must be present, with the same value.
-  if (parts.length === 3 && /^\p{Script=Arabic}[\p{Script=Arabic} ]*$/u.test(parts[0]) &&
-      /^[a-z][a-z ]*$/iu.test(parts[2])) return parts[2] + parts[1] + parts[0];
-  return parts.join("");
+  // Only captions can fold case or vowel marks. Preserve case on opaque
+  // codes, e.g. "AB-001", and on every actual field value.
+  const key = label.replace(/[ـ\u064b-\u0652\u0670]/gu, "");
+  return /^[\p{L} .()،/-]+$/u.test(key) ? key.toLowerCase() : key;
 }
 
 function comparisonValue(role: string, value: string) {
-  if (/(?:\bdate\b|\bexpiry\b|\bissued on\b|\bvalid (?:from|until|to)\b|تاريخ)/u.test(role) &&
+  if (!/(?:\b(?:id|no|reference|number|code)\b|رقم|مرجع)/u.test(role) &&
+      role.split(/[/|]/u).some(part => /(?:\bdate$|^date of |\bexpiry$|^issued on$|^valid (?:from|until|to)$|^تاريخ(?: |$))/u.test(part)) &&
       !/[\u061c\u200e\u200f]/u.test(value)) {
     // No day/month guessing, arithmetic correction or parsing dates from
     // within a longer field. The registered role must independently match.
-    const iso = printedDateValue(value.replace(/(\d) ?([./-]) ?(?=\d)/gu, "$1$2"));
+    const iso = printedDateValue(value.replace(/(\d) ?([./-]) ?(?=\d)/gu, "$1$2")
+      .replace(/^(\d{4})([./])(\d{2})\2(\d{2})$/u, "$1-$3-$4"));
     if (iso) return iso;
   }
   return value;
@@ -50,17 +64,28 @@ function comparisonValue(role: string, value: string) {
 function printedRows(text: string, joinProse: boolean) {
   const rows = text.split(/\r\n?|\n/u);
   const facts = new Map<string, { pair: string; precedingLines: number }>();
+  const seenRoles = new Set<string>();
   const other: string[] = [];
   let previousWasProse = false;
   for (let i = 0; i < rows.length; i++) {
-    const row = rows[i].trim();
+    let row = rows[i].trim();
     if (!row) {
       previousWasProse = false;
       continue;
     }
+    // A bilingual caption may wrap at its printed separator. Require the
+    // second caption immediately below it, with no intervening content.
+    const next = rows[i + 1]?.trim();
+    if (next && row.length <= 100 && (/[/|]$/u.test(row) || /^[/|]/u.test(next))) {
+      const joined = caption.exec(row + next);
+      if (joined && bilingualParts(joined[1]) && !caption.test(row)) {
+        row += next;
+        i++;
+      }
+    }
     const pair = caption.exec(row);
     if (!pair) {
-      const line = printed(row);
+      const line = bilingualParts(row)?.join("") ?? printed(row);
       if (!line) return;
       if (joinProse && previousWasProse) other[other.length - 1] += " " + line;
       else other.push(line);
@@ -68,9 +93,14 @@ function printedRows(text: string, joinProse: boolean) {
       continue;
     }
     previousWasProse = false;
-    const label = captionKey(printed(pair[1]));
+    const parts = bilingualParts(pair[1]);
+    const label = parts?.map(captionKey).join("") ?? captionKey(printed(pair[1]));
     const role = label.toLowerCase();
-    if (!role || facts.has(role)) return;
+    // A second bilingual caption cannot hide a conflicting monolingual fact.
+    for (const component of parts ? [parts[0], parts[2]].map(captionKey) : [role]) {
+      if (!component || seenRoles.has(component)) return;
+      seenRoles.add(component);
+    }
     let value = printed(pair[3]);
     if (!value) {
       const next = rows[++i]?.trim();
@@ -95,10 +125,14 @@ function coversRows(text: string, scan: string, digital: boolean, joinProse: boo
   const anchors: number[] = [];
   let cursor = 0;
   for (const part of layer.other) {
-    while (cursor < raster.other.length && raster.other[cursor] !== part) cursor++;
+    while (cursor < raster.other.length && raster.other[cursor] !== part) {
+      if (sectionHeading.test(raster.other[cursor])) return false;
+      cursor++;
+    }
     if (cursor >= raster.other.length) return false;
     anchors.push(cursor++);
   }
+  if (raster.other.slice(cursor).some(line => sectionHeading.test(line))) return false;
   // Columns can reorder within a section, never across a printed heading
   // (for example, a former versus current credential).
   for (const [role, { pair, precedingLines }] of layer.facts) {
@@ -110,6 +144,8 @@ function coversRows(text: string, scan: string, digital: boolean, joinProse: boo
   return true;
 }
 
+const sectionHeading = /(?:\b(?:current|previous|former|replacement|superseded|expired|cancelled)\b|السابق|الحالي|الملغى)/iu;
+
 export function coversPrintedLayer(text: string, scan: string, digital: boolean) {
   if (!usable(text) || !usable(scan)) return false;
   const exactLines = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(comparable).join("\n");
@@ -117,7 +153,28 @@ export function coversPrintedLayer(text: string, scan: string, digital: boolean)
   // On hybrid pages the scan can contain more than the partial layer.
   // Digital pages must account for every row in BOTH readings. Reflow
   // adjacent prose only, never across a caption, blank line or page.
-  return coversRows(text, scan, digital, false) || coversRows(text, scan, digital, true);
+  if (coversRows(text, scan, digital, false) || coversRows(text, scan, digital, true)) return true;
+  // A value can wrap within the same printed record. Accept only the same
+  // full sequence, including punctuation and all visible qualifiers.
+  const reflow = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(printed);
+  const a = reflow(text), b = reflow(scan);
+  if (!a.every(Boolean) || !b.every(Boolean) || a.join(" ") !== b.join(" ")) return false;
+  const source = printedRows(text, false), visible = printedRows(scan, false);
+  if (!source || !visible || !source.facts.size || source.facts.size !== visible.facts.size) return false;
+  const roles = [...visible.facts.keys()];
+  return [...source.facts.keys()].every((role, index) => role === roles[index]);
+}
+
+// A single-block OCR read can omit the title above an otherwise complete
+// table. Retry layout detection only when every observed row is an exact
+// suffix of the page and only unlabelled heading lines are missing.
+function missedHeading(text: string, scan: string) {
+  const lines = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(printed);
+  const expected = lines(text), actual = lines(scan);
+  const gap = expected.length - actual.length;
+  return gap > 0 && gap <= 3 && actual.some(line => caption.test(line)) &&
+    expected.slice(0, gap).every(line => !!line && !caption.test(line) && !sectionHeading.test(line)) &&
+    actual.every((line, index) => !!line && line === expected[gap + index]);
 }
 
 /**
@@ -167,15 +224,26 @@ export async function readMachineSourcePages(
     const pdf = await task.promise;
     if (signal.aborted || pdf.numPages !== count || pdf.isPureXfa) return;
     const pages: string[] = [];
-    let totalBytes = 0, totalChars = 0, totalItems = 0, totalOcr = 0;
+    let totalBytes = 0, totalChars = 0, totalItems = 0, totalOcr = 0, layoutReads = 0;
     for (let index = 0; index < count; index++) {
       if (signal.aborted) return;
       const page = await pdf.getPage(index + 1);
       try {
-        const viewport = page.getViewport({ scale: 3 });
+        if (page.pageNumber !== index + 1) return;
+        let viewport = page.getViewport({ scale: 3 });
+        if (!digital && !safeRaster(viewport)) {
+          // The complete-page renderer can bound a scanner's pixel-as-point
+          // media box. Reconstruct that entire rotated page independently.
+          // Neither caller dimensions nor a thumbnail can select the scale.
+          const native = page.getViewport({ scale: 1 });
+          const longest = Math.max(native.width, native.height);
+          if (page.userUnit !== 1 || !safeRaster(native) ||
+              longest > 4 * Math.min(native.width, native.height)) return;
+          const limit = count <= 4 ? 2400 : 1700;
+          viewport = page.getViewport({ scale: Math.min(longest, limit) / longest });
+        }
+        if (!safeRaster(viewport)) return;
         const width = Math.ceil(viewport.width), height = Math.ceil(viewport.height);
-        if (page.pageNumber !== index + 1 || !Number.isSafeInteger(width * height) ||
-            width < 1 || height < 1 || width > 16_384 || height > 16_384 || width * height > maxPixels) return;
         // Match the strict renderer's operation order before asking PDF.js for its text layer.
         const canvas = createCanvas(width, height);
         const render = page.render({ canvas: canvas as unknown as HTMLCanvasElement, viewport });
@@ -209,22 +277,32 @@ export async function readMachineSourcePages(
           y = item.hasEOL ? undefined : item.transform[5];
         }
         if ((digital || text.trim()) && !usable(text)) return;
-        const scan = await readIndependentScanPages({
+        const raster: ExtractedContent = {
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],
-        }, signal);
+        };
+        const scan = await readIndependentScanPages(raster, signal);
         if (signal.aborted) return;
         if (scan?.length !== 1 || !usable(scan[0])) {
           onHold?.("original_page_ocr_unavailable");
           return;
         }
-        totalOcr += Buffer.byteLength(scan[0]);
-        if (totalOcr > 1024 * 1024) return;
-        if (text.trim() && !coversPrintedLayer(text, scan[0], digital)) {
-          onHold?.("original_layer_not_corroborated");
-          return;
+        let visible = scan[0];
+        if (text.trim() && !coversPrintedLayer(text, visible, digital)) {
+          const layout = layoutReads < 2 && missedHeading(text, visible)
+            ? await readIndependentScanPages(raster, signal, "layout") : undefined;
+          if (signal.aborted) return;
+          if (layout?.length !== 1 || !coversPrintedLayer(text, layout[0], true) ||
+              !coversPrintedLayer(visible, layout[0], false)) {
+            onHold?.("original_layer_not_corroborated");
+            return;
+          }
+          layoutReads++;
+          visible = layout[0];
         }
-        pages.push(digital ? text.trim() : scan[0]);
+        totalOcr += Buffer.byteLength(visible);
+        if (totalOcr > 1024 * 1024) return;
+        pages.push(digital ? text.trim() : visible);
       } finally {
         page.cleanup();
       }

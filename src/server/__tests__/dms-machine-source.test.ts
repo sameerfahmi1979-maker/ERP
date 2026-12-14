@@ -29,6 +29,41 @@ const vision = async (bytes: Buffer): Promise<ExtractedContent> => {
 };
 beforeEach(() => ocr.mockReset());
 
+it("matches only complete bilingual captions, date roles and exact reflowed values", () => {
+  for (const digital of [true, false]) {
+    for (const [original, visible] of [
+      ["Permit / تصريح\nRef. No. / رقم: AB-01", "تصريح / Permit\nرَقَم / \u200fREF. NO.: AB-٠١"],
+      ["تاريخ الإصدار / Issue date: 2025-08-14", "ISSUE DATE /\nتاريخ الإصدار: ٢٠٢٥/٠٨/١٤"],
+      ["Holder: Demo Person\nRef: 001", "Holder: Demo\nPerson\nRef: 001"],
+    ]) expect(coversPrintedLayer(original, visible, digital)).toBe(true);
+    for (const [original, visible] of [
+      ["Name: Demo", "Name: Demo\nاسم / Name: Other"],
+      ["Former credential\nID: AB-123", "Former credential\nCurrent credential\nID: AB-123"],
+      ["Issue date reference: 14/08/2025", "Issue date reference: 2025-08-14"],
+      ["Holder: Demo Person", "Holder: Demo\n\nPerson"],
+      ["Holder: Demo Person", "Holder: Demo\nPERSON"],
+      ["Issue date: 2025-08-14", "Issue date: 2025/08.14"],
+      ["Earlier\nID: AB-123", "Earlier ID: AB-123"],
+      ["AB-123: Demo", "ab-123: Demo"],
+    ]) expect(coversPrintedLayer(original, visible, digital)).toBe(false);
+  }
+});
+
+it("allows a second local layout read on identical pixels only for a missing heading", async () => {
+  const table = "Holder: Demo Person\nReference: AB-000123";
+  const original = "Certificate of completion\n" + table;
+  const bytes = pdf([original]);
+  const visual = await vision(bytes);
+  ocr.mockResolvedValueOnce([table]).mockResolvedValueOnce([original]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal)).toEqual([original]);
+  expect(ocr).toHaveBeenNthCalledWith(2, ocr.mock.calls[0][0], signal, "layout");
+  ocr.mockReset().mockResolvedValueOnce([table]).mockResolvedValueOnce([original.replace("123", "124")]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal)).toBeUndefined();
+  ocr.mockReset().mockResolvedValueOnce([table.replace("123", "124")]).mockResolvedValueOnce([original]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal)).toBeUndefined();
+  expect(ocr).toHaveBeenCalledTimes(1);
+});
+
 it("verifies a complete digital reading with reflow, stacked fields and dates while keeping the native wording", async () => {
   const original = "Certificate of completion\nHolder: Demo Person\nReference: AB-000123\nIssue date: 14 August 2025";
   const physical = "Certiﬁcate of\ncompletion\nIssue date：١٤ / ٠٨ / ٢٠٢٥\nReference:\nAB-٠٠٠١٢٣\nHolder: Demo Person";

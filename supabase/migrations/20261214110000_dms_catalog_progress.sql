@@ -204,4 +204,6 @@ BEGIN
     EXECUTE replace(body,edit.anchor,edit.replacement);
   END LOOP;
 END $patch$;
+REVOKE ALL ON FUNCTION public.dms_four_catalog_next(bigint,bigint,text) FROM PUBLIC,anon,service_role;
+GRANT EXECUTE ON FUNCTION public.dms_four_catalog_next(bigint,bigint,text) TO authenticated;
 COMMIT;

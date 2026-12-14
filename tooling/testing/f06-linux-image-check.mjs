@@ -39,7 +39,7 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  // parser file, with the worker's universal secret-safe logging seam.
  // Reviewed mobile offline prebuild: admit/copy only its build-time script.
  // Runtime tooling, native paths, trust roots and dependency graph stay pinned.
- 'Dockerfile':'18dba3495218f522bd83273f94c166b488577d848aa9e6ab5771faed910d3bb5',
+ 'Dockerfile':'51daf9d1dbaae40ccabaa8c890fd30f2166507b74dcafb3342a0db48acc44b68',
  '.dockerignore':'4bd70c8da95b0898225de70f825e5f5b96908732c19d71c604967fe82889da8e',
  // Preserve the approved local UI stylesheet in the build, not the runtime tree.
  'vendor/shadcn/tailwind.css':'146941ac3ff65496fdf1cb306e697255328e4dadc7c105d66e36bb031b00f6d6',

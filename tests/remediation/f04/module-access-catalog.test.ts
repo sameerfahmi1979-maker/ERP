@@ -3,7 +3,7 @@ import { permissions } from "../../../docs/security/administrator-capabilities.j
 import { currentModulePreset, moduleAccessPreview, modulePresetLevels, routineDependencyChanges,
   type ModuleAccessRow } from "@/lib/rbac/module-access";
 
-// Active public.permissions action_code snapshot, 12 December 2026. Order by
+// Active public.permissions action_code snapshot plus the autonomous catalog migration, 14 December 2026. Order by
 // permission_code using C collation. No profile, assignment or record data.
 const actions = `
 execute prepare admin use view admin use view admin apply
@@ -13,7 +13,7 @@ view use view view manage view manage view approve upload
 manage view manage view manage view manage view manage view
 manage manage view view manage view manage view view admin
 operate schedule admin view admin create run view admin preview
-run view approve admin view create view manage ai_retry ai_run
+run view approve admin view create view manage autonomous_manage ai_retry ai_run
 ai_supersede ai_view approve manage delete view edit manage manage manage
 ocr_retry ocr_skip ocr_trigger ocr_view view manage manage create view view
 view view view view view admin review run view dismiss
@@ -72,7 +72,7 @@ const moduleRows = (module: string) => catalog.filter(row => row.module_code ===
 
 describe("live permission catalogue compatibility", () => {
   it("covers every registered code and case-folded module", () => {
-    expect(catalog).toHaveLength(397);
+    expect(catalog).toHaveLength(398);
     expect(actions).toHaveLength(catalog.length);
     expect(new Set(catalog.map(r => r.module_code))).toEqual(new Set(Object.keys(levels)));
     expect(catalog.filter(row => row.administrator_scope === "held")).toHaveLength(86);

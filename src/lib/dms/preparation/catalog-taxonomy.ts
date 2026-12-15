@@ -74,16 +74,31 @@ function parallelHeadings(value: string) {
   return null;
 }
 
+// A referenced document is not the purpose of a checklist, cancellation or
+// covering letter. Compare normalized headings only, never metadata values.
+const referenceHeading = /^(?:see|references?|(?:list of )?(?:attachments?|enclosures?|annex(?:es)?|appendix|appendices|(?:required|supporting|attached|referenced) documents?)|please attach|documents? (?:required|attached|checklist)|(?:قائمة )?(?:المرفقات|المراجع|المستندات المطلوبة|الوثائق المطلوبة|المستندات المرفقة))(?:[\s:：]|$)/u;
+const cancellationHeading = /(?:\b(?:cancell?ation|cancell?ed|revocation|revoked|withdrawal|withdrawn|void(?:ed)?)\b|(?:^|\s)(?:ال|ب)?(?:الغاء|ملغا[ةه]|ملغي[ةه]?|ملغى|ابطال)(?:[\s:：]|$))/u;
+
+function invalidStatus(line: string) {
+  const normalized = key(line)
+    .replace(/^(?:(?:(?:document|certificate|request) )?status|حالة(?: (?:الوثيقة|المستند|الشهادة))?)\s*[:：]?\s*/u, "")
+    .replace(/^(?:this |the )?(?:certificate|document) (?:is |has been )?/u, "");
+  return /^(?:cancell?ed|revoked|withdrawn|void(?:ed)?|(?:cancell?ation|revocation) notice)$/u.test(normalized) ||
+    /^(?:ملغا[ةه]|ملغي[ةه]?|ملغى|تم (?:ال)?الغاء(?: الشهادة| الوثيقة| المستند)?)$/u.test(normalized);
+}
+
 function prominentTitles(text: string, titles: Set<string>) {
   const pending = new Set(titles);
-  for (const line of text.split(/\r\n?|\n/u).map(row => row.trim()).filter(Boolean).slice(0, 4)) {
+  const lines = text.split(/[\r\n\f]+/u).map(row => row.trim()).filter(Boolean);
+  if (lines.some(invalidStatus)) return false;
+  for (const line of lines.slice(0, 4)) {
     const pair = printedPair.exec(line);
     const caption = pair && key(pair[1]);
     const title = pair && caption && printedTypeLabel.test(caption) ? pair[2].trim() : line;
     if (titles.has(title)) {
       pending.delete(title);
       if (!pending.size) return true;
-    } else if (/^(?:see|references?|attachments?|enclosures?|appendix|annex|المرفقات|المراجع)(?:[\s:：]|$)/iu.test(line) ||
+    } else if (referenceHeading.test(key(line)) || cancellationHeading.test(key(line)) ||
         (caption && catalogMetadataLabel(caption) !== "issuing_authority")) {
       return false;
     }
@@ -169,6 +184,9 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
   if ([...headings].some(value => reservedFamilies.has(family(value)))) return null;
   const names = groups.get(first);
   const purpose = names && purposeByName.get(names);
+  // Established vocabulary needs the same heading evidence as a composed
+  // purpose. Do not combine a heading and witnesses from separate documents.
+  if (purpose && (!prominentTitles(sourceText, titleLines) || (!known && sourceText.includes("\f")))) return null;
   const matches = [...headings].map(h => index.get(family(h)) ?? new Set<number>());
   if (known) {
     if (matches.some(ids => ids.size !== 1 || !ids.has(known.id))) return null;
@@ -177,10 +195,7 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
     if (!purpose) return {};
     if (purpose.composition) {
       if (!headings.has(key(purpose.names[1])) || ![...headings].some(name => /[a-z]/u.test(name)) ||
-          sourceText.includes("\f") ||
           [...titleLines].some(line => !/^[\p{L}\p{M} \t/|–—-]+$/u.test(line))) return null;
-      // A title mentioned inside a body, attachment list or footer is not a heading.
-      if (!prominentTitles(sourceText, titleLines)) return null;
     }
     // Hold a near-match across countries, issuers or harmless extra qualifiers.
     const terms = purpose.names.map(name => " " + key(name) + " ");

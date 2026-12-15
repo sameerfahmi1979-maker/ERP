@@ -110,6 +110,7 @@ module.exports = async ({ db, sql, scalar, finish }) => {
   assert.equal((await scalar(status)).releaseBound,true);
   assert.equal(await scalar('SELECT count(*)::int FROM erp_private.dms_r3_exact_aliases'),99);
   await db.exec('ROLLBACK');
+  await require('./dms-rollout-release-integrity.fixture.cjs')({db,scalar,tick,status,bind,sql});
   for (const [fault,expected] of [
     ["UPDATE erp_private.dms_continuous_rollouts SET release_receipts=NULL",'release_evidence'],
     ["UPDATE erp_private.dms_pipeline_jobs SET effect_pending=true",'jobs_pending'],

@@ -462,6 +462,13 @@ export async function readMachineSourcePages(
         }
         if ((digital || text.trim()) && !usable(text)) return;
         const regions = text.trim() ? pdfTextRegions(layer.items, viewport) : undefined;
+        // An invisible PDF run is not corroborated by the same phrase
+        // elsewhere on the page, even when stream and OCR order agree.
+        if (regions?.runs.some(run => run.left < 0 || run.top < 0 || run.right > width || run.bottom > height)) {
+          onHold?.("original_layer_not_corroborated");
+          onDispute?.({ ok: false, reason: "original_layer_position_conflict", page: index + 1 });
+          return;
+        }
         const projectedConflict = !!text.trim() && (!regions || regions.text !== text || projectedOrderConflict(regions));
         const raster: ExtractedContent = {
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,

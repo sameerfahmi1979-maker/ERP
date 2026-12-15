@@ -78,6 +78,9 @@ EXCEPTION WHEN insufficient_privilege THEN RETURN NULL;
 END $$;
 SELECT expect(NOT has_function_privilege(r,'public.dms_four_review_aliases(bigint,uuid,bigint,bigint,text,bigint)',
   'EXECUTE'),'unexpected RPC exposure') FROM unnest(ARRAY['anon','service_role']) r;
+-- A scoped read must survive retirement of Review's old writer capability.
+RESET request.jwt.claims;
+DELETE FROM public.role_permissions WHERE role_id=2 AND permission_id=101;
 SELECT login_as_machine('ai_fill');
 SELECT expect(aliases_for() IS NULL,'Fill read Review alias');
 SELECT login_as_machine('review','service_role');
@@ -124,8 +127,9 @@ def setup():
         raw = next(MIGRATIONS.glob(prefix + "_*.sql")).read_text(encoding="utf8")
         return raw[raw.index(start):raw.index(end)]
 
+    baseline = AUTH["setup"]().replace(AUTH["CHECKS"], "BEGIN;" + AUTH["CHECKS"] + "COMMIT;")
     return "\n".join([
-        AUTH["setup"]().replace(AUTH["CHECKS"], "BEGIN;" + AUTH["CHECKS"] + "COMMIT;"), AUTH["migration"]("20261215090100_dms_catalog_service_authority.sql"), SOURCE,
+        baseline, AUTH["migration"]("20261215090100_dms_catalog_service_authority.sql"), SOURCE,
         fragment("20261203112000", "CREATE FUNCTION erp_private.dms_pipeline_result_proof(",
                  "CREATE FUNCTION erp_private.dms_pipeline_current_proof("),
         fragment("20261203120003", "CREATE FUNCTION erp_private.dms_intake_agent_exact_guard(",

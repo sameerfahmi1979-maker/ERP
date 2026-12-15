@@ -406,6 +406,63 @@ input.ac-search::placeholder {
   margin-inline: clamp(0rem, 10cqi, 12rem) 0;
 }
 
+.ac-worker-map {
+  gap: 0.85rem;
+}
+
+.ac-worker-map > p {
+  margin: 0;
+  color: var(--ac-muted);
+  font-size: 0.875rem;
+}
+
+.ac-worker-map .ac-main-path {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: stretch;
+}
+
+.ac-worker-map .ac-checks,
+.ac-worker-map .ac-support-path {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0;
+  align-items: stretch;
+}
+
+.ac-worker-map .ac-support-path {
+  padding-block-start: 1rem;
+  border-block-start: 1px dashed var(--ac-border);
+}
+
+.ac-worker-map .ac-support-path .ac-node::before,
+.ac-worker-map .ac-marker::after {
+  display: none;
+}
+
+.ac-worker-map .ac-marker {
+  position: static;
+  max-inline-size: 100%;
+  transform: none;
+}
+
+.ac-worker-map .ac-marker bdi {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container agent-center (min-width: 40.01rem) {
+  .ac-worker-map .ac-main-path:not(:has(> .ac-connector)) > .ac-node:nth-child(2)::after {
+    clip-path: polygon(0 50%, 0.35rem 0, 0.35rem 42%, calc(100% - 0.35rem) 42%, calc(100% - 0.35rem) 0, 100% 50%, calc(100% - 0.35rem) 100%, calc(100% - 0.35rem) 58%, 0.35rem 58%, 0.35rem 100%);
+  }
+
+  .ac-worker-map:dir(rtl) .ac-main-path > .ac-node::after {
+    transform: scaleX(-1);
+  }
+}
+
 .ac-node {
   --ac-state-color: var(--ac-muted);
   --ac-node-edge: var(--input);
@@ -1065,6 +1122,9 @@ a.ac-list-row:hover,
 
   .ac-main-path,
   .ac-main-path:has(> .ac-connector),
+  .ac-worker-map .ac-main-path,
+  .ac-worker-map .ac-checks,
+  .ac-worker-map .ac-support-path,
   .ac-support-path {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.65rem;

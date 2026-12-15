@@ -126,7 +126,7 @@ describe("bulk role protection", () => {
   });
   it("protects scoped automation, verifier and payroll role grants even when non-system", () => {
     for(const role of ["algt_dms_sharepoint_pilot", "dms_icadii_saved_eid_verifier", "icad_ii_payroll_recovery",
-      "dms_four_pilot_intake", "dms_four_pilot_ai_fill", "dms_four_pilot_review", "dms_four_pilot_lifecycle"]) {
+      "dms_four_pilot_intake", "dms_four_pilot_ai_fill", "dms_four_pilot_catalog", "dms_four_pilot_review", "dms_four_pilot_lifecycle"]) {
       expect(bulkRoleRestriction(role,false)).toBeTruthy();
       expect(bulkRoleRestriction(role,false,true)).toBeTruthy();
       expect(bulkRoleRestriction(role,true,true)).toBeTruthy();

@@ -19,6 +19,8 @@ export type DmsMetadataDefinitionBase = {
   field_code: string;
   field_label_en: string;
   field_label_ar: string | null;
+  /** Presentation only. Never submit as the stored label or as AI evidence. */
+  display_label_ar?: string | null;
   field_type: string;
   is_required: boolean;
   is_ai_extractable: boolean;
@@ -60,6 +62,11 @@ export type DmsMetadataDefinitionBase = {
   /** DMS AI META.2 — the document that triggered the AI suggestion workflow, if any. */
   ai_suggestion_trigger_document_id: number | null;
 };
+
+export function metadataDisplayLabel(def: Pick<DmsMetadataDefinitionBase, "field_label_en" | "field_label_ar" | "display_label_ar">) {
+  const ar = def.field_label_ar?.trim() || def.display_label_ar;
+  return ar ? `${def.field_label_en} / \u2067${ar}\u2069` : def.field_label_en;
+}
 
 /** Parse JSONB that should be a string array. */
 export function parseJsonStringArray(value: unknown): string[] | null {

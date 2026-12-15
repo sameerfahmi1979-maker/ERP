@@ -13,9 +13,9 @@ const hr={...shared,DMS_FOUR_INTAKE_SCOPE:'hr_root',GRAPH_SOURCE_FOLDER_ID:'root
 const live={...hr,AGENT_MODE:'dms_intake',DMS_HR_INVENTORY_ENABLED:'1',DMS_FOUR_WORKER_LIVE_ORIGINS:'1'};
 const scope=bindInventory(s,env);const origin='https://graph.microsoft.com/v1.0/drives/drive/items/root/delta?';
 const signal=new AbortController().signal;
-function mockGraph({value=[],pinSwap=false,pinSiteUrl='https://example.sharepoint.com/sites/fixture',graphCode=200,pinCode=200,tokenRoles=['Files.SelectedOperations.Selected'],next,final=origin+'token=done',retryAfter}={}) {
+function mockGraph({value=[],pinSwap=false,pinSiteUrl='https://example.sharepoint.com/sites/fixture',graphCode=200,pinCode=200,tokenRoles=['Files.SelectedOperations.Selected'],tokenClaims={},next,final=origin+'token=done',retryAfter}={}) {
  const requests=[];
- const appToken='fake.'+Buffer.from(JSON.stringify({tid:tenant,appid:client,aud:'https://graph.microsoft.com',roles:tokenRoles})).toString('base64url')+'.fixture';
+ const appToken='fake.'+Buffer.from(JSON.stringify({tid:tenant,appid:client,aud:'https://graph.microsoft.com',roles:tokenRoles,...tokenClaims})).toString('base64url')+'.fixture';
  const fetchImpl=async(input,init)=>{
    const url=new URL(input);requests.push({path:url.pathname,verb:init.method,redirect:init.redirect});
    if(url.hostname==='login.microsoftonline.com')return Response.json({token_type:'bearer',expires_in:1200,access_token:appToken});
@@ -67,6 +67,31 @@ test('origin-preserving query data and role/anchor authorization are required',a
  assert.equal(scopedCursor(origin+'$select=id&$skipToken=abc',scope,false),origin+'$select=id&$skipToken=abc');
  await assert.rejects(mockGraph({tokenRoles:['Files.Read.All']}).graph.page(scope,signal),/identity_mismatch/);
  await assert.rejects(mockGraph({pinSwap:true}).graph.page(scope,signal),/folder_mismatch/);
+});
+test('observer rejects delegated or contradictory app identities before Graph and never reuses a different principal',async()=>{
+ for(const tokenClaims of [{scp:'Files.Read'},{azp:tenant},{appid:'',azp:client}]){
+   const {graph,requests}=mockGraph({tokenClaims});
+   await assert.rejects(graph.page(scope,signal),/graph_identity_mismatch/);
+   assert.deepEqual(requests.map(r=>r.verb),['POST']);
+ }
+ const {graph,requests}=mockGraph({tokenClaims:{appid:undefined,azp:client}});
+ await graph.page(scope,signal);
+ await graph.page(scope,signal);
+ assert.equal(requests.filter(r=>r.verb==='POST').length,1);
+ for(const change of [{client:tenant},{tenant:client}]){
+   const before=requests.length;
+   await assert.rejects(graph.page({...scope,...change},signal),/graph_identity_mismatch/);
+   assert.deepEqual(requests.slice(before).map(r=>r.verb),['POST']);
+ }
+});
+test('a later valid delta occurrence supersedes incomplete metadata without accepting an earlier foreign row',async()=>{
+ const last=file('same');
+ const partial={id:'same',file:{},parentReference:{driveId:s.drive}};
+ const {items}=await mockGraph({value:[partial,last]}).graph.page(scope,signal);
+ assert.deepEqual(items,(await mockGraph({value:[last]}).graph.page(scope,signal)).items);
+ await assert.rejects(mockGraph({value:[last,partial]}).graph.page(scope,signal),/source_parent_invalid/);
+ await assert.rejects(mockGraph({value:[{...partial,parentReference:{driveId:'foreign'}},last]}).graph.page(scope,signal),
+   /source_item_scope_mismatch/);
 });
 test('delta rows with foreign site/drive, broken version or wrong terminal URL cannot commit',async()=>{
  for(const input of [{...file('a'),sharepointIds:{siteId:'x'}},{...file('a'),parentReference:{id:'p',driveId:'b'}},{...file('a'),eTag:null}])

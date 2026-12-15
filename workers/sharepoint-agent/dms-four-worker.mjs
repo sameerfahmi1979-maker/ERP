@@ -8,6 +8,7 @@ import { createDmsPilotClient, readDmsPilotConfig } from './dms-pilot.mjs';
 export const dmsFourModes = Object.freeze({
   dms_intake: 'intake',
   dms_ai_fill: 'ai_fill',
+  dms_catalog: 'catalog',
   dms_review: 'review',
   dms_lifecycle: 'lifecycle',
 });
@@ -26,7 +27,7 @@ function positiveInteger(value) {
   return typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
-// Direct Git deployments build one image per service. All four must reproduce
+// Direct Git deployments build one image per service. All stages must reproduce
 // the complete application bundle from the reviewed Dockerfile.
 const railwayWorkerFiles = [
   'connection.mjs', 'continuous.mjs', 'discovery.mjs', 'dms-four-intake.mjs', 'dms-four-worker.mjs',
@@ -131,7 +132,9 @@ function verifyLiveRelease(env, mode, railwayGit) {
 export function readDmsFourWorkerConfig(env, mode) {
   if (!Object.hasOwn(dmsFourModes, mode)) throw new ConnectionError('invalid_AGENT_MODE');
   const auth = env.DMS_FOUR_WORKER_AUTH;
-  if (auth !== undefined && auth !== 'machine-v1') throw new ConnectionError('dms_four_worker_auth_invalid');
+  if (auth !== 'machine-v1' && (auth !== undefined || mode === 'dms_catalog')) {
+    throw new ConnectionError('dms_four_worker_auth_invalid');
+  }
   const authUserId = env.DMS_FOUR_WORKER_AUTH_USER_ID;
   if (auth === 'machine-v1' && (typeof authUserId !== 'string' || !serviceUuid.test(authUserId.toLowerCase()))) {
     throw new ConnectionError('dms_four_worker_binding_required');
@@ -230,9 +233,13 @@ function machineAuthorization(key, body) {
 
 export function createDmsFourWorkerClient(config, { signal, getAccessToken, fetcher = fetch, assertIntakeScope }) {
   const machine = config.auth === 'machine-v1';
-  if (!machine && config.auth !== undefined) throw new ConnectionError('dms_four_worker_auth_invalid');
+  const catalog = config.identity.agent === 'catalog';
+  if (!machine && (catalog || config.auth !== undefined)) throw new ConnectionError('dms_four_worker_auth_invalid');
   return async function request(action, details = {}, timeoutMs = 20_000, beforeDispatch) {
     signal.throwIfAborted();
+    if (catalog ? !['heartbeat', 'cycle_claim', 'catalog_tick', 'cycle_finish'].includes(action) : action === 'catalog_tick') {
+      throw new ConnectionError('dms_four_worker_binding_refused');
+    }
     const actorToken = machine ? undefined : await getAccessToken();
     signal.throwIfAborted();
     beforeDispatch?.();
@@ -339,17 +346,18 @@ export function createDmsFourWorkerControl(transport, buildRevision) {
       }
     }
     assertCurrent();
-    if (action === 'service_file') {
-      // A null queue claim can also mean paused. Read again after the claim
-      // even if an earlier background heartbeat is still settling.
+    const scheduledEffect = action === 'service_file' || action === 'catalog_tick';
+    if (scheduledEffect) {
+      // Recheck pause immediately before each scheduled effect, even if an
+      // earlier background heartbeat is still settling.
       if (pending) await pending;
       assertCurrent();
       await heartbeat();
       assertCurrent();
     }
     const result = await transport(action, details, timeoutMs, assertCurrent);
-    // Let a submitted filing resolve. Never retry it on a heartbeat change.
-    if (action === 'service_file' || action === 'cycle_finish') return result;
+    // Let submitted effects resolve. Never retry them on a heartbeat change.
+    if (scheduledEffect || action === 'cycle_finish') return result;
     assertCurrent();
     if (claiming && result !== null && result?.controlVersion !== permittedVersion) {
       permittedVersion = undefined;
@@ -461,8 +469,39 @@ export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycl
   return true;
 }
 
+// Catalog proposals live in their own queue. The ERP selects the next eligible
+// proposal and commits or defers it under this run lease, never a document job.
+async function runCatalogStep({ request, signal, cycle, reportRetry }) {
+  if (!cycle) return { processed: false, cycle: null };
+  const { runId, leaseToken, controlVersion } = cycle.lease;
+  if (!serviceUuid.test(runId) || !serviceUuid.test(leaseToken) ||
+      !Number.isSafeInteger(controlVersion) || controlVersion < 0 ||
+      !['scheduled', 'manual'].includes(cycle.trigger) ||
+      !Number.isSafeInteger(cycle.remaining) || cycle.remaining < 1 || cycle.remaining > 100) {
+    reportRetry(new ConnectionError('dms_four_worker_claim_invalid'));
+    return { processed: undefined, cycle: null };
+  }
+  const lease = { runId, leaseToken, controlVersion };
+  let processed;
+  try {
+    const result = await request('catalog_tick', lease, 360_000);
+    if (!['published', 'held', 'deferred', 'idle'].includes(result?.status)) {
+      throw new ConnectionError('dms_four_worker_response_invalid');
+    }
+    processed = result.status !== 'idle';
+  } catch (error) {
+    reportRetry(error);
+  }
+  if (signal.aborted) return { processed, cycle: null };
+  if (processed && --cycle.remaining > 0) return { processed, cycle };
+  // Never repeat an uncertain publication. Reconciliation belongs to the ERP.
+  await request('cycle_finish', { ...lease, success: processed !== undefined }).catch(reportRetry);
+  return { processed, cycle: null };
+}
+
 export async function runDmsFourQueueStep({ request, signal, intake, cycle, agent, env, reportRetry }) {
   if (signal.aborted) return { processed: undefined, cycle: null };
+  if (agent === 'catalog') return runCatalogStep({ request, signal, cycle, reportRetry });
   // Machine Review only asks the ERP to evaluate the scheduled lease. The
   // ERP emergency stop and native standing policy decide whether it may file.
   const canFile = agent === 'review' && cycle?.trigger === 'scheduled' &&

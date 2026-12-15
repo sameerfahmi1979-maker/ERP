@@ -326,7 +326,7 @@ const protectedBulkRoles = new Set([
   "system_admin", "group_admin", "company_admin", "branch_admin", "ai_manager",
   "test_role", "employee_self_service", "read_only_user",
   "algt_dms_sharepoint_pilot", "dms_icadii_saved_eid_verifier",
-  "dms_four_pilot_intake", "dms_four_pilot_ai_fill", "dms_four_pilot_review",
+  "dms_four_pilot_intake", "dms_four_pilot_ai_fill", "dms_four_pilot_catalog", "dms_four_pilot_review",
   "dms_four_pilot_lifecycle", "icad_ii_payroll_recovery",
 ]);
 

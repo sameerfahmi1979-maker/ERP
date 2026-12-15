@@ -42,7 +42,7 @@ function render(auth, intakeScope = 'hr_root') {
 test('Railway machine workers retain the principal and signing token without login credentials', () => {
   const services = render('machine-v1');
   assert.deepEqual(Array.from(services, env => env.AGENT_MODE),
-    ['dms_intake', 'dms_ai_fill', 'dms_review', 'dms_lifecycle']);
+    ['dms_intake', 'dms_ai_fill', 'dms_catalog', 'dms_review', 'dms_lifecycle']);
   for (const env of services) {
     assert.equal(env.DMS_FOUR_WORKER_AUTH, 'machine-v1');
     assert.equal(env.DMS_FOUR_WORKER_AUTH_USER_ID, preserved);
@@ -53,6 +53,8 @@ test('Railway machine workers retain the principal and signing token without log
     assert.equal(env.DMS_FOUR_INTAKE_SCOPE, intake ? 'hr_root' : undefined);
     assert.equal(env.DMS_FOUR_INTAKE_SOURCE_KEY, intake ? preserved : undefined);
     assert.equal(env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256, intake ? preserved : undefined);
+    assert.equal(env.GRAPH_CLIENT_SECRET, intake ? preserved : undefined);
+    assert.equal(env.DMS_FOUR_WORKER_STORAGE_ORIGIN, intake ? preserved : undefined);
   }
 });
 

@@ -52,8 +52,7 @@ const fill = migration("20261203112100_dms_four_fenced_native_fill");
     create function erp_private.f07_intake_source(bigint) returns jsonb language sql as $$select '{}'::jsonb$$;
     create function erp_private.dms_r3_replay_type(text,timestamptz) returns bigint language sql as $$select null::bigint$$;
     create function public.dms_reset_intake_retry(bigint,uuid,timestamptz,jsonb,jsonb) returns jsonb language sql as $$select jsonb_build_object('outcome','reset','operation',$2)$$;
-    create function erp_private.dms_r3_enqueue_catalog_replay(p_company bigint,p_branch bigint)
-      returns void language plpgsql as $$BEGIN RETURN; END$$;
+    ${registered.slice(registered.indexOf("CREATE FUNCTION erp_private.dms_r3_enqueue_catalog_replay"),registered.indexOf("REVOKE ALL ON FUNCTION erp_private.dms_r3_enqueue_catalog_replay"))}
     create function erp_private.dms_pipeline_current_job(j erp_private.dms_pipeline_jobs,c erp_private.dms_pipeline_cases,s dms_upload_sessions)
       returns boolean language plpgsql as $$BEGIN
       return exists(select from erp_private.dms_r3_catalog_replays x where x.job_id=j.id
@@ -125,5 +124,73 @@ const fill = migration("20261203112100_dms_four_fenced_native_fill");
     assert.equal(await start(1),null);
     assert.equal(await scalar("(select result_id from erp_private.dms_pipeline_cases where id=1)"),null);
     console.log("Retained recovery, scope, settlements, authorization, withdrawal, stale CAS, idempotency passed");
+    await db.exec(`
+      create function erp_private.dms_r4_profile_state(bigint) returns text language sql as
+        $$select coalesce(current_setting('test.profile',true),'schema_only')$$;
+      create table erp_private.dms_catalog_submissions(case_id bigint,result_id bigint,decision text,review_until timestamptz);
+      -- Native service authority and external evidence are stand-ins in this isolated fixture.
+      update erp_private.dms_machine_dispatches set settled_at=now() where settled_at is null;
+      update dms_ai_extraction_results set suggested_document_type_id=id,
+        raw_response_json='{"dmsFourFill":{"profileRevision":"old"}}',created_at=clock_timestamp() where id in (3,7);
+      update erp_private.dms_pipeline_cases set result_id=id,profile_revision='old',profile_managed=true,
+        policy_revision='policy' where id in (3,7);
+      update erp_private.dms_pipeline_jobs set status='completed',outcome='filled' where id in (3,7);
+      insert into erp_private.dms_pipeline_jobs(case_id,company_id,branch_id,stage_key,revision_id,status,fence,receipt)
+        values(3,1,1,'review',3,'pending',3,'{"original":true}'),(3,1,1,'lifecycle',3,'retry',2,'{}'),
+          (7,1,1,'review',7,'blocked',4,'{"held":true}'),(7,1,1,'lifecycle',7,'completed',5,'{}');
+      insert into erp_private.dms_catalog_submissions values(3,3,null,now()+interval '10 minutes'),(7,7,null,now()+interval '10 minutes');
+    `);
+    await db.exec(migration("20261215091300_dms_qualified_catalog_replay"));
+    const publish = (id, replay) => db.exec(`insert into erp_private.dms_catalog_publications
+      (result_id,case_id,company_id,branch_id,intake_id,source_hash,type_id,profile_revision,replay,created_at)
+      values(${id},${id},1,1,${id},repeat('a',64),${id},'active',${replay},clock_timestamp())`);
+    const changed = "erp_private.dms_r4_enqueue_definition(1,1,null)";
+    const count = id => scalar(`(select count(*)::int from erp_private.dms_r3_catalog_replays where case_id=${id})`);
+    assert.equal(await scalar(changed),false); // both catalog decisions still leased
+    await publish(4,false);
+    assert.equal(await count(4),0); // tags only, filed
+    await assert.rejects(publish(4,true), /Catalog replay evidence changed/);
+    await db.exec("update erp_private.dms_pipeline_jobs set effect_pending=true where case_id=3 and stage_key='review'");
+    await assert.rejects(publish(3,true), /Catalog replay evidence changed/);
+    assert.equal(await scalar("(select status from erp_private.dms_pipeline_jobs where case_id=3 and stage_key='lifecycle')"),"retry");
+    await db.exec("update erp_private.dms_pipeline_jobs set effect_pending=false where case_id=3 and stage_key='review'");
+    await db.exec("set test.profile='stale'");
+    await assert.rejects(publish(3,true), /Catalog replay evidence changed/);
+    await db.exec("set test.profile='schema_only'");
+    await publish(3,true);
+    assert.equal(await count(3),1);
+    assert.equal(await scalar("(select count(*)::int from erp_private.dms_pipeline_jobs where case_id=3 and status='superseded')"),2);
+    assert.equal(await scalar("(select fence=3 and receipt->>'original'='true' from erp_private.dms_pipeline_jobs where case_id=3 and stage_key='review')"),true);
+    await db.exec("update erp_private.dms_catalog_submissions set decision='published' where case_id=3");
+    assert.deepEqual(await start(3),{state:"uploaded"});
+    assert.equal(await start(3),null);
+    assert.equal(await scalar("(select original_hash=repeat('a',64) and intake_id=3 from erp_private.dms_pipeline_cases where id=3)"),true);
+    await db.exec(`
+      update erp_private.dms_catalog_submissions set review_until=now() where case_id=7;
+      update erp_private.dms_machine_dispatches set settled_at=null where operation_id=(select operation_id from erp_private.dms_pipeline_jobs where id=5);
+    `);
+    assert.equal(await scalar(changed),false); // separate operation for same hash
+    await db.exec(`
+      update erp_private.dms_machine_dispatches set settled_at=now() where settled_at is null;
+      update erp_private.dms_pipeline_jobs set status='processing',lease_until=now()+interval '1 minute' where case_id=7 and stage_key='review';
+    `);
+    assert.equal(await scalar(changed),false);
+    await db.exec(`
+      update erp_private.dms_pipeline_jobs set status='blocked',lease_until=null where case_id=7 and stage_key='review';
+      create or replace function erp_private.dms_four_fill_profile_revision(bigint) returns text language sql as $$select 'old'::text$$;
+    `);
+    assert.equal(await scalar(changed),false); // unchanged
+    await db.exec("create or replace function erp_private.dms_four_fill_profile_revision(bigint) returns text language sql as $$select 'active'::text$$");
+    assert.equal(await scalar("erp_private.dms_r4_enqueue_definition(1,2,null)"),false);
+    assert.equal(await scalar(enqueue),true);
+    assert.equal(await count(7),1);
+    assert.equal(await scalar(changed),false);
+    await db.exec("create or replace function erp_private.dms_four_fill_profile_revision(bigint) returns text language sql as $$select 'edited'::text$$");
+    assert.equal(await start(7),null); // stale CAS
+    await db.exec("create or replace function erp_private.dms_four_fill_profile_revision(bigint) returns text language sql as $$select 'active'::text$$");
+    assert.deepEqual(await start(7),{state:"uploaded"});
+    assert.equal(await start(7),null);
+    assert.equal(await count(7),1);
+    console.log("Qualified publication, rollback, same-hash holds, changed pins, preserved receipts and native reset passed");
   } finally { await db.close(); }
 })().catch(e=>{ console.error(e.message,e.where,e.detail,e.position,e.internalQuery);process.exitCode=1; });

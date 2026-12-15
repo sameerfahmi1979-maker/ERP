@@ -115,7 +115,55 @@ function definition([code, labelEn, labelAr, group, fieldType = "text", english 
   };
 }
 
-const definitions = terms.map(definition);
+// Build reusable meanings from neutral atoms only. A source can select a
+// combination but cannot supply the spelling, operations, policy or aliases.
+// Qualification is independent of recognition. These are never v1 terms.
+export const catalogActivities = [
+  { code: "inspection", en: "Inspection", ar: "الفحص" },
+  { code: "maintenance", en: "Maintenance", ar: "الصيانة" },
+  { code: "delivery", en: "Delivery", ar: "التوصيل" },
+  { code: "shipment", en: "Shipment", ar: "الشحنة" },
+  { code: "dispatch", en: "Dispatch", ar: "الإرسال" },
+  { code: "audit", en: "Audit", ar: "التدقيق" },
+  { code: "collection", en: "Collection", ar: "الجمع" },
+  { code: "repair", en: "Repair", ar: "الإصلاح" },
+  { code: "disposal", en: "Disposal", ar: "التخلص" },
+  { code: "transfer", en: "Transfer", ar: "النقل" },
+  { code: "acceptance", en: "Acceptance", ar: "القبول" },
+  { code: "testing", en: "Testing", ar: "الاختبار" },
+] as const;
+
+const roles = [
+  ["number", "Number", "رقم", "References", "text"],
+  ["date", "Date", "تاريخ", "Dates", "date"],
+  ["location", "Location", "موقع", "Details", "text"],
+  ["result", "Result", "نتيجة", "Details", "text"],
+  ["status", "Status", "حالة", "Details", "text"],
+  ["fee", "Fee", "رسوم", "Financial", "currency"],
+] as const;
+
+const composed = catalogActivities.flatMap(activity =>
+  roles.map(([role, en, ar, group, kind]) => {
+    const code = activity.code + "_" + role;
+    const aliases = role === "number" ? [activity.en + " No"]
+      : role === "date" ? ["Date of " + activity.en] : [];
+    const field = definition([code, activity.en + " " + en, ar + " " + activity.ar, group, kind, aliases]);
+    return {
+      ...field,
+      policy: {
+        revision: "composed/1", activity: activity.code, role,
+        applicability: "matching_printed_label", requirement: "optional",
+        evidenceLocation: "same_page_adjacent", dateMeaning: role === "date" ? activity.code : null,
+        sensitivity: "inherit_document", tagPolicy: "never_from_value",
+      },
+    };
+  }));
+type FieldDefinition = ReturnType<typeof definition> & { policy?: (typeof composed)[number]["policy"] };
+const definitions: FieldDefinition[] = [...terms.map(definition), ...composed];
+
+export function isComposedCatalogField(code: string): boolean {
+  return byCode.get(code)?.policy?.revision === "composed/1";
+}
 
 type Definition = (typeof definitions)[number];
 const byCode = new Map(definitions.map(d => [d.code, d]));
@@ -181,7 +229,14 @@ export function readPrintedRoles(sourceText: string) {
       const pair = /^([^:：#\t]{1,120}?)(?:\s*[:：#]\s*|\t+| {2,})(.*)$/u.exec(line.trim());
       if (!pair) continue;
       const term = printedDefinition(pair[1]);
-      if (!term) continue;
+      if (!term) {
+        // A contradictory translation elsewhere cannot be silently ignored.
+        for (const part of key(pair[1]).split(/\s*[/|]\s*/u)) {
+          const disputed = byLabel.get(part);
+          if (disputed) seen.set(disputed.code, null);
+        }
+        continue;
+      }
       const raw = pair[2].trim() || lines[i + 1]?.trim();
       if (!raw) continue;
       const evidence = comparisonValue(term, raw);

@@ -3,7 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 import test from 'node:test';
 import {
   createDmsFourMachineIntakeClient, createDmsFourWorkerClient, dmsFourModes, readDmsFourWorkerConfig, runDmsFourWorker,
-  runDmsFourQueueStep,
+  createDmsFourWorkerControl, runDmsFourQueueStep,
 } from './dms-four-worker.mjs';
 
 const env = {
@@ -110,8 +110,160 @@ test('all stages sign the exact UTF-8 body and use a new nonce for every send wi
     await request(action, details);
     assert.deepEqual(JSON.parse(requests.at(-1).init.body), { ...details, ...config.identity, action });
   }
-  assert.equal(requests.length, 8);
+  assert.equal(requests.length, 10);
   assert.equal(new Set(requests.map(request => verifyRequest(request, earliest))).size, requests.length);
+});
+
+const catalogLease = {
+  runId: '12345678-1234-4321-8000-000000000002', leaseToken: '12345678-1234-4321-8000-000000000003',
+  controlVersion: 7,
+};
+
+function catalogFixture(reply, remaining = 1) {
+  const controller = new AbortController();
+  const actions = [];
+  const errors = [];
+  const context = {
+    env, agent: 'catalog', signal: controller.signal, reportRetry: error => errors.push(error),
+    cycle: { lease: catalogLease, trigger: 'scheduled', remaining },
+    request: async (action, fields, timeout) => {
+      actions.push([action, fields, timeout]);
+      return reply(action, controller);
+    },
+  };
+  return { actions, errors, context };
+}
+
+test('Catalog Manager uses only its signed schedule protocol and cannot dispatch a document action', async () => {
+  assert.throws(() => readDmsFourWorkerConfig({ ...env, ...oldCredentials, DMS_FOUR_WORKER_AUTH: undefined },
+    'dms_catalog'), /auth_invalid/);
+  const calls = [];
+  const client = mode => createDmsFourWorkerClient(readDmsFourWorkerConfig(env, mode), {
+    signal: new AbortController().signal, getAccessToken: noLogin,
+    fetcher: async (url, init) => { calls.push({ url, init }); return ok({ status: 'published' }); },
+  });
+  const request = client('dms_catalog');
+  for (const action of ['claim', 'execute', 'complete', 'service_file', 'scan_claim', 'intake_admit']) {
+    await assert.rejects(request(action, catalogLease), /binding_refused/);
+  }
+  for (const mode of ['dms_ai_fill', 'dms_review', 'dms_lifecycle']) {
+    await assert.rejects(client(mode)('catalog_tick', catalogLease), /binding_refused/);
+  }
+  assert.equal(calls.length, 0);
+  await request('catalog_tick', { ...catalogLease, agent: 'ai_fill', branchId: 111 });
+  verifyRequest(calls[0], 0);
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    ...catalogLease, agent: 'catalog', companyId: 12, branchId: 34, serviceId: 'test-service',
+    buildRevision: 'test-build', action: 'catalog_tick',
+  });
+});
+
+test('Catalog Manager runs a full signed cycle with its own heartbeat and no ordinary claim', async t => {
+  const controller = new AbortController();
+  const calls = [];
+  const reports = [];
+  const deadline = setTimeout(() => controller.abort(), 3000);
+  t.after(() => clearTimeout(deadline));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, init });
+    switch (JSON.parse(init.body).action) {
+      case 'heartbeat':
+        return ok({ workerBound: true, workerBuild: 'test-build', revision: 7, acknowledgedRevision: 7,
+          enabled: true, paused: false, mode: 'recommend' });
+      case 'cycle_claim':
+        return ok({ ...catalogLease, trigger: 'scheduled', batchLimit: 1 });
+      case 'catalog_tick':
+        return ok({ status: 'published' });
+      case 'cycle_finish':
+        controller.abort();
+        return ok({ status: 'completed' });
+      default:
+        controller.abort();
+        return new Response(null, { status: 403 });
+    }
+  });
+  await runDmsFourWorker({ mode: 'dms_catalog', env, signal: controller.signal,
+    report: (...args) => reports.push(args) });
+  assert.deepEqual(reports, []);
+  const identity = readDmsFourWorkerConfig(env, 'dms_catalog').identity;
+  assert.deepEqual(calls.map(call => {
+    verifyRequest(call, 0);
+    return JSON.parse(call.init.body);
+  }), [
+    { ...identity, action: 'heartbeat' },
+    { ...identity, action: 'cycle_claim' },
+    { ...identity, action: 'heartbeat' },
+    { ...identity, action: 'catalog_tick', ...catalogLease },
+    { ...identity, action: 'cycle_finish', ...catalogLease, success: true },
+  ]);
+});
+
+test('Catalog Manager waits for an active cycle and drains only its bounded proposal batch', async () => {
+  const statuses = ['held', 'deferred', 'published'];
+  const { actions, context, errors } = catalogFixture(action =>
+    action === 'catalog_tick' ? { status: statuses.shift() } : { status: 'completed' }, 3);
+  assert.deepEqual(await runDmsFourQueueStep({ ...context, cycle: null }), { processed: false, cycle: null });
+  assert.equal(actions.length, 0);
+  for (const left of [2, 1, 0]) {
+    const result = await runDmsFourQueueStep(context);
+    assert.equal(result.processed, true);
+    assert.equal(result.cycle?.remaining ?? 0, left);
+    context.cycle = result.cycle;
+  }
+  assert.deepEqual(actions, [
+    ...Array(3).fill(['catalog_tick', catalogLease, 360_000]),
+    ['cycle_finish', { ...catalogLease, success: true }, undefined],
+  ]);
+  assert.deepEqual(errors, []);
+});
+
+test('Catalog Manager stops on idle, lost results, unknown responses and shutdown without replay', async () => {
+  for (const [status, processed] of [['idle', false], ['lost', undefined], ['filed', undefined]]) {
+    const { actions, context, errors } = catalogFixture(action => {
+      if (action === 'catalog_tick' && status === 'lost') throw new Error('reply lost');
+      return { status };
+    }, 5);
+    context.cycle.trigger = 'manual';
+    assert.deepEqual(await runDmsFourQueueStep(context), { processed, cycle: null });
+    assert.deepEqual(actions, [
+      ['catalog_tick', catalogLease, 360_000],
+      ['cycle_finish', { ...catalogLease, success: status === 'idle' }, undefined],
+    ]);
+    assert.equal(errors.length, status === 'idle' ? 0 : 1);
+  }
+  const stopped = catalogFixture((_action, controller) => {
+    controller.abort();
+    return { status: 'published' };
+  }, 5);
+  assert.equal((await runDmsFourQueueStep(stopped.context)).cycle, null);
+  assert.deepEqual(stopped.actions, [['catalog_tick', catalogLease, 360_000]]);
+});
+
+test('Catalog Manager refuses invalid leases and rechecks pause before a catalog effect', async () => {
+  for (const invalid of [{ remaining: 101 }, { trigger: 'unknown' },
+    { lease: { ...catalogLease, leaseToken: '' } }]) {
+    const fixture = catalogFixture(() => assert.fail());
+    Object.assign(fixture.context.cycle, invalid);
+    assert.equal((await runDmsFourQueueStep(fixture.context)).cycle, null);
+    assert.deepEqual(fixture.actions, []);
+    assert.match(fixture.errors[0].message, /claim_invalid/);
+  }
+  const actions = [];
+  const control = createDmsFourWorkerControl(async action => {
+    actions.push(action);
+    return {
+      enabled: true, paused: actions.length > 1, mode: 'recommend', revision: 7, acknowledgedRevision: 7,
+      workerBound: true, workerBuild: 'test-build',
+    };
+  }, 'test-build');
+  await control.heartbeat();
+  assert.equal(await control.begin(), 7);
+  const fixture = catalogFixture(() => assert.fail());
+  await runDmsFourQueueStep({ ...fixture.context, request: control.request });
+  control.end();
+  assert.equal(await control.begin(), undefined);
+  assert.deepEqual(actions, ['heartbeat', 'heartbeat']);
+  assert.match(fixture.errors[0].message, /claim_superseded/);
 });
 
 test('Intake reads use the signed worker transport and retain the dedicated signed upload method', async () => {

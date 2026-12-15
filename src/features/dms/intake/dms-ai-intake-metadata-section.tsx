@@ -8,7 +8,7 @@ import { DmsAiIntakeFieldRow } from "./dms-ai-intake-field-row";
 import { DmsAiIntakeZeroDefinitionsNotice } from "./dms-ai-intake-zero-definitions-notice";
 import { getMetadataDefinitionsForType } from "@/server/actions/dms/document-metadata-values";
 import type { DmsMetadataDefinitionRow } from "@/server/actions/dms/document-metadata-values";
-import { groupMetadataDefinitionsByFieldGroup, parseMetadataOptions } from "@/lib/dms/metadata/metadata-definition-shared";
+import { groupMetadataDefinitionsByFieldGroup, metadataDisplayLabel, parseMetadataOptions } from "@/lib/dms/metadata/metadata-definition-shared";
 import { Loader2 } from "lucide-react";
 
 interface MetadataValue {
@@ -226,9 +226,7 @@ export function DmsAiIntakeMetadataSection({
             const confEntry = fieldConfidenceJson?.[def.field_code] as FieldConfidenceEntry | undefined;
             const currentValue = resolveIntakeMetadataValue(def.field_type, values[def.id], aiValue)?.rawValue ?? "";
             const reviewWarning = buildReviewWarning(def, currentValue, confEntry);
-            const label = def.field_label_ar
-              ? `${def.field_label_en} / ${def.field_label_ar}`
-              : def.field_label_en;
+            const label = metadataDisplayLabel(def);
 
             return (
               <div key={def.id} className="space-y-1">

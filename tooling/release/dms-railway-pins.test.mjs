@@ -16,16 +16,16 @@ function pin(packet) {
   return packet;
 }
 
-function fixture() {
+function fixture(stages = roles) {
   const files = [...applicationFiles].reverse().map(name => ({ name, sha256: hash('fixture:' + name) }));
   const sourceCommit = 'a'.repeat(40);
   const intakeArtifactSha256 = hash(files.map(f => f.name).sort().map(name => hash('fixture:' + name) + '  ' + name + '\n').join(''));
   const review = {
     sourceCommit, projectId: id(1), environmentId: id(2), registryHost: 'fixture.railway-registry.com',
-    intakeScope: 'pilot', intakeArtifactSha256, services: Object.fromEntries(roles.map((role, i) => [role, id(10 + i)])), files,
+    intakeScope: 'pilot', intakeArtifactSha256, services: Object.fromEntries(stages.map((role, i) => [role, id(10 + i)])), files,
   };
   function snapshot(phase, capturedAt, startedAt, bootBase) {
-    return { phase, capturedAt, rows: roles.map((role, i) => {
+    return { phase, capturedAt, rows: stages.map((role, i) => {
       const serviceId = review.services[role];
       const manifestDigest = 'sha256:' + hash('manifest:' + role);
       return {
@@ -95,6 +95,51 @@ test('HR root needs a separate scope pin and never emits folder IDs or credentia
   }
   assert.equal(intake.env.DMS_FOUR_INTAKE_SOURCE_KEY, undefined);
   assert.equal(JSON.parse(intake.env.DMS_FOUR_WORKER_RELEASE_MANIFEST).intakeScopeSha256, input.hrRootScopeSha256);
+});
+
+const catalogRoles = ['intake', 'ai_fill', 'catalog', 'review', 'lifecycle'];
+
+function catalogFixture() {
+  const input = fixture(catalogRoles);
+  input.review.intakeScope = 'hr_root';
+  input.review.intakeScopeSha256 = input.hrRootScopeSha256 = hash('restricted scope');
+  return pin(input);
+}
+
+test('five-service reviews bind a separate machine-only Catalog Manager to the sealed image', () => {
+  const { review, sealed, current, reviewSha256, sealedSha256, currentSha256, hrRootScopeSha256 } = catalogFixture();
+  const packet = JSON.stringify({ review, sealed, current });
+  const args = ['--require-catalog', reviewSha256, sealedSha256, currentSha256, hrRootScopeSha256];
+  const result = validateRailwayPacket(packet, args, now);
+  assert.deepEqual(Object.keys(result), catalogRoles);
+  assert.deepEqual(validateRailwayPacket(packet, args.slice(1), now), result);
+  const { serviceId, env } = result.catalog;
+  assert.equal(serviceId, review.services.catalog);
+  assert.equal(env.AGENT_MODE, 'dms_catalog');
+  assert.equal(env.DMS_FOUR_WORKER_AUTH, 'machine-v1');
+  assert.equal(env.DMS_FOUR_WORKER_BUILD_REVISION, review.sourceCommit);
+  assert.equal(env.DMS_FOUR_WORKER_IMAGE, sealed.rows.find(row => row.role === 'catalog').workerImage);
+  assert.equal(env.DMS_FOUR_INTAKE_SCOPE, undefined);
+  assert.equal(env.DMS_FOUR_WORKER_TOKEN, undefined);
+  for (const role of roles) assert.equal(result[role].env.DMS_FOUR_WORKER_AUTH, undefined);
+});
+
+test('catalog release cannot substitute historical evidence, a pilot or another service', () => {
+  const { review, sealed, current, reviewSha256, sealedSha256, currentSha256 } = fixture();
+  assert.throws(() => validateRailwayPacket(JSON.stringify({ review, sealed, current }),
+    ['--require-catalog', reviewSha256, sealedSha256, currentSha256], now), /missing catalog service/);
+  assert.throws(() => validateRailwayPins(fixture(catalogRoles), now), /catalog requires HR root/);
+  for (const mutate of [
+    p => { p.review.services.catalog = p.review.services.review; },
+    p => { p.current.rows = p.current.rows.filter(row => row.role !== 'catalog'); },
+    p => { p.sealed.rows = p.sealed.rows.filter(row => row.role !== 'catalog'); },
+    p => { p.current.rows.find(row => row.role === 'catalog').serviceId = p.review.services.ai_fill; },
+    p => { p.current.rows.find(row => row.role === 'catalog').configDigest = 'sha256:' + hash('replacement'); },
+  ]) {
+    const input = catalogFixture();
+    mutate(input);
+    assert.throws(() => validateRailwayPins(pin(input), now), /Railway evidence rejected/);
+  }
 });
 
 test('no re-use of evidence without independent pins and no duplicate JSON keys', () => {

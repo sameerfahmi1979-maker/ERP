@@ -83,11 +83,9 @@ function matchesSource(item, scope) {
 }
 
 function toRow(item, scope) {
-  const id = item?.id;
-  requireThat(typeof id==='string' && itemId.test(id), 'source_item_invalid');
+  const id = item.id;
   const row = { id:digest(id),parent:null,kind:'deleted',version:null,name:null,bytes:0 };
   const p = item.parentReference ?? {};
-  requireThat(matchesSource(item, scope), 'source_item_scope_mismatch');
   if (item.deleted) return row;
   if (id!==scope.root) {
     requireThat(typeof p.id === 'string' && itemId.test(p.id), 'source_parent_invalid');
@@ -149,18 +147,20 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now,
     return boundedJson(response,limit);
   }
   async function getToken(s,signal,assertCurrent) {
-    if(cached && cached.until>now()) return cached.value;
+    if(cached && cached.tenant===s.tenant && cached.client===s.client && cached.until>now()) return cached.value;
     const body=new URLSearchParams({grant_type:'client_credentials',scope:graphOrigin+'/.default',client_id:s.client,client_secret:env.GRAPH_CLIENT_SECRET});
     const v=await fetchJson('https://login.microsoftonline.com/'+s.tenant+'/oauth2/v2.0/token',
       {method:'POST',body,signal},'entra',128000,assertCurrent);
     let claims;
     try { claims=JSON.parse(Buffer.from(v.access_token.split('.')[1],'base64url').toString('utf8')); }
     catch { throw new ObservationError('graph_identity_mismatch'); }
-    requireThat(v.token_type?.toLowerCase()==='bearer' && claims.tid===s.tenant && (claims.appid||claims.azp)===s.client &&
+    requireThat(typeof v.token_type==='string' && v.token_type.toLowerCase()==='bearer' &&
+      claims?.tid===s.tenant && (claims.appid??claims.azp)===s.client &&
+      (claims.azp==null || claims.azp===s.client) && claims.scp==null &&
       [graphOrigin,'00000003-0000-0000-c000-000000000000'].includes(claims.aud) &&
       Array.isArray(claims.roles) && claims.roles.length===1 && claims.roles[0]==='Files.SelectedOperations.Selected' &&
       Number.isFinite(v.expires_in) && v.expires_in>60,'graph_identity_mismatch');
-    cached={value:v.access_token,until:now()+Math.min(v.expires_in-60,3000)*1000};
+    cached={tenant:s.tenant,client:s.client,value:v.access_token,until:now()+Math.min(v.expires_in-60,3000)*1000};
     return cached.value;
   }
   return {
@@ -188,13 +188,20 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now,
       const cursor=scopedCursor(terminal ? final : next,s,terminal);
       // An unchanged terminal cursor is valid on an idle poll. A next page must advance.
       requireThat(terminal || cursor!==s.cursor,'invalid_graph_page');
+      // Check every supplied identity, including superseded rows. Only the
+      // final occurrence describes the metadata to publish for that item.
       const latest=new Map();
       for(const item of page.value) {
+        requireThat(typeof item?.id==='string' && itemId.test(item.id), 'source_item_invalid');
+        requireThat(matchesSource(item,s), 'source_item_scope_mismatch');
+        latest.set(item.id,item);
+      }
+      const items=Array.from(latest.values(),item=>{
         const row=toRow(item,s);
         if (openingCandidate && row.kind==='file') row.supported=openingCandidate(item,s.root)===true;
-        latest.set(row.id,row);
-      }
-      return {cursor,terminal,items:[...latest.values()]};
+        return row;
+      });
+      return {cursor,terminal,items};
     }
   };
 }

@@ -200,7 +200,7 @@ async function run() {
       assert.equal(await scalar('SELECT bool_and(control_version=1 AND NOT paused) FROM erp_private.dms_pipeline_agent_controls'),true);
       await db.exec('ROLLBACK');
     }
-    await db.exec(finish);
+    await db.exec('BEGIN;'+finish);
     assert.equal(await scalar('SELECT last_gate FROM erp_private.dms_continuous_rollouts'),'continuous');
     assert.equal(await scalar(`SELECT mode='continuous' AND valid_until='infinity' AND versions ? pg_temp.h('two')
       AND excluded_pairs ? (pg_temp.h('control')||pg_temp.h('c:v1')) FROM erp_private.dms_r3_batches WHERE revoked_at IS NULL`),true);
@@ -210,6 +210,8 @@ async function run() {
       FROM erp_private.dms_pipeline_source_checkpoints`),true);
     assert.equal(await scalar('SELECT erp_private.dms_rollout_tick(batch_id) FROM erp_private.dms_continuous_rollouts'),'continuous');
     assert.equal(await scalar('SELECT count(*)::int FROM public.audit_log'),1);
+    await db.exec('ROLLBACK');
+    await require('./dms-rollout-readiness.fixture.cjs')({ db, sql, scalar, finish });
     console.log('Continuous gate, atomic rollback, permissions and replay passed');
   } finally { await db.close(); }
 }

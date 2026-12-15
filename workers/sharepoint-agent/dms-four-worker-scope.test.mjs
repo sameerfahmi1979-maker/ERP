@@ -31,7 +31,7 @@ const actorToken = 'synthetic.actor.token';
 const getAccessToken = async () => actorToken;
 const success = data => Response.json({ success: true, data });
 
-test('all four worker modes assert their own stage, company, branch, service and build on each request', async () => {
+test('all four legacy modes assert their own stage, company, branch, service and build on each request', async () => {
   for (const [mode, agent] of [
     ['dms_intake', 'intake'],
     ['dms_ai_fill', 'ai_fill'],
@@ -355,6 +355,7 @@ test('Railway refuses a manifest from another commit, image, artifact or Intake 
 
 function livePlanFixture(mode, scope = 'pilot') {
   const release = releaseFixture(scope);
+  if (mode === 'dms_catalog') release.DMS_FOUR_WORKER_AUTH = 'machine-v1';
   const plan = renderWorkerPlan(release);
   const { env: pins } = plan.find(worker => worker.env.AGENT_MODE === mode);
   return {
@@ -432,7 +433,7 @@ function installedWorkerConfig(directory) {
   });
 }
 
-test('all four direct Git workers enforce the same installed 25-file hash and retain Intake-only scope', t => {
+test('all five direct Git workers enforce the same installed 25-file hash and retain Intake-only scope', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dms-railway-git-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const names = readFileSync(new URL('./Dockerfile', import.meta.url), 'utf8')
@@ -445,8 +446,8 @@ test('all four direct Git workers enforce the same installed 25-file hash and re
   for (const name of names) writeFileSync(join(directory, name), name);
   const expected = digest(names);
   const installed = installedWorkerConfig(directory);
-  for (const mode of ['dms_intake', 'dms_ai_fill', 'dms_review', 'dms_lifecycle']) {
-    for (const scope of ['pilot', 'hr_root']) {
+  for (const mode of ['dms_intake', 'dms_ai_fill', 'dms_catalog', 'dms_review', 'dms_lifecycle']) {
+    for (const scope of mode === 'dms_catalog' ? ['hr_root'] : ['pilot', 'hr_root']) {
       const launch = directGitFixture(mode, scope, expected);
       assert.throws(() => readDmsFourWorkerConfig(launch, mode), /artifact_unverified/);
       const { identity } = installed(launch, mode);

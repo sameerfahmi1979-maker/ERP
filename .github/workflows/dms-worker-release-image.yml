@@ -228,7 +228,7 @@ jobs:
           print("tree=" + hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest())
           ' "$intake" >> "$GITHUB_OUTPUT"
           printf 'intake=%s\n' "$intake" >> "$GITHUB_OUTPUT"
-      - name: Prove all four startup paths in both scopes without credentials or network
+      - name: Prove all five startup paths in both scopes without live credentials or network
         env:
           INTAKE_SHA: ${{ steps.build.outputs.intake }}
         run: |
@@ -248,7 +248,7 @@ jobs:
           for (const intakeScope of ['pilot','hr_root']) {
             const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope};
             if (intakeScope === 'hr_root') pins.intakeScopeSha256 = 'd'.repeat(64);
-            for (const mode of ['dms_intake','dms_ai_fill','dms_review','dms_lifecycle']) {
+            for (const mode of ['dms_intake','dms_ai_fill','dms_catalog','dms_review','dms_lifecycle']) {
               const env = {
                 AGENT_MODE:mode, RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555555',
                 RAILWAY_GIT_COMMIT_SHA:sourceCommit, DMS_FOUR_RELEASE_SOURCE_COMMIT:sourceCommit,
@@ -258,11 +258,23 @@ jobs:
                 DMS_FOUR_WORKER_AUTH_USER_ID:'00000000-0000-4000-8000-000000000001',
                 DMS_FOUR_WORKER_TOKEN:'synthetic-value-for-a-networkless-image-probe',
                 DMS_FOUR_WORKER_COMPANY_ID:'12', DMS_FOUR_WORKER_BRANCH_ID:'34',
-                DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only',
+                ...(mode === 'dms_catalog' ? {DMS_FOUR_WORKER_AUTH:'machine-v1'} :
+                  {DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only'}),
                 ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope}),
                 ...(mode === 'dms_intake' && intakeScope === 'hr_root' && {DMS_FOUR_INTAKE_SOURCE_KEY:'fixture_hr'}),
               };
-              assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              const config = readDmsFourWorkerConfig(env,mode);
+              assert.equal(config.identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              if (mode === 'dms_catalog') {
+                assert.equal(config.identity.agent,'catalog');
+                assert.equal(config.auth,'machine-v1');
+                assert.deepEqual(config.credentials,{authUserId:env.DMS_FOUR_WORKER_AUTH_USER_ID});
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_AUTH:undefined,
+                  DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid',DMS_FOUR_WORKER_PASSWORD:'offline-only'},mode),
+                  /dms_four_worker_auth_invalid/);
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_AUTH_USER_ID:undefined},mode),
+                  /dms_four_worker_binding_required/);
+              }
               assert.throws(()=>readDmsFourWorkerConfig({...env,RAILWAY_GIT_COMMIT_SHA:'e'.repeat(40)},mode));
               assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_RELEASE_MANIFEST:undefined},mode));
               if (mode === 'dms_intake') {

@@ -75,4 +75,34 @@ describe("autonomous catalog intelligence", () => {
     expect(await loadCatalogInput(client, example.sourceText, 12,
       { types: catalog, definitionsByType: new Map() })).toBeNull();
   });
+
+  it("reserves deleted and inactive labels without exposing them as choices, and detects stale type reads", async () => {
+    const type = { id: 10, type_code: "OTHER", name_en: "Other", name_ar: null, category_code: "GENERAL" };
+    const data = { types: [type], definitionsByType: new Map() };
+    const active = { is_active: true, deleted_at: null };
+    const rows: Record<string, unknown[]> = {
+      dms_document_categories: [
+        { ...active, id: 20, category_code: "GENERAL", name_en: "General", name_ar: null },
+        { ...active, id: 21, category_code: "OPS", name_en: "Project", name_ar: null, is_active: false },
+      ],
+      dms_document_types: [
+        { ...active, ...type },
+        { ...active, ...catalog[0], deleted_at: "2026-01-01" },
+      ],
+    };
+    const client = { from: (table: string) => ({
+      select: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      range: async () => ({ data: rows[table], count: rows[table].length, error: null }),
+    }) } as unknown as SupabaseClient;
+    const snapshot = await loadCatalogInput(client, example.sourceText, null, data);
+    expect(snapshot?.catalog).toEqual([type]);
+    expect(snapshot?.categories).toHaveLength(1);
+    expect(snapshot?.reservedCategories).toHaveLength(1);
+    expect(snapshot?.reservedTypes).toHaveLength(1);
+    expect(snapshot && buildCatalogIntelligence({ ...snapshot, sourceHash })).toBeNull();
+    rows.dms_document_types = [{ ...active, ...type, name_en: "Changed after classification" }];
+    expect(await loadCatalogInput(client, example.sourceText, null, data)).toBeNull();
+    rows.dms_document_types = [];
+    expect(await loadCatalogInput(client, example.sourceText, null, data)).toBeNull();
+  });
 });

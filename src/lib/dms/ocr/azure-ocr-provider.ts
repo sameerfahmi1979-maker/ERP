@@ -6,7 +6,7 @@
  *
  * Security rules (same as the underlying adapter):
  *   - API key resolved from process.env[secretRef] — never stored or logged.
- *   - Raw Azure JSON response never stored — only extracted text is returned.
+ *   - Raw Azure JSON is discarded. Region evidence stays in the protected result.
  *   - OCR text is never logged.
  *
  * Supported file types:
@@ -15,6 +15,7 @@
  * Not supported: DOCX, XLSX — use local extraction (extractFileContent) instead.
  */
 
+import type { OcrPageEvidence } from "./page-evidence";
 import type { IOcrProvider, OcrInput, OcrResult, OcrProviderCode } from "./types";
 import type { AzureDocumentIntelligenceAdapter } from "@/lib/dms/ai/azure-document-intelligence-adapter";
 
@@ -45,7 +46,7 @@ export class AzureOcrProvider implements IOcrProvider {
     return AZURE_SUPPORTED_MIMES.includes(normalized);
   }
 
-  async extractText(input: OcrInput): Promise<OcrResult> {
+  async extractText(input: OcrInput): Promise<OcrResult & { pageEvidence?: OcrPageEvidence[] }> {
     if (!this.isConfigured()) {
       throw new Error("Azure Document Intelligence provider is not configured.");
     }
@@ -69,7 +70,12 @@ export class AzureOcrProvider implements IOcrProvider {
 
     return {
       text,
-      model: "prebuilt-read",
+      model: this.adapter.modelId ?? "prebuilt-read",
+      ...(result.pageEvidence ? {
+        pageEvidence: result.pageEvidence,
+        pageCount: result.pageEvidence.length,
+        pages: result.pageEvidence.map(({ pageNumber, text }) => ({ pageNumber, text })),
+      } : {}),
       sourceKind: "scanned",
       fallbackUsed: false,
       method: "azure-di",

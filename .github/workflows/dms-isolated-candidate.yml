@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/r3-autonomous-dms', 'codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210', 'codex/dms-global-operation-20261210']
+    branches: ['codex/dms-r4-autonomy-15', 'codex/r3-autonomous-dms', 'codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210', 'codex/dms-global-operation-20261210']
 permissions:
   contents: read
 concurrency:
@@ -36,6 +36,29 @@ jobs:
         run: npm install --global npm@10.9.9
       - if: matrix.suite == 'native'
         run: bash scripts/ci/dms-four-native.sh
+      - name: Check Catalog fields and publication in isolated PostgreSQL fixtures
+        if: matrix.suite == 'focus'
+        run: |
+          set -euo pipefail
+          # Keep the test-only database engine outside the application and worker dependency trees.
+          lab=$(mktemp -d "$RUNNER_TEMP/catalog.XXXXXXXX")
+          node - "$lab" <<'NODE'
+          const {writeFileSync} = require('node:fs');
+          const dir = process.argv[2];
+          const version = '0.6.3';
+          const manifest = {private:true, dependencies:{'@electric-sql/pglite':version}};
+          writeFileSync(dir+'/package.json',JSON.stringify(manifest));
+          writeFileSync(dir+'/package-lock.json',JSON.stringify({lockfileVersion:3,packages:{
+            '':manifest,
+            'node_modules/@electric-sql/pglite':{version,
+              resolved:'https://registry.npmjs.org/@electric-sql/pglite/-/pglite-0.6.3.tgz',
+              integrity:'sha512-iTCYXXUbH81ZxLZ2A79/pOSpVfPlP2lzxmWSCKTfvI6C6MoXuouHPl/PJwSPbvdq9YzJX+Vqp0SmsmykrUAYOQ=='}
+          }}));
+          NODE
+          npm ci --prefix "$lab" --ignore-scripts --no-audit --no-fund
+          export NODE_PATH="$lab/node_modules"
+          node supabase/tests/dms-catalog-fields.fixture.cjs
+          node supabase/tests/dms-catalog-qualification.fixture.cjs
       - if: matrix.suite == 'worker'
         run: |
           npm ci --prefix workers/sharepoint-agent --omit=dev --ignore-scripts --no-audit --no-fund
@@ -66,7 +89,7 @@ jobs:
           for (const intakeScope of ['pilot','hr_root']) {
             const pins = {sourceCommit,workerImage,intakeArtifactSha256,intakeScope,
               ...(intakeScope === 'hr_root' ? {intakeScopeSha256:'d'.repeat(64)} : {})};
-            for (const mode of ['dms_intake','dms_ai_fill','dms_review','dms_lifecycle']) {
+            for (const mode of ['dms_intake','dms_ai_fill','dms_catalog','dms_review','dms_lifecycle']) {
               const env = {
                 AGENT_MODE:mode, RAILWAY_SERVICE_ID:'11111111-2222-4666-8444-555555555555',
                 RAILWAY_GIT_COMMIT_SHA:sourceCommit, DMS_FOUR_RELEASE_SOURCE_COMMIT:sourceCommit,
@@ -76,11 +99,23 @@ jobs:
                 DMS_FOUR_WORKER_AUTH_USER_ID:'00000000-0000-4000-8000-000000000001',
                 DMS_FOUR_WORKER_TOKEN:'synthetic-value-for-a-networkless-image-probe',
                 DMS_FOUR_WORKER_COMPANY_ID:'12', DMS_FOUR_WORKER_BRANCH_ID:'34',
-                DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only',
+                ...(mode === 'dms_catalog' ? {DMS_FOUR_WORKER_AUTH:'machine-v1'} :
+                  {DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid', DMS_FOUR_WORKER_PASSWORD:'offline-only'}),
                 ...(mode === 'dms_intake' && {DMS_FOUR_INTAKE_SCOPE:intakeScope,DMS_FOUR_INTAKE_SOURCE_KEY:'source_A'}),
               };
-              assert.equal(readDmsFourWorkerConfig(env,mode).identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
-              const identity = readDmsFourWorkerConfig(env,mode).identity;
+              const config = readDmsFourWorkerConfig(env,mode);
+              assert.equal(config.identity.buildRevision,env.DMS_FOUR_WORKER_BUILD_REVISION);
+              if (mode === 'dms_catalog') {
+                assert.equal(config.identity.agent,'catalog');
+                assert.equal(config.auth,'machine-v1');
+                assert.deepEqual(config.credentials,{authUserId:env.DMS_FOUR_WORKER_AUTH_USER_ID});
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_AUTH:undefined,
+                  DMS_FOUR_WORKER_EMAIL:'offline.fixture@example.invalid',DMS_FOUR_WORKER_PASSWORD:'offline-only'},mode),
+                  /dms_four_worker_auth_invalid/);
+                assert.throws(()=>readDmsFourWorkerConfig({...env,DMS_FOUR_WORKER_AUTH_USER_ID:undefined},mode),
+                  /dms_four_worker_binding_required/);
+              }
+              const identity = config.identity;
               const nativeImage = 'fixture.railway-registry.com/' + env.RAILWAY_SERVICE_ID + '@sha256:' + 'a'.repeat(64);
               const rail = {...env, DMS_FOUR_RELEASE_TRANSPORT:'railway_git',
                 DMS_FOUR_WORKER_IMAGE:nativeImage, DMS_FOUR_WORKER_RELEASE_MANIFEST:JSON.stringify({...pins, workerImage:nativeImage})};

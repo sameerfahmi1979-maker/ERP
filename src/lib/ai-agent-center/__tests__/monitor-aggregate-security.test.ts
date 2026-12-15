@@ -10,6 +10,8 @@ vi.mock("@/lib/supabase/server", () => ({ createClient: async () => ({ rpc }) })
 const confirmedAt = "2026-12-04T08:00:00Z";
 const scope = { companyId: 1, branchId: null };
 const view = "dms.documents.view";
+// Run against both versions of the reader during the rolling upgrade.
+const withCatalog = AGENT_RUNTIME_STAGES.some((stage: string) => stage === "catalog");
 const context: AuthContext = {
   profile: { must_change_password: false } as AuthContext["profile"],
   email: null,
@@ -39,8 +41,8 @@ function workflowSnapshot(companyId = 1, branchId: number | null = null) {
   };
 }
 
-function telemetry() {
-  const runtimes = AGENT_RUNTIME_STAGES.map(stage => ({
+function telemetry(includeCatalog = withCatalog) {
+  const runtimes = AGENT_RUNTIME_STAGES.filter((stage: string) => includeCatalog || stage !== "catalog").map(stage => ({
     stage,
     enabled: null,
     paused: null,
@@ -89,6 +91,7 @@ describe("Agent Center aggregate monitor authorization", () => {
 
     expect(rpc).toHaveBeenNthCalledWith(2, "dms_agent_center_monitor", {
       p_company: 1, p_branch: null, p_search: "", p_outcome: null, p_case: null, p_offset: 0, p_company_only: false, p_activity: true, p_business: true,
+      ...(withCatalog ? { p_catalog: true } : {}),
     });
     expect(result).toMatchObject({
       success: true,
@@ -146,26 +149,32 @@ describe("Agent Center aggregate monitor authorization", () => {
     rpc.mockResolvedValueOnce({ data: null, error: { code: "42501" } });
 
     await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: false, error: "Permission denied" });
+    expect(rpc).toHaveBeenCalledTimes(2);
   });
 
   it("falls back to the verified workflow only when the monitor RPC has not been deployed", async () => {
     const snapshot = workflowSnapshot();
     readResult(snapshot);
+    if (withCatalog) rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
 
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     await expect(readAgentCenterSnapshot(scope)).resolves.toEqual({ success: true, data: snapshot });
-    expect(rpc).toHaveBeenCalledTimes(4);
+    expect(rpc).toHaveBeenCalledTimes(withCatalog ? 5 : 4);
   });
 
   it("falls back to the older scoped monitor without inventing worker completions", async () => {
     readResult(workflowSnapshot());
+    if (withCatalog) rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
     rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
-    readResult(telemetry());
+    readResult(telemetry(false));
     const result = await readAgentCenterSnapshot(scope);
-    expect(rpc.mock.calls[2][1]).not.toHaveProperty("p_business");
-    expect(rpc.mock.calls[2][1]).toHaveProperty("p_activity", true);
+    const args = rpc.mock.calls[withCatalog ? 3 : 2][1];
+    expect(args).not.toHaveProperty("p_business");
+    expect(args).toHaveProperty("p_activity", true);
+    expect(result.success && result.data.monitor?.runtimes.map(row => row.stage))
+      .toEqual(["intake", "ai_fill", "review", "lifecycle"]);
     expect(result.success && result.data.monitor?.business).toBeUndefined();
     expect(result.success && result.data.monitor?.runtimes[0].lastWorkAt).toBeUndefined();
   });
@@ -178,6 +187,25 @@ describe("Agent Center aggregate monitor authorization", () => {
     ...telemetry(), business,
     counts: { ...telemetry().counts, discovered: 100, uploaded: 99, aiFilled: 76, held: 98, duplicates: 1, filed: 1 },
   };
+
+  it.runIf(withCatalog)("preserves legacy business totals only when the new overload is missing", async () => {
+    readResult(workflowSnapshot());
+    rpc.mockResolvedValueOnce({ data: null, error: { code: "PGRST202" } });
+    readResult({ ...telemetry(false), business, counts: measured.counts });
+    const result = await readAgentCenterSnapshot(scope);
+    expect(rpc.mock.calls[2][1]).not.toHaveProperty("p_catalog");
+    expect(rpc.mock.calls[2][1]).toHaveProperty("p_business", true);
+    expect(result.success && result.data.monitor?.business).toEqual(business);
+    expect(result.success && result.data.monitor?.runtimes.map(row => row.stage))
+      .toEqual(["intake", "ai_fill", "review", "lifecycle"]);
+  });
+
+  it.runIf(withCatalog)("rejects a missing worker in a five-worker response without downgrade", async () => {
+    readResult(workflowSnapshot());
+    readResult(telemetry(false));
+    await expect(readAgentCenterSnapshot(scope)).resolves.toMatchObject({ success: false });
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
 
   it("returns scoped document totals independently of overlapping worker holds", async () => {
     readResult(workflowSnapshot());

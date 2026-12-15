@@ -27,6 +27,7 @@ import { aiEndpoint, providerApiVersion } from "@/lib/settings/provider-endpoint
  * - Extracted field values never logged.
  */
 
+import { azurePageEvidence, bindPng, sha256, type OcrPageEvidence, type RasterBinding } from "../ocr/page-evidence";
 import type { AiProviderConfig } from "@/lib/ai/providers/types";
 import type {
   DmsAiInput,
@@ -120,13 +121,13 @@ export class AzureDocumentIntelligenceAdapter implements IDmsAiProvider {
    * Runs Arabic-optimized OCR using Azure Document Intelligence.
    * Used as an alternative/fallback to GPT-4.1 vision for Arabic documents.
    *
-   * Input: base64-encoded file or URL
-   * Returns: DmsAiOutput compatible structure (classification is generic)
+   * A full-page PNG can yield region evidence. Other legacy inputs yield
+   * text only and must never be treated as a verified raster read.
    */
   async analyzeWithAzureOcr(
     fileBase64: string,
     mimeType: string
-  ): Promise<{ success: boolean; text: string; error?: string }> {
+  ): Promise<{ success: boolean; text: string; error?: string; pageEvidence?: OcrPageEvidence[] }> {
     if (!this.isConfigured()) {
       return { success: false, text: "", error: "Azure Document Intelligence is not configured." };
     }
@@ -141,7 +142,20 @@ export class AzureDocumentIntelligenceAdapter implements IDmsAiProvider {
     const apiVersion = providerApiVersion(this.config.apiVersion, AZURE_API_VERSION);
 
     const modelPath = `${endpoint}/documentintelligence/documentModels/${encodeURIComponent(modelId)}`;
-    const analyzeUrl = `${modelPath}:analyze?api-version=${apiVersion}`;
+    let raster: RasterBinding | undefined;
+    if (mimeType.toLowerCase().split(";")[0].trim() === "image/png" &&
+        (modelId === "prebuilt-read" || modelId === "prebuilt-layout")) {
+      try {
+        if (fileBase64.length > Math.ceil(16 * 1024 * 1024 / 3) * 4) throw new Error();
+        const bytes = Buffer.from(fileBase64, "base64");
+        if (bytes.toString("base64") !== fileBase64) throw new Error();
+        raster = bindPng(bytes, sha256(bytes), 1, "unknown");
+      } catch {
+        return { success: false, text: "", error: "Unsupported Azure OCR raster." };
+      }
+    }
+    const analyzeUrl = `${modelPath}:analyze?api-version=${apiVersion}` +
+      (raster ? "&stringIndexType=utf16CodeUnit" : "");
 
     // Convert base64 to binary for Azure
     const body = JSON.stringify({
@@ -217,6 +231,14 @@ export class AzureDocumentIntelligenceAdapter implements IDmsAiProvider {
       }
 
       if (status === "succeeded") {
+        if (raster) {
+          try {
+            const page = azurePageEvidence(result, raster, modelId + "@" + apiVersion);
+            return { success: true, text: page.text, pageEvidence: [page] };
+          } catch {
+            return { success: false, text: "", error: "Azure OCR page evidence is incomplete." };
+          }
+        }
         const text = extractTextFromAzureResult(result);
         return { success: true, text };
       }

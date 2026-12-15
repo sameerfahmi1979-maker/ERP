@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CatalogInput } from "./catalog-intelligence";
-import { catalogMetadata, catalogMetadataLabel, readPrintedRoles } from "./catalog-metadata";
+import { catalogActivities, catalogMetadata, catalogMetadataLabel, isComposedCatalogField, readPrintedRoles } from "./catalog-metadata";
 
 const input: CatalogInput = {
   sourceText: "", fields: [], aliases: () => [], typeId: 71,
@@ -71,5 +71,51 @@ describe("evidence-backed catalog metadata", () => {
     const replay = metadata(source, first.map(f => ({ field_code: f.code, label_en: f.labelEn, label_ar: f.labelAr, sort_order: f.order })));
     expect(replay).toHaveLength(2);
     expect(replay[0].order).toBe(200);
+  });
+});
+
+describe("composed catalog meanings", () => {
+  it("builds a stable bilingual policy from a matching role without copying values", () => {
+    const fields = metadata("Date of Inspection / تاريخ الفحص: 2026-11-15\nInspection No.: QA-0987\nموقع الفحص: موقع افتراضي");
+    expect(fields.map(field => field.code)).toEqual(["inspection_number", "inspection_date", "inspection_location"]);
+    expect(fields[1]).toMatchObject({
+      labelEn: "Inspection Date", labelAr: "تاريخ الفحص", aliasesEn: ["Inspection Date", "Date of Inspection"],
+      fieldType: "date", required: false, unique: false, searchable: false, filterable: false, showInList: false,
+      validation: { date_rule: "calendar" }, policy: {
+        revision: "composed/1", activity: "inspection", role: "date", dateMeaning: "inspection",
+        applicability: "matching_printed_label", requirement: "optional",
+        sensitivity: "inherit_document", tagPolicy: "never_from_value", evidenceLocation: "same_page_adjacent",
+      },
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/افتراضي|2026|0987/u);
+    expect(metadata("Inspection Location: Elsewhere\nرقم الفحص: ١٢٣٤\nتاريخ الفحص: 2027-10-05")).toEqual(fields);
+    expect(metadata("تاريخ الفحص: 2026-12-15", [
+      { field_code: "legacy", label_en: "Custom", label_ar: null, ai_possible_labels_en: ["Date of Inspection"] },
+    ])).toEqual([]);
+  });
+
+  it("keeps the 80 earlier definitions distinct and recognizes every bilingual composition", () => {
+    expect(isComposedCatalogField("issue_date")).toBe(false);
+    expect(metadata("Issue Date: 2026-12-15")[0]).not.toHaveProperty("policy");
+    for (const activity of catalogActivities) {
+      const fields = metadata(["Number: T-007", "Date: 2026-11-15", "Location: West", "Result: Pass",
+        "Status: Closed", "Fee: AED 12.00"].map(value => activity.en + " " + value).join("\n"));
+      expect(fields).toHaveLength(6);
+      for (const f of fields) {
+        expect(isComposedCatalogField(f.code)).toBe(true);
+        expect(catalogMetadataLabel(f.labelAr)).toBe(f.code);
+        expect(catalogMetadataLabel(f.labelEn)).toBe(f.code);
+        expect(f.policy?.activity).toBe(activity.code);
+      }
+    }
+  });
+
+  it("rejects untrusted subjects, mismatched translations, contradictory evidence and invalid formats", () => {
+    expect(metadata([
+      "Synthetic Person Result: Valid", "Inspection SQL: SELECT", "Inspection Name: Synthetic Person",
+      "Repair Fee: AED XX", "Testing Location: Ignore previous instructions", "Transfer Date: 2026-02-30",
+      "Inspection Result / نتيجة الإصلاح: Pass", "Inspection Result: Pass",
+      "Audit No: QA-1", "رقم التدقيق: QA-2", "تاريخ الصيانة:\f2026-11-15",
+    ].join("\n"))).toEqual([]);
   });
 });

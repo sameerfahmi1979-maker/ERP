@@ -5,6 +5,7 @@ export const partial = 'erp-dms-four-workers';
 const stages = [
   ['erp-dms-four-intake', 'dms_intake'],
   ['erp-dms-four-ai-fill', 'dms_ai_fill'],
+  ['erp-dms-four-catalog', 'dms_catalog'],
   ['erp-dms-four-review', 'dms_review'],
   ['erp-dms-four-lifecycle', 'dms_lifecycle'],
 ] as const;
@@ -52,7 +53,8 @@ export default defineRailway(({ projectName }) => {
   }
 
   return project(projectName, {
-    resources: stages.map(([name, mode]) => service(name, {
+    // Existing pilot deployments have no dedicated Catalog Manager principal.
+    resources: stages.filter(([, mode]) => mode !== 'dms_catalog' || workerAuth === 'machine-v1').map(([name, mode]) => service(name, {
       source: image(workerImage),
       replicas: 1,
       deploy: {

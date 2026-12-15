@@ -1,6 +1,7 @@
 "use server";
 
 import { readAllPages } from "@/server/reads/all-pages";
+import { displayTranslation } from "@/server/dms-display-translation";
 
 import { createClient } from "@/lib/supabase/server";
 import { getAuthContext, hasGlobalPermission } from "@/lib/rbac/check";
@@ -117,6 +118,7 @@ export async function getDmsMetadataDefinitions(
     }, { identity: row => row.id });
     const rows = data.map((row) => ({
       ...mapMetadataDefinitionRow(row as Record<string, unknown>),
+      display_label_ar: displayTranslation(row),
       is_active: (row as { is_active: boolean }).is_active,
       created_at: (row as { created_at: string }).created_at,
       updated_at: (row as { updated_at: string }).updated_at,
@@ -143,6 +145,7 @@ export async function getDmsMetadataDefinition(id: number): Promise<ActionResult
       success: true,
       data: {
         ...mapMetadataDefinitionRow(row),
+        display_label_ar: displayTranslation(row),
         is_active: row.is_active as boolean,
         created_at: row.created_at as string,
         updated_at: row.updated_at as string,

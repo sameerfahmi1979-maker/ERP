@@ -2,8 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { collectCompletePages } from "@/lib/reads/complete-pages";
 import { aliasesForTypeCode, type ClassificationCandidateData } from "../ai/classification-candidate-builder";
-import { catalogTaxonomy } from "./catalog-taxonomy";
-import { catalogMetadata } from "./catalog-metadata";
+import { catalogEvidenceKey, catalogTaxonomy } from "./catalog-taxonomy";
+import { catalogMetadata, isComposedCatalogField } from "./catalog-metadata";
 import { catalogTags } from "./catalog-tags";
 import { hasEmbeddedInstruction } from "./field-evidence";
 import { containsMixedIdentityCredentials } from "../phase2/mixed-identity";
@@ -13,6 +13,9 @@ export type CatalogInput = {
   typeId: number | null;
   catalog: readonly { id: number; type_code: string; name_en: string; name_ar: string | null; category_code: string | null }[];
   categories?: readonly { category_code: string; name_en: string; name_ar: string | null }[];
+  // Reserved labels block creation only. They cannot supply a type, category or tag.
+  reservedCategories?: readonly { category_code: string; name_en: string; name_ar: string | null }[];
+  reservedTypes?: readonly { type_code: string; name_en: string; name_ar: string | null }[];
   fields: readonly { field_code: string; label_en: string; label_ar: string | null;
     ai_possible_labels_en?: readonly string[] | null; ai_possible_labels_ar?: readonly string[] | null;
     sort_order?: number | null }[];
@@ -22,26 +25,41 @@ export type CatalogInput = {
 
 type Lease = { jobId?: number; fence: number; operationId: string };
 
-/** Consult inactive fields too. A deliberate administrator deactivation is not a gap. */
+/** Consult retired names under the same scoped client as classification. The
+ * locked publication RPC still checks the complete namespace and stale reads. */
 export async function loadCatalogInput(client: SupabaseClient, sourceText: string, typeId: number | null,
   data: ClassificationCandidateData,
   aliasesForCatalog: (data: ClassificationCandidateData, code: string) => readonly string[] = (_, code) => aliasesForTypeCode(code),
 ): Promise<CatalogInput | null> {
   if (!sourceText.trim() || !data.types.length || (typeId !== null && !data.types.some(t => t.id === typeId))) return null;
   try {
-    const [categories, fields] = await Promise.all([
+    const [allCategories, fields, typeRows] = await Promise.all([
       collectCompletePages((from, to) => client.from("dms_document_categories")
-        .select("id,category_code,name_en,name_ar", { count: "exact" }).eq("is_active", true)
-        .is("deleted_at", null).order("id").range(from, to), { identity: row => row.id }),
+        .select("id,category_code,name_en,name_ar,is_active,deleted_at", { count: "exact" })
+        .order("id").range(from, to), { identity: row => row.id }),
       typeId === null ? [] : collectCompletePages((from, to) => client.from("dms_metadata_definitions")
         .select("id,field_code,label_en:field_label_en,label_ar:field_label_ar,sort_order,ai_possible_labels_en,ai_possible_labels_ar",
-          { count: "exact" }).eq("document_type_id", typeId).is("deleted_at", null).order("id").range(from, to),
+          { count: "exact" }).eq("document_type_id", typeId).order("id").range(from, to),
         { identity: row => row.id }),
+      collectCompletePages((from, to) => client.from("dms_document_types")
+        .select("id,type_code,name_en,name_ar,is_active,deleted_at", { count: "exact" })
+        .order("id").range(from, to), { identity: row => row.id }),
     ]);
+    const retired = (row: { is_active: boolean; deleted_at: string | null }) =>
+      row.is_active !== true || row.deleted_at !== null;
+    const categories = allCategories.filter(row => !retired(row));
+    const active = new Map(data.types.map(t => [t.id, t]));
+    const activeRows = typeRows.filter(row => !retired(row));
+    if (active.size !== data.types.length || activeRows.length !== active.size || activeRows.some(row => {
+      const candidate = active.get(row.id);
+      return !candidate || row.type_code !== candidate.type_code || row.name_en !== candidate.name_en ||
+        (row.name_ar ?? null) !== (candidate.name_ar ?? null);
+    })) return null;
     if (!categories.length || (data.definitionsByType.get(typeId ?? 0) ?? [])
         .some(active => !fields.some(field => field.id === active.id))) return null;
     return {
       typeId, sourceText, categories, fields,
+      reservedCategories: allCategories.filter(retired), reservedTypes: typeRows.filter(retired),
       catalog: data.types.map(type => ({ ...type, name_ar: type.name_ar ?? null, category_code: type.category_code ?? null })),
       aliases: code => aliasesForCatalog(data, code),
     };
@@ -68,9 +86,12 @@ export function buildCatalogIntelligence(input: CatalogInput & { sourceHash: str
     : input.categories };
   const metadata = catalogMetadata(qualified);
   const tags = catalogTags(qualified);
+  const evidenceKey = type || metadata.some(field => isComposedCatalogField(field.code))
+    ? catalogEvidenceKey(input.sourceText) : undefined;
   if (!type && !layout && !aliases?.length && !metadata.length && !tags.length) return null;
   return {
     sourceHash: input.sourceHash, typeId: input.typeId,
+    ...(evidenceKey && { evidenceKey }),
     ...(category && { category }), ...(type && { type }), ...(layout && { layout }),
     ...(aliases?.length && { aliases }), ...(metadata.length && { metadata }), ...(tags.length && { tags }),
   };
@@ -91,7 +112,7 @@ export async function proposeCatalogIntelligence(client: SupabaseClient, lease: 
   }
 }
 
-/** A Review claim must attest precisely the same payload from its own original read.
+/** Catalog must attest precisely the same payload from its own original read.
  * JSONB key order is insignificant. Extra keys, altered labels and old hashes fail. */
 export function corroborateCatalogProposal(resultId: number, stored: unknown, independentlyDerived: Intelligence) {
   if (!independentlyDerived) return null;

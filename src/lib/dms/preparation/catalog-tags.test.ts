@@ -62,3 +62,13 @@ describe("autonomous catalog tags", () => {
     ]);
   });
 });
+
+it("rejects well-formed but unqualified proposed labels and false translations", () => {
+  const newType = { code: "PURCHASE_ORDER", nameEn: "Synthetic Person", nameAr: "شخص افتراضي", categoryCode: "PROCUREMENT" };
+  expect(catalogTags({ ...input, typeId: null, newType, sourceText: "Purchase Order\nPO No: AB-123\nIssuer: Synthetic Firm" })).toEqual([]);
+  expect(catalogTags({ ...input, catalog: [{ ...type, name_ar: "Trade License" }] })).toEqual([]);
+});
+
+it("deduplicates type and category by the native controlled tag key", () => {
+  expect(catalogTags({ ...input, categories: [{ ...category, name_en: "Trade Licence" }] })).toEqual([typeTag]);
+});

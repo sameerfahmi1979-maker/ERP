@@ -6,6 +6,8 @@ import { COMPLETE_PDF_MAX_PAGES, loadLocalPdf, verifyDigitalPdfText } from "@/li
 import { readMachineText } from "@/lib/dms/machine-text";
 import { printedDateValue } from "@/lib/dms/phase2/printed-date";
 import { readIndependentScanPages } from "./dms-labelled-scan";
+import type { OcrPageEvidence, RasterBinding } from "@/lib/dms/ocr/page-evidence";
+import { matchesPdfRegions, type pdfTextRegions } from "./dms-pdf-regions";
 
 const maxPixels = 25_000_000;
 function safeRaster({ width, height }: { width: number; height: number }) {
@@ -61,13 +63,17 @@ function comparisonValue(role: string, value: string) {
 // of that order. No inferred aliases or translation. Repeated roles cannot
 // select a convenient value and an unpaired caption cannot borrow a value
 // through an intervening caption, blank line or page boundary.
-function printedRows(text: string, joinProse: boolean) {
+type PrintedFact = { pair: string; precedingLines: number; line: number };
+const nameCaption = /^(?:(?:full |holder |employee |employer |company |sponsor )?name|employer|holder|sponsor|company|اسم(?: الموظف| الشركة| الكفيل| صاحب العمل)?|الاسم|صاحب العمل|الكفيل)$/u;
+
+function printedRows(text: string, joinProse: boolean, reference?: Map<string, PrintedFact>) {
   const rows = text.split(/\r\n?|\n/u);
-  const facts = new Map<string, { pair: string; precedingLines: number }>();
+  const facts = new Map<string, PrintedFact>();
   const seenRoles = new Set<string>();
   const other: string[] = [];
   let previousWasProse = false;
   for (let i = 0; i < rows.length; i++) {
+    const lineNumber = i + 1;
     let row = rows[i].trim();
     if (!row) {
       previousWasProse = false;
@@ -82,6 +88,12 @@ function printedRows(text: string, joinProse: boolean) {
         row += next;
         i++;
       }
+    }
+    // Bind a displaced colon only to the immediately preceding caption.
+    if (next && /^[:：]/u.test(next) && row.length <= 100 && !caption.test(row) &&
+        !sectionHeading.test(row) && (bilingualParts(row) || /^[\p{L}\p{M} .()-]+$/u.test(row))) {
+      row += next;
+      i++;
     }
     const pair = caption.exec(row);
     if (!pair) {
@@ -108,8 +120,25 @@ function printedRows(text: string, joinProse: boolean) {
       value = printed(next);
     }
     if (!value) return;
-    const field = label + (pair[2] === "#" ? "#" : ":") + comparisonValue(role, value);
-    facts.set(role, { pair: field, precedingLines: other.length });
+    const prefix = label + (pair[2] === "#" ? "#" : ":");
+    // A wrapped name needs the complete, independently observed value for
+    // this same role. Never consume another caption, heading or blank row.
+    const target = reference?.get(role)?.pair;
+    if (target && role.split(/[/|]/u).every(part => nameCaption.test(part))) {
+      let joined = value;
+      for (let j = i + 1; j <= i + 3 && target.startsWith(prefix + joined + " "); j++) {
+        const continuation = rows[j]?.trim();
+        if (!continuation || sectionHeading.test(continuation) ||
+            !/^[\p{L}\p{M}][\p{L}\p{M} .'-]*$/u.test(continuation)) break;
+        joined += " " + printed(continuation);
+        if (prefix + joined === target) {
+          value = joined;
+          i = j;
+          break;
+        }
+      }
+    }
+    facts.set(role, { pair: prefix + comparisonValue(role, value), precedingLines: other.length, line: lineNumber });
   }
   return { facts, other };
 }
@@ -117,64 +146,109 @@ function printedRows(text: string, joinProse: boolean) {
 // No percentage or substring match: a single missing number, instruction,
 // name or heading must still veto a rendered read. Only the pixel read can
 // supply evidence to downstream classification and required-field checks.
-function coversRows(text: string, scan: string, digital: boolean, joinProse: boolean) {
-  const layer = printedRows(text, joinProse);
-  const raster = printedRows(scan, joinProse);
-  if (!layer || !raster || (!layer.facts.size && !layer.other.length)) return false;
-  if (digital && (layer.facts.size !== raster.facts.size || layer.other.length !== raster.other.length)) return false;
+type LayerReason = "original_layer_field_conflict" | "original_layer_field_missing" |
+  "original_layer_field_ambiguous" | "original_layer_section_conflict" | "original_layer_text_missing" |
+  "original_layer_unexpected_content" | "original_layer_unsafe_text" | "original_layer_position_conflict";
+type Dispute = { ok: false; reason: LayerReason; layerLine?: number; rasterLine?: number };
+type Comparison = Dispute | { ok: true };
+type Rows = NonNullable<ReturnType<typeof printedRows>>;
+
+function compareRows(layer: Rows, raster: Rows, digital: boolean): Comparison {
+  for (const [role, fact] of layer.facts) {
+    const observed = raster.facts.get(role);
+    if (!observed) return { ok: false, reason: "original_layer_field_missing", layerLine: fact.line };
+    if (observed.pair !== fact.pair) return { ok: false, reason: "original_layer_field_conflict",
+      layerLine: fact.line, rasterLine: observed.line };
+  }
   const anchors: number[] = [];
   let cursor = 0;
   for (const part of layer.other) {
     while (cursor < raster.other.length && raster.other[cursor] !== part) {
-      if (sectionHeading.test(raster.other[cursor])) return false;
+      if (sectionHeading.test(raster.other[cursor])) return { ok: false, reason: "original_layer_section_conflict" };
       cursor++;
     }
-    if (cursor >= raster.other.length) return false;
+    if (cursor >= raster.other.length) return { ok: false, reason: "original_layer_text_missing" };
     anchors.push(cursor++);
   }
-  if (raster.other.slice(cursor).some(line => sectionHeading.test(line))) return false;
+  if (raster.other.slice(cursor).some(line => sectionHeading.test(line))) {
+    return { ok: false, reason: "original_layer_section_conflict" };
+  }
+  if (digital && (layer.facts.size !== raster.facts.size || layer.other.length !== raster.other.length)) {
+    return { ok: false, reason: "original_layer_unexpected_content" };
+  }
   // Columns can reorder within a section, never across a printed heading
   // (for example, a former versus current credential).
-  for (const [role, { pair, precedingLines }] of layer.facts) {
-    const observed = raster.facts.get(role);
-    if (!observed || observed.pair !== pair ||
-        (precedingLines > 0 && observed.precedingLines <= anchors[precedingLines - 1]) ||
-        (precedingLines < anchors.length && observed.precedingLines > anchors[precedingLines])) return false;
+  for (const [role, { line, precedingLines }] of layer.facts) {
+    const observed = raster.facts.get(role)!;
+    if ((precedingLines > 0 && observed.precedingLines <= anchors[precedingLines - 1]) ||
+        (precedingLines < anchors.length && observed.precedingLines > anchors[precedingLines])) {
+      return { ok: false, reason: "original_layer_section_conflict", layerLine: line, rasterLine: observed.line };
+    }
   }
-  return true;
+  return { ok: true };
 }
 
 const sectionHeading = /(?:\b(?:current|previous|former|replacement|superseded|expired|cancelled)\b|السابق|الحالي|الملغى)/iu;
 
-export function coversPrintedLayer(text: string, scan: string, digital: boolean) {
-  if (!usable(text) || !usable(scan)) return false;
+export function comparePrintedLayer(text: string, scan: string, digital: boolean): Comparison {
+  if (!usable(text) || !usable(scan)) return { ok: false, reason: "original_layer_unsafe_text" };
   const exactLines = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(comparable).join("\n");
-  if (digital && exactLines(text) === exactLines(scan)) return true;
+  if (digital && exactLines(text) === exactLines(scan)) return { ok: true };
   // On hybrid pages the scan can contain more than the partial layer.
   // Digital pages must account for every row in BOTH readings. Reflow
   // adjacent prose only, never across a caption, blank line or page.
-  if (coversRows(text, scan, digital, false) || coversRows(text, scan, digital, true)) return true;
+  const source = printedRows(text, false), visible = printedRows(scan, false);
+  if (!source || !visible) return { ok: false, reason: "original_layer_field_ambiguous" };
+  const initial = compareRows(source, visible, digital);
+  if (initial.ok) return initial;
+  for (const joinProse of [false, true]) {
+    const layer = printedRows(text, joinProse, visible.facts);
+    const raster = printedRows(scan, joinProse, source.facts);
+    if (layer && raster && compareRows(layer, raster, digital).ok) return { ok: true };
+  }
   // A value can wrap within the same printed record. Accept only the same
   // full sequence, including punctuation and all visible qualifiers.
   const reflow = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(printed);
   const a = reflow(text), b = reflow(scan);
-  if (!a.every(Boolean) || !b.every(Boolean) || a.join(" ") !== b.join(" ")) return false;
-  const source = printedRows(text, false), visible = printedRows(scan, false);
-  if (!source || !visible || !source.facts.size || source.facts.size !== visible.facts.size) return false;
+  if (!a.every(Boolean) || !b.every(Boolean) || a.join(" ") !== b.join(" ") ||
+      a.some(line => sectionHeading.test(line)) || b.some(line => sectionHeading.test(line)) ||
+      !source.facts.size || source.facts.size !== visible.facts.size) return initial;
   const roles = [...visible.facts.keys()];
-  return [...source.facts.keys()].every((role, index) => role === roles[index]);
+  return [...source.facts.keys()].every((role, index) => role === roles[index]) ? { ok: true } : initial;
+}
+
+export function coversPrintedLayer(text: string, scan: string, digital: boolean) {
+  return comparePrintedLayer(text, scan, digital).ok;
+}
+
+// Evaluate challengers against the same material-fact rules, then require
+// every PDF run to be located on that exact rendered page. A reader with
+// line boxes alone cannot qualify for automatic corroboration.
+export function comparePositionedLayer(
+  layer: ReturnType<typeof pdfTextRegions>, binding: RasterBinding, page: OcrPageEvidence, digital: boolean,
+): Comparison {
+  if (!layer) return { ok: false, reason: "original_layer_position_conflict" };
+  const comparison = comparePrintedLayer(layer.text, page.text, digital);
+  if (!comparison.ok) return comparison;
+  return matchesPdfRegions(binding, layer.runs, page, digital, (native, scan) => coversPrintedLayer(native, scan, true))
+    ? { ok: true } : { ok: false, reason: "original_layer_position_conflict" };
 }
 
 // A single-block OCR read can omit the title above an otherwise complete
-// table. Retry layout detection only when every observed row is an exact
-// suffix of the page and only unlabelled heading lines are missing.
+// table. Retry layout detection only when every observed row agrees with
+// the page after removing up to three unlabelled heading lines.
 function missedHeading(text: string, scan: string) {
   const lines = (raw: string) => raw.trim().split(/\r\n?|\n/u).map(printed);
   const expected = lines(text), actual = lines(scan);
   const gap = expected.length - actual.length;
-  return gap > 0 && gap <= 3 && actual.some(line => caption.test(line)) &&
-    expected.slice(0, gap).every(line => !!line && !caption.test(line) && !sectionHeading.test(line)) &&
-    actual.every((line, index) => !!line && line === expected[gap + index]);
+  if (!actual.some(line => caption.test(line)) || !actual.every(Boolean)) return false;
+  for (let skip = 1; skip <= Math.min(3, expected.length - 1); skip++) {
+    const heading = expected[skip - 1];
+    if (!heading || caption.test(heading) || sectionHeading.test(heading)) break;
+    if ((skip === gap && actual.every((line, index) => line === expected[skip + index])) ||
+        coversPrintedLayer(expected.slice(skip).join("\n"), scan, true)) return true;
+  }
+  return false;
 }
 
 /**
@@ -186,6 +260,7 @@ function missedHeading(text: string, scan: string) {
 export async function readMachineSourcePages(
   bytes: Buffer, sourceHash: string, content: ExtractedContent, signal: AbortSignal,
   onHold?: (reason: "original_page_ocr_unavailable" | "original_layer_not_corroborated") => void,
+  onDispute?: (detail: Dispute & { page: number }) => void,
 ): Promise<string[] | undefined> {
   if (signal.aborted || !content.hasContent || !bytes.length || bytes.length > BATCH_MAX_BYTES ||
       createHash("sha256").update(bytes).digest("hex") !== sourceHash) return;
@@ -288,13 +363,16 @@ export async function readMachineSourcePages(
           return;
         }
         let visible = scan[0];
-        if (text.trim() && !coversPrintedLayer(text, visible, digital)) {
+        const comparison = text.trim() ? comparePrintedLayer(text, visible, digital) : undefined;
+        if (comparison && !comparison.ok) {
           const layout = layoutReads < 2 && missedHeading(text, visible)
             ? await readIndependentScanPages(raster, signal, "layout") : undefined;
           if (signal.aborted) return;
-          if (layout?.length !== 1 || !coversPrintedLayer(text, layout[0], true) ||
-              !coversPrintedLayer(visible, layout[0], false)) {
+          const layoutCheck = layout?.length === 1 ? comparePrintedLayer(text, layout[0], true) : undefined;
+          if (!layout || !layoutCheck?.ok || !coversPrintedLayer(visible, layout[0], false)) {
             onHold?.("original_layer_not_corroborated");
+            const issue = layoutCheck && !layoutCheck.ok ? layoutCheck : comparison;
+            onDispute?.({ ...issue, page: index + 1 });
             return;
           }
           layoutReads++;

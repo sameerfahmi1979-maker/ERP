@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { CatalogInput } from "./catalog-intelligence";
 import { catalogEvidenceKey, catalogLayoutDigest, catalogTaxonomy } from "./catalog-taxonomy";
@@ -11,6 +12,34 @@ const pass = { id: 8, type_code: "SITE_PASS", category_code: "OPS", name_en: "Si
 const registered = { ...input, typeId: pass.id, catalog: [pass] };
 
 describe("catalog taxonomy qualification", () => {
+  const salary = "Salary Certificate\nCertificate Number: SC-4812\nEmployee Number: F-81\nBasic Salary: 2300";
+  const salaryInput = { ...input, sourceHash: "7".repeat(64) };
+  it.each(["Cover Sheet\nAttachment List\n", "Cover Sheet\nAttachments: Salary Certificate\n",
+    "Cancellation of Salary Certificate\n", ""])("requires the source purpose even with three printed witnesses (case %#)", prefix => {
+    const sourceText = prefix + "Salary Certificate\nReference Number: XA-53881\nGross Salary: 8900\nBasic Salary: 6500";
+    const sourceHash = createHash("sha256").update(sourceText).digest("hex");
+    const proposal = buildCatalogIntelligence({ ...input, sourceText, sourceHash });
+    if (prefix) expect(proposal).toBeNull();
+    else expect(proposal?.type?.code).toBe("SALARY_CERTIFICATE");
+  });
+  it.each([
+    "Attachments:\n" + salary, "List of attachments\n" + salary, "Required documents\n" + salary,
+    "Supporting Documents\nDocument Type: " + salary, "قائمة المرفقات\n" + salary.replace("Salary Certificate", "شهادة راتب"),
+    "Cancellation Notice\n" + salary, "Request for Cancellation\n" + salary,
+    "إشعار إلغاء\n" + salary.replace("Salary Certificate", "شهادة راتب"),
+    salary + "\nDocument Status: Cancelled", salary + "\nCANCELED", salary + "\nحالة المستند: ملغاة",
+    salary + "\nCancellation Notice", salary + "\nThis certificate has been revoked", salary + "\nتم إلغاء الشهادة",
+    "Reference:\n" + salary, "Annex\f" + salary,
+  ])("does not nominate a referenced or cancelled purpose (case %#)", sourceText => {
+    expect(buildCatalogIntelligence({ ...salaryInput, sourceText })).toBeNull();
+  });
+  it.each([
+    salary, "Issuing Authority: Payroll\n" + salary, "Document Type: " + salary,
+    "نوع المستند: شهادة راتب\n" + salary,
+    salary + "\nStatus: Active\nCancellation Fee: 0\nAttachments: None",
+  ])("preserves genuine controlled certificate nominations (case %#)", sourceText => {
+    expect(buildCatalogIntelligence({ ...salaryInput, sourceText })?.type?.code).toBe("SALARY_CERTIFICATE");
+  });
   const repair = {
     ...input, sourceHash: "4".repeat(64),
     sourceText: "Repair Report for Equipment / تقرير إصلاح المعدات\nEquipment Number: EQ-347\nRepair Number: R-0912\nRepair Date: 2026-07-25",

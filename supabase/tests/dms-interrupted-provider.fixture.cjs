@@ -48,8 +48,8 @@ const migration = readFileSync('supabase/migrations/20261215120700_dms_interrupt
       begin
         -- erp_private.dms_r4_fill_hold_reason(
         return (select case when e.state = 'blocked' and hold.reason in ('provider_outcome_unconfirmed')
-          then hold.reason else 'held' end from (values ('blocked',$3,1,1)) e(state,stage_key,job_id,case_id)
-          join (values (1,1,$4)) hold(id,case_id,reason) on hold.id = e.job_id and hold.case_id = e.case_id);
+          then hold.reason else 'held' end from (values ('blocked',$3,coalesce(nullif($6,0),1),coalesce(nullif($6,0),1))) e(state,stage_key,job_id,case_id)
+          join (values (coalesce(nullif($6,0),1),coalesce(nullif($6,0),1),$4)) hold(id,case_id,reason) on hold.id = e.job_id and hold.case_id = e.case_id);
       end $monitor$;
     insert into dms_machine_sessions values(1,2,'review','review-worker',gen_random_uuid(),true,now()+interval '1 hour','source',300);
     insert into dms_pipeline_agent_controls select 1,2,stage,worker_id,auth_user_id,1 from dms_machine_sessions;
@@ -111,10 +111,12 @@ const migration = readFileSync('supabase/migrations/20261215120700_dms_interrupt
   for (const id of [2,3,4]) assert.deepEqual(await check(id),pending);
   await db.exec("update dms_pipeline_jobs set receipt='{}' where id=4");
   assert.deepEqual(await check(4),pending);
-  await db.exec('insert into public.erp_ai_usage_logs select * from public.erp_ai_usage_logs where id=1');
+  await db.exec('BEGIN; insert into public.erp_ai_usage_logs select * from public.erp_ai_usage_logs where id=1');
   assert.deepEqual(await check(1),pending);
   assert.equal((await one('select count(*)::int n from dms_machine_dispatches where settled_at is null')).n,2);
   assert.equal((await one("select count(*)::int n from dms_pipeline_jobs where status='blocked'")).n,4);
+  await db.exec('ROLLBACK');
+  await require('./dms-verified-interrupted-recovery.fixture.cjs')({db,one,check,claim,pending});
   await db.close();
   console.log('Historical provider reconciliation and safe monitor projection passed');
 })().catch(e=>{console.error(String(e).slice(0,400),e.where,e.position);process.exitCode=1});

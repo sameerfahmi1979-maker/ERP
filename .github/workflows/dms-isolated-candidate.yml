@@ -1,7 +1,7 @@
 name: DMS isolated candidate checks
 on:
   push:
-    branches: ['codex/dms-r4-activation-15', 'codex/dms-r4-autonomy-15', 'codex/r3-autonomous-dms', 'codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210', 'codex/dms-global-operation-20261210']
+    branches: ['codex/dms-r4-activation-closure', 'codex/dms-r4-activation-15', 'codex/dms-r4-autonomy-15', 'codex/r3-autonomous-dms', 'codex/dms-evidence-recovery-20261210', 'codex/dms-railway-private-source-20261210', 'codex/dms-retained-reservation-20261210', 'codex/dms-recovered-20261210', 'codex/dms-global-operation-20261210']
 permissions:
   contents: read
 concurrency:

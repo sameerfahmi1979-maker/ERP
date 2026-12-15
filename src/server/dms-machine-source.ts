@@ -280,6 +280,23 @@ function reorderedRoles(text: string, scan: string) {
   return false;
 }
 
+// PDF stream order can match OCR verbatim even when the embedded rows
+// are at the wrong coordinates. Compare projected positions too. An
+// inversion requires word witnesses, never a guessed column order.
+function projectedOrderConflict(layer: ReturnType<typeof pdfTextRegions>) {
+  if (!layer?.runs.length) return true;
+  return layer.runs.some((run, i, runs) => {
+    if (i === 0) return false;
+    const previous = runs[i - 1];
+    if (run.vertical || previous.vertical) return true;
+    if (run.line !== previous.line && run.bottom !== previous.bottom) {
+      return run.bottom < previous.bottom;
+    }
+    if (run.direction !== previous.direction) return true;
+    return run.direction > 0 ? run.left <= previous.left : run.right >= previous.right;
+  });
+}
+
 // Use explicit printed pagination. A card title ending in "front" does
 // not establish a second page. Known two-sided layouts have their own
 // type-specific proof, including cards with two sides on the same sheet.
@@ -305,7 +322,7 @@ export function comparePositionedLayer(
   }
   const comparison = comparePrintedLayer(layer.text, page.text, digital);
   if (!comparison.ok && comparison.reason === "original_layer_field_ambiguous") return comparison;
-  const reordered = comparison.ok && reorderedRoles(layer.text, page.text);
+  const reordered = comparison.ok && (reorderedRoles(layer.text, page.text) || projectedOrderConflict(layer));
   if (!reordered && !potentialRegionMatch(layer, page.text)) return comparison.ok
     ? { ok: false, reason: "original_layer_position_conflict" } : comparison;
   const verified = matchesPdfRegions(binding, layer.runs, page, digital || !reordered, (native, scan) =>
@@ -444,23 +461,42 @@ export async function readMachineSourcePages(
           y = item.hasEOL ? undefined : item.transform[5];
         }
         if ((digital || text.trim()) && !usable(text)) return;
+        const regions = text.trim() ? pdfTextRegions(layer.items, viewport) : undefined;
+        const projectedConflict = !!text.trim() && (!regions || regions.text !== text || projectedOrderConflict(regions));
         const raster: ExtractedContent = {
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],
         };
         const scan = await readIndependentScanPages(raster, signal);
         if (signal.aborted) return;
+        // Native evidence is already available. A missing OCR engine must
+        // never hide a known dispute behind an availability-only retry.
+        if (incompleteSource(text, index + 1, count)) {
+          onDispute?.({ ok: false, reason: "original_content_incomplete", page: index + 1 });
+          return;
+        }
+        if (hasEmbeddedInstruction(text)) {
+          onHold?.("original_layer_not_corroborated");
+          onDispute?.({ ok: false, reason: "original_layer_unsafe_text", page: index + 1 });
+          return;
+        }
         if (scan?.length !== 1 || !usable(scan[0])) {
+          if (scan?.some(value => value.trim()) || projectedConflict || (text.trim() && !printedRows(text, false))) {
+            onHold?.("original_layer_not_corroborated");
+            onDispute?.({ ok: false, page: index + 1, reason: scan?.some(value => value.trim())
+              ? "original_layer_unsafe_text" : projectedConflict ? "original_layer_position_conflict" : "original_layer_field_ambiguous" });
+            return;
+          }
           onHold?.("original_page_ocr_unavailable");
           return;
         }
         let visible = scan[0];
-        if (incompleteSource(text, index + 1, count) || incompleteSource(visible, index + 1, count)) {
+        if (incompleteSource(visible, index + 1, count)) {
           onDispute?.({ ok: false, reason: "original_content_incomplete", page: index + 1 });
           return;
         }
         let comparison = text.trim() ? comparePrintedLayer(text, visible, digital) : undefined;
-        if (hasEmbeddedInstruction(text) || hasEmbeddedInstruction(visible)) {
+        if (hasEmbeddedInstruction(visible)) {
           onHold?.("original_layer_not_corroborated");
           onDispute?.({ ok: false, reason: "original_layer_unsafe_text", page: index + 1 });
           return;
@@ -470,10 +506,9 @@ export async function readMachineSourcePages(
           onDispute?.({ ...comparison, page: index + 1 });
           return;
         }
-        const reordered = comparison?.ok && reorderedRoles(text, visible);
+        const reordered = comparison?.ok && (projectedConflict || reorderedRoles(text, visible));
         if (reordered) comparison = { ok: false, reason: "original_layer_position_conflict" };
         if (comparison && !comparison.ok && regionReads < 2) {
-          const regions = pdfTextRegions(layer.items, viewport);
           // The bounded local pass sees only the original full-page PNG.
           // Never spend a retry on a missing or contradictory material fact.
           if (regions && regions.text === text && (reordered || potentialRegionMatch(regions, visible))) {
@@ -488,7 +523,7 @@ export async function readMachineSourcePages(
           }
         }
         if (comparison && !comparison.ok) {
-          const layout = comparison.reason !== "original_layer_position_conflict" && layoutReads < 2 && missedHeading(text, visible)
+          const layout = !projectedConflict && comparison.reason !== "original_layer_position_conflict" && layoutReads < 2 && missedHeading(text, visible)
             ? await readIndependentScanPages(raster, signal, "layout") : undefined;
           if (signal.aborted) return;
           const layoutCheck = layout?.length === 1 ? comparePrintedLayer(text, layout[0], true) : undefined;

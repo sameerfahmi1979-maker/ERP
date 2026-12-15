@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -7,6 +8,15 @@ const workflow = readFileSync(new URL('../../.github/workflows/dms-worker-releas
 const publish = workflow.slice(workflow.indexOf('\n  publish:'));
 const functions = publish.slice(publish.indexOf('          metadata()'), publish.indexOf('          registry_token()'));
 const bash = process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : 'bash';
+
+test('release workflow pins the exact checked-in Linux build inputs', () => {
+  for (const filename of ['Dockerfile', '.dockerignore', 'package.json', 'package-lock.json']) {
+    const contents = readFileSync(new URL(filename, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const blob = createHash('sha1').update('blob ' + Buffer.byteLength(contents) + '\0').update(contents).digest('hex');
+    const pin = '$(git hash-object --no-filters ' + filename + ')" == ' + blob + ' ]]';
+    assert.ok(workflow.includes(pin), 'Review and pin the new ' + filename + ' before releasing');
+  }
+});
 
 // Only exercise the guard functions with stubbed network and synthetic data.
 // jq is provided on the Linux release runner. Windows tests use a stub for

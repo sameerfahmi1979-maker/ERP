@@ -1,4 +1,5 @@
 import "server-only";
+import { tesseractPageEvidence } from "./tesseract-page-evidence";
 import { azurePageEvidence, bindPng, paddlePageEvidence, requireEvidence, sha256, type OcrPageEvidence } from "./page-evidence";
 
 /** Trusted, separately frozen replay manifest. Never construct from document content or an OCR response.
@@ -35,7 +36,7 @@ export interface OcrFixtureCapture {
 export function readOcrFixture(scope: OcrFixtureScope, capture: OcrFixtureCapture): OcrPageEvidence[] {
   requireEvidence(scope.purpose === "isolated-synthetic-comparison" && scope.destination === "offline" &&
     scope.region === "local" && scope.retention === "memory-only" && scope.credentials === "none" &&
-    (scope.engine === "azure" || scope.engine === "paddleocr") && scope.engine === capture.engine &&
+    (scope.engine === "azure" || scope.engine === "paddleocr" || scope.engine === "tesseract") && scope.engine === capture.engine &&
     scope.engineVersion === capture.engineVersion && Number.isSafeInteger(scope.totalPages) &&
     scope.totalPages >= 1 && scope.totalPages <= 16 && scope.totalPages === capture.pages.length &&
     scope.totalPages === scope.pages.length && capture.source.length > 0 && capture.source.length <= 50 * 1024 * 1024 &&
@@ -49,6 +50,14 @@ export function readOcrFixture(scope: OcrFixtureScope, capture: OcrFixtureCaptur
     requireEvidence(total <= 64 * 1024 * 1024 && sha256(page.response) === pin.responseSha256);
     const raster = bindPng(page.png, scope.sourceSha256, pin.pageNumber, pin.side);
     requireEvidence(raster.renderSha256 === pin.renderSha256);
+    if (scope.engine === "tesseract") {
+      requireEvidence(pin.orientation === undefined || pin.orientation === 0);
+      pages.push(tesseractPageEvidence({
+        png: page.png, sourceSha256: scope.sourceSha256, pageNumber: pin.pageNumber, side: pin.side,
+        tsv: new TextDecoder("utf-8", { fatal: true }).decode(page.response), engineVersion: scope.engineVersion,
+      }));
+      continue;
+    }
     let raw: unknown;
     try {
       raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(page.response));

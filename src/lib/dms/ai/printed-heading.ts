@@ -1,12 +1,7 @@
 import type { DocumentTypeScoreInput } from "./classification-score";
 
-// Lookup only. Never use this normalization to rewrite printed metadata.
-export function catalogLabelKey(label: string) {
-  return label.normalize("NFKC")
-    .replace(/[\u0640\u064B-\u0652\u0670\u200E\u200F]/gu, "")
-    .replace(/[_\p{Dash_Punctuation}]+/gu, " ")
-    .trim().replace(/\s+/gu, " ").toLowerCase();
-}
+import { catalogLabelKey, controlledHeadingPair } from "../preparation/catalog-heading-terms";
+export { catalogLabelKey } from "../preparation/catalog-heading-terms";
 
 export const printedTypeLabel = /^(?:document (?:type|title)|type of document|نوع (?:الوثيقة|المستند)|عنوان (?:الوثيقة|المستند))$/iu;
 
@@ -61,7 +56,7 @@ export function verifiedPrintedHeading<T extends DocumentTypeScoreInput>(
   let found: T | undefined;
   let printed = "";
   let inHeader = true;
-  let unregistered = false;
+  let unregistered: { title: string; line: number; paired: boolean } | undefined;
   const rows = text.split(/\r\n|[\r\n]/u).map(line => line.trim());
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -91,8 +86,14 @@ export function verifiedPrintedHeading<T extends DocumentTypeScoreInput>(
     }
     if (match === null || (found && match && found.id !== match.id)) return conflict;
     if (explicit && !match) {
-      if (unregistered || !title || title.length > 160) return conflict;
-      unregistered = true;
+      if (!title || title.length > 160) return conflict;
+      if (unregistered) {
+        // Two adjacent captions in separate scripts may be translations of
+        // the same controlled purpose. They still require catalog discovery.
+        if (unregistered.paired || i !== unregistered.line + 1 ||
+            !controlledHeadingPair(unregistered.title, title)) return conflict;
+        unregistered.paired = true;
+      } else unregistered = { title, line: i, paired: false };
     }
     if (match) {
       found = match;

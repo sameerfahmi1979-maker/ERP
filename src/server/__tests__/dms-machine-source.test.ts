@@ -4,9 +4,11 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { convertPdfPagesToImages } from "@/lib/dms/pdf-to-images";
 import { extractFileContent, type ExtractedContent } from "@/lib/dms/file-content-extractor";
 import { readIndependentScanPages } from "../dms-labelled-scan";
+import { readTesseractPageEvidence } from "@/lib/dms/ocr/tesseract-page-evidence";
 import { coversPrintedLayer, readMachineSourcePages } from "../dms-machine-source";
 
 vi.mock("../dms-labelled-scan", () => ({ readIndependentScanPages: vi.fn() }));
+vi.mock("@/lib/dms/ocr/tesseract-page-evidence", () => ({ readTesseractPageEvidence: vi.fn() }));
 const ocr = vi.mocked(readIndependentScanPages);
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const signal = new AbortController().signal;
@@ -28,6 +30,26 @@ const vision = async (bytes: Buffer): Promise<ExtractedContent> => {
   return { text: "", hasContent: true, method: "pdf-rendered-images", pageCount: images[0].totalPages, images };
 };
 beforeEach(() => ocr.mockReset());
+
+// Independent synthetic word locations for the 8pt jsPDF fixture above.
+// Each line supplies its actual PDF row, not its ordinal in OCR output.
+function locatedRead(text: string, rows: number[]) {
+  vi.mocked(readTesseractPageEvidence).mockImplementationOnce(async ({ png, sourceSha256, pageNumber }) => {
+    const offsets = new Map<number, number>();
+    return { sourceSha256, pageNumber, side: "unknown", engine: "tesseract", engineVersion: "synthetic",
+      renderSha256: hash(png), width: png.readUInt32BE(16), height: png.readUInt32BE(20), orientation: 0,
+      regionLevel: "word", text, lines: text.split("\n").map((line, i) => {
+        const row = rows[i], y = Math.round(108 + row * 27.6);
+        const box = (x: number, width: number) => [x,y,x+width,y,x+width,y+14,x,y+14];
+        return { text: line, order: i+1, confidence: 1, confidenceSource: "minimum-word",
+          polygon: box(69, 220), words: line.split(" ").map(word => {
+            const x = offsets.get(row) ?? 70;
+            offsets.set(row, x + 23);
+            return { text: word, polygon: box(x, 20), confidence: 1, confidenceScope: "word" };
+          }) };
+      }) };
+  });
+}
 
 it("matches only complete bilingual captions, date roles and exact reflowed values", () => {
   for (const digital of [true, false]) {
@@ -64,10 +86,37 @@ it("allows a second local layout read on identical pixels only for a missing hea
   expect(ocr).toHaveBeenCalledTimes(1);
 });
 
+it("holds a location-only swap or unlocated reordered roles, even with verbatim values", async () => {
+  const bytes = pdf(["Target: West\nOrigin: East"]);
+  const original = await vision(bytes), visible = "Origin: East\nTarget: West";
+  for (const hasBoxes of [false, true]) {
+    if (hasBoxes) locatedRead(visible, [0, 1]);
+    ocr.mockResolvedValueOnce([visible]);
+    const detail = vi.fn();
+    expect(await readMachineSourcePages(bytes, hash(bytes), original, signal, undefined, detail)).toBeUndefined();
+    expect(detail).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: "original_layer_position_conflict", page: 1 });
+  }
+}, 30_000);
+
+it("checks printed page totals and explicit continuation instructions without assuming all fronts need page two", async () => {
+  const bytes = pdf(["Demo Front\nNumber: 009813"]);
+  const content = await vision(bytes);
+  for (const line of ["Page 1 of 2", "الصفحة ١ من ٢", "Continued overleaf", "Page 2/2"]) {
+    ocr.mockResolvedValueOnce(["Demo Front\nNumber: 009813\n" + line]);
+    const detail = vi.fn();
+    expect(await readMachineSourcePages(bytes, hash(bytes), content, signal, undefined, detail)).toBeUndefined();
+    expect(detail).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: "original_content_incomplete", page: 1 });
+  }
+  const complete = "Demo Front\nNumber: 009813\nPage 1 of 1";
+  ocr.mockResolvedValueOnce([complete]);
+  expect(await readMachineSourcePages(bytes, hash(bytes), content, signal)).toEqual([complete]);
+}, 30_000);
+
 it("verifies a complete digital reading with reflow, stacked fields and dates while keeping the native wording", async () => {
   const original = "Certificate of completion\nHolder: Demo Person\nReference: AB-000123\nIssue date: 14 August 2025";
   const physical = "Certiﬁcate of\ncompletion\nIssue date：١٤ / ٠٨ / ٢٠٢٥\nReference:\nAB-٠٠٠١٢٣\nHolder: Demo Person";
   const bytes = pdf([original]);
+  locatedRead(physical, [0, 0, 3, 2, 2, 1]);
   ocr.mockResolvedValueOnce([physical]);
   expect(await readMachineSourcePages(bytes, hash(bytes), native([original]), signal)).toEqual([original]);
   expect(coversPrintedLayer(original, physical + "\nDisclaimer", true)).toBe(false);
@@ -158,6 +207,7 @@ it("matches reordered bilingual columns and stacked values only for rendered pag
   ].join("\n");
   const bytes = pdf([embedded]);
   const visual = await vision(bytes);
+  locatedRead(physical, [0, 5, 3, 2, 2, 1, 1]);
   ocr.mockResolvedValueOnce([physical]);
   expect(await readMachineSourcePages(bytes, hash(bytes), visual, signal)).toEqual([physical]);
   ocr.mockResolvedValueOnce([physical]);

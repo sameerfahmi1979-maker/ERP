@@ -28,6 +28,13 @@ describe("catalog taxonomy qualification", () => {
     expect(corroborateCatalogProposal(42, { ...proposal, resultId: 42, evidenceKey: "d".repeat(64) }, proposal)).toBeNull();
   });
 
+  it("reuses a differently coded Arabic parent when the heading includes alef wasla", () => {
+    const existing = { category_code: "PLANT", name_en: "Plant Services", name_ar: "ٱلمعدات" };
+    const proposal = buildCatalogIntelligence({ ...repair, categories: [existing] });
+    expect(proposal?.type?.categoryCode).toBe("PLANT");
+    expect(proposal?.category).toBeUndefined();
+  });
+
   it("reuses the same type and parent when an independent layout uses registered aliases", () => {
     const saved = { id: 37, type_code: "EQUIPMENT_REPAIR_REPORT", name_en: "Equipment Repair Report",
       name_ar: "تقرير إصلاح المعدات", category_code: "EQUIPMENT" };

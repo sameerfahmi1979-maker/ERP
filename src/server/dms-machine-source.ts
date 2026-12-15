@@ -148,7 +148,7 @@ function printedRows(text: string, joinProse: boolean, reference?: Map<string, P
 // No percentage or substring match: a single missing number, instruction,
 // name or heading must still veto a rendered read. Only the pixel read can
 // supply evidence to downstream classification and required-field checks.
-type LayerReason = "original_layer_field_conflict" | "original_layer_field_missing" |
+type LayerReason = "original_content_incomplete" | "original_layer_field_conflict" | "original_layer_field_missing" |
   "original_layer_field_ambiguous" | "original_layer_section_conflict" | "original_layer_text_missing" |
   "original_layer_unexpected_content" | "original_layer_unsafe_text" | "original_layer_position_conflict";
 type Dispute = { ok: false; reason: LayerReason; layerLine?: number; rasterLine?: number };
@@ -266,6 +266,33 @@ function potentialRegionMatch(layer: NonNullable<ReturnType<typeof pdfTextRegion
   return coversPrintedLayer(regionTypography(layer.text), visible, true) || completeCells(layer, visible);
 }
 
+// A matching caption/value multiset does not prove the location of a
+// field. Require the actual word positions whenever role order changes.
+function reorderedRoles(text: string, scan: string) {
+  const native = printedRows(text, false), seen = printedRows(scan, false);
+  if (!native || !seen) return true;
+  let previous = 0;
+  for (const role of native.facts.keys()) {
+    const line = seen.facts.get(role)?.line;
+    if (!line || line <= previous) return true;
+    previous = line;
+  }
+  return false;
+}
+
+// Use explicit printed pagination. A card title ending in "front" does
+// not establish a second page. Known two-sided layouts have their own
+// type-specific proof, including cards with two sides on the same sheet.
+function incompleteSource(text: string, page: number, count: number) {
+  for (const raw of text.split(/\r\n?|\n/u)) {
+    const line = printed(raw);
+    const marker = /^(?:page|الصفحة|صفحة)\s*[:：]?\s*(\d{1,6})\s*(?:of|من|\/)\s*(\d{1,6})[.]?$/iu.exec(line);
+    if (marker && (Number(marker[1]) !== page || Number(marker[2]) !== count)) return true;
+    if (page === count && /^(?:continued (?:overleaf|on (?:the )?(?:next page|reverse(?: side)?))|يتبع في الصفحة التالية|يتبع على الوجه الآخر)[.]?$/iu.test(line)) return true;
+  }
+  return false;
+}
+
 // Require the words of every field at the physical position of its PDF run.
 // OCR line grouping may differ. A single unmatched material token on either
 // side still vetoes a disputed page, including a hybrid with extra markings.
@@ -278,9 +305,10 @@ export function comparePositionedLayer(
   }
   const comparison = comparePrintedLayer(layer.text, page.text, digital);
   if (!comparison.ok && comparison.reason === "original_layer_field_ambiguous") return comparison;
-  if (!potentialRegionMatch(layer, page.text)) return comparison.ok
+  const reordered = comparison.ok && reorderedRoles(layer.text, page.text);
+  if (!reordered && !potentialRegionMatch(layer, page.text)) return comparison.ok
     ? { ok: false, reason: "original_layer_position_conflict" } : comparison;
-  const verified = matchesPdfRegions(binding, layer.runs, page, true, (native, scan) =>
+  const verified = matchesPdfRegions(binding, layer.runs, page, digital || !reordered, (native, scan) =>
     comparable(native) === comparable(scan) || coversPrintedLayer(regionTypography(native), regionTypography(scan), true));
   if (!verified) return { ok: false, reason: "original_layer_position_conflict" };
   return { ok: true };
@@ -341,6 +369,10 @@ export async function readMachineSourcePages(
       if (content.images.length !== 1 || (content.pageCount ?? 1) !== 1 || content.text ||
           !["image/png", "image/jpeg"].includes(image.mimeType) || image.base64 !== bytes.toString("base64")) return;
       const pages = await readIndependentScanPages(content, signal);
+      if (!signal.aborted && pages?.length === 1 && incompleteSource(pages[0], 1, 1)) {
+        onDispute?.({ ok: false, reason: "original_content_incomplete", page: 1 });
+        return;
+      }
       return !signal.aborted && pages?.length === 1 && usable(pages[0]) && !hasEmbeddedInstruction(pages[0]) ? pages : undefined;
     }
 
@@ -423,6 +455,10 @@ export async function readMachineSourcePages(
           return;
         }
         let visible = scan[0];
+        if (incompleteSource(text, index + 1, count) || incompleteSource(visible, index + 1, count)) {
+          onDispute?.({ ok: false, reason: "original_content_incomplete", page: index + 1 });
+          return;
+        }
         let comparison = text.trim() ? comparePrintedLayer(text, visible, digital) : undefined;
         if (hasEmbeddedInstruction(text) || hasEmbeddedInstruction(visible)) {
           onHold?.("original_layer_not_corroborated");
@@ -434,11 +470,13 @@ export async function readMachineSourcePages(
           onDispute?.({ ...comparison, page: index + 1 });
           return;
         }
+        const reordered = comparison?.ok && reorderedRoles(text, visible);
+        if (reordered) comparison = { ok: false, reason: "original_layer_position_conflict" };
         if (comparison && !comparison.ok && regionReads < 2) {
           const regions = pdfTextRegions(layer.items, viewport);
           // The bounded local pass sees only the original full-page PNG.
           // Never spend a retry on a missing or contradictory material fact.
-          if (regions && regions.text === text && potentialRegionMatch(regions, visible)) {
+          if (regions && regions.text === text && (reordered || potentialRegionMatch(regions, visible))) {
             regionReads++;
             const binding: RasterBinding = { sourceSha256: sourceHash, pageNumber: index + 1,
               side: "unknown", width, height, renderSha256: createHash("sha256").update(png).digest("hex") };
@@ -454,7 +492,8 @@ export async function readMachineSourcePages(
             ? await readIndependentScanPages(raster, signal, "layout") : undefined;
           if (signal.aborted) return;
           const layoutCheck = layout?.length === 1 ? comparePrintedLayer(text, layout[0], true) : undefined;
-          if (!layout || !layoutCheck?.ok || hasEmbeddedInstruction(layout[0]) || !coversPrintedLayer(visible, layout[0], false)) {
+          if (!layout || !layoutCheck?.ok || hasEmbeddedInstruction(layout[0]) ||
+              reorderedRoles(text, layout[0]) || !coversPrintedLayer(visible, layout[0], false)) {
             onHold?.("original_layer_not_corroborated");
             const issue = layoutCheck && !layoutCheck.ok ? layoutCheck : comparison;
             onDispute?.({ ...issue, page: index + 1 });

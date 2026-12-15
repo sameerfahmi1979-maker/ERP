@@ -102,7 +102,7 @@ export function matchesPdfRegions(
         if (position <= previous[owner]) return false;
         previous[owner] = position;
         observed[owner].push(word.text);
-      } else if (digital && (touches || !tableRuling.test(line.text.trim()))) return false;
+      } else if (touches || (digital && !tableRuling.test(line.text.trim()))) return false;
     }
   }
   return runs.every((run, i) => observed[i].length && agrees(run.text, observed[i].join(" ")));

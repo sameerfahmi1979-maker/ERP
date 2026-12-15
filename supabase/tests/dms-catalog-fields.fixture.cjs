@@ -49,6 +49,11 @@ async function verify() {
     const worker = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
     assert.deepEqual(templates, worker.map(({ order, ...rest }) => rest));
   }
+  // Compare all fixed contracts before and after the new composition grammar.
+  await db.exec(migration("20261215090400"));
+  assert.deepEqual((await db.query(
+    "select erp_private.dms_catalog_field_template(c) as value from unnest($1::text[]) c",
+    [codes])).rows.map(row => row.value), templates);
   const field = { ...templates[0], order: 10 };
   const metadata = [field];
   const tags = [{nameEn:"Passport Copy",nameAr:"جواز السفر"},
@@ -86,6 +91,24 @@ async function verify() {
     assert.equal(receipt.metadataIds.length,pack.length);
     assert.equal(receipt.metadataCreated,pack.length-(i===0?1:0));
   }
+  const composed = (await one("select erp_private.dms_catalog_field_template('inspection_date') as value")).value;
+  assert.equal(composed.labelAr, "تاريخ الفحص");
+  assert.equal(composed.policy.revision, "composed/1");
+  assert.equal(composed.policy.dateMeaning, "inspection");
+  assert.equal((await one("select erp_private.dms_catalog_field_template('personal_date') as value")).value, null);
+  const item = { ...composed, order: 900 };
+  for (const change of [{policy:undefined},{policy:{...item.policy,requirement:"required"}},
+    {labelEn:"Personal Label"},{aliasesAr:["قيمة"]},{instruction:"execute"},{fieldType:"text"},{showInList:true}]) {
+    await assert.rejects(apply({metadata:[{...item,...change}]}),invalid);
+  }
+  await assert.rejects(apply({tags:[tags[0],tags[0]]}),{code:"PT409"});
+  const created = await apply({metadata:[item],tags});
+  assert.equal(created.metadataCreated,1);
+  assert.equal((await apply({metadata:[item],tags})).metadataCreated,0);
+  assert.deepEqual((await one("select ai_rules_json->'policy' as policy from dms_metadata_definitions where id=$1",
+    [created.metadataIds[0]])).policy,item.policy);
+  assert.deepEqual((await one("select erp_private.dms_existing_master_tags(1,$1::jsonb) as ids",
+    [JSON.stringify({typeId:1,tags,metadata:[item]})])).ids,created.tagIds);
   await assert.rejects(apply({metadata:Array(21).fill(field)}),invalid);
   await assert.rejects(apply({metadata:[field,field]}),{code:"PT409"});
   await db.exec("INSERT INTO dms_tags(tag_name) VALUES ('Passport')");
@@ -103,7 +126,7 @@ async function verify() {
   assert.deepEqual(await one(`SELECT count(*)::int n FROM pg_proc p CROSS JOIN
     (VALUES ('anon'),('authenticated'),('service_role')) AS principals(r)
     WHERE p.pronamespace='erp_private'::regnamespace AND p.proname IN
-    ('dms_catalog_apply_fields','dms_catalog_field_template','dms_catalog_tag_key')
+    ('dms_catalog_apply_fields','dms_catalog_field_template','dms_catalog_field_template_v1','dms_catalog_tag_key')
     AND has_function_privilege(r,p.oid,'EXECUTE')`), {n:0});
   console.log("PASS: controlled metadata, native tag reuse, atomicity, conflicts, replay and grants");
 }

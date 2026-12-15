@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CatalogInput } from "./catalog-intelligence";
-import { catalogLayoutDigest, catalogTaxonomy } from "./catalog-taxonomy";
+import { catalogEvidenceKey, catalogLayoutDigest, catalogTaxonomy } from "./catalog-taxonomy";
 import { buildCatalogIntelligence, corroborateCatalogProposal } from "./catalog-intelligence";
 
 const input: CatalogInput = {
@@ -11,6 +11,76 @@ const pass = { id: 8, type_code: "SITE_PASS", category_code: "OPS", name_en: "Si
 const registered = { ...input, typeId: pass.id, catalog: [pass] };
 
 describe("catalog taxonomy qualification", () => {
+  const repair = {
+    ...input, sourceHash: "4".repeat(64),
+    sourceText: "Repair Report for Equipment / تقرير إصلاح المعدات\nEquipment Number: EQ-347\nRepair Number: R-0912\nRepair Date: 2026-07-25",
+  };
+  it("proposes a new family with a printed alias and no inferred lifecycle or source values", () => {
+    const proposal = buildCatalogIntelligence({ ...repair, sourceText: repair.sourceText + "\nValid Until: 2026-12-01" });
+    expect(proposal).toMatchObject({
+      category: { code: "EQUIPMENT" },
+      type: { code: "EQUIPMENT_REPAIR_REPORT", nameEn: "Equipment Repair Report",
+        nameAr: "تقرير إصلاح المعدات", requiresExpiry: false, renewable: false },
+      aliases: ["Repair Report for Equipment"], evidenceKey: expect.stringMatching(/^[a-f0-9]{64}$/),
+      metadata: expect.arrayContaining([expect.objectContaining({ code: "repair_date", required: false })]),
+    });
+    expect(JSON.stringify(proposal)).not.toMatch(/EQ-347|R-0912|2026-/u);
+    expect(corroborateCatalogProposal(42, { ...proposal, resultId: 42, evidenceKey: "d".repeat(64) }, proposal)).toBeNull();
+  });
+
+  it("reuses the same type and parent when an independent layout uses registered aliases", () => {
+    const saved = { id: 37, type_code: "EQUIPMENT_REPAIR_REPORT", name_en: "Equipment Repair Report",
+      name_ar: "تقرير إصلاح المعدات", category_code: "EQUIPMENT" };
+    const later = { ...repair, sourceText: "تقرير إصلاح المعدات\tRepair Report for Equipment\nرقم المعدة: RX-18\nرقم الإصلاح: RP-486",
+      catalog: [saved], aliases: () => ["Repair Report for Equipment"] };
+    expect(buildCatalogIntelligence(later)).toBeNull();
+    const reused = buildCatalogIntelligence({ ...later, typeId: saved.id });
+    expect(reused?.typeId).toBe(saved.id);
+    expect(reused?.aliases).toBeUndefined();
+    expect(reused?.type).toBeUndefined();
+    expect(reused?.category).toBeUndefined();
+    expect(reused?.evidenceKey).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("recognizes a controlled new category and respects the Arabic identity of a registered parent", () => {
+    const shipment = { ...input, sourceText: "Shipment Inspection Report / تقرير فحص الشحنة\nرقم الشحنة: A-029\nتاريخ الفحص: 2026-10-12" };
+    expect(catalogTaxonomy(shipment)).toMatchObject({
+      category: { code: "LOGISTICS", nameEn: "Logistics", nameAr: "الخدمات اللوجستية" },
+      type: { code: "SHIPMENT_INSPECTION_REPORT", categoryCode: "LOGISTICS" },
+    });
+    const existing = { category_code: "OPS", name_en: "Operations", name_ar: "الخدمات اللوجستية" };
+    const result = catalogTaxonomy({ ...shipment, categories: [existing] });
+    expect(result?.type?.categoryCode).toBe("OPS");
+    expect(result?.category).toBeUndefined();
+    expect(catalogTaxonomy({ ...shipment, reservedCategories: [existing] })).toEqual({});
+  });
+
+  it("withholds misleading, contradictory, retired and personal headings", () => {
+    const retired = { type_code: "OLD", name_en: "Former type", name_ar: "تقرير إصلاح المعدات" };
+    expect(buildCatalogIntelligence({ ...repair, reservedTypes: [retired] })).toBeNull();
+    for (const sourceText of [
+      "Attachments:\n" + repair.sourceText,
+      "Private Employer " + repair.sourceText,
+      repair.sourceText + "\nRepair Report for Equipment / تقرير فحص المعدات",
+      repair.sourceText.replaceAll("Repair Number", "Inspection Number").replace("Repair Date", "Inspection Date"),
+      repair.sourceText.replace("Equipment Number", "Employee Number"),
+      repair.sourceText.replace("R-0912", "N/A"),
+      repair.sourceText.replace("Repair Report", "Repair Report 009"),
+    ]) expect(buildCatalogIntelligence({ ...repair, sourceText })).toBeNull();
+  });
+
+  it("normalizes duplicate reference forms while rejecting ambiguity, identity numbers and placeholders", () => {
+    const original = catalogEvidenceKey("Repair Number: R-0912");
+    expect(original).toMatch(/^[0-9a-f]{64}$/u);
+    expect(catalogEvidenceKey("رقم الإصلاح: r ٠٩١٢")).toBe(original);
+    expect(catalogEvidenceKey("Reference: R/0912")).toBe(original);
+    expect(catalogEvidenceKey("Reference: R/912")).not.toBe(original);
+    for (const source of ["Employee Number: S-01299", "Equipment Number: EQ-9988", "Reference: TEST1234",
+      "Inspection Number: 0000", "Reference: R-9123\nPermit Number: XX-2321", "Repair Number: N/A"]) {
+      expect(catalogEvidenceKey(source)).toBeUndefined();
+    }
+  });
+
   const title = "Equipment Maintenance Report / تقرير صيانة المعدات";
   const roles = "Equipment Number: EQ-8723\nCompletion Date: 2026-03-17";
   const dynamic = { ...input, sourceText: title + "\n" + roles, sourceHash: "8".repeat(64) };

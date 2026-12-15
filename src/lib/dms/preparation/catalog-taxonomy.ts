@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { catalogLabelKey, printedTypeLabel } from "../ai/printed-heading";
 import { containsMixedIdentityCredentials } from "../phase2/mixed-identity";
 import { printedDateValue } from "../phase2/printed-date";
-import { catalogMetadataLabel, readPrintedRoles } from "./catalog-metadata";
+import { catalogActivities, catalogMetadataLabel, isComposedCatalogField, readPrintedRoles } from "./catalog-metadata";
 import { hasEmbeddedInstruction } from "./field-evidence";
 import type { CatalogInput } from "./catalog-intelligence";
 
@@ -27,6 +27,7 @@ const domains = {
   COMMERCIAL: ["Commercial", "الشؤون التجارية", "company", "Sales", "Customers", "المبيعات"],
   INSURANCE: ["Insurance", "التأمين", "company", "Insurance Documents", "التأمينات"],
   ENVIRONMENT: ["Environmental Management", "الإدارة البيئية", "company", "Environment", "Environmental", "البيئة", "HSE", "QHSE"],
+  LOGISTICS: ["Logistics", "الخدمات اللوجستية", "company", "Shipping", "Transport", "Transportation", "النقل", "الشحن"],
 } as const;
 
 type Purpose = {
@@ -104,6 +105,9 @@ const subjects: Subject[] = [
   ["COMMERCIAL", "Customer", "العميل", ["customer_number", "customer_name"]],
   ["ENVIRONMENT", "Waste", "النفايات", ["waste_code", "waste_type"]],
   ["INSURANCE", "Insurance", "التأمين", ["policy_number", "insurance_provider"]],
+  ["LOGISTICS", "Shipment", "الشحنة", ["shipment_number"]],
+  ["PROCUREMENT", "Purchase Order", "أمر الشراء", ["purchase_order_number"]],
+  ["LEGAL", "Contract", "العقد", ["contract_number"]],
 ];
 const forms = { Certificate: "شهادة", Report: "تقرير", Record: "سجل", Request: "طلب", Statement: "بيان" };
 type Activity = [string, string, string[], (keyof typeof forms)[], string[]];
@@ -121,14 +125,41 @@ const activities: Activity[] = [
   ["Renewal", "تجديد", ["Insurance"], ["Request", "Record"], ["effective_date", "expiry_date"]],
 ];
 
+// Extend the existing templates with the same controlled activities used for
+// metadata. A heading alone cannot supply either the subject or its activity.
+const applicable: Record<(typeof catalogActivities)[number]["code"], string[]> = {
+  inspection: ["Equipment", "Instrument", "Site", "Vehicle", "Shipment"],
+  maintenance: ["Equipment", "Instrument", "Vehicle", "Site"],
+  delivery: ["Equipment", "Vehicle", "Shipment", "Purchase Order"],
+  shipment: ["Equipment", "Vehicle", "Purchase Order"],
+  dispatch: ["Equipment", "Vehicle", "Shipment"],
+  audit: ["Project", "Site", "Supplier", "Contract", "Purchase Order"],
+  collection: ["Waste", "Shipment", "Equipment", "Vehicle"],
+  repair: ["Equipment", "Instrument", "Vehicle"],
+  disposal: ["Waste", "Equipment", "Vehicle"],
+  transfer: ["Equipment", "Vehicle", "Shipment"],
+  acceptance: ["Equipment", "Vehicle", "Project", "Shipment", "Contract", "Purchase Order"],
+  testing: ["Equipment", "Instrument", "Vehicle"],
+};
+for (const { code, en, ar } of catalogActivities) {
+  const roles = ["number", "date", "result", "status"].map(role => code + "_" + role);
+  const prior = activities.find(([name]) => name === en);
+  if (prior) prior[4].push(...roles);
+  const eligible = applicable[code].filter(subject => !prior?.[2].includes(subject));
+  if (eligible.length) activities.push([en, code === "disposal" ? "التخلص من" : ar.replace(/^ال/u, ""),
+    eligible, ["Report", "Record", "Certificate", "Request"], roles]);
+}
+
+const reservedNames = new Set([...purposes.flatMap(p => p.names), ...variants.flat()].map(key));
 for (const [domain, subject, subjectAr, witnesses] of subjects) {
   for (const [action, actionAr, eligible, kinds, activityRoles] of activities) {
     if (!eligible.includes(subject)) continue;
     for (const kind of kinds) {
       const stem: [string, string] = [subject + " " + action, actionAr + " " + subjectAr];
-      const names: Purpose["names"] = [stem[0] + " " + kind, forms[kind] + " " + stem[1]];
-      if (names[0].length > 50 || names[1].length > 120 ||
-          purposes.some(p => p.names.some(n => names.some(name => key(name) === key(n))))) continue;
+      const names: Purpose["names"] = [stem[0] + " " + kind, forms[kind] + " " + stem[1],
+        action + " " + kind + " for " + subject];
+      if (names[0].length > 50 || names[1].length > 120 || names.some(name => reservedNames.has(key(name)))) continue;
+      for (const name of names) reservedNames.add(key(name));
       purposes.push({ domain: action === "Payment" ? "FINANCE" : domain, names, witnesses,
         composition: { activityRoles, stem } });
     }
@@ -148,6 +179,8 @@ const expiry = new Set(["Expiry", "Expiry Date", "Expiration Date", "Date of Exp
 function resolveCategory(domain: keyof typeof domains, input: CatalogInput) {
   const [nameEn, nameAr, , ...other] = domains[domain];
   const terms = new Set([domain, nameEn, nameAr, ...other].map(key));
+  if (input.reservedCategories?.some(c =>
+    [c.category_code, c.name_en, c.name_ar ?? ""].some(value => terms.has(key(value))))) return;
   const matches = (input.categories ?? []).filter(c =>
     [c.category_code, c.name_en, c.name_ar ?? ""].some(value => terms.has(key(value))));
   if (matches.length > 1) return;
@@ -161,12 +194,58 @@ function resolveCategory(domain: keyof typeof domains, input: CatalogInput) {
     description: "Business records relating to " + nameEn.toLowerCase() + "." } };
 }
 
-const printedPair = /^([^:：\t]{1,120}?)(?:\s*[:：#]\s*|\t+| {2,})(.*)$/u;
+const printedPair = /^([^:：#\t]{1,120}?)(?:\s*[:：#]\s*|\t+| {2,})(.*)$/u;
+
+const documentReferences = new Set([
+  "reference_number", "certificate_number", "permit_number", "application_number",
+  "transaction_number", "registration_number", "invoice_number", "receipt_number",
+]);
+
+/** Deduplication hint for qualification, never proof of independence. Only
+ * printed document references participate, never a person's or asset's ID. */
+export function catalogEvidenceKey(sourceText: string): string | undefined {
+  if (!sourceText.trim() || sourceText.length > 100_000 || hasEmbeddedInstruction(sourceText)) return;
+  const roles = readPrintedRoles(sourceText);
+  const references = new Set<string>();
+  for (const line of sourceText.split(/[\r\n\f]+/u)) {
+    const pair = printedPair.exec(line.trim());
+    if (!pair) continue;
+    const code = catalogMetadataLabel(pair[1]);
+    if (!code || !(documentReferences.has(code) || (isComposedCatalogField(code) && code.endsWith("_number")))) continue;
+    if (!roles.get(code) || printedDateValue(pair[2])) return;
+    const ref = pair[2].normalize("NFKC").replace(/[٠-٩۰-۹]/gu, n => String(n.charCodeAt(0) & 15))
+      .replace(/[\s\p{P}\u0640\u064B-\u0652\u0670\u200E\u200F]/gu, "").toUpperCase();
+    if (!/^[\p{L}\d]{4,100}$/u.test(ref) || !/\d/u.test(ref) ||
+        /^(?:[A-Z]*0+|(\d)\1+|(?:NA|TBD|TEMP|TEST|DUMMY|UNKNOWN|SAMPLE|EXAMPLE)\d*)$/u.test(ref)) return;
+    references.add(ref);
+  }
+  if (references.size === 1) return createHash("sha256").update([...references][0]).digest("hex");
+}
 
 function parallelHeadings(value: string) {
-  const pair = value.split(/\s*[|/]\s*|\s+[-–—]\s+/u).map(key);
-  if (pair.length !== 2 || !groups.has(pair[0]) || groups.get(pair[0]) !== groups.get(pair[1])) return;
+  const pair = value.split(/\s*[|/]\s*|\s+[-–—]\s+|\t+/u).map(key);
+  if (pair.length < 2 || !pair.some(part => groups.has(part))) return;
+  // A mismatched pair remains a contradiction even if another row matches.
+  if (pair.length !== 2 || !groups.has(pair[0]) || groups.get(pair[0]) !== groups.get(pair[1])) return null;
   if (pair.some(part => /\p{Script=Arabic}/u.test(part)) && pair.some(part => /[a-z]/u.test(part))) return pair;
+  return null;
+}
+
+function prominentTitles(text: string, titles: Set<string>) {
+  const pending = new Set(titles);
+  for (const line of text.split(/\r\n?|\n/u).map(row => row.trim()).filter(Boolean).slice(0, 4)) {
+    const pair = printedPair.exec(line);
+    const caption = pair && key(pair[1]);
+    const title = pair && caption && printedTypeLabel.test(caption) ? pair[2].trim() : line;
+    if (titles.has(title)) {
+      pending.delete(title);
+      if (!pending.size) return true;
+    } else if (/^(?:see|references?|attachments?|enclosures?|appendix|annex|المرفقات|المراجع)(?:[\s:：]|$)/iu.test(line) ||
+        (caption && catalogMetadataLabel(caption) !== "issuing_authority")) {
+      return false;
+    }
+  }
+  return false;
 }
 
 // Existing descriptive qualifiers, alternate form suffixes and reversed
@@ -203,6 +282,9 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
     ...t, labels: [t.type_code, t.name_en, t.name_ar ?? "", ...input.aliases(t.type_code)].filter(Boolean),
   }));
   const known = types.find(t => t.id === typeId);
+  const blocked = (input.reservedTypes ?? []).flatMap(t =>
+    [t.type_code, t.name_en, t.name_ar ?? "", ...input.aliases(t.type_code)]).filter(Boolean);
+  const reservedFamilies = new Set(blocked.map(family));
   if (typeId !== null && (!known || known.type_code === "OTHER" || types.filter(t => t.id === typeId).length !== 1)) return null;
   const index = new Map<string, Set<number>>();
   for (const t of types) for (const label of t.labels) {
@@ -220,6 +302,7 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
     const explicit = !!pair && printedTypeLabel.test(key(pair[1]));
     const title = explicit ? pair[2].trim() : value;
     const parallel = title.length <= 160 && parallelHeadings(title);
+    if (parallel === null) return null;
     if (parallel) {
       for (const name of parallel) headings.add(name);
       titleLines.add(title);
@@ -227,7 +310,8 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
       if (!pair[2].trim() || pair[2].length > 160) return null;
       headings.add(key(pair[2]));
       titleLines.add(title);
-    } else if (value.length <= 160 && (groups.has(key(value)) || index.has(family(value)))) {
+    } else if (value.length <= 160 && (groups.has(key(value)) || index.has(family(value)) ||
+        reservedFamilies.has(family(value)))) {
       headings.add(key(value));
       titleLines.add(title);
     } else if (pair && pair[2].trim()) {
@@ -239,6 +323,7 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
   if (!headings.size) return {};
   if (headings.size > 4) return null;
   const first = [...headings][0];
+  if ([...headings].some(value => reservedFamilies.has(family(value)))) return null;
   const names = groups.get(first);
   const purpose = names && purposeByName.get(names);
   const matches = [...headings].map(h => index.get(family(h)) ?? new Set<number>());
@@ -248,18 +333,16 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
     if (matches.some(ids => ids.size) || [...headings].some(h => groups.get(h) !== names)) return null;
     if (!purpose) return {};
     if (purpose.composition) {
-      if (!purpose.names.every(name => headings.has(key(name))) || sourceText.includes("\f") ||
-          [...titleLines].some(line => !/^[\p{L}\p{M} /|–—-]+$/u.test(line))) return null;
+      if (!headings.has(key(purpose.names[1])) || ![...headings].some(name => /[a-z]/u.test(name)) ||
+          sourceText.includes("\f") ||
+          [...titleLines].some(line => !/^[\p{L}\p{M} \t/|–—-]+$/u.test(line))) return null;
       // A title mentioned inside a body, attachment list or footer is not a heading.
-      const prominent = sourceText.split(/\r\n?|\n/u).map(line => line.trim()).filter(Boolean).slice(0, 4);
-      if (![...titleLines].every(title => prominent.some(line => line === title ||
-          (printedTypeLabel.test(key(printedPair.exec(line)?.[1] ?? "")) &&
-            printedPair.exec(line)?.[2].trim() === title)))) return null;
+      if (!prominentTitles(sourceText, titleLines)) return null;
     }
     // Hold a near-match across countries, issuers or harmless extra qualifiers.
     const terms = purpose.names.map(name => " " + key(name) + " ");
-    if (types.some(t => t.labels.some(label => equivalentComposition(purpose, label) ||
-        terms.some(term => (" " + key(label) + " ").includes(term))))) return null;
+    if ([...blocked, ...types.flatMap(t => t.labels)].some(label => equivalentComposition(purpose, label) ||
+        terms.some(term => (" " + key(label) + " ").includes(term)))) return null;
   }
 
   const approved = new Set([...genericLabels.map(key), ...expiry,
@@ -305,12 +388,14 @@ export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
     const issueLabel = observed.find(k => catalogMetadataLabel(k) === "issue_date");
     const issued = issueLabel && printedDateValue(fields.get(issueLabel)!);
     if (validity.includes(null) || new Set(validity).size > 1 || (issued && validity[0] && issued > validity[0])) return null;
-    const requiresExpiry = validity.length > 0;
+    // Only an established policy can mandate tracking. A date printed on
+    // one example is still extractable as optional metadata.
+    const requiresExpiry = !!purpose.renewable && validity.length > 0;
     if (category.category) result.category = category.category;
     result.type = {
       code: nameEn.toUpperCase().replace(/ /gu, "_"), categoryCode: category.categoryCode,
       nameEn, nameAr, description: "Records the " + nameEn.toLowerCase() + " and its verified particulars.",
-      confidentiality: domains[purpose.domain][2], requiresExpiry, renewable: requiresExpiry && !!purpose.renewable,
+      confidentiality: domains[purpose.domain][2], requiresExpiry, renewable: requiresExpiry,
     };
   }
 

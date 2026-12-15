@@ -188,6 +188,33 @@ test('a verified duplicate or in-flight identical upload stops before native adm
   }
 });
 
+test('machine intake rechecks version and ancestry after ERP checks and before reserving an original', async () => {
+  for (const current of [null, { ...item, version: 'c:new' }, { ...item, etag: 'new' },
+    { ...item, name: 'renamed.pdf' }, { ...item, size: item.size + 1 },
+    { ...item, ancestors: ['moved', config.sourceId] }, { ...item, ancestors: ['index', config.sourceId] }]) {
+    const f = fixture({ machineIntake: true, graph: {
+      readReconciliationMetadata: async (root, id, version) => {
+        assert.equal(f.calls.at(-1), 'scopes');
+        assert.deepEqual([root, id, version], [config.sourceId, item.id, item.version]);
+        return current;
+      },
+    } });
+    const result = await f.adapter.intake(f.intakeArgs);
+    assert.equal(result.outcome, 'retry');
+    assert.equal(result.receipt.reason, 'reconciliation_file_changed');
+    assert.ok(!f.calls.some(call => ['begin', 'admit', 'upload', 'complete'].includes(call[0])));
+  }
+});
+
+test('a lost lease during final machine metadata verification prevents reservation and admission', async () => {
+  let active = true;
+  const f = fixture({ machineIntake: true, graph: {
+    readReconciliationMetadata: async () => { active = false; return item; },
+  } });
+  await assert.rejects(f.adapter.intake({ ...f.intakeArgs, fence: async () => active }), /dms_intake_claim_unavailable/);
+  assert.ok(!f.calls.some(call => ['begin', 'admit', 'upload', 'complete'].includes(call[0])));
+});
+
 test('anchors delta before inventory and returns discoveries and continuation together', async () => {
   const inventory = [{ file: item }, { folder: 'folder-other' }, { file: { ...item, id: 'notes', name: 'notes.txt', mime: 'text/plain' } }];
   const f = fixture({ graph: { readReconciliationPage: async () => ({ entries: inventory, next: 'child-next' }) } });
@@ -325,6 +352,9 @@ test('a saved cursor from another scope stops inventory, delta and queued upload
 test('a malformed checkpoint or a missing cursor validator cannot dispatch a scan or upload', async () => {
   for (const [saved, error] of [
     [{ ...checkpoint, deltaCursor: '' }, 'dms_intake_checkpoint_invalid'],
+    ...[123, ['index'], ['catalog']].map(id => [
+      { ...checkpoint, mode: 'inventory', folders: [{ id, cursor: null }] }, 'dms_intake_checkpoint_invalid',
+    ]),
     [checkpoint, 'delta_cursor_invalid'],
   ]) {
     const f = fixture({ graph: { isDeltaCursor: undefined } });
@@ -1489,21 +1519,27 @@ test('a partial child listing protects unseen siblings from a missing-file sweep
   assert.deepEqual(result.changes.map(change => change.kind), ['unavailable', 'file']);
 });
 
-test('50 MiB streamed Graph original keeps its exact SHA-256 through the signed PUT and lost-ack recovery', async () => {
+for (const machine of [false, true]) test((machine ? 'machine ' : '') +
+  '50 MiB streamed Graph original keeps its exact SHA-256 through the signed PUT and lost-ack recovery', async () => {
   const limit = 52_428_800;
   const env = { ...censusSettings(), DMS_FOUR_WORKER_SCOPED_DELTA: 'true' };
+  if (machine) env.DMS_FOUR_WORKER_AUTH = 'machine-v1';
   const graphConfig = readConnectionConfig(env, { intakeOnly: true });
+  const claims = { tid: graphConfig.tenantId, appid: graphConfig.clientId, aud: 'https://graph.microsoft.com',
+    roles: ['Files.SelectedOperations.Selected'] };
+  const token = 'fixture.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fixture';
   const file = { ...item, id: 'supported', ancestors: [config.sourceId], size: limit };
   const parent = id => ({ id, siteId: graphConfig.siteId, driveId: graphConfig.driveId });
   const hash = createHash('sha256');
   let chunks = 0;
   let puts = 0;
   let sourceReads = 0;
+  let metadataReads = 0;
   let stored;
   const graph = createSharePointConnection(graphConfig, { fourWorkerIntake: true, fetch: async input => {
     const url = new URL(input);
     if (url.hostname === 'login.microsoftonline.com') return Response.json({
-      access_token: 'fixture', token_type: 'Bearer', expires_in: 3600,
+      access_token: machine ? token : 'fixture', token_type: 'Bearer', expires_in: 3600,
     });
     const id = url.pathname.split('/').at(-1);
     if (id === 'content') {
@@ -1519,6 +1555,7 @@ test('50 MiB streamed Graph original keeps its exact SHA-256 through the signed 
         },
       }));
     }
+    if (id === file.id) metadataReads++;
     if (id === file.id) return Response.json({ id, file: { mimeType: file.mime }, size: limit,
       name: file.name, eTag: file.etag, cTag: file.version.slice(2), parentReference: parent(config.sourceId) });
     assert.ok([config.sourceId, graphConfig.indexId, graphConfig.catalogId].includes(id));
@@ -1556,4 +1593,5 @@ test('50 MiB streamed Graph original keeps its exact SHA-256 through the signed 
     recoverIntake: async () => ({ status: 'uploaded', intakeId: 42, ...proof }) });
   assert.deepEqual(recovered, { outcome: 'uploaded', receipt: proof, intakeId: 42 });
   assert.deepEqual([chunks, sourceReads, puts], [800, 1, 1]);
+  assert.equal(metadataReads, machine ? 3 : 2);
 });

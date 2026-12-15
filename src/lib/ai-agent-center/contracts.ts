@@ -12,12 +12,12 @@ export const MODULES = [
 
 export const AGENTS = [
   { id: "dms.intake", key: "intake", label: "Intake", module: "dms" },
-  { id: "dms.extraction", key: "extraction", label: "AI Extraction", module: "dms" },
-  { id: "dms.validation", key: "validation", label: "Validation", module: "dms" },
+  { id: "dms.extraction", key: "extraction", label: "AI Fill", module: "dms" },
+  { id: "dms.catalog-quality", key: "catalog", label: "Catalog Manager", module: "dms" },
+  { id: "dms.validation", key: "validation", label: "Review & Approval", module: "dms" },
+  { id: "dms.expiry-renewal", key: "renewal", label: "Duplicates & Renewals", module: "dms" },
   { id: "dms.erp-linking", key: "linking", label: "ERP Linking", module: "dms" },
-  { id: "dms.catalog-quality", key: "catalog", label: "Catalog Quality", module: "dms" },
   { id: "dms.document-search", key: "search", label: "Document Search", module: "dms" },
-  { id: "dms.expiry-renewal", key: "renewal", label: "Expiry & Renewal", module: "dms" },
 ] as const;
 
 export type Agent = (typeof AGENTS)[number];

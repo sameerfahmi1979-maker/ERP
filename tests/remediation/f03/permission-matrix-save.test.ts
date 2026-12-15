@@ -63,6 +63,21 @@ it("only allows a global administrator to change a non-reserved system role", as
   expect((await saveRolePermissionDraftChanges([change])).success).toBe(true);
 });
 
+it("uses the current Catalog role and capability IDs before allowing a native grant", async () => {
+  const code = "dms.catalog.autonomous_manage";
+  const request = (roleCode: string, permissionCode = code) => {
+    catalog(roleCode, false, true, true, permissionCode);
+    return saveRolePermissionDraftChanges([{ ...change, roleCode, permissionCode }]);
+  };
+  expect((await request("dms_four_pilot_catalog")).success).toBe(false);
+  state.admin = true;
+  expect((await request("dms_four_pilot_review")).success).toBe(false);
+  expect((await request("dms_four_pilot_catalog", "dms.documents.upload")).success).toBe(false);
+  expect(state.rpc).not.toHaveBeenCalled();
+  expect((await request("dms_four_pilot_catalog")).success).toBe(true);
+  expect(state.rpc).toHaveBeenCalledTimes(1);
+});
+
 it("prevents granting to held roles and granting inactive permissions", async () => {
   state.held = [35];
   expect((await saveRolePermissionDraftChanges([change])).success).toBe(false);

@@ -65,7 +65,7 @@ function readCheckpoint(checkpoint) {
         checkpoint.fullInventoryIncomplete !== true || checkpoint.fullInventory === true)) ||
       (checkpoint.lastReconciledAt !== undefined &&
         (!Number.isSafeInteger(checkpoint.lastReconciledAt) || checkpoint.lastReconciledAt < 0)) ||
-      checkpoint.folders.some(folder => !itemId.test(folder?.id ?? '') ||
+      checkpoint.folders.some(folder => typeof folder?.id !== 'string' || !itemId.test(folder.id) ||
         (folder.restarted !== undefined && folder.restarted !== true) ||
         folder.cursor !== null && (typeof folder.cursor !== 'string' || !folder.cursor || folder.cursor.length > 8192)) ||
       new Set(checkpoint.folders.map(folder => folder.id)).size !== checkpoint.folders.length) {
@@ -297,7 +297,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
         if (entry.file) addDiscoveryFile(changes, entry.file);
         else if (itemId.test(entry.unavailable ?? '') && entry.unavailable !== folder.id && entry.unavailable !== sourceId) {
           changes.push({ kind: 'unavailable', id: entry.unavailable, reason: entry.reason });
-        } else if (itemId.test(entry.folder ?? '') && entry.folder !== folder.id && entry.folder !== sourceId) {
+        } else if (typeof entry.folder === 'string' && itemId.test(entry.folder) && entry.folder !== folder.id && entry.folder !== sourceId) {
           children.push(entry.folder);
         } else throw new ConnectionError('dms_intake_inventory_entry_invalid');
       }
@@ -339,7 +339,7 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     const folders = [];
     const changes = [];
     for (const change of page.changes) {
-      if (!itemId.test(change?.id ?? '') || change.id === sourceId) throw new ConnectionError('dms_intake_delta_entry_invalid');
+      if (typeof change?.id !== 'string' || !itemId.test(change.id) || change.id === sourceId) throw new ConnectionError('dms_intake_delta_entry_invalid');
       if (reserved.has(change.id)) continue;
       if (change.kind === 'folder') folders.push(change.id);
       else if (change.kind === 'unavailable') changes.push({ kind: 'unavailable', id: change.id, ...(change.reason ? { reason: change.reason } : {}) });
@@ -492,6 +492,22 @@ export function createDmsFourIntakeAdapter({ graph, client, config, signal, now 
     await ensureCurrent(fence);
     if (typeof admitIntake !== 'function' || typeof ackIntake !== 'function' || (!reconcile && typeof beginEffect !== 'function')) {
       throw new ConnectionError('dms_intake_effect_unavailable');
+    }
+    if (config.machineIntake) {
+      // Profile, grant and scope checks can outlive a rename or a move into
+      // an excluded folder. Recheck the downloaded version before reservation
+      // or replay, preserving the original request on uncertain admissions.
+      const current = await graph.readReconciliationMetadata(sourceId, file.id, file.version, signal);
+      await ensureCurrent(fence);
+      const latest = current && readSource(current);
+      if (!latest || latest.kind !== 'file' || inReservedFolder(latest) ||
+          latest.id !== readTarget.id || latest.version !== readTarget.version ||
+          latest.etag !== readTarget.etag || latest.name !== readTarget.name ||
+          latest.size !== readTarget.size || latest.mime !== readTarget.mime ||
+          latest.ancestors.length !== readTarget.ancestors.length ||
+          latest.ancestors.some((id, index) => id !== readTarget.ancestors[index])) {
+        return { outcome: reconcile ? 'reconcile' : 'retry', receipt: { reason: 'reconciliation_file_changed' } };
+      }
     }
     if (!reconcile) {
       const effect = { originalHash, byteCount: file.size, mime: file.mime };

@@ -1,6 +1,7 @@
 /**
  * Offline evidence comparison. No deployment, activation, credentials or network access.
- * node tooling/release/dms-railway-pins.mjs REVIEW_SHA256 SEALED_SHA256 CURRENT_SHA256 [HR_ROOT_SCOPE_SHA256] < receipts.json
+ * node tooling/release/dms-railway-pins.mjs [--require-catalog] REVIEW_SHA256 SEALED_SHA256 CURRENT_SHA256 [HR_ROOT_SCOPE_SHA256] < receipts.json
+ * Use --require-catalog for five-service releases. Historical four-service evidence remains readable.
  *
  * Supply compact JSON.stringify({review,sealed,current}) on stdin. Pin each object separately
  * with SHA-256 of its exact UTF-8 JSON.stringify bytes from independent, trusted evidence.
@@ -16,7 +17,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-const roles = ['intake', 'ai_fill', 'review', 'lifecycle'];
+const legacyRoles = ['intake', 'ai_fill', 'review', 'lifecycle'];
+const catalogRoles = ['intake', 'ai_fill', 'catalog', 'review', 'lifecycle'];
 const observationFields = [
   'role', 'projectId', 'environmentId', 'serviceId', 'deploymentId', 'bootId', 'startedAt',
   'sourceCommit', 'installedSha256', 'workerImage', 'manifestDigest', 'configDigest',
@@ -65,7 +67,7 @@ export function installedApplicationSha256(files) {
   return sha(applicationFiles.map(name => hashes.get(name) + '  ' + name + '\n').join(''));
 }
 
-export function validateRailwayPins(input, nowMs = Date.now()) {
+export function validateRailwayPins(input, nowMs = Date.now(), { requireCatalog = false } = {}) {
   const root = input?.review?.intakeScope === 'hr_root';
   shape(input, ['review', 'sealed', 'current', 'reviewSha256', 'sealedSha256', 'currentSha256',
     ...(root ? ['hrRootScopeSha256'] : [])]);
@@ -76,6 +78,12 @@ export function validateRailwayPins(input, nowMs = Date.now()) {
   }
   shape(review, ['sourceCommit', 'projectId', 'environmentId', 'registryHost', 'intakeScope',
     'intakeArtifactSha256', 'services', 'files', ...(root ? ['intakeScopeSha256'] : [])]);
+  // Only the independently pinned review selects the deployment topology.
+  // Missing runtime evidence must never downgrade a five-stage review.
+  const catalog = review.services != null && Object.hasOwn(review.services, 'catalog');
+  check(!requireCatalog || catalog, 'missing catalog service');
+  check(!catalog || root, 'catalog requires HR root');
+  const roles = catalog ? catalogRoles : legacyRoles;
   shape(review.services, roles);
   const { sourceCommit, registryHost, intakeScope, intakeArtifactSha256, intakeScopeSha256 } = review;
   check(typeof sourceCommit === 'string' && /^(?!0{40}$)[a-f0-9]{40}$/.test(sourceCommit), 'source commit');
@@ -142,6 +150,7 @@ export function validateRailwayPins(input, nowMs = Date.now()) {
       ...(root ? { intakeScopeSha256 } : {}) };
     result[role] = { serviceId, deploymentId, env: {
       AGENT_MODE: 'dms_' + role,
+      ...(role === 'catalog' ? { DMS_FOUR_WORKER_AUTH: 'machine-v1' } : {}),
       DMS_FOUR_RELEASE_TRANSPORT: 'railway_git',
       DMS_FOUR_RELEASE_SOURCE_COMMIT: sourceCommit,
       DMS_FOUR_WORKER_IMAGE: workerImage,
@@ -157,6 +166,8 @@ export function validateRailwayPins(input, nowMs = Date.now()) {
 }
 
 export function validateRailwayPacket(raw, args, nowMs = Date.now()) {
+  const requireCatalog = args[0] === '--require-catalog';
+  if (requireCatalog) args = args.slice(1);
   check(args.length === 3 || args.length === 4, 'expected three pins and an optional HR scope pin');
   let packet;
   try {
@@ -168,7 +179,7 @@ export function validateRailwayPacket(raw, args, nowMs = Date.now()) {
   check(JSON.stringify(packet) === raw.trim(), 'require compact JSON without duplicate keys');
   const [reviewSha256, sealedSha256, currentSha256, hrRootScopeSha256] = args;
   return validateRailwayPins({ ...packet, reviewSha256, sealedSha256, currentSha256,
-    ...(args.length === 4 ? { hrRootScopeSha256 } : {}) }, nowMs);
+    ...(args.length === 4 ? { hrRootScopeSha256 } : {}) }, nowMs, { requireCatalog });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

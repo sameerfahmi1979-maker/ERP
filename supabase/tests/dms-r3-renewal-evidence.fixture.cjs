@@ -171,6 +171,7 @@ async function run() {
       {companyId:1,branchId:1,days:[15,14,4,0]},
     ]}};
     await db.query("SELECT set_config('qa.profile',$1,false)",[JSON.stringify(profile)]);
+    await require('./dms-r4-renewal-outbox.fixture.cjs')({db,sql,finish,offsets});
     await db.exec(finish);
     assert.deepEqual(await offsets(),[14,4,0]);
     assert.equal((await db.query("SELECT count(*)::int n FROM erp_private.notification_events")).rows[0].n,1);

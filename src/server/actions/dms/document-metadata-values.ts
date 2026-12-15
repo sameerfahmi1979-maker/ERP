@@ -1,6 +1,7 @@
 "use server";
 
 import { readAllPages } from "@/server/reads/all-pages";
+import { displayTranslation } from "@/server/dms-display-translation";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logger } from "@/lib/logger";
@@ -75,7 +76,7 @@ export async function getMetadataDefinitionsForType(
     }
     const data = await readAllPages(async(from,to)=>await reader
       .from("dms_metadata_definitions")
-      .select(DMS_METADATA_DEFINITION_SELECT,{count:"exact"})
+      .select(`${DMS_METADATA_DEFINITION_SELECT}, document_type:dms_document_types(type_code)`,{count:"exact"})
       .eq("document_type_id", documentTypeId)
       .eq("is_active", true)
       .is("deleted_at", null)
@@ -85,9 +86,11 @@ export async function getMetadataDefinitionsForType(
     const rulesResult = await supabase.rpc("ai_mod04_review_rules", { p_type: documentTypeId });
     const rules = z.strictObject({requiredFields:z.array(z.string()).max(100),ready:z.boolean()}).safeParse(rulesResult.data);
     if (rulesResult.error || !rules.success || (context === "intake" && !rules.data.ready)) return {success:false,error:"Document processing rules need current approval before review."};
-    const mapped = (data ?? []).map((row) =>
-      mapMetadataDefinitionRow(row as Record<string, unknown>)
-    ).map(row => ({...row,is_required:row.is_required || rules.data.requiredFields.includes(row.field_code)}));
+    const mapped = (data ?? []).map(row => ({
+      ...mapMetadataDefinitionRow(row as Record<string, unknown>),
+      display_label_ar: displayTranslation(row),
+      is_required: row.is_required || rules.data.requiredFields.includes(row.field_code),
+    }));
     const filtered = context === "detail" ? mapped.filter(row => row.show_in_detail || row.is_required) : context === "intake" ? mapped.filter(row => row.show_in_upload_review !== false || row.is_required) : filterMetadataDefinitionsByContext(mapped,"all");
 
     return { success: true, data: filtered };

@@ -6,9 +6,11 @@ export async function discoverChanges({ sharePoint, ledger, signal, pageLimit = 
   let verified = false;
   while (pages < pageLimit && !signal?.aborted) {
     const checkpoint = await ledger.read();
+    if (signal?.aborted) break;
     if (checkpoint.paused) return { status: 'paused', pages, candidates };
     if (!verified) {
       await sharePoint.verifyFolders();
+      if (signal?.aborted) break;
       verified = true;
     }
     let page;

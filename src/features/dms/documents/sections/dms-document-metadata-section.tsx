@@ -19,7 +19,7 @@ import type { WorkspaceFieldIssue } from "@/lib/workspace/form-validation";
 import { saveDmsDocumentMetadataValues, type DmsMetadataDefinitionRow, type DmsMetadataValueRow, type DmsMetadataValueInput } from "@/server/actions/dms/document-metadata-values";
 import { queryKeys } from "@/lib/query/query-keys";
 import {validateMetadataEntry} from "@/lib/dms/metadata/review-validation";
-import {parseMetadataOptions} from "@/lib/dms/metadata/metadata-definition-shared";
+import {metadataDisplayLabel,parseMetadataOptions} from "@/lib/dms/metadata/metadata-definition-shared";
 
 type Props = { documentId: number | null; documentTypeId: number | null; isViewing: boolean };
 type EditSnapshot = { definitions: DmsMetadataDefinitionRow[]; values: DmsMetadataValueRow[]; snapshot:string };
@@ -61,7 +61,7 @@ function MetadataSection({ documentId, documentTypeId, isViewing }: Props) {
     <p className="text-sm text-muted-foreground">Metadata is saved separately from the document details. Dates with a time use this device’s timezone.</p>
     <dl className="grid min-w-0 gap-4 sm:grid-cols-2">
       {defs.map(def => <div key={def.id} className="min-w-0 border-b border-border pb-3">
-        <dt className="text-sm text-muted-foreground">{def.field_label_en}</dt>
+        <dt className="text-sm text-muted-foreground">{metadataDisplayLabel(def)}</dt>
         <dd dir="auto" className="mt-1 whitespace-pre-wrap break-words text-sm">{def.field_type === "boolean" ? current[def.id] === "true" ? "Yes" : "No" : current[def.id] || "Not provided"}</dd>
       </div>)}
     </dl>
@@ -108,7 +108,7 @@ function MetadataEditor({ ready, documentId, snapshot, onClose, onSaved }: { rea
       const raw = values[def.id] ?? "", value: DmsMetadataValueInput = { definition_id: def.id };
       if (["json","multiselect","multi_select"].includes(def.field_type)) {
         try { value.value_json = raw.trim() ? JSON.parse(raw) : null; }
-        catch { invalid.push({ label: def.field_label_en, message: def.is_required ? "Enter valid JSON." : "Enter valid JSON or clear this optional field.", section: null, control: body.current?.querySelector(`[data-metadata-id="${def.id}"]`) ?? null }); }
+        catch { invalid.push({ label: metadataDisplayLabel(def), message: def.is_required ? "Enter valid JSON." : "Enter valid JSON or clear this optional field.", section: null, control: body.current?.querySelector(`[data-metadata-id="${def.id}"]`) ?? null }); }
       } else if (["number","currency"].includes(def.field_type)) value.value_number = raw.trim() ? Number(raw) : null;
       else if (def.field_type === "boolean") value.value_boolean = raw === "true";
       else if (def.field_type === "date") value.value_date = raw || null;
@@ -116,7 +116,7 @@ function MetadataEditor({ ready, documentId, snapshot, onClose, onSaved }: { rea
       else value.value_text = raw || null;
       const entered=value.value_text??value.value_number??value.value_date??value.value_datetime??value.value_boolean??value.value_json;
       const message=validateMetadataEntry(def,entered);
-      if(message)invalid.push({label:def.field_label_en,message,section:null,control:body.current?.querySelector(`[data-metadata-id="${def.id}"]`)??null});
+      if(message)invalid.push({label:metadataDisplayLabel(def),message,section:null,control:body.current?.querySelector(`[data-metadata-id="${def.id}"]`)??null});
       return value;
     });
     setIssues(invalid); setFailure(null);
@@ -146,12 +146,12 @@ function MetadataEditor({ ready, documentId, snapshot, onClose, onSaved }: { rea
 
 export function MetadataField({ id, def, value, onChange }: { id: string; def: DmsMetadataDefinitionRow; value: string; onChange: (value: string) => void }) {
   const options = parseMetadataOptions(def.options_json);
-  const native = { id, name: `metadata_${def.id}`, "data-metadata-id": def.id, required: def.is_required, "aria-label": def.field_label_en };
+  const native = { id, name: `metadata_${def.id}`, "data-metadata-id": def.id, required: def.is_required, "aria-label": metadataDisplayLabel(def) };
   return <div className="space-y-1">
-    <Label htmlFor={id}>{def.field_label_en}{def.is_required && <span aria-hidden="true"> *</span>}</Label>
+    <Label htmlFor={id}>{metadataDisplayLabel(def)}{def.is_required && <span aria-hidden="true"> *</span>}</Label>
     {def.help_text_en && <p className="text-sm text-muted-foreground">{def.help_text_en}</p>}
-    {def.field_type === "boolean" ? <div className="flex items-center gap-2"><Switch id={id} data-metadata-id={def.id} aria-label={def.field_label_en} checked={value === "true"} onCheckedChange={checked => onChange(checked ? "true" : "false")} /><span className="text-sm">{value === "true" ? "Yes" : "No"}</span></div>
-      : def.field_type === "select" && options.length ? <Select items={options} value={value} onValueChange={next => onChange(next ?? "")}><SelectTrigger id={id} data-metadata-id={def.id} aria-label={def.field_label_en} aria-required={def.is_required} data-workspace-field={`metadata_${def.id}`} data-workspace-required={def.is_required} data-workspace-empty={!value}><SelectValue placeholder="Select…" /></SelectTrigger><SelectContent>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select>
+    {def.field_type === "boolean" ? <div className="flex items-center gap-2"><Switch id={id} data-metadata-id={def.id} aria-label={metadataDisplayLabel(def)} checked={value === "true"} onCheckedChange={checked => onChange(checked ? "true" : "false")} /><span className="text-sm">{value === "true" ? "Yes" : "No"}</span></div>
+      : def.field_type === "select" && options.length ? <Select items={options} value={value} onValueChange={next => onChange(next ?? "")}><SelectTrigger id={id} data-metadata-id={def.id} aria-label={metadataDisplayLabel(def)} aria-required={def.is_required} data-workspace-field={`metadata_${def.id}`} data-workspace-required={def.is_required} data-workspace-empty={!value}><SelectValue placeholder="Select…" /></SelectTrigger><SelectContent>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select>
       : ["multiselect","multi_select"].includes(def.field_type) && options.length ? <select {...native} multiple value={(() => {try {const parsed:unknown=JSON.parse(value||"[]");return Array.isArray(parsed)?parsed.filter((x):x is string=>typeof x==="string"):[];}catch{return [];}})()} onChange={event => onChange(JSON.stringify(Array.from(event.target.selectedOptions, option=>option.value)))} className="w-full min-h-24 rounded-sm border border-input bg-background p-2 text-sm focus-visible:outline-2 focus-visible:outline-primary">{options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
       : ["textarea","json"].includes(def.field_type) ? <Textarea {...native} value={value} onChange={event => onChange(event.target.value)} rows={4} dir={def.field_type === "json" ? "ltr" : "auto"} />
       : <Input {...native} type={["number","currency"].includes(def.field_type) ? "number" : def.field_type === "datetime" ? "datetime-local" : def.field_type === "date" ? "date" : "text"} step="any" value={value} onChange={event => onChange(event.target.value)} dir="auto" />}

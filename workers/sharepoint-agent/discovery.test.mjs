@@ -99,6 +99,28 @@ test('pause and expired cursor never advance the checkpoint', async () => {
   assert.equal(requested, 1);
 });
 
+test('shutdown during checkpoint or folder verification prevents further Graph dispatch', async () => {
+  for (const stop of ['ledger', 'folders']) {
+    const shutdown = new AbortController();
+    const ledger = {
+      read: async () => {
+        if (stop === 'ledger') shutdown.abort();
+        return { paused: false, cursor: next, revision: '1' };
+      },
+      commit: async () => assert.fail('checkpoint advanced'),
+    };
+    const sharePoint = {
+      verifyFolders: async () => {
+        assert.equal(stop, 'folders');
+        shutdown.abort();
+      },
+      readChangePage: async () => assert.fail('page dispatched after shutdown'),
+    };
+    assert.deepEqual(await discoverChanges({ sharePoint, ledger, signal: shutdown.signal }),
+      { status: 'stopping', pages: 0, candidates: 0 });
+  }
+});
+
 test('shutdown while downloading a page preserves the checkpoint', async () => {
   const shutdown = new AbortController();
   const ledger = {

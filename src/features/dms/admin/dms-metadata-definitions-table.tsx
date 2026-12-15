@@ -81,7 +81,7 @@ function buildSearchText(row: DmsMetadataDefinitionRow): string {
   return [
     row.field_code,
     row.field_label_en,
-    row.field_label_ar ?? "",
+    row.display_label_ar ?? row.field_label_ar ?? "",
     row.field_group ?? "",
     row.document_type?.name_en ?? "",
     row.document_type?.type_code ?? "",
@@ -370,16 +370,16 @@ export function DmsMetadataDefinitionsTable({ rows, documentTypes, typeChoicesFa
                 </Badge>
               )}
             </div>
-            {row.original.field_label_ar && (
+            {(row.original.display_label_ar ?? row.original.field_label_ar) && (
               <div className="text-xs text-muted-foreground" dir="rtl">
-                {row.original.field_label_ar}
+                {row.original.display_label_ar ?? row.original.field_label_ar}
               </div>
             )}
           </div>
         ),
         meta: {
-          exportHeader: "Label (EN)",
-          exportValue: (row) => row.field_label_en,
+          exportHeader: "Label (EN / AR)",
+          exportValue: (row) => [row.field_label_en, row.display_label_ar ?? row.field_label_ar].filter(Boolean).join(" / "),
         },
       },
       {

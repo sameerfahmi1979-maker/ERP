@@ -11,7 +11,7 @@ const worker = (stage: string) => ({
   id: 7, role_code: "dms_four_pilot_" + stage, is_system_role: false, is_active: true,
 }) as Role;
 
-it.each(["ai_fill", "review"])("allows Global System administrators to grant and revoke %s", stage => {
+it.each(["ai_fill", "catalog"])("allows Global System administrators to grant and revoke %s", stage => {
   const role = worker(stage);
   for (const assigned of [false, true]) {
     const [row] = roleModuleRows([permission], role, "dms", new Map([["101:7", assigned]]), new Map(), editor);
@@ -19,6 +19,32 @@ it.each(["ai_fill", "review"])("allows Global System administrators to grant and
     expect(permissionEditReason(role, permission, assigned, { ...editor, isGlobalAdmin: false })).toBeTruthy();
   }
   expect(permissionEditReason({ ...role, is_active: false }, permission, true, editor)).toBeNull();
+});
+
+it("allows retiring the Review grant without allowing a new one", () => {
+  expect(permissionEditReason(worker("review"), permission, false, editor)).toBeTruthy();
+  expect(permissionEditReason(worker("review"), permission, true, editor)).toBeNull();
+  expect(permissionEditReason(worker("review"), permission, true, { ...editor, isGlobalAdmin: false })).toBeTruthy();
+});
+
+it("limits new Catalog grants and preserves revocation on disabled roles and permissions", () => {
+  const role = worker("catalog");
+  for (const permission_code of ["dms.documents.view", "dms.documents.preview", "dms.documents.view.hr",
+    permission.permission_code]) {
+    const grant = { ...permission, permission_code };
+    expect(permissionEditReason(role, grant, false, editor)).toBeNull();
+    expect(permissionEditReason(role, grant, false, { ...editor, isGlobalAdmin: false })).toBeTruthy();
+    expect(permissionEditReason(role, grant, false, { ...editor, heldRoleIds: [role.id] })).toBeTruthy();
+    expect(permissionEditReason({ ...role, is_system_role: true }, grant, false, editor)).toBeTruthy();
+    expect(permissionEditReason({ ...role, is_active: false }, grant, false, editor)).toBeTruthy();
+    expect(permissionEditReason(role, { ...grant, is_active: false }, false, editor)).toBeTruthy();
+    expect(permissionEditReason({ ...role, is_active: false }, { ...grant, is_active: false }, true, editor)).toBeNull();
+  }
+  for (const permission_code of ["dms.documents.upload", "dms.documents.review_ai", "dms.admin",
+    "dms.documents.view.finance", "numbering.rules.generate", "roles.manage"]) {
+    expect(permissionEditReason(role, { ...permission, permission_code }, false, editor)).toBeTruthy();
+    expect(permissionEditReason(role, { ...permission, permission_code }, true, editor)).toBeNull();
+  }
 });
 
 it("does not display implicit machine access or offer unrelated grants", () => {

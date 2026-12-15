@@ -10,7 +10,11 @@ export type PermissionEditor = {
 };
 
 const catalogPermission = "dms.catalog.autonomous_manage";
-const catalogRoles = new Set(["dms_four_pilot_ai_fill", "dms_four_pilot_review"]);
+const catalogWorker = "dms_four_pilot_catalog";
+const catalogRoles = new Set(["dms_four_pilot_ai_fill", catalogWorker]);
+const catalogWorkerPermissions = new Set([
+  "dms.documents.view", "dms.documents.preview", "dms.documents.view.hr", catalogPermission,
+]);
 
 export function requiresRecordedGrant(permission: { administrator_scope?: string | null; permission_code: string }) {
   return permission.permission_code === catalogPermission || permission.administrator_scope === "held" ||
@@ -38,10 +42,17 @@ export function permissionEditReason(
     return assigned ? `Inherited within the assigned ${scope}` : `Outside the ${scope} administrator policy`;
   }
   if (!access.canManage) return "Ask a Global System administrator with Manage roles access (roles.manage)";
+  // Retired Review grants and excess rights must remain revocable.
+  if (role.role_code === catalogWorker) {
+    if (!access.isGlobalAdmin) return "Requires a Global System administrator";
+    if (!assigned && (role.is_system_role || !catalogWorkerPermissions.has(permission.permission_code))) {
+      return "Catalog workers can only read scoped documents and manage the catalog";
+    }
+  }
   if (permission.permission_code === catalogPermission) {
     if (!access.isGlobalAdmin) return "Requires a Global System administrator";
     if (!assigned && (role.is_system_role || !catalogRoles.has(role.role_code))) {
-      return "Reserved for registered DMS AI Fill and Review workers";
+      return "Reserved for registered DMS AI Fill and Catalog workers";
     }
   }
   if (role.is_system_role && !access.isGlobalAdmin) return "Requires a global administrator";

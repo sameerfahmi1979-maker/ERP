@@ -1314,14 +1314,16 @@
       "code": "dms.catalog.autonomous_manage",
       "module": "dms",
       "scope": "global",
-      "reason": "Shared catalog changes require Global System administration. Only dedicated registered AI Fill and Review roles may receive explicit machine grants.",
+      "reason": "Shared catalog changes require Global System administration. Only registered AI Fill and Catalog roles can receive new machine grants. Administrators can revoke historical Review grants.",
       "acceptance": "pending_native_inheritance_and_scope_acceptance",
-      "boundary": "AI Fill proposes. Independent Review qualifies and activates. Every operation requires current standing authority, exact worker scope and a live grant. No document or direct table rights.",
+      "boundary": "AI Fill proposes. The independent Catalog worker qualifies and activates. Each service requires current standing authority, an exact source, company and branch match and a pinned grant. The capability confers no document or direct table rights.",
       "migration": "20261214080000_dms_catalog_permission.sql",
       "reviewSources": [
         "src/features/permissions/permission-access.ts",
         "supabase/migrations/20261214080000_dms_catalog_permission.sql",
-        "supabase/tests/dms-catalog-permission.py"
+        "supabase/migrations/20261215090100_dms_catalog_service_authority.sql",
+        "supabase/tests/dms-catalog-permission.py",
+        "supabase/tests/dms-catalog-service-authority.py"
       ]
     },
     {

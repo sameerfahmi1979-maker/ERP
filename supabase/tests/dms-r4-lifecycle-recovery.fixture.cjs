@@ -14,7 +14,7 @@ function section(source,start,end) {
   assert.ok(i>=0 && j>i,start);
   return source.slice(i,j);
 }
-async function run() {
+async function run(continuation) {
   const db = new PGlite();
   const query = async sql => (await db.query(sql)).rows[0].v;
   const entry = (worker='worker') => query("SELECT public.dms_four_generic_comparison(7,8,'"+worker+"',9,10,11,'12345678-1234-4123-8123-123456789abc') v");
@@ -130,6 +130,8 @@ async function run() {
     await claim();
     assert.equal(await status(),'blocked');
     console.log('PASS R4 lifecycle native comparison, opaque reasons, prior reader preservation, guarded claim and one-shot replay.');
+    if (continuation) await continuation({db,query,claim,entry,status,migration,section});
   } finally { await db.close(); }
 }
-run().catch(error=>{console.error(error.message,error.where,error.stack); process.exitCode=1;});
+module.exports=run;
+if (require.main===module) run().catch(error=>{console.error(error.message,error.where,error.stack); process.exitCode=1;});

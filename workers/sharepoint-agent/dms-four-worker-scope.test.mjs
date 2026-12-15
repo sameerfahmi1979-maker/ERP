@@ -600,3 +600,18 @@ test('a changed HR root at actor login prevents the claim reaching ERP', async (
     assert.equal(dispatched, false);
   }
 });
+
+test('malformed or sibling-stage results cannot acknowledge a scheduled run', async () => {
+  for (const [agent, valid] of [['ai_fill', 'filled'], ['review', 'accepted'], ['lifecycle', 'clear']]) {
+    for (const response of [null, {}, { status: 'unknown' }, { status: agent === 'review' ? 'filled' : 'accepted' }]) {
+      const t = reviewFixture({ execute: () => response });
+      const step = await runDmsFourQueueStep({ ...t.context, agent });
+      assert.equal(step.processed, undefined);
+      assert.deepEqual(t.actions(), ['claim', 'execute', 'cycle_finish']);
+      assert.equal(t.calls.at(-1).details.success, false);
+      assert.equal(t.errors.length, 1);
+    }
+    const t = reviewFixture({ execute: () => ({ status: valid }) });
+    assert.equal((await runDmsFourQueueStep({ ...t.context, agent })).processed, true);
+  }
+});

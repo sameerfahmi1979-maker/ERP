@@ -11,8 +11,8 @@ BEGIN
   FOREACH item IN ARRAY ARRAY[
     'erp_private.dms_pipeline_agent_controls','erp_private.dms_pipeline_agent_runs',
     'erp_private.dms_catalog_submissions','erp_private.dms_pipeline_jobs','erp_private.dms_pipeline_cases',
-    'erp_private.dms_machine_dispatches','erp_private.dms_standing_worker_policies','erp_private.dms_machine_sessions',
-    'erp_private.dms_four_filing_actions','erp_private.dms_catalog_review_events','erp_private.dms_catalog_publications',
+    'erp_private.dms_machine_dispatches','erp_private.dms_machine_request_receipts','erp_private.dms_standing_worker_policies','erp_private.dms_machine_sessions',
+    'erp_private.dms_catalog_witness_targets','erp_private.dms_four_filing_actions','erp_private.dms_catalog_review_events','erp_private.dms_catalog_publications',
     'public.dms_upload_sessions','erp_private.f07_intake_sources','storage.objects'
   ] LOOP
     EXECUTE format('CREATE TEMP TABLE %I AS SELECT * FROM %s WITH NO DATA',split_part(item,'.',2),item);
@@ -49,10 +49,17 @@ RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
 CREATE FUNCTION pg_temp.dms_catalog_publish(pg_temp.dms_catalog_submissions,bigint,uuid,bigint,bigint)
 RETURNS boolean LANGUAGE sql AS $$ SELECT current_setting('test.publish',true)::boolean $$;
 
+-- No historical reconciliations in this synthetic lease fixture. Clone
+-- the installed hold predicate so an unsettled call still blocks Catalog.
+CREATE FUNCTION pg_temp.dms_four_fill_profile_revision(bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'fixture'::text $$;
+CREATE FUNCTION pg_temp.dms_provider_reconciliation_required(uuid) RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+CREATE FUNCTION pg_temp.dms_provider_outcome_proven(uuid) RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+
 DO $copies$
 DECLARE item text; body text;
 BEGIN
   FOREACH item IN ARRAY ARRAY[
+    'erp_private.dms_r4_original_held(bigint,bigint,text,uuid)',
     'erp_private.dms_pipeline_in_window(time,time,time)',
     'erp_private.f07_intake_source_row(public.dms_upload_sessions)',
     'erp_private.dms_catalog_review_window(bigint,bigint,text)',
@@ -112,6 +119,11 @@ BEGIN
     PERFORM pg_temp.dms_four_catalog_next(1,11,'catalog-worker',1,run_id,gen_random_uuid());
     RAISE EXCEPTION 'Wrong run nonce accepted';
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+  INSERT INTO pg_temp.dms_machine_dispatches(reservation,company_id,branch_id,original_hash,operation_id)
+    VALUES(gen_random_uuid(),1,11,original,gen_random_uuid());
+  IF pg_temp.dms_four_catalog_next(1,11,'catalog-worker',1,run_id,token)->>'state' IS DISTINCT FROM 'idle'
+    THEN RAISE EXCEPTION 'Catalog accepted original with unresolved provider work'; END IF;
+  UPDATE pg_temp.dms_machine_dispatches SET branch_id=12;
   UPDATE pg_temp.dms_pipeline_jobs SET effect_pending=true WHERE id=12;
   IF pg_temp.dms_four_catalog_next(1,11,'catalog-worker',1,run_id,token)->>'state' IS DISTINCT FROM 'idle'
     THEN RAISE EXCEPTION 'Unsettled effect bypassed'; END IF;

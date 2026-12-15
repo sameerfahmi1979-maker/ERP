@@ -25,7 +25,7 @@ export interface OcrPageEvidence {
   side: "front" | "back" | "unknown";
   width: number;
   height: number;
-  engine: "azure" | "paddleocr";
+  engine: "azure" | "paddleocr" | "tesseract";
   engineVersion: string;
   regionLevel: "line" | "word";
   orientation: number;

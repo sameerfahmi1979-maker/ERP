@@ -1,4 +1,5 @@
-import { catalogLabelKey } from "../ai/printed-heading";
+import { catalogActivities, catalogLabelKey } from "./catalog-heading-terms";
+export { catalogActivities } from "./catalog-heading-terms";
 import { assignSortOrders, deduplicateAndFilterSuggestions, type AiSuggestedField } from "../metadata/ai-definition-builder";
 import { printedDateValue } from "../phase2/printed-date";
 import type { CatalogInput } from "./catalog-intelligence";
@@ -118,21 +119,6 @@ function definition([code, labelEn, labelAr, group, fieldType = "text", english 
 // Build reusable meanings from neutral atoms only. A source can select a
 // combination but cannot supply the spelling, operations, policy or aliases.
 // Qualification is independent of recognition. These are never v1 terms.
-export const catalogActivities = [
-  { code: "inspection", en: "Inspection", ar: "الفحص" },
-  { code: "maintenance", en: "Maintenance", ar: "الصيانة" },
-  { code: "delivery", en: "Delivery", ar: "التوصيل" },
-  { code: "shipment", en: "Shipment", ar: "الشحنة" },
-  { code: "dispatch", en: "Dispatch", ar: "الإرسال" },
-  { code: "audit", en: "Audit", ar: "التدقيق" },
-  { code: "collection", en: "Collection", ar: "الجمع" },
-  { code: "repair", en: "Repair", ar: "الإصلاح" },
-  { code: "disposal", en: "Disposal", ar: "التخلص" },
-  { code: "transfer", en: "Transfer", ar: "النقل" },
-  { code: "acceptance", en: "Acceptance", ar: "القبول" },
-  { code: "testing", en: "Testing", ar: "الاختبار" },
-] as const;
-
 const roles = [
   ["number", "Number", "رقم", "References", "text"],
   ["date", "Date", "تاريخ", "Dates", "date"],
@@ -173,7 +159,7 @@ const byLabel = new Map<string, Definition>();
 const legacyKey = (s: string) => catalogLabelKey(s).replace(/[أإآٱ]/gu, "ا").replace(/[ىئ]/gu, "ي")
   .replace(/ؤ/gu, "و").replace(/[^a-z0-9ء-غف-ي]/gu, "");
 const byLegacyKey = new Map<string, Definition>();
-const key = (s: string) => catalogLabelKey(s).replace(/[إأآ]/gu, "ا").replace(/\./gu, "").replace(/[:：#]$/u, "").trim();
+const key = (s: string) => catalogLabelKey(s).replace(/[إأآٱ]/gu, "ا").replace(/\./gu, "").replace(/[:：#]$/u, "").trim();
 for (const d of definitions) {
   for (const alias of [...d.aliasesEn, ...d.aliasesAr]) {
     byLabel.set(key(alias), d);
@@ -208,14 +194,28 @@ function comparisonValue(d: Definition, raw: string): string | null {
       return printedDateValue(value.replace(/^(\d{4})\/(\d{2})\/(\d{2})$/u, "$1-$2-$3"));
     case "number":
     case "currency": {
-      const decimal = (d.fieldType === "currency"
-        ? value.replace(/^(?:aed|usd|eur|gbp|sar|qar|درهم|د\.إ)\s*/u, "").replace(/\s*(?:aed|usd|eur|gbp|sar|qar|درهم|د\.إ)$/u, "")
-        : value).replace(/٫/gu, ".").replace(/٬/gu, ",");
-      return /^-?(?:\d+|\d{1,3}(?:,\d{3})+)\s*(?:\.\d+)?$/u.test(decimal) ? value : null;
+      // Normalize only for comparison. A second currency token, an omitted
+      // unit on one copy, or an ambiguous grouping cannot confirm agreement.
+      let decimal = value.replace(/٫/gu, ".").replace(/٬/gu, ",");
+      let unit = "";
+      if (d.fieldType === "currency") {
+        const marker = /^(?:aed|usd|eur|gbp|sar|qar|درهم|د\.إ)|(?:aed|usd|eur|gbp|sar|qar|درهم|د\.إ)$/u.exec(decimal);
+        if (marker) {
+          unit = marker[0] === "د.إ" ? "aed" : marker[0];
+          decimal = decimal.replace(marker[0], "").trim();
+        }
+      }
+      if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/u.test(decimal)) return null;
+      // Compare as strings without floating-point loss. Keep a bare dirham
+      // label distinct from an explicit currency code.
+      const [whole, fraction = ""] = decimal.replace(/,/gu, "").split(".");
+      return unit + ":" + whole + "." + fraction.replace(/0+$/u, "");
     }
     case "boolean":
       return /^(?:yes|نعم)$/u.test(value) ? "yes" : /^(?:no|لا)$/u.test(value) ? "no" : null;
     case "text":
+      if (d.policy?.role === "number" && (printedDateValue(value) ||
+          /^(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})$/u.test(value))) return null;
       if (d.group === "References") return /^[\p{L}\p{N} ./_-]{1,100}$/u.test(value) ? value : null;
       return d.group === "Parties" && !/\p{L}/u.test(value) ? null : value;
   }

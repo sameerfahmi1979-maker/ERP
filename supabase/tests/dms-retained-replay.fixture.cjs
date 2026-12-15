@@ -192,5 +192,6 @@ const fill = migration("20261203112100_dms_four_fenced_native_fill");
     assert.equal(await start(7),null);
     assert.equal(await count(7),1);
     console.log("Qualified publication, rollback, same-hash holds, changed pins, preserved receipts and native reset passed");
+    await require('./dms-catalog-witness-replay.cjs')(db,migration,scalar);
   } finally { await db.close(); }
 })().catch(e=>{ console.error(e.message,e.where,e.detail,e.position,e.internalQuery);process.exitCode=1; });

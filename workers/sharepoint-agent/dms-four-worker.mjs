@@ -414,7 +414,7 @@ async function sendHeartbeats(control, signal, report) {
   }
 }
 
-export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycle }) {
+export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycle, agent }) {
   const job = await request('claim');
   if (job === null) return false;
   if (!Number.isSafeInteger(job?.jobId) || job.jobId < 1 ||
@@ -426,6 +426,16 @@ export async function runDmsFourWorkerTick({ request, signal, intake, reviewCycl
   const lease = { jobId: job.jobId, fence: job.fence, controlVersion: job.controlVersion };
   if (!intake) {
     const result = await request('execute', lease, 360_000);
+    // An HTTP success alone cannot acknowledge a stage's durable outcome.
+    // Leave unknown responses for reconciliation under the original lease.
+    const outcomes = {
+      ai_fill: ['filled'],
+      review: ['accepted', 'correction_needed'],
+      lifecycle: ['clear', 'exact_duplicate', 'likely_duplicate', 'renewal_candidate'],
+    };
+    if (!Object.hasOwn(outcomes, agent) || !['held', 'retry', 'reconcile', ...outcomes[agent]].includes(result?.status)) {
+      throw new ConnectionError('dms_four_worker_response_invalid');
+    }
     if (reviewCycle && !['accepted', 'held'].includes(result?.status)) reviewCycle.unconfirmed = true;
     return true;
   }
@@ -509,7 +519,7 @@ export async function runDmsFourQueueStep({ request, signal, intake, cycle, agen
       (env.DMS_FOUR_WORKER_AUTH === undefined && env.DMS_FOUR_SERVICE_FILING === 'enabled'));
   let processed;
   try {
-    processed = await runDmsFourWorkerTick({ request, signal, intake, reviewCycle: canFile ? cycle : undefined });
+    processed = await runDmsFourWorkerTick({ request, signal, intake, agent, reviewCycle: canFile ? cycle : undefined });
   } catch (error) {
     reportRetry(error);
   }

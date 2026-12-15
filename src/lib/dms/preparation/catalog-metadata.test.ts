@@ -119,3 +119,32 @@ describe("composed catalog meanings", () => {
     ].join("\n"))).toEqual([]);
   });
 });
+
+describe("bilingual field corroboration", () => {
+  it("matches alef wasla and diacritics without creating an administrator alias twice", () => {
+    const label = "Inspection Date / تَارِيخ ٱلْفَحْص";
+    expect(catalogMetadataLabel(label)).toBe("inspection_date");
+    const source = label + ": ٢٠٢٦-١٢-٠٩";
+    expect(metadata(source).map(f => f.code)).toEqual(["inspection_date"]);
+    expect(metadata(source, [{ field_code: "legacy", label_en: "Earlier", label_ar: null,
+      ai_possible_labels_ar: ["تـاريخ ٱلفحص"] }])).toEqual([]);
+    expect(metadata("Inspection Date / تاريخ ٱلصيانة: 2026-12-09")).toEqual([]);
+  });
+
+  it("compares equivalent Arabic amounts exactly without inventing currency or rounding", () => {
+    const fields = metadata("Inspection Fee: AED 1,005.50\nرسوم الفحص: ١٬٠٠٥٫٥ د.إ\nQty: 1,200\nالكمية: ١٬٢٠٠");
+    expect(fields.map(f => f.code)).toEqual(["quantity", "inspection_fee"]);
+    expect(JSON.stringify(fields)).not.toMatch(/1,005|١٬٠٠٥|AED/u);
+    for (const value of ["AED 100.00 USD", "USD 100 EUR", "AED 1,00", "AED 1 .00", "100 درهم AED"]) {
+      expect(metadata("Inspection Fee: " + value)).toEqual([]);
+    }
+    for (const value of ["100 USD", "100", "١٠٠ درهم", "100.0000000000000001 AED"]) {
+      expect(metadata("Inspection Fee: AED 100.00\nرسوم الفحص: " + value)).toEqual([]);
+    }
+  });
+
+  it("does not accept dates as new activity references or promote unsupported field labels", () => {
+    expect(metadata("Inspection No: 09/12/2026\nرقم الإصلاح: ٢٠٢٦-١٢-٠٩\nInspection Note: neutral\nFree Form: text")).toEqual([]);
+    expect(metadata("Inspection No: INS-2026-12-09").map(f => f.code)).toEqual(["inspection_number"]);
+  });
+});

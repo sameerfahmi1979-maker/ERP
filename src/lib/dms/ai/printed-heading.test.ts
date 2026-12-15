@@ -10,6 +10,23 @@ const types = Array.from({ length: 8 }, (_, index) => ({
 const aliases = () => [] as string[];
 
 describe("catalog-wide document headings", () => {
+  it("recognizes only exact adjacent EN/AR controlled captions as one unregistered purpose", () => {
+    const en = "Document Type: Equipment Repair Report";
+    const ar = "نوع المستند: تقرير إصلاح المعدات";
+    for (const text of [en + "\n" + ar, ar + "\n" + en,
+      "Document Title: Repair Report for Equipment\n" + ar]) {
+      expect(verifiedPrintedHeading(types, text, aliases)).toEqual({ state: "absent", unregistered: true });
+    }
+    for (const text of [en + "\n" + en, en + "\n" + ar + "\n" + en,
+      en + "\nReference: X\n" + ar, en + "\nنوع المستند: تقرير فحص المعدات",
+      "Document Type: New Family\nنوع المستند: عائلة جديدة", en + "\n" + ar + "\nType 1"]) {
+      expect(verifiedPrintedHeading(types, text, aliases).state).toBe("conflict");
+    }
+    const registered = { id: 35, type_code: "EQUIPMENT_REPAIR_REPORT",
+      name_en: "Equipment Repair Report", name_ar: "تقرير إصلاح المعدات" };
+    expect(verifiedPrintedHeading([registered], en + "\n" + ar, aliases)).toMatchObject({ state: "match", type: registered });
+    expect(verifiedPrintedHeading([{ ...registered, name_ar: null }], en + "\n" + ar, aliases).state).toBe("conflict");
+  });
   it.each([
     "Example authority\nCrane Load Test\nCertificate\nReference: A",
     "Issuer: Fixture\nشَهادة اختبـار الرافعة / Crane Load Test Certificate",

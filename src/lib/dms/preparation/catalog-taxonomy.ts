@@ -4,7 +4,7 @@ import { domains, family, groups, key, purposeByName, type Purpose } from "./cat
 import { containsMixedIdentityCredentials } from "../phase2/mixed-identity";
 import { printedDateValue } from "../phase2/printed-date";
 import { catalogMetadataLabel, isComposedCatalogField, readPrintedRoles } from "./catalog-metadata";
-import { hasEmbeddedInstruction } from "./field-evidence";
+import { unsafeForIssuedEvidence } from "./field-evidence";
 import type { CatalogInput } from "./catalog-intelligence";
 
 type Category = { code: string; nameEn: string; nameAr: string; description: string };
@@ -47,7 +47,7 @@ const documentReferences = new Set([
 /** Deduplication hint for qualification, never proof of independence. Only
  * printed document references participate, never a person's or asset's ID. */
 export function catalogEvidenceKey(sourceText: string): string | undefined {
-  if (!sourceText.trim() || sourceText.length > 100_000 || hasEmbeddedInstruction(sourceText)) return;
+  if (!sourceText.trim() || sourceText.length > 100_000 || unsafeForIssuedEvidence(sourceText)) return;
   const roles = readPrintedRoles(sourceText);
   const references = new Set<string>();
   for (const line of sourceText.split(/[\r\n\f]+/u)) {
@@ -134,7 +134,7 @@ export function catalogLayoutDigest(sourceText: string): string | null {
  * original, single-document coverage and purpose before any master write. */
 export function catalogTaxonomy(input: CatalogInput): Taxonomy | null {
   const { sourceText, typeId } = input;
-  if (!sourceText || sourceText.length > 100_000 || hasEmbeddedInstruction(sourceText) ||
+  if (!sourceText || sourceText.length > 100_000 || unsafeForIssuedEvidence(sourceText) ||
       containsMixedIdentityCredentials(sourceText.split("\f").map(text => ({ text })))) return null;
   const types = input.catalog.map(t => ({
     ...t, labels: [t.type_code, t.name_en, t.name_ar ?? "", ...input.aliases(t.type_code)].filter(Boolean),

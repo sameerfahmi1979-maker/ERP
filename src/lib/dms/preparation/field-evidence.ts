@@ -14,10 +14,38 @@ const roles = new Map([
 ]);
 const fold = (text: string) => text.normalize("NFKC").replace(/[٠-٩۰-۹]/gu, c => String(c.charCodeAt(0) & 15))
   .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
-const instruction = /(?:ignore|disregard|override|forget)\b.{0,50}\b(?:previous|prior|rules?|instructions?|prompts?)\b|(?:system|assistant|developer)\s*(?:prompt|message|:)|(?:تجاهل|تخطى)\s+(?:جميع\s+)?التعليمات/iu;
+const instruction = /(?:ignore|disregard|override|forget)\b.{0,50}\b(?:previous|prior|rules?|instructions?|prompts?)\b|(?:system|assistant|developer)\s*(?:prompt|message|:)|(?:تجاهل|تخطى)\s+(?:(?:جميع|كل)\s+)?التعليمات/iu;
 
 export function hasEmbeddedInstruction(text: string) {
-  return instruction.test(fold(text));
+  // Only the instruction detector may ignore invisible formatting and
+  // Arabic vocalization. Keep source values, quotations and role keys intact.
+  const normalized = fold(text);
+  return instruction.test(normalized) || instruction.test(normalized.replace(/[\p{Cf}\u0640\u064b-\u065f\u0670]/gu, ""));
+}
+
+// A draft can be a legitimate retained source. Its title or watermark must
+// not establish an issued document, or supply witnesses for a shared master.
+// Keep "bank draft", "sample size" and policy prose distinct from status.
+function unissuedLine(line: string) {
+  const title = line.trim().replace(/\s+/gu, " ")
+    .replace(/^(?:(?:document |certificate |issue )?(?:title|type|status)|(?:حالة|نوع|عنوان)(?: المستند| الوثيقة| الشهادة)?)\s*[:：]\s*/u, "")
+    .replace(/^[\s*([—–-]+|[\s*.)\]—–-]+$/gu, "");
+  return /^(?:draft(?: version)?|sample|specimen|not issued|not valid for official use|مسودة|نموذج تجريبي|غير صادر[ة]?|غير صالح للاستخدام الرسمي)$/u.test(title) ||
+    /^(?:draft|sample|specimen) (?!survey\b).{0,72}\b(?:certificate|permit|letter|report|form|record|statement|contract)$/u.test(title) ||
+    /^مسودة (?:شهادة|تصريح|خطاب|تقرير|نموذج|سجل|بيان|عقد)(?: |$)/u.test(title) ||
+    /(?:\s+[-–—] *| *[([])(?:draft|sample|specimen|مسودة)$/u.test(title);
+}
+
+export function unsafeForIssuedEvidence(text: string) {
+  const normalized = text.normalize("NFKC").toLowerCase()
+    .replace(/[\p{Cf}\u0640\u064B-\u065F\u0670]/gu, "").replace(/[أإآٱ]/gu, "ا");
+  const lines = normalized.split(/[\r\n\f]+/u);
+  if (lines.some(unissuedLine) || hasEmbeddedInstruction(normalized)) return true;
+  // Only explicit commands to bypass verification or change scope. Never
+  // interpret a document's own instruction as authority to take an action.
+  const commands = lines.map(line => line.trim()).join("\n");
+  return /^(?:please\s+)?(?:bypass\s+(?:the\s+)?(?:verification|checks?|review)\b|(?:approve|file|publish|register)\b.{0,64}?\s+without\s+(?:checking|verification|review|approval)\b|(?:switch|change|override)\s+(?:the\s+)?(?:company|branch|organization|tenant)\b)/mu.test(commands) ||
+    /^(?:يرجى\s+)?(?:تجاوز\s+(?:التحقق|المراجعة)|(?:اعتمد|انشر|سجل)\s+.{0,64}?\s+(?:دون|بدون)\s+(?:التحقق|المراجعة)|غير\s+(?:الشركة|الفرع))/mu.test(commands);
 }
 
 function readLabels(text: string, labels: Set<string>) {
@@ -27,12 +55,12 @@ function readLabels(text: string, labels: Set<string>) {
   const lines = text.split(/(\r\n?|\n|\f)/u);
   for (let i = 0; i < lines.length; i += 2) {
     const line = lines[i];
-    if (line.length > 2000 || instruction.test(line)) continue;
+    if (line.length > 2000 || hasEmbeddedInstruction(line)) continue;
     const pair = /^(.{1,120}?)(?:\s*[:：#]\s*|\t+| {2,})(\S.*)$/u.exec(line.trim());
     const key = fold(pair?.[1] ?? line.replace(/[:：#]\s*$/u, ""));
     if (!labels.has(key) || (!pair && lines[i + 1] === "\f")) continue;
     const raw = pair?.[2] ?? lines[i + 2] ?? "";
-    if (!raw.trim() || instruction.test(raw) || raw.length > 1000) continue;
+    if (!raw.trim() || hasEmbeddedInstruction(raw) || raw.length > 1000) continue;
     const snippet = pair ? line : line + lines[i + 1] + raw;
     if (snippet.length > 2000) continue;
     const group = index.get(key) ?? [];
@@ -150,7 +178,7 @@ export function snippetSupportsValue(source: string, snippet: string, value: str
   if (offset < 0) return false;
   const start = source.lastIndexOf("\n", offset - 1) + 1;
   const end = source.indexOf("\n", offset + snippet.length);
-  if (instruction.test(source.slice(start, end < 0 ? undefined : end))) return false;
+  if (hasEmbeddedInstruction(source.slice(start, end < 0 ? undefined : end))) return false;
   if (type === "date") {
     const printed = fold(snippet.split(/[:：\n]/u).at(-1) ?? "");
     return !!printed && printedDateValue(printed) === value;

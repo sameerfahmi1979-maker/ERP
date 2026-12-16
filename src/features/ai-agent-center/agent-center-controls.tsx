@@ -155,12 +155,12 @@ function ScheduleFields({ value, disabled, onChange }: {
       })} />
     </label>
     <div className="ac-control-actions" style={{ gridColumn: "1 / -1" }}>
-      <button type="button" disabled={alwaysOn}
+      {alwaysOn ? <strong>24/7 schedule active</strong> : <button type="button"
         onClick={() => onChange({ ...value, dailyTime: "", windowStart: "", windowEnd: "" })}>
         Always On
-      </button>
+      </button>}
       <span className="ac-status" aria-live="polite">{alwaysOn
-        ? "24/7 schedule. The worker keeps its current mode and on/off setting."
+        ? "The schedule sets when an enabled worker can run."
         : "Use the interval around the clock instead of a daily time or working window."}</span>
     </div>
     <label>Daily run time
@@ -307,6 +307,9 @@ function WorkerControlCard({
       const confirmed = reply.state;
       setInspection(previous => ({ state: previous?.state && previous.state.revision > confirmed.revision
         ? previous.state : confirmed }));
+      if (request.action === "configure" && confirmed.paused) {
+        setMessage("Schedule saved. This worker is paused. Choose Resume to start it.");
+      }
       setReceipt({ ...received, action: request.action });
       setDraft(null);
       onControlChanged?.();
@@ -331,15 +334,16 @@ function WorkerControlCard({
     setReload(value => value + 1);
   }
 
-  return <section className="ac-controls ac-worker-control" data-selected={selected} aria-label={`${label} worker controls`}>
+  return <section className="ac-controls ac-worker-control" data-selected={selected} data-paused={displayed?.paused === true} aria-label={`${label} worker controls`}>
     <div className="ac-worker-summary">
       {onSelect ? <button type="button" className="ac-worker-select" aria-pressed={selected} onClick={onSelect}>
         <strong>{label}</strong>
+        {!selected && eligible && displayed?.paused && <span className="ac-manage-hint" aria-hidden="true">Controls ›</span>}
       </button> : <strong>{label}</strong>}
       {controlLabel && <strong aria-live="polite">{controlLabel}{!displayedAck && " · Pending"}</strong>}
       {(!controlLabel || !runtimeIsControl) && <span className="ac-status">{runtimeLabel}</span>}
     </div>
-    {children}
+    {!draft && children}
     {selected && <div className="ac-worker-control-detail">
       {eligible && state?.workerBound ? <>
         {available && <div className="ac-control-actions">
@@ -399,6 +403,7 @@ function WorkerControlCard({
       {eligible && draft && <form ref={form} className="ac-worker-control-form" onSubmit={submit} aria-busy={pending || undefined}>
         <p><strong>{actions[draft.action]}</strong> · {scopeLabel}</p>
         <p>{actionDetails[draft.action]}</p>
+        {draft.schedule && state?.paused && <p role="status">Saving the schedule leaves this worker paused. Choose Resume after saving.</p>}
         {draft.schedule && <ScheduleFields value={draft.schedule} disabled={pending || !!draft.submitted}
           onChange={schedule => setDraft({ ...draft, schedule })} />}
         <label>Reason

@@ -169,3 +169,14 @@ it("applies Always On to the schedule draft without starting the worker or chang
     dailyTime: null, windowStart: null, windowEnd: null, maxConcurrency: state.maxConcurrency, batchLimit: state.batchLimit,
   });
 });
+
+it("shows Resume and separates a paused schedule from live operation", async () => {
+  inspect.mockResolvedValue({ ...state, intervalMinutes: 0.5, paused: true });
+  render(element({runtimeLabel: "Paused"}));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit schedule" }));
+  expect(screen.getByText("24/7 schedule active")).toBeTruthy();
+  expect(screen.getByText(/Saving the schedule leaves this worker paused/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Always On" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+  expect(change).not.toHaveBeenCalled();
+});

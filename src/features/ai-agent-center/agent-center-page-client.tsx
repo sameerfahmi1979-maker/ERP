@@ -527,10 +527,10 @@ export function AgentCenterPageClient({ initial, seedOwner, canInspectControls }
                   ? <time dateTime={runtime.schedule.nextRunAt}>{dateTime.format(new Date(runtime.schedule.nextRunAt))} GST</time>
                   : runtime.schedule ? "No run scheduled" : "Unavailable"}</dd></div>
               </>}
-              <div><dt>Waiting</dt><dd>{runtime.queue.waiting}</dd></div>
-              <div><dt>In flight</dt><dd>{runtime.queue.running}</dd></div>
-              {runtime.queue.held > 0 && <div><dt>Held</dt><dd>{runtime.queue.held}</dd></div>}
-              {runtime.queue.retryScheduled > 0 && <div><dt>Retries scheduled</dt><dd>{runtime.queue.retryScheduled}</dd></div>}
+              <div className="ac-queue-stat"><dt>Waiting</dt><dd>{runtime.queue.waiting}</dd></div>
+              <div className="ac-queue-stat"><dt>In flight</dt><dd>{runtime.queue.running}</dd></div>
+              {runtime.queue.held > 0 && <div className="ac-queue-stat"><dt>Held</dt><dd>{runtime.queue.held}</dd></div>}
+              {runtime.queue.retryScheduled > 0 && <div className="ac-queue-stat"><dt>Retries scheduled</dt><dd>{runtime.queue.retryScheduled}</dd></div>}
             </dl>}
             {monitorAgent === key && runtime?.stage === "review" && !aggregate &&
               <p className="text-sm text-muted-foreground" role="note" aria-label="Automatic filing conditions">

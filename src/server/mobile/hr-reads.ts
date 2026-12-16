@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type AuthContext, hasPermission, hasPermissionInScope } from "@/lib/rbac/check";
+import { hasPermissionsInScope } from "@/lib/rbac/scope";
 import { hasEmployeePermission, type EmployeeSubject } from "@/lib/rbac/employee-access";
 import { literalContains } from "@/lib/reads/search";
 import { createClient } from "@/lib/supabase/server";
@@ -40,7 +41,7 @@ type Access=Awaited<ReturnType<typeof employeeContext>>;
 export function capabilities(ctx:AuthContext,a?:Access){
   const permits=(s:string)=>a?.allows(s)===true;
   const submit=a?.own===true && hasPermissionInScope(ctx,"hr.requests.submit.self",a.subject.owner_company_id,a.subject.branch_id);
-  const evidence=!!a && ["dms.documents.view","dms.documents.preview"].every(s=>hasPermissionInScope(ctx,s,a.subject.owner_company_id,a.subject.branch_id));
+  const evidence=!!a && hasPermissionsInScope(ctx,["dms.documents.view","dms.documents.preview"],a.subject.owner_company_id,a.subject.branch_id);
   return {leaveCertificate:evidence&&permits("hr.medical.view")&&permits("hr.leave.view"),profileCorrection:submit&&permits("hr.employees.view"),renewalCompliance:permits("hr.compliance.view"),renewalMedical:permits("hr.medical.view"),leave:permits("hr.leave.view"),attendance:permits("hr.attendance.view"),renewals:permits("hr.compliance.view")||permits("hr.medical.view"),
     leaveSubmit:submit&&permits("hr.leave.view"),timeCorrection:submit&&permits("hr.attendance.view"),renewalSubmit:submit&&permits("hr.compliance.view"),
     evidence,
@@ -68,10 +69,17 @@ const profileSchema=z.object({id,full_name_en:z.string(),employee_code:z.string(
 const ownSchema=z.object({employeeId:id,profile:z.boolean(),leave:z.boolean(),attendance:z.boolean(),compliance:z.boolean(),medical:z.boolean(),submit:z.boolean(),mine:z.boolean(),actions:z.boolean(),evidence:z.boolean()});
 type OwnAccess=z.infer<typeof ownSchema>;
 export async function ownAccess(db:Db){return ownSchema.nullable().parse(await rpc(db,"mobile_hr_own_access",{}));}
+function ownEvidenceAccess(ctx:AuthContext,own:OwnAccess|null){
+  // mobile_hr_linked_id verifies both the linked employee and exact profile scope.
+  // Narrow its legacy evidence flag to one grant. Never apply this to a team member.
+  const profile=ctx.profile;
+  return own?.evidence===true && profile?.owner_company_id!=null &&
+    hasPermissionsInScope(ctx,["dms.documents.view","dms.documents.preview"],profile.owner_company_id,profile.branch_id);
+}
 export async function home(db:Db,ctx:AuthContext){
   const [own,{expanded,...staff}]=await Promise.all([ownAccess(db),staffCapabilities(db,null)]);
   const submit=own?.submit===true, leave=own?.leave===true, attendance=own?.attendance===true, compliance=own?.compliance===true, medical=own?.medical===true;
-  const profile=own?.profile===true,evidence=own?.evidence===true;
+  const profile=own?.profile===true,evidence=ownEvidenceAccess(ctx,own);
   const person=profile&&own?await db.from("employees").select("id,owner_company_id,branch_id,reporting_manager_id,full_name_en").eq("id",own.employeeId).is("deleted_at",null).maybeSingle():null;
   if(person?.error)throw unavailable();
   const canCorrectProfile=submit && !!person?.data && !!own && hasEmployeePermission(ctx,person.data,own.employeeId,"hr.employees.view");
@@ -87,14 +95,14 @@ export async function home(db:Db,ctx:AuthContext){
     requests:own?.mine===true,approvals:staff.approvalsGeneral||staff.approvalsLeave||staff.approvalsProposal,employees:expanded?expanded.directory:capabilities(ctx).employees}};
 }
 type PersonalInput=Input<"leaveOptions"|"leaveBalances"|"leaveRequests"|"renewals"|"time"|"evidence">;
-export async function ownDomainRead(db:Db,own:OwnAccess,i:PersonalInput){
+export async function ownDomainRead(db:Db,own:OwnAccess,i:PersonalInput,ctx:AuthContext){
   if(own.employeeId!==i.employeeId)throw denied();
   if(i.op==="leaveOptions" || i.op==="leaveBalances" || i.op==="leaveRequests"){
     if(!own.leave)throw denied();
     return leaveFacts(db,i);
   }
   if(i.op==="evidence"){
-    if(!own.evidence || i.purpose==="leave" && (!own.leave || !own.medical))throw denied();
+    if(!ownEvidenceAccess(ctx,own) || i.purpose==="leave" && (!own.leave || !own.medical))throw denied();
     return evidencePage(db,i);
   }
   if(i.op==="time"?!own.attendance:i.kind==="medical-insurance"?!own.medical:!own.compliance)throw denied();
@@ -125,8 +133,8 @@ export async function profile(db:Db,ctx:AuthContext,employeeId?:number){
   return {employeeId:p.id,name:p.full_name_en,own:p.own,revision:p.workspace_revision,capabilities,fields:[
     field("Employee code",p.employee_code),field("Company",p.owner_company),field("Branch",p.branch),field("Department",p.department),
     field("Designation",p.designation),field("Manager",p.manager),field("Work site",p.site),field("Employment status",p.employee_status),field("Joining date",p.joining_date),
-    ...(p.contacts?[field("Mobile number",p.contacts.mobile_number),field("Personal email",p.contacts.personal_email),
-      field("Emergency contact",p.contacts.emergency_contact_name),field("Emergency contact mobile",p.contacts.emergency_contact_mobile)]:[])]};
+    ...(p.contacts?[{...field("Mobile number",p.contacts.mobile_number),dialable:true},field("Personal email",p.contacts.personal_email),
+      field("Emergency contact",p.contacts.emergency_contact_name),{...field("Emergency contact mobile",p.contacts.emergency_contact_mobile),dialable:true}]:[])]};
 }
 export async function employees(db:Db,ctx:AuthContext,input:Input<"employees">){
   if(!capabilities(ctx).employees)throw denied();

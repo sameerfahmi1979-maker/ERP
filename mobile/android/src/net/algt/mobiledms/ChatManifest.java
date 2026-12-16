@@ -34,7 +34,8 @@ final class ChatManifest {
         String signature() {
             StringBuilder revision=new StringBuilder();
             for(JSONObject c:rows)revision.append(text(c,"id")).append('/').append(text(c,"changeSeq"))
-                .append('/').append(c.optInt("unreadCount")).append('/').append(c.optBoolean("muted")).append('/').append(text(c,"title")).append('|');
+                .append('/').append(c.optInt("unreadCount")).append('/').append(c.optBoolean("muted")).append('/').append(text(c,"title")).append('/').append(text(c,"lastSentAt"))
+                .append('/').append(c.optBoolean("summaryRestricted")).append('/').append(c.optBoolean("peerPhoto")).append('|');
             return revision.toString();
         }
     }
@@ -87,7 +88,24 @@ final class ChatManifest {
             saved.removeAll(accessible);
             for(String cid:saved)s.store.clear("cache/"+mode+"/"+cid);
         }
+        // Pre-V3 servers have no inline preview. A matching private page is safe to reuse
+        // only when both the server revision and the newest message identity still match.
+        for(JSONObject c:result.rows){
+            if(c.optBoolean("summaryRestricted") || c.has("lastSentAt") || "0".equals(text(c,"latestSeq")))continue;
+            String cid=id(c,"id");
+            try{
+                JSONArray items=s.store.page("cache/"+mode+"/"+cid,"messages|",required(c,"changeSeq")).getJSONArray("items");
+                JSONObject message=items.optJSONObject(0);
+                if(!cid.equals(text(message,"conversationId")) || !required(c,"latestSeq").equals(text(message,"seq")))continue;
+                c.put("lastSentAt",text(message,"sentAt"));
+                JSONArray files=message.optJSONArray("attachments");
+                c.put("lastPreview",ChatDisplay.preview(text(message,"body"),message.optBoolean("deleted"),
+                    message.optJSONObject("dmsRef")!=null,files!=null && files.length()>0));
+            }catch(IOException | JSONException unavailable){s.store.check();}
+        }
         result.rows.sort((a,b)->{
+            int recent=ChatDisplay.instant(text(b,"lastSentAt")).compareTo(ChatDisplay.instant(text(a,"lastSentAt")));
+            if(recent!=0)return recent;
             int unread=Integer.compare(b.optInt("unreadCount"),a.optInt("unreadCount"));
             return unread==0?text(a,"title").compareToIgnoreCase(text(b,"title")):unread;
         });

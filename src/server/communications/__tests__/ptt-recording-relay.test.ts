@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 vi.mock("server-only",()=>({}));
 const mock=vi.hoisted(()=>({admit:vi.fn(),rpc:vi.fn(),download:vi.fn()}));
 vi.mock("../http",async original=>({...await original<typeof import("../http")>(),admitOperation:mock.admit,userRpc:mock.rpc}));
-vi.mock("@/lib/supabase/admin",()=>({createAdminClient:()=>({storage:{from:()=>({download:mock.download})}})}));
+vi.mock("../media-storage",async original=>({
+  ...await original<typeof import("../media-storage")>(),
+  boundedChatStorage:()=>({from:()=>({download:mock.download})}),
+}));
 vi.mock("@/lib/config/server-features",()=>({getAdminConfig:()=>({url:"https://fixture.invalid",serviceKey:"local-fixture"})}));
 import { replayPttRecording,uploadPttRecording } from "../ptt-recordings";
 
@@ -35,6 +38,42 @@ describe("private PTT relay",()=>{
     mock.rpc.mockResolvedValueOnce({state:"ready"}).mockResolvedValueOnce({objectId:key}).mockResolvedValueOnce({state:"ready"});
     await expect(uploadPttRecording(upload(),id,actor)).rejects.toMatchObject({code:"conflict"});
     expect(mock.rpc.mock.calls.map(args=>args[1].p_request.op)).not.toContain("pttRecording.finalize");
+  });
+  it("does not read back a staged upload after its original transport funding expires",async()=>{
+    const now=Date.now();
+    const clock=vi.spyOn(Date,"now");
+    mock.admit.mockResolvedValueOnce({permitId:key,expiresAt:new Date(now+1000)});
+    mock.rpc.mockResolvedValueOnce({state:"ready"}).mockResolvedValueOnce({objectId:key})
+      .mockResolvedValueOnce({state:"ready"}).mockResolvedValueOnce({state:"sent"});
+    vi.stubGlobal("fetch",vi.fn(async()=>{
+      clock.mockReturnValue(now+1000);
+      return new Response(null,{status:201});
+    }));
+    try {
+      await expect(uploadPttRecording(upload(),id,actor)).rejects.toMatchObject({code:"temporarily_unavailable"});
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(mock.download).not.toHaveBeenCalled();
+      expect(mock.rpc.mock.calls.map(args=>args[1].p_request.op)).toEqual(["pttRecording.prepare","pttRecording.bind"]);
+    } finally { clock.mockRestore(); }
+  });
+  it("rejects a replay binding for a different recording before accessing storage",async()=>{
+    mock.rpc.mockResolvedValue({id:key,objectId:key,byteSize:body.length,sha256:hash});
+    await expect(replayPttRecording(get(),id,actor)).rejects.toMatchObject({code:"conflict"});
+    expect(mock.download).not.toHaveBeenCalled();
+  });
+  it("does not relay replay bytes after the original transport expires during reauthorization",async()=>{
+    const now=Date.now();
+    const clock=vi.spyOn(Date,"now");
+    const plan={id,objectId:key,byteSize:body.length,sha256:hash};
+    mock.admit.mockResolvedValueOnce({permitId:key,expiresAt:new Date(now+1000)});
+    mock.rpc.mockResolvedValueOnce(plan).mockImplementationOnce(async()=>{
+      clock.mockReturnValue(now+1000);
+      return plan;
+    });
+    try {
+      await expect(replayPttRecording(get(),id,actor)).rejects.toMatchObject({code:"temporarily_unavailable"});
+      expect(mock.download).toHaveBeenCalledTimes(1);
+    } finally { clock.mockRestore(); }
   });
   it("returns private audio only after a second access check",async()=>{
     const plan={id,objectId:key,byteSize:body.length,sha256:hash};

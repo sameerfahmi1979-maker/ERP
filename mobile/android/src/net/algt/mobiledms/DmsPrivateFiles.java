@@ -47,7 +47,10 @@ public final class DmsPrivateFiles extends ContentProvider {
             DmsArchive.check(owner());File dir=LocalSecurity.directory(c.getCacheDir(),"dms-scoped");
             file=new File(dir,id);DmsArchive.check(file.createNewFile());
         }
-        boolean owner(){return DmsRules.admitted(user,epoch,generation,api.user(),api.sessionEpoch(),LocalSecurity.generation(c),LocalSecurity.isAccount(c,user)&&LocalSecurity.remaining(c,user,false)!=0,SystemClock.elapsedRealtime(),expiry);}
+        boolean owner(){
+            return (camera || !api.sessionUnavailable()) && DmsRules.admitted(user,epoch,generation,api.user(),api.sessionEpoch(),
+                LocalSecurity.generation(c),LocalSecurity.isAccount(c,user)&&LocalSecurity.remaining(c,user,false)!=0,SystemClock.elapsedRealtime(),expiry);
+        }
         boolean valid(){synchronized(entries){return entries.get(id)==this&&owner()&&admissionRemaining.getAsLong()!=0;}}
         Uri uri(){return new Uri.Builder().scheme("content").authority(AUTH).appendPath(id).build();}
         void remove(){synchronized(entries){if(entries.get(id)!=this)return;clock.removeCallbacks(timer);entries.remove(id);file.delete();c.revokeUriPermission(uri(),Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);}}

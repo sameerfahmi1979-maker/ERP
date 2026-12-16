@@ -49,12 +49,17 @@ final class HrFiles extends HrView {
         box.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(a.dp(size),a.dp(size));
         panel.addView(box,0,layout);
+        android.graphics.drawable.GradientDrawable circle=new android.graphics.drawable.GradientDrawable();
+        circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        circle.setColor(a.getColor(R.color.erp_primary_surface));
+        box.setBackground(circle);
+        box.setClipToOutline(true);
         TextView fallback=new TextView(a);
         String[] parts=name.trim().split("\\s+");
         String initials=parts[0].isEmpty()?"":parts[0].substring(0,parts[0].offsetByCodePoints(0,1));
         if(parts.length>1)initials+=parts[parts.length-1].substring(0,parts[parts.length-1].offsetByCodePoints(0,1));
         fallback.setText(initials.toUpperCase(java.util.Locale.ROOT));fallback.setGravity(Gravity.CENTER);
-        fallback.setTextSize(size>48?28:18);fallback.setTextColor(0xff115ea3);fallback.setBackgroundColor(0xffebf3fc);
+        fallback.setTextSize(size>48?23:16);fallback.setTextColor(a.getColor(R.color.erp_text));
         box.addView(fallback);
         if(source==null)return;
         long ticket=generation;
@@ -74,7 +79,7 @@ final class HrFiles extends HrView {
                 if(image==null)return;
                 a.runOnUiThread(()->{
                     if(ticket!=generation || !screen.visible()) { image.recycle();return; }
-                    ImageView photo=new ImageView(a);photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    ImageView photo=new ImageView(a);photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     photo.setImageBitmap(image);
                     box.removeAllViews();box.addView(photo);
                 });

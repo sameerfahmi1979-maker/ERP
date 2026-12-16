@@ -46,11 +46,13 @@ export class AccountDisabledError extends Error {
 
 // ── getAuthContext ────────────────────────────────────────────────────────────
 
-export async function getAuthContext(options?: { bindAssistantPublication?: boolean }): Promise<AuthContext> {
-  return traceRequest("auth.context", () => getAuthContextImpl(options?.bindAssistantPublication === true));
+// The mobile client must distinguish an expired credential from a network failure.
+type SessionFailure = (stage: "auth" | "session", error: unknown, valid?: unknown) => never;
+export async function getAuthContext(options?: { bindAssistantPublication?: boolean; onSessionFailure?: SessionFailure }): Promise<AuthContext> {
+  return traceRequest("auth.context", () => getAuthContextImpl(options?.bindAssistantPublication === true, options?.onSessionFailure));
 }
 
-async function getAuthContextImpl(bindAssistantPublication: boolean): Promise<AuthContext> {
+async function getAuthContextImpl(bindAssistantPublication: boolean, onSessionFailure?: SessionFailure): Promise<AuthContext> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -58,12 +60,14 @@ async function getAuthContextImpl(bindAssistantPublication: boolean): Promise<Au
   } = await traceSpan("auth.session", () => supabase.auth.getUser());
 
   if (authError || !user) {
+    onSessionFailure?.("auth", authError);
     return { profile: null, email: null, roleCodes: [], permissionCodes: [], accountStatus: "none", isAccountActive: false };
   }
 
   // An unexpired JWT alone is not proof that the underlying session remains live.
   const { data: sessionValid, error: sessionError } = await supabase.rpc("f03_current_session_valid");
   if (sessionError || sessionValid !== true) {
+    onSessionFailure?.("session", sessionError, sessionValid);
     return { profile: null, email: null, roleCodes: [], permissionCodes: [], accountStatus: "none", isAccountActive: false };
   }
   return traceSpan("auth.permissions", async () => {

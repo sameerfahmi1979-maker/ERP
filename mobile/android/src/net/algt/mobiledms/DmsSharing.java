@@ -106,6 +106,12 @@ final class DmsSharing {
     }
     static final class Asset {final DmsPrivateFiles.Entry entry;final String mime;Asset(DmsPrivateFiles.Entry e,String m){entry=e;mime=m;}}
     void file(JSONObject doc,JSONObject f,int page,String action,Runnable back){
+        file(doc,f,page,action,back,back);
+    }
+    void openPreview(JSONObject doc, JSONObject f, int page, Runnable back, Runnable details) {
+        file(doc, f, page, "preview", back, details);
+    }
+    private void file(JSONObject doc,JSONObject f,int page,String action,Runnable back,Runnable details){
         long docId=doc.optLong("id"),v=f.optLong("versionId"),file=f.optLong("id");String name=str(f,"name"),mime=str(f,"mime");
         DmsPrivateFiles.Admission source=(api,valid)->{
             JSONObject r=fetch(api,DmsDocuments.fileRequest(doc,v,page),valid);
@@ -125,8 +131,9 @@ final class DmsSharing {
         else ui.work("Opening selected original",download,asset->{
             if(!action.equals("preview")){share(asset.entry);return;}
             String type=originalPreviewMime(asset.mime);
-            if(type!=null)preview(new Asset(asset.entry,type),0,validate,back);
-            else {asset.entry.remove();a.message(previewUnavailable(f.optBoolean("canDownload"),"Save original"),false);}
+            if(type!=null)preview(new Asset(asset.entry,type),0,validate,back,()->{},
+                () -> ui.docs.fileTools(a.content, doc, f, page, details, asset.entry::remove), details);
+            else {asset.entry.remove();a.message(previewUnavailable(f.optBoolean("canDownload"),"Download"),false);}
         },null);
     }
     static void verify(JSONObject f,File file)throws Exception{FileFingerprint fp=FileFingerprint.read(file);DmsArchive.check(fp.size==id(f,"size")&&(f.isNull("sha256")||fp.sha256.equals(hash(f,"sha256"))));}
@@ -139,12 +146,25 @@ final class DmsSharing {
         Intent send=new Intent(Intent.ACTION_SEND).setType(e.mime).putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);send.setClipData(ClipData.newRawUri("ERP document",uri));a.startActivity(Intent.createChooser(send,"Share file"));}
     void preview(Asset asset,int index,Validate validate,Runnable back){preview(asset,index,validate,back,()->{});}
     void preview(Asset asset,int index,Validate validate,Runnable back,Runnable rendered){
-        Runnable close=()->{asset.entry.remove();back.run();};if(!ui.page(DMS_PREVIEW,"Original preview",close,close))return;
+        preview(asset,index,validate,back,rendered,null,null);
+    }
+    private interface PreviewHeader { void render() throws IOException; }
+    private void preview(Asset asset,int index,Validate validate,Runnable back,Runnable rendered,
+                         PreviewHeader header,Runnable details){
+        Runnable close=()->{asset.entry.remove();back.run();};
+        if(!ui.page(DMS_PREVIEW,header == null ? "Original preview" : "",close,close)){
+            asset.entry.remove();
+            return;
+        }
         ui.work("Rendering selected page",t->DmsTransfer.render(()->{t.require();DmsArchive.check(asset.entry.valid());validate.run(t);},()->DmsVisualPdf.preview(asset.entry.file,asset.mime,index),p->p.bitmap.recycle()),p->{
+            if (header != null) {
+                try { header.render(); }
+                catch (IOException e) { asset.entry.remove(); p.bitmap.recycle(); throw e; }
+            }
             rendered.run();DocumentPreview image=new DocumentPreview(a,p.bitmap,"Document preview, page "+(index+1));a.content.addView(image,new LinearLayout.LayoutParams(-1,0,1));
             DmsWorkspace.Ticket visit = ui.current;
-            a.viewerControls(image,index,p.total,n->preview(asset,n,validate,back,rendered),
+            a.viewerControls(image,index,p.total,n->preview(asset,n,validate,back,rendered,header,details),
                 (label,work)->a.viewerButton(label,()->{if(visit.visible()&&!visit.working)work.run();}));
-        },e->{asset.entry.remove();ui.error(e);});
+        },e->{asset.entry.remove();ui.error(e);if(details!=null)ui.action("Document details",details,false);});
     }
 }

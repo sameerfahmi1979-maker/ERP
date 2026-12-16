@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
+import { isAuthSessionMissingError } from "@supabase/supabase-js";
 import { z } from "zod";
-import { getAuthContext, canUseApplication, hasPermission, hasPermissionInScope } from "@/lib/rbac/check";
+import { hasPermission, hasPermissionInScope, hasPermissionsInScope, type AuthContext } from "@/lib/rbac/check";
+import { MobileSessionError, requireMobileAuthContext } from "@/server/mobile/session-authority";
 import { createMobileSupabaseClient, withMobileToken } from "@/lib/supabase/mobile-request";
 import { createClient } from "@/lib/supabase/server";
 import { allowSecurityRequest } from "@/lib/auth/security-email";
@@ -104,20 +106,57 @@ async function readCommand(request: Request) {
   } catch (e) {if(e instanceof DmsError)throw e;return null;}
 }
 
+const sessionSchema = z.object({
+  access_token: z.string().regex(/^[\w-]+\.[\w-]+\.[\w-]+$/).max(8185),
+  refresh_token: z.string().min(1).max(4096),
+  expires_at: z.number().int().safe().positive(),
+  user: z.object({ id: z.uuid() }),
+});
+const endedRefreshCodes = new Set([
+  "refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired", "user_not_found",
+]);
+
 async function signIn(input: Extract<Command, { op: "login" | "refresh" }>) {
-  const client = createMobileSupabaseClient();
-  if (input.op === "login" && !await allowSecurityRequest("login", input.email)) return fail("Sign-in is temporarily unavailable.", 429);
-  const response = input.op === "login"
-    ? await client.auth.signInWithPassword({ email: input.email, password: input.password })
-    : await client.auth.refreshSession({ refresh_token: input.refreshToken });
-  const session = response.data.session;
-  if (response.error || !session) return fail("Sign in with your ERP account.", 401);
-  const ctx = await withMobileToken(session.access_token, getAuthContext);
-  if (!canUseApplication(ctx)) {
-    await client.auth.admin.signOut(session.access_token, "local");
-    return fail("ERP access is unavailable. Check your account or complete the required password change on the ERP website.", 403);
+  try {
+    const client = createMobileSupabaseClient();
+    if (input.op === "login" && !await allowSecurityRequest("login", input.email)) return fail("Sign-in is temporarily unavailable.", 429);
+    const response = input.op === "login"
+      ? await client.auth.signInWithPassword({ email: input.email, password: input.password })
+      : await client.auth.refreshSession({ refresh_token: input.refreshToken });
+    if (response.error) {
+      const { status, code = "" } = response.error;
+      if (status === 429 && input.op === "login") return fail("Sign-in is temporarily unavailable.", 429);
+      if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+        if (code === "user_banned") throw new MobileSessionError("account_restricted");
+        // Auth JS removes the session_not_found code when wrapping this error.
+        if (input.op === "refresh" && (endedRefreshCodes.has(code) || isAuthSessionMissingError(response.error)))
+          throw new MobileSessionError("session_revoked");
+        if (input.op === "login" && ["invalid_credentials", "email_not_confirmed"].includes(code))
+          throw new MobileSessionError("authentication_required");
+      }
+      throw new MobileSessionError("session_unavailable");
+    }
+    const parsed = sessionSchema.safeParse(response.data?.session);
+    if (!parsed.success) throw new MobileSessionError("session_unavailable");
+    const session = parsed.data;
+    try {
+      const ctx = await withMobileToken(session.access_token, requireMobileAuthContext);
+      if (ctx.profile.auth_user_id !== session.user.id) throw new MobileSessionError("session_unavailable");
+    } catch (error) {
+      if (error instanceof MobileSessionError && error.code === "account_restricted") {
+        // The freshly exchanged session was rejected by a verified ERP account rule.
+        await client.auth.admin.signOut(session.access_token, "local").catch(() => undefined);
+      }
+      // Ambiguous validation must leave the refresh family intact. GoTrue can
+      // retry the parent of its active refresh token after a lost response.
+      if (error instanceof MobileSessionError && error.code === "authentication_required")
+        throw new MobileSessionError("session_unavailable");
+      throw error;
+    }
+    return ok({ accessToken: session.access_token, refreshToken: session.refresh_token, expiresAt: session.expires_at, userId: session.user.id });
+  } catch (error) {
+    return (error instanceof MobileSessionError ? error : new MobileSessionError("session_unavailable")).response(headers);
   }
-  return ok({ accessToken: session.access_token, refreshToken: session.refresh_token, expiresAt: session.expires_at, userId: session.user.id });
 }
 
 function approvalResponse(result: Awaited<ReturnType<typeof approveNumberedAiIntake>>) {
@@ -130,10 +169,28 @@ function admit(request: Extract<Command, { op: "admit" }>["request"]) {
     { operationId: request.operationId, authUserId: request.authUserId });
 }
 
+const reviewRights = ["dms.documents.preview", "dms.documents.review_ai"];
+const analysisRights = [...reviewRights, "dms.documents.upload"];
+const filingRights = [...analysisRights, "dms.documents.edit", "dms.documents.view"];
+type IntakeScope = {owning_company_id: number | null; owning_branch_id: number | null};
+
+// Preflight and mutation must use one grant on the actual intake, never the menu's union of roles.
+function intakeGrant(ctx: AuthContext, row: IntakeScope, rights: string[]) {
+  const {owning_company_id: company, owning_branch_id: branch} = row;
+  return company != null && (hasPermissionsInScope(ctx, rights, company, branch)
+    || hasPermissionsInScope(ctx, ["dms.admin"], company, branch));
+}
+
+function readyForAnalysis(row: {
+  status: string | null; intake_status: string | null; document_id: number | null;
+  ai_job_id: number | null; ai_result_id: number | null; batch_draft_operation_id: string | null; is_duplicate: boolean | null;
+}) {
+  return row.status === "uploaded" && row.intake_status === "uploaded" && row.is_duplicate === false
+    && row.document_id === null && row.ai_job_id === null && row.ai_result_id === null && row.batch_draft_operation_id === null;
+}
+
 async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, token: string, signal: AbortSignal) {
-  const ctx = await getAuthContext();
-  if (!ctx.profile) return fail("Your ERP session ended. Sign in again.", 401);
-  if (!canUseApplication(ctx)) return fail("ERP access is unavailable for this account.", 403);
+  const ctx = await requireMobileAuthContext();
   if(isV5(input))return dispatchMobileDmsV5(input,ctx,signal);
   const allowed = (p: string) => hasPermission(ctx, p) || hasPermission(ctx, "dms.admin");
   const capabilities = {
@@ -227,6 +284,14 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
       return ok({ rows: result.data.slice(0, 30), more: result.data.length > 30 });
     }
     case "start": {
+      const client = await createClient();
+      const {data: row, error} = await client.from("dms_upload_sessions")
+        .select("id,uploaded_by,owning_company_id,owning_branch_id,status,intake_status,document_id,ai_job_id,ai_result_id,batch_draft_operation_id,is_duplicate")
+        .eq("id",input.sessionId).is("deleted_at",null).is("batch_id",null).maybeSingle();
+      if (error) return fail("Could not check this upload. Refresh its status.", 503);
+      if (!row || row.id !== input.sessionId || row.uploaded_by !== ctx.profile.id || !intakeGrant(ctx,row,analysisRights))
+        return fail("Analysis is unavailable for this upload.", 403);
+      if (!readyForAnalysis(row)) return fail("The upload has changed. Refresh its status.", 409);
       const result = await startAiIntakeFromUploadSession({ uploadSessionId: input.sessionId, onlyIfUploaded: true });
       return json({ success: result.success, data: result.data, uncertain: result.uncertain,
         error: result.success ? undefined : result.data?.status === "provider_not_configured" ? "AI is not configured for this ERP." : "AI start could not be confirmed. Refresh this upload before retrying." });
@@ -234,12 +299,12 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
     case "intake": {
       const client = await createClient();
       const { data: row, error } = await client.from("dms_upload_sessions")
-        .select("id,session_code,status,intake_status,original_filename,mime_type,document_id,origin_entity_type,origin_entity_id,owning_company_id,owning_branch_id,uploaded_by,is_duplicate,ai_result_id,batch_draft_operation_id")
+        .select("id,session_code,status,intake_status,approve_status,original_filename,mime_type,document_id,origin_entity_type,origin_entity_id,owning_company_id,owning_branch_id,uploaded_by,is_duplicate,ai_job_id,ai_result_id,batch_draft_operation_id")
         .eq("session_code", input.code).is("deleted_at", null).is("batch_id", null).maybeSingle();
       if (error || !row) return fail("Intake unavailable or outside your access.", 404);
       const scoped = (p: string) => row.owning_company_id != null && (hasPermissionInScope(ctx, p, row.owning_company_id, row.owning_branch_id) || hasPermissionInScope(ctx, "dms.admin", row.owning_company_id, row.owning_branch_id));
       const canPreview = scoped("dms.documents.preview");
-      const mayReview = canPreview && scoped("dms.documents.review_ai");
+      const mayReview = canPreview && intakeGrant(ctx,row,reviewRights);
       if (row.uploaded_by !== ctx.profile.id && !mayReview) return fail("Intake unavailable or outside your access.", 404);
       const reviewReady = ["review_pending", "review_in_progress"].includes(row.intake_status);
       const detail = mayReview && reviewReady && !row.document_id ? await getAiIntakeSession(input.code) : null;
@@ -257,12 +322,17 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
         }
       }
       const ai = detail?.success ? detail.data?.ai_result : null;
-      const canUpload = scoped("dms.documents.upload");
       // Native numbered intake uses the exact destination permissions and its
       // own reservation checks. General numbering authority is unrelated here.
-      const canApprove = mayReview && canUpload && scoped("dms.documents.edit") && scoped("dms.documents.view");
-      const canStart = mayReview && canUpload && row.uploaded_by === ctx.profile.id && row.status === "uploaded" && row.intake_status === "uploaded" && !row.is_duplicate && !row.document_id && !row.ai_result_id && !row.batch_draft_operation_id;
+      const canApprove = mayReview && intakeGrant(ctx,row,filingRights);
+      const canStart = intakeGrant(ctx,row,analysisRights) && row.uploaded_by === ctx.profile.id && readyForAnalysis(row);
+      const filed = row.intake_status === "approved" && row.status === "completed" && row.approve_status === "completed"
+        && Number.isSafeInteger(row.document_id) && (row.document_id ?? 0) > 0;
+      // An uploader may know the outcome without having access to the resulting confidential record.
+      const saved = filed && row.document_id && scoped("dms.documents.view") ? await getDmsDocumentRecordData(row.document_id) : null;
+      const record = saved?.success && saved.data?.id === row.document_id ? saved.data : null;
       return ok({ id: row.id, code: row.session_code, status: row.intake_status, name: row.original_filename, mime: row.mime_type,
+        filed, canOpenDocument: !!record, documentTitle: record?.title ?? null, documentNo: record?.document_no ?? null,
         documentId: row.document_id, entityType, entityId, entityLabel,
         companyId: row.owning_company_id, branchId: row.owning_branch_id,
         canPreview, canStart, duplicate: row.is_duplicate, confidentialityLevels: DMS_CONFIDENTIALITY_LEVELS,
@@ -310,6 +380,7 @@ async function dispatch(input: Exclude<Command, { op: "login" | "refresh" }>, to
         .eq("id", values.uploadSessionId).is("deleted_at", null).maybeSingle();
       if (error) return fail("The original upload scope could not be checked. Retry the same approval.", 503);
       if (!source?.owning_company_id || source.batch_id || source.document_id) return fail("The original upload is unavailable.", 404);
+      if (!intakeGrant(ctx,source,filingRights)) return fail("This upload requires a current filing assignment.", 403);
       const checked = await confirmExactIntakeReview(review);
       if (!checked.success) return json({ ...checked, retryWithChanges: !("uncertain" in checked && checked.uncertain) });
       const contract = { operationId, revision: null };
@@ -330,7 +401,11 @@ export async function POST(request: Request) {
     if (!token) return fail("Sign in with your ERP account.", 401);
     const data = parsed.data;
     return await withMobileToken(token, () => dispatch(data, token, request.signal));
-  } catch (error) { if(error instanceof DmsError)return dmsErrorResponse(error);return error instanceof MobileDmsError ? fail(error.message,error.status) : fail("Mobile DMS is temporarily unavailable. Retry the same request.", 503); }
+  } catch (error) {
+    if (error instanceof MobileSessionError) return error.response(headers);
+    if (error instanceof DmsError) return dmsErrorResponse(error);
+    return error instanceof MobileDmsError ? fail(error.message,error.status) : fail("Mobile DMS is temporarily unavailable. Retry the same request.", 503);
+  }
 }
 
 export async function GET(request: NextRequest) {
@@ -338,10 +413,10 @@ export async function GET(request: NextRequest) {
   if (!token) return fail("Sign in with your ERP account.", 401);
   return withMobileToken(token, async () => {
     try {
-      const ctx=await getAuthContext();
-      if(!ctx.profile)return fail("Sign in with your ERP account.",401);
-      if(!canUseApplication(ctx))return fail("ERP access is unavailable for this account.",403);
+      const ctx = await requireMobileAuthContext();
       return await deliverMobileDmsV5File(request,ctx);
-    } catch(error){return dmsErrorResponse(error);}
+    } catch (error) {
+      return error instanceof MobileSessionError ? error.response(headers) : dmsErrorResponse(error);
+    }
   });
 }

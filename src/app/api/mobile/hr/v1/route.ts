@@ -1,4 +1,4 @@
-import { canUseApplication, getAuthContext } from "@/lib/rbac/check";
+import { MobileSessionError, requireMobileAuthContext } from "@/server/mobile/session-authority";
 import { withMobileToken } from "@/lib/supabase/mobile-request";
 import { hrCommand } from "@/server/mobile/hr-contracts";
 import { dispatchHr } from "@/server/mobile/hr";
@@ -36,9 +36,7 @@ export async function POST(request:Request) {
   if(!parsed?.success) return result({success:false,error:"Check the selected record, dates and form fields."},422);
   try {
     return await withMobileToken(token,async()=>{
-      const ctx=await getAuthContext();
-      if(!ctx.profile) throw new HrError(401,"Your ERP session ended. Sign in again.");
-      if(!canUseApplication(ctx)) throw new HrError(403,"ERP access is unavailable for this account.");
+      const ctx = await requireMobileAuthContext();
       const command = parsed.data;
       const data = command.op === "directory" || command.op === "directoryChoices"
         ? await dispatchHr(command, ctx, request.signal)
@@ -46,6 +44,7 @@ export async function POST(request:Request) {
       return result({success:true,data},200);
     });
   } catch(e) {
+    if(e instanceof MobileSessionError) return e.response(headers);
     if(e instanceof HrError) return result({success:false,error:e.message,...(e.uncertain?{uncertain:true}:{})},e.status);
     const uncertain="operationId" in parsed.data || parsed.data.op==="rosterSave";
     return result({success:false,error:"HR could not confirm this request. Refresh or check the original operation.",...(uncertain?{uncertain:true}:{})},503);

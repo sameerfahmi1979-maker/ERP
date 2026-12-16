@@ -3,6 +3,7 @@ import type { AuthContext } from "@/lib/rbac/check";
 import { revalidatePath } from "next/cache";
 import { attendanceRosterPage,attendanceRosterRow,attendanceReceipt,type AttendanceRosterRow } from "@/lib/hr/attendance-workbench-contract";
 import { choicePage, ownAccess, rpc, type Db } from "./hr-reads";
+import { decisionGrants } from "./hr-decision-grants";
 import { type HrCommand } from "./hr-contracts";
 import { denied, HrError, normalizeReceipt, unavailable } from "./hr-shapes";
 
@@ -16,14 +17,15 @@ async function authorizeScope(db:Db,company:number,branch:number|null){
   if(choices.rows[0]?.id!==id)throw denied();
 }
 async function withReviewState(db:Db,ctx:AuthContext,rows:AttendanceRosterRow[]){
-  const ids=rows.flatMap(x=>x.id!==null&&x.approval_status==="pending"?[x.id]:[]);
+  const pending=rows.flatMap(x=>x.id!==null&&x.revision!==null&&x.approval_status==="pending"?[{id:x.id,revision:x.revision}]:[]);
+  const ids=pending.map(x=>x.id);
   if(!ids.length)return rows.map(x=>({...x,canApprove:false}));
-  const [r,linked]=await Promise.all([db.from("employee_attendance_daily_summary").select("id,employee_id,workspace_revision,created_by,updated_by,approval_status").in("id",ids).limit(25),ownAccess(db)]);
+  const [r,linked,grants]=await Promise.all([db.from("employee_attendance_daily_summary").select("id,employee_id,workspace_revision,created_by,updated_by,approval_status").in("id",ids).limit(25),ownAccess(db),decisionGrants(db,"attendance-summary",pending)]);
   if(r.error)throw unavailable();
   return rows.map(row=>{
     const source=r.data?.find(x=>x.id===row.id && x.employee_id===row.employee_id && String(x.workspace_revision)===row.revision);
     const actor=ctx.profile!.id;
-    const canApprove=!!source && source.approval_status==="pending" && source.created_by!=null && source.created_by!==actor &&
+    const canApprove=!!source && grants.get(source.id)?.canApprove===true && source.approval_status==="pending" && source.created_by!=null && source.created_by!==actor &&
       source.updated_by!==actor && linked?.employeeId!==row.employee_id;
     return {...row,canApprove};
   });

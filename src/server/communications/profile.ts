@@ -5,7 +5,7 @@ import { isSameOriginAuthRequest } from "@/lib/auth/http-boundary";
 import type { CommunicationActor } from "./access";
 import { decimal } from "./contracts";
 import { checkWebSession, hasErpSessionCookie, CommunicationHttpError, userRpc } from "./http";
-import { communicationFeatureEnabled } from "./providers/config";
+import { chatPilotRefreshConfigured, communicationFeatureEnabled, manualCommunicationModeEnabled, pttRelayModeSelected } from "./providers/config";
 
 const caps = z.object({ profileId: decimal, isGlobalSystemAdmin: z.boolean(), canCreateGroup:z.boolean(), canReviewHistory:z.boolean() });
 
@@ -33,13 +33,21 @@ export async function communicationProfile(args: Record<string,unknown>, actor: 
   if (creation.profileId!==actor.profileId) throw new CommunicationHttpError("unauthenticated");
   if (flags.profileId!==actor.profileId || flags.isGlobalSystemAdmin!==actor.isGlobalSystemAdmin)
     throw new CommunicationHttpError("unauthenticated");
-  const workspace=(feature:"chat"|"ptt_live")=>{
-    const configured=communicationFeatureEnabled(feature);
+  const relayClient = request?.headers.get("X-ALGT-PTT-Transport") === "erp_relay_v1"
+    && request.headers.has("authorization") && !request.headers.has("origin") && !request.headers.has("sec-fetch-mode");
+  const transport = communicationFeatureEnabled("ptt_live") && (!pttRelayModeSelected() || relayClient)
+    ? await import("./ptt").then(({configuredPttTransport})=>configuredPttTransport()) : undefined;
+  const workspace=(configured:boolean)=>{
     return { eligible:true, configured, availability:configured ? "requiresAdmission" : "held",
       reason:configured ? "operation_admission_required" : "feature_disabled" };
   };
   const budgetAccess=z.object({scope:z.literal("communications"),canMonitor:z.boolean()}).safeParse(budget);
-  const refreshMode = process.env.ERP_COMM_CHAT_PILOT_MANUAL_REFRESH_ENABLED === "true" ? "manual" : "live";
+  const pilotRefreshConfigured = chatPilotRefreshConfigured();
+  const refreshMode = !manualCommunicationModeEnabled() && process.env.ERP_COMM_CHAT_PILOT_MANUAL_REFRESH_ENABLED === "true"
+    ? "manual" : "live";
   return { ...flags, ...webCache(request,actor), canCreatePttChannel:creation.canCreatePttChannel,
-    chat:{...workspace("chat"),refreshMode}, ptt:workspace("ptt_live"),budget:{eligible:budgetAccess.success&&budgetAccess.data.canMonitor} };
+    chat:{...workspace(communicationFeatureEnabled("chat")),refreshMode,
+      activityConfigured:!pilotRefreshConfigured && communicationFeatureEnabled("realtime"),pilotRefreshConfigured},
+    ptt:{...workspace(transport !== undefined),...(transport ? {transport} : {})},
+    budget:{eligible:budgetAccess.success&&budgetAccess.data.canMonitor} };
 }

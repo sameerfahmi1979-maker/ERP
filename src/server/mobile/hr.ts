@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { hrCommand, id, type HrCommand } from "./hr-contracts";
 import { type Db, capabilities, employeeContext, employees, evidencePage, home, ownAccess, ownDomainRead, leaveRead, pageRows, profile, renewalRead, rpc, staffCapabilities, timeRead } from "./hr-reads";
 import { roster } from "./hr-roster";
+import { decisionGrants } from "./hr-decision-grants";
 import { conflict, dbRevision, denied, field, formatProposal, HrError, human, normalizeReceipt, proposalRow } from "./hr-shapes";
 
 type Input<K extends HrCommand["op"]>=Extract<HrCommand,{op:K}>;
@@ -17,7 +18,11 @@ async function staffInbox(db:Db,i:Input<"inbox"|"opening">){
   if(i.op==="opening"){
     const r=all[0];
     if(!r || r.id!==i.id || r.kind!==i.kind || r.employeeId!==i.employeeId || r.revision!==i.revision)throw conflict();
-    return {...r,fields:[field("Subject",r.label),...(i.kind==="leave"?[field("Leave type",r.leaveType),field("Charged days",r.totalDays),field("Start date",r.startDate),field("End date",r.endDate),
+    const grant=r.canDecide && r.status==="pending"
+      ? (await decisionGrants(db,i.kind==="leave"?"leave-request":"approval",[r])).get(r.id) : undefined;
+    const canApprove=grant?.canApprove===true,canReject=grant?.canReject===true;
+    // Earlier Android releases expose both buttons for canDecide. Only advertise that pair together.
+    return {...r,canApprove,canReject,canDecide:canApprove&&canReject,fields:[field("Subject",r.label),...(i.kind==="leave"?[field("Leave type",r.leaveType),field("Charged days",r.totalDays),field("Start date",r.startDate),field("End date",r.endDate),
       ...(r.certificateStatus?[field("Certificate integrity",r.certificateStatus)]:[]),...(r.certificateReference?[field("Certificate reference",r.certificateReference)]:[])]:[])]};
   }
   const {rows,more}=pageRows(all);
@@ -40,7 +45,7 @@ async function requests(db:Db,i:Input<"inbox"|"opening"|"requests">){
     if(r.id!==i.id||r.employeeId!==i.employeeId)throw denied();
     if(r.revision!==i.revision)throw conflict();
     const labels=await subjectLabels(db,[r.employeeId]),entry=listEntry(r,labels.get(r.employeeId)??null);
-    return {...entry,canDecide:r.canDecide,fields:[field("Employee",entry.employeeLabel??"Employee #"+r.employeeId),field("Request",entry.reference),field("Requested",r.createdAt),...formatProposal(r.kind,r.proposal),...(r.decisionReason?[field("Decision reason",r.decisionReason)]:[])]};
+    return {...entry,canDecide:r.canDecide,canApprove:r.canDecide,canReject:r.canDecide,fields:[field("Employee",entry.employeeLabel??"Employee #"+r.employeeId),field("Request",entry.reference),field("Requested",r.createdAt),...formatProposal(r.kind,r.proposal),...(r.decisionReason?[field("Decision reason",r.decisionReason)]:[])]};
   }
   const mode=i.op==="inbox"?"review":i.scope==="own"?"mine":"team";
   const raw=await command(db,"request.list",{mode,afterId:i.after,limit:25});
@@ -102,7 +107,7 @@ export async function dispatchHr(raw:HrCommand,ctx:AuthContext,signal?:AbortSign
     case "decision":case "rosterApprove":case "profileCorrection":case "timeCorrection":case "renewalSubmit":case "leaveSubmit":case "leaveCancel":return mutate(db,i);
     case "leaveRequests":case "leaveOptions":case "leaveBalances":case "time":case "renewals":case "evidence":{
       const own=await ownAccess(db);
-      if(own?.employeeId===i.employeeId && !own.profile)return ownDomainRead(db,own,i);
+      if(own?.employeeId===i.employeeId && !own.profile)return ownDomainRead(db,own,i,ctx);
       const a=await employeeContext(db,ctx,i.employeeId,own?.employeeId??null);
       switch(i.op){
         case "leaveRequests":case "leaveOptions":case "leaveBalances":return leaveRead(db,a,i);

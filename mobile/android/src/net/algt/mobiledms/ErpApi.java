@@ -50,23 +50,32 @@ final class ErpApi {
     }
     private static final String ENDPOINT = "https://erp.algt.net/api/mobile/dms/v1";
     private static final String HR_ENDPOINT = "https://erp.algt.net/api/mobile/hr/v1";
+    private static final String WORK_ENDPOINT = "https://erp.algt.net/api/mobile/work/v3";
     private static final String COMMUNICATIONS_ENDPOINT = "https://erp.algt.net/api/mobile/communications/v1";
     private static final String STORAGE = "mmiefuieduzdiiwnqpie.supabase.co";
     static final long MAX_FILE = 52_428_800;
     private static final String KEY = "algt-mobile-dms-session";
+    private static final String VERIFICATION_HELD = "verification-held-epoch";
+    private static final String SESSION_RETIRED = "verified-retirement-epoch";
+    private final Context context;
     private final SharedPreferences preferences;
     private final SessionFence fence;
     private JSONObject session;
     private String serialized;
     private String offlineUser = "";
+    private volatile Runnable onAccessDenied;
 
     private static final class SessionSnapshot {
-        final long epoch;
+        final long epoch, heldEpoch, retiredEpoch;
         final String stored, owner;
         SessionSnapshot(Map<String, ?> values) {
             Object epochValue = values.get("epoch"), storedValue = values.get("session"), ownerValue = values.get("offline-user");
             epoch = epochValue == null ? 0 : epochValue instanceof Long ? (Long) epochValue : -1;
             stored = storedValue instanceof String ? (String) storedValue : null;
+            Object hold = values.get(VERIFICATION_HELD);
+            heldEpoch = hold instanceof Long ? (Long) hold : -1;
+            Object retired = values.get(SESSION_RETIRED);
+            retiredEpoch = retired instanceof Long ? (Long) retired : -1;
             String candidate = ownerValue instanceof String ? (String) ownerValue : "";
             String canonical = "";
             try { if (!candidate.isEmpty()) canonical = account(candidate); } catch (Exception ignored) { }
@@ -84,6 +93,7 @@ final class ErpApi {
     private SessionSnapshot snapshot() { return new SessionSnapshot(preferences.getAll()); }
 
     ErpApi(Context context) {
+        this.context = context.getApplicationContext();
         preferences = context.getSharedPreferences("erp-session", Context.MODE_PRIVATE);
         synchronized (UploadJobs.LOCK) {
             SessionSnapshot saved = snapshot();
@@ -116,6 +126,39 @@ final class ErpApi {
             this.status = status;
             this.response = response;
         }
+        String code() {
+            if (response == null || !Boolean.FALSE.equals(response.opt("success"))) return "";
+            JSONObject nested = response.optJSONObject("error");
+            return nested == null ? str(response, "code") : str(nested, "code");
+        }
+        boolean terminalSession() { return NativeSessionAuthority.retire(status, code()); }
+        boolean mayRefreshAccess() { return NativeSessionAuthority.refreshAccess(status, code()); }
+        boolean unavailableSession() { return status == 503 && NativeSessionAuthority.UNAVAILABLE.equals(code()); }
+    }
+
+    boolean sessionUnavailable() {
+        SessionSnapshot saved = snapshot();
+        return NativeSessionAuthority.held(saved.epoch, saved.stored != null, saved.heldEpoch);
+    }
+
+    boolean sessionRetired() {
+        SessionSnapshot saved = snapshot();
+        return saved.stored == null && saved.epoch >= 0 && saved.epoch == saved.retiredEpoch;
+    }
+
+    void observeSession(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+        preferences.registerOnSharedPreferenceChangeListener(listener);
+    }
+
+    void stopObservingSession(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+        preferences.unregisterOnSharedPreferenceChangeListener(listener);
+    }
+
+    void observeAccessDenials(Runnable notify) { onAccessDenied = notify; }
+
+    private static Rejected verificationUnavailable() {
+        return new Rejected("The ERP could not verify your session. Retry the connection.", 503,
+            object("success", false, "code", NativeSessionAuthority.UNAVAILABLE));
     }
 
     // These are used on Android's UI thread. Never wait for the network monitor here.
@@ -178,11 +221,14 @@ final class ErpApi {
     void logout() throws Exception {
         synchronized (UploadJobs.LOCK) {
             try { reload(); if (session != null) call(object("op", "logout")); }
+            catch (Rejected error) { if (!error.terminalSession()) throw error; }
             finally { clear(true); }
         }
     }
 
-    private void clear(boolean explicitLogout) throws IOException {
+    private void clear(boolean explicitLogout) throws IOException { clear(explicitLogout, false); }
+
+    private void clear(boolean explicitLogout, boolean verifiedRetirement) throws IOException {
         synchronized (fence) {
             SessionSnapshot saved = snapshot();
             // A stale failure/logout must not erase tokens created or rotated by another instance.
@@ -191,12 +237,49 @@ final class ErpApi {
             }
             String owner = explicitLogout ? "" : !offlineUser.isEmpty() ? offlineUser : fence.owner();
             long nextEpoch = SessionFence.next(saved.epoch);
-            SharedPreferences.Editor edit = preferences.edit().remove("session").putLong("epoch", nextEpoch);
+            SharedPreferences.Editor edit = preferences.edit().remove("session").remove(VERIFICATION_HELD).putLong("epoch", nextEpoch);
             if (owner.isEmpty()) edit.remove("offline-user"); else edit.putString("offline-user", owner);
+            if (verifiedRetirement) edit.putLong(SESSION_RETIRED, nextEpoch); else edit.remove(SESSION_RETIRED);
             boolean committed = edit.commit();
             session = null; serialized = null; offlineUser = owner; fence.establish(nextEpoch, owner);
             if (!committed) throw new IOException("The phone could not clear its saved ERP session.");
         }
+    }
+
+    /** Caller holds the existing upload/session monitor. */
+    private void holdVerification() {
+        synchronized (fence) {
+            SessionSnapshot saved = snapshot();
+            if (saved.stored != null && fence.mayClear(saved.epoch, serialized, saved.stored))
+                preferences.edit().putLong(VERIFICATION_HELD, saved.epoch).apply();
+        }
+    }
+
+    private void retireVerifiedSession(Rejected rejection) {
+        try { OfflineDocuments.requireCredentialSignIn(context, offlineUser); }
+        catch (IOException failure) { rejection.addSuppressed(failure); }
+        try { clear(false, true); }
+        catch (IOException failure) { rejection.addSuppressed(failure); }
+    }
+
+    private Rejected observeProtectedFailure(Rejected rejection, String token) throws Exception {
+        Runnable notify = onAccessDenied;
+        if (notify != null && (rejection.status == 401 || rejection.status == 403)
+                && !rejection.terminalSession()) notify.run();
+        if (!rejection.terminalSession() && !rejection.unavailableSession()) return rejection;
+        synchronized (UploadJobs.LOCK) {
+            // Compare the request's bearer with the persisted incarnation and
+            // token so a delayed failure cannot retire a newer login or rotation.
+            synchronized (fence) {
+                SessionSnapshot saved = snapshot();
+                if (fence.mayClear(saved.epoch, serialized, saved.stored)
+                        && session != null && token.equals(str(session, "accessToken"))) {
+                    if (rejection.terminalSession()) retireVerifiedSession(rejection);
+                    else holdVerification();
+                }
+            }
+        }
+        return rejection;
     }
 
     private static SecretKey key() throws Exception {
@@ -215,11 +298,12 @@ final class ErpApi {
             if (saved.epoch != expectedEpoch || (!newLogin && !fence.current(expectedEpoch)))
                 throw new Rejected("Your ERP session changed. Sign in again.", 401, null);
             String owner = account(next.getString("userId"));
-            if (next.getString("accessToken").isEmpty() || next.getString("refreshToken").isEmpty() || next.getLong("expiresAt") <= 0)
+            if (!str(next, "accessToken").matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+                    || !(next.opt("refreshToken") instanceof String) || str(next, "refreshToken").isEmpty()
+                    || !(next.opt("expiresAt") instanceof Number) || next.getLong("expiresAt") <= System.currentTimeMillis() / 1000)
                 throw new IOException("The ERP returned an incomplete session.");
-            if (!newLogin && !fence.owner().equals(owner)) {
-                clear(false); throw new IOException("Your ERP account changed. Sign in again.");
-            }
+            if (!newLogin && !fence.owner().equals(owner))
+                throw new IOException("The ERP returned a mismatched session account.");
             long nextEpoch = newLogin ? SessionFence.next(expectedEpoch) : expectedEpoch;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key());
@@ -227,8 +311,9 @@ final class ErpApi {
             encrypted.write(cipher.getIV());
             encrypted.write(cipher.doFinal(next.toString().getBytes(StandardCharsets.UTF_8)));
             String stored = Base64.encodeToString(encrypted.toByteArray(), Base64.NO_WRAP);
-            if (!preferences.edit().putString("session", stored).putString("offline-user", owner).putLong("epoch", nextEpoch).commit())
-                throw new IOException("The phone could not save the ERP session.");
+            SharedPreferences.Editor edit = preferences.edit().putString("session", stored).putString("offline-user", owner).putLong("epoch", nextEpoch);
+            if (newLogin) edit.remove(VERIFICATION_HELD).remove(SESSION_RETIRED);
+            if (!edit.commit()) throw new IOException("The phone could not save the ERP session.");
             session = next; serialized = stored; offlineUser = owner; fence.establish(nextEpoch, owner);
         }
     }
@@ -239,14 +324,22 @@ final class ErpApi {
         long expectedEpoch = snapshot().epoch;
         try {
             remember((JSONObject) post(object("op", "refresh", "refreshToken", session.getString("refreshToken")), null), false, expectedEpoch);
-        } catch (Rejected error) {
-            if (error.status == 401 || error.status == 403) clear(false);
-            throw error;
+        } catch (Exception failure) {
+            if (failure instanceof Rejected && ((Rejected) failure).terminalSession()) {
+                Rejected terminal = (Rejected) failure;
+                retireVerifiedSession(terminal);
+                throw terminal;
+            }
+            holdVerification();
+            throw verificationUnavailable();
         }
     }
 
-    private String access() throws Exception {
+    private String access() throws Exception { return access(false); }
+
+    private String access(boolean sessionCheck) throws Exception {
         reload();
+        if (sessionUnavailable() && !sessionCheck) throw verificationUnavailable();
         if (session == null || session.optLong("expiresAt") < System.currentTimeMillis() / 1000 + 30) refresh();
         return session.getString("accessToken");
     }
@@ -258,6 +351,38 @@ final class ErpApi {
     Object hrCall(JSONObject command) throws Exception { return call(command, HR_ENDPOINT); }
     JSONObject hrGet(JSONObject command) throws Exception { return (JSONObject) hrCall(command); }
     JSONArray hrList(JSONObject command) throws Exception { return (JSONArray) hrCall(command); }
+
+    /** Never replay a decision if its acknowledgement is lost. */
+    JSONObject work(JSONObject body, java.util.function.BooleanSupplier allowed) throws Exception {
+        return scopedPost(WORK_ENDPOINT, body, allowed);
+    }
+
+    /** A background recheck must not hold the upload lock while waiting on the network.
+     * Transient offline responses leave local encrypted-document access intact. */
+    JSONObject accessSnapshot(java.util.function.BooleanSupplier allowed) throws Exception {
+        JSONObject row = scopedPost(ENDPOINT, object("op", "profile"), allowed);
+        if (!user().equals(str(row, "userId")) || row.optJSONObject("capabilities") == null)
+            throw verificationUnavailable();
+        return row;
+    }
+
+    private JSONObject scopedPost(String endpoint, JSONObject body,
+                                  java.util.function.BooleanSupplier allowed) throws Exception {
+        String owner = user();
+        long epoch = sessionEpoch();
+        java.util.function.BooleanSupplier current = () -> allowed.getAsBoolean() && !owner.isEmpty()
+            && epoch >= 0 && epoch == sessionEpoch() && owner.equals(user()) && !sessionUnavailable();
+        String token;
+        synchronized (UploadJobs.LOCK) {
+            DmsArchive.check(current.getAsBoolean());
+            token = access();
+        }
+        DmsArchive.check(current.getAsBoolean());
+        Object result = post(new URL(endpoint), body, token, false, current);
+        DmsArchive.check(current.getAsBoolean());
+        if (!(result instanceof JSONObject)) throw new IOException("The ERP response could not be verified.");
+        return (JSONObject) result;
+    }
 
     Object communicationsCall(JSONObject command) throws Exception {
         final String owner = user();
@@ -277,8 +402,22 @@ final class ErpApi {
         return result;
     }
 
+    final class ProtectedConnection {
+        final HttpsURLConnection connection;
+        private final String token;
+
+        ProtectedConnection(HttpsURLConnection connection, String token) {
+            this.connection = connection;
+            this.token = token;
+        }
+
+        Rejected failure(int status, String notice) throws Exception {
+            return protectedFileFailure(connection, status, notice, token);
+        }
+    }
+
     /** A fixed-origin transport. Callers must fence stream reads/writes and close the connection. */
-    HttpsURLConnection communicationsConnection(String path, String method, java.util.function.BooleanSupplier current) throws Exception {
+    ProtectedConnection communicationsConnection(String path, String method, java.util.function.BooleanSupplier current) throws Exception {
         if (!CommunicationPath.valid(path, method)) throw new IOException("Invalid communication file selection.");
         String token;
         synchronized (UploadJobs.LOCK) {
@@ -286,18 +425,35 @@ final class ErpApi {
             token = access();
         }
         DmsArchive.check(current.getAsBoolean());
-        return connect(new URL(COMMUNICATIONS_ENDPOINT + path), method, token);
+        return new ProtectedConnection(connect(new URL(COMMUNICATIONS_ENDPOINT + path), method, token), token);
     }
 
     private Object call(JSONObject command, String endpoint) throws Exception {
         synchronized (UploadJobs.LOCK) {
-            String token = access();
-            URL destination = new URL(endpoint);
-            try { return post(destination, command, token, false); }
-            catch (Rejected error) {
-                if (error.status != 401) throw error;
-                refresh();
-                return post(destination, command, session.getString("accessToken"), false);
+            String operation = str(command, "op");
+            boolean checkProfile = ENDPOINT.equals(endpoint) && "profile".equals(operation);
+            boolean signOut = ENDPOINT.equals(endpoint) && "logout".equals(operation);
+            try {
+                String token = access(checkProfile || signOut);
+                URL destination = new URL(endpoint);
+                Object result;
+                try { result = post(destination, command, token, false); }
+                catch (Rejected error) {
+                    if (!error.mayRefreshAccess()) throw error;
+                    refresh();
+                    result = post(destination, command, session.getString("accessToken"), false);
+                }
+                if (checkProfile) {
+                    if (!(result instanceof JSONObject) || !offlineUser.equals(str((JSONObject) result, "userId"))
+                            || ((JSONObject) result).optJSONObject("capabilities") == null)
+                        throw verificationUnavailable();
+                    preferences.edit().remove(VERIFICATION_HELD).apply();
+                }
+                return result;
+            } catch (Exception failure) {
+                if (!checkProfile || failure instanceof Rejected && ((Rejected) failure).terminalSession()) throw failure;
+                holdVerification();
+                throw verificationUnavailable();
             }
         }
     }
@@ -351,7 +507,7 @@ final class ErpApi {
         try{
             if(share!=null)c.setRequestProperty("X-ALGT-DMS-Share",share);
             int status=c.getResponseCode();
-            if(status!=200)throw new Rejected("This original is unavailable for the current source and account.",status,null);
+            if(status!=200)throw protectedFileFailure(c, status, "This original is unavailable for the current source and account.", token);
             DmsArchive.check(current.getAsBoolean());
             try(InputStream in=c.getInputStream();OutputStream out=DmsArchive.bounded(DmsArchive.existing(target),MAX_FILE,current)){
                 DmsArchive.check(copy(in,out,MAX_FILE)>0 && current.getAsBoolean());
@@ -416,6 +572,8 @@ final class ErpApi {
         HttpsURLConnection connection;
         try{connection=connect(url,"POST",token);}catch(IOException failure){throw new DmsTransfer.NotSent(failure);}
         if (duplicateCheck) connection.setRequestProperty("apikey", PublicErpConfig.KEY);
+        if (COMMUNICATIONS_ENDPOINT.equals(url.toExternalForm()) && "communications.profile".equals(str(command, "op")))
+            connection.setRequestProperty("X-ALGT-PTT-Transport", "erp_relay_v1");
         try {
             byte[] bytes = command.toString().getBytes(StandardCharsets.UTF_8);
             connection.setDoOutput(true);
@@ -433,14 +591,15 @@ final class ErpApi {
             }
             if (status >= 200 && status < 300 && result != null) {
                 if (duplicateCheck) return result;
-                if (result.optBoolean("success")) return result.opt("data");
+                if (Boolean.TRUE.equals(result.opt("success"))) return result.opt("data");
             }
             if (duplicateCheck) throw new Rejected("The ERP could not check for duplicates. Retry the upload.", status, null);
             String error = str(result, "error");
             if (result != null && result.optJSONObject("error") != null)
                 error = str(result.optJSONObject("error"), "message");
             if (error.isEmpty()) error = status == 404 ? "The mobile service is unavailable on the ERP server." : "The ERP request could not be confirmed. Try again.";
-            throw new Rejected(error, status, result);
+            Rejected rejected = new Rejected(error, status, result);
+            throw token == null ? rejected : observeProtectedFailure(rejected, token);
         } finally { connection.disconnect(); }
     }
 
@@ -459,6 +618,7 @@ final class ErpApi {
             try {
                 reload();
                 if (session == null) throw new Rejected("Sign in with your ERP account to resume this upload.", 401, null);
+                if (sessionUnavailable()) throw verificationUnavailable();
             } catch (Exception error) { throw error instanceof IOException ? (IOException) error : new IOException("The saved ERP session could not be checked.", error); }
             if(!allowed.getAsBoolean())throw new DmsTransfer.NotSent(null);
             HttpsURLConnection connection = connect(storageUrl(url, "/storage/v1/object/upload/sign/dms-temp/"), "PUT", null);
@@ -485,7 +645,7 @@ final class ErpApi {
             String denied = preview ? "Your ERP account cannot preview this document." : "Your ERP account cannot download or share this document.";
             try { fetch(url, access(), target, denied); }
             catch (Rejected error) {
-                if (error.status != 401) throw error;
+                if (!error.mayRefreshAccess()) throw error;
                 refresh();
                 fetch(url, session.getString("accessToken"), target, denied);
             }
@@ -505,7 +665,7 @@ final class ErpApi {
         HttpsURLConnection c=connect(new URL(HR_ENDPOINT+path),method,token);
         try {
             int status=c.getResponseCode();
-            if(status!=200) throw new Rejected("The selected original is unavailable.",status,null);
+            if(status!=200) throw protectedFileFailure(c, status, "The selected original is unavailable.", token);
             if(!Long.toString(employee).equals(c.getHeaderField("X-HR-Employee-Id")))
                 throw new Rejected("Employee record changed.",409,null);
             return c;
@@ -566,12 +726,21 @@ final class ErpApi {
         }
     }
 
-    private static void fetch(URL url, String token, File target, String denied) throws IOException {
+    private Rejected protectedFileFailure(HttpsURLConnection connection, int status, String notice, String token) throws Exception {
+        String code = connection.getHeaderField(NativeSessionAuthority.OUTCOME_HEADER);
+        Rejected rejection = new Rejected(notice, status, code == null ? null : object("success", false, "code", code));
+        return observeProtectedFailure(rejection, token);
+    }
+
+    private void fetch(URL url, String token, File target, String denied) throws Exception {
         HttpsURLConnection connection = connect(url, "GET", token);
         boolean success = false;
         try {
             int status = connection.getResponseCode();
-            if (status != 200) throw new Rejected(status == 403 || status == 401 ? denied : "The original file is unavailable. Try again.", status, null);
+            if (status != 200) {
+                String notice = status == 403 || status == 401 ? denied : "The original file is unavailable. Try again.";
+                throw token == null ? new Rejected(notice, status, null) : protectedFileFailure(connection, status, notice, token);
+            }
             try (InputStream input = connection.getInputStream(); OutputStream output = new FileOutputStream(target)) {
                 if (copy(input, output, MAX_FILE) == 0) throw new IOException("The original file is empty.");
             }

@@ -40,6 +40,8 @@ public final class OfflineRetentionTest {
         denied(()->OfflineGrant.confirm(timedBeforeRestart,grant(1).put("currentVersionId",22),A,3,NOW,10,20,4));
         JSONObject expired=grant(1);
         denied(()->OfflineGrant.confirm(expired,trusted,A,3,NOW,10,20,4));
+        denied(()->OfflineGrant.confirm(expired,grant(1),A,3,NOW,10,20,4));
+        verify(expired.optBoolean("spent"));
         for(int days:new int[]{1,15,30}){
             JSONObject timed=grant(days);
             OfflineGrant.check(timed,A,1,false,NOW+DAY*days-1,DAY*days,3);

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "./client";
+import { ChatError, errorText } from "./client";
 
 const PILOT_VISIBLE_RECHECK_MS = 30_000;
 const PILOT_PRESENTATION_LEASE_MS = 60_000;
@@ -68,12 +68,13 @@ export function useLoad<T>(
     if (!key) return;
     const controller = new AbortController();
     let loading = false;
+    let needsExplicitRefresh = false;
     let networkChanged = false;
     let online = navigator.onLine;
     let hidden = document.hidden;
     let startedAt = 0;
     async function refresh() {
-      if (loading || controller.signal.aborted) return;
+      if (loading || needsExplicitRefresh || controller.signal.aborted) return;
       loading = true;
       networkChanged = false;
       startedAt = Date.now();
@@ -88,13 +89,21 @@ export function useLoad<T>(
             : { key, data, validUntil });
         }
       } catch (e) {
-        if (!controller.signal.aborted && !networkChanged) setState({ key, issue: errorText(e) });
+        if (!controller.signal.aborted && !networkChanged) {
+          needsExplicitRefresh = e instanceof ChatError && (
+            e.status === 429 ||
+            (e.status === 413 && e.code === "response_size_limit") ||
+            (e.status === 503 && e.code === "budget_limit_reached")
+          );
+          setState({ key, issue: errorText(e) });
+        }
       } finally {
         loading = false;
         if (networkChanged && !document.hidden && !controller.signal.aborted) reloadNetwork();
       }
     }
     function reloadNetwork() {
+      if (needsExplicitRefresh) return;
       // Require a fresh response before showing connected data after an offline view.
       if (online) setState({ key });
       void refresh();

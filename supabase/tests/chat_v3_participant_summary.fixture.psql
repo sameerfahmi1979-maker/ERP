@@ -1,0 +1,55 @@
+-- Run only inside an empty disposable database as the cluster owner, using psql -v ON_ERROR_STOP=1.
+-- Pass the original chat_conversation_json via -v baseline_file=<path> (the unaltered CREATE
+-- FUNCTION from the November chat migration). An existing schema fails immediately.
+\set ON_ERROR_STOP on
+CREATE SCHEMA erp_private;
+CREATE ROLE anon;
+CREATE ROLE authenticated;
+CREATE ROLE service_role;
+CREATE TABLE erp_private.chat_conversations(id uuid,kind text,owner_id bigint,direct_low bigint,direct_high bigint,name text,revision bigint,change_seq bigint,latest_seq bigint);
+CREATE TABLE erp_private.chat_personal(conversation uuid,profile_id bigint,muted boolean,archive_seq bigint);
+CREATE TABLE erp_private.chat_current_memberships(conversation uuid,profile_id bigint,left_at timestamptz,appointed boolean);
+CREATE TABLE erp_private.chat_messages(id uuid,conversation uuid,seq bigint,sender bigint,body text,sent_at timestamptz,deleted_at timestamptz,dms_ref jsonb);
+CREATE TABLE erp_private.chat_read_ranges(conversation uuid,profile_id bigint,through_seq bigint);
+CREATE TABLE erp_private.chat_attachments(message uuid);
+CREATE FUNCTION erp_private.comms_actor_id() RETURNS bigint LANGUAGE sql AS $$ SELECT 10::bigint $$;
+CREATE FUNCTION erp_private.chat_member(uuid,bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT EXISTS (SELECT FROM erp_private.chat_current_memberships WHERE conversation=$1 AND profile_id=$2 AND left_at IS NULL) $$;
+CREATE FUNCTION erp_private.chat_active(bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
+CREATE FUNCTION erp_private.comms_pair_blocked(bigint,bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT current_setting('test.blocked')::boolean $$;
+CREATE FUNCTION erp_private.comms_is_system_admin() RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+CREATE FUNCTION erp_private.chat_work(bigint) RETURNS jsonb LANGUAGE sql AS $$ SELECT jsonb_build_object('name','A','photoRef','nonpublic_photo') $$;
+\i :baseline_file
+\ir ../migrations/20261216154000_chat_participant_summary.sql
+SET test.blocked='false';
+DO $test$
+DECLARE c erp_private.chat_conversations; result jsonb; mid uuid:=gen_random_uuid();
+BEGIN
+ c.id:=gen_random_uuid(); c.kind:='direct'; c.direct_low:=10; c.direct_high:=20; c.latest_seq:=5;
+ INSERT INTO erp_private.chat_current_memberships VALUES(c.id,10,NULL,false),(c.id,20,NULL,false);
+ INSERT INTO erp_private.chat_messages VALUES(mid,c.id,5,10,repeat('x',200),now(),NULL,NULL);
+ INSERT INTO erp_private.chat_read_ranges VALUES(c.id,20,5);
+ result:=erp_private.chat_conversation_json(c,10,'participant');
+ ASSERT result->>'peerReadThrough'='5' AND result->>'lastPreview'=repeat('x',100) AND result->>'peerPhoto'='true';
+ ASSERT result->>'peerProfileId'='20' AND result->>'title'='A' AND result::text NOT LIKE '%nonpublic_photo%';
+ ASSERT NOT erp_private.chat_conversation_json(c,10,'review')?'lastPreview';
+ ASSERT NOT erp_private.chat_conversation_json(c,20,'participant')?'lastPreview';
+ UPDATE erp_private.chat_messages SET dms_ref='{"token":"not_for_preview"}';
+ ASSERT erp_private.chat_conversation_json(c,10,'participant')->>'lastPreview'='Protected document';
+ UPDATE erp_private.chat_messages SET deleted_at=now();
+ ASSERT erp_private.chat_conversation_json(c,10,'participant')->>'lastPreview'='Message deleted';
+ UPDATE erp_private.chat_messages SET body='https://erp.algt.net/api/mobile/dms/shared#secret',deleted_at=NULL,dms_ref=NULL;
+ ASSERT erp_private.chat_conversation_json(c,10,'participant')->>'lastPreview'='Protected document';
+ UPDATE erp_private.chat_messages SET body=NULL;
+ INSERT INTO erp_private.chat_attachments VALUES(mid);
+ ASSERT erp_private.chat_conversation_json(c,10,'participant')->>'lastPreview'='Attachment';
+ PERFORM set_config('test.blocked','true',false);
+ result:=erp_private.chat_conversation_json(c,10,'participant');
+ ASSERT result->>'summaryRestricted'='true' AND NOT result?'lastPreview' AND NOT result?'peerPhoto' AND NOT result?'peerReadThrough';
+ c.kind:='group'; c.name:='Assigned group';
+ result:=erp_private.chat_conversation_json(c,10,'participant');
+ ASSERT result->>'lastPreview'='Attachment' AND NOT result?'peerPhoto' AND NOT result?'peerReadThrough';
+ UPDATE erp_private.chat_current_memberships SET left_at=now() WHERE profile_id=10;
+ ASSERT NOT erp_private.chat_conversation_json(c,10,'participant')?'lastPreview';
+ ASSERT NOT has_function_privilege('authenticated','erp_private.chat_conversation_json(erp_private.chat_conversations,bigint,text)','execute');
+ ASSERT NOT has_function_privilege('anon','erp_private.chat_conversation_json(erp_private.chat_conversations,bigint,text)','execute');
+END $test$;

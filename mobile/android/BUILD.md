@@ -1,6 +1,6 @@
 # ALGT ERP Android build
 
-The Android project uses its existing Java and resource directories. Gradle builds the API 36 APK and Play app bundle from the same source. The public release label is **1.0 Build 1**, with Android internal `versionCode` 14 for updates from code 13. Check the highest Play version code before submitting.
+The Android project uses its existing Java and resource directories. Gradle builds the API 36 APK and Play app bundle from the same source. The V3 development candidate is **1.0 Build 7**, with Android `versionCode` 20. The previous signed candidate used code 19 and the provisional Build 5 used code 18. Check the highest Play version code before submitting.
 
 ## Toolchain and inputs
 
@@ -12,11 +12,12 @@ The Android project uses its existing Java and resource directories. Gradle buil
 
 ## Compile and test
 
-From this directory in PowerShell:
+From this directory in PowerShell, set `$androidCacheRoot` to the provisioned Android cache and `$publicErpConfig` to the approved public ERP client configuration file.
 
 ```powershell
-$env:GRADLE_USER_HOME = 'C:\dev\.cache\mobile-enhancement-20261123\gradle'
-$env:ANDROID_USER_HOME = 'C:\dev\.cache\mobile-enhancement-20261123\android-user'
+$env:GRADLE_USER_HOME = Join-Path $androidCacheRoot 'gradle'
+$env:ANDROID_USER_HOME = Join-Path $androidCacheRoot 'android-user'
+$env:ALGT_PUBLIC_ERP_CONFIG = $publicErpConfig
 .\gradlew.bat --no-daemon --console=plain testReleaseUnitTest lintRelease assembleRelease bundleRelease
 ```
 
@@ -30,6 +31,8 @@ For the configured push variant, supply the registered `net.algt.mobiledms` Fire
 .\Build-MobileDmsRelease.ps1 `
     -SigningKey $employeeKeystorePath `
     -SigningPasswordFile $employeeDpapiPasswordFile `
+    -CacheRoot $androidCacheRoot `
+    -PublicErpConfig $publicErpConfig `
     -Sdk $env:ANDROID_HOME
 ```
 

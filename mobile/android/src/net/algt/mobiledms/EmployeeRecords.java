@@ -28,7 +28,10 @@ final class EmployeeRecords extends HrView {
     EmployeeRecords(HrWorkspace h){super(h);}
 
     void filters(Filters f, String[] allowed, Runnable redraw) {
-        a.action("Filter results", () -> {
+        a.action("Filter results", () -> chooseFilter(f,allowed,redraw),false);
+    }
+
+    private void chooseFilter(Filters f,String[] allowed,Runnable redraw) {
             String[] labels=new String[allowed.length];
             for(int i=0;i<labels.length;i++) labels[i]=title(allowed[i])+" · "+first(str(f.labels,allowed[i]),"All permitted");
             h.pick("Filter by",labels,i -> {
@@ -39,7 +42,6 @@ final class EmployeeRecords extends HrView {
                     "companyId",f.id("company"),"branchId",f.id("branch"),"search","","after",0),redraw,
                     row->{f.select(kind,row);redraw.run();}),true);
             });
-        },false);
     }
 
     // Only applied search/filter choices and paging belong to a read visit. View/editor objects never enter it.
@@ -67,9 +69,42 @@ final class EmployeeRecords extends HrView {
     void directory(Filters f,int page) {
         h.page(HR_DIRECTORY, "Employees",h::home);
         JSONObject cmd=directoryQuery(f,page),restore=copy(cmd);h.route(restore);
-        EditText search=a.field(a.content,"Search by employee name or code",f.search,100,1);
-        a.action("Search employees",()->{f.search=a.value(search); directory(f,1);},true);
-        filters(f,FILTERS,()->directory(f,1));
+        LinearLayout tools=a.row(a.content);
+        tools.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        EditText search=a.editText();
+        search.setSingleLine(true);
+        search.setHint("Name or code");
+        search.setContentDescription("Employee name or code");
+        search.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(100)});
+        search.setText(f.search);
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        search.setMinHeight(a.dp(48));
+        LinearLayout.LayoutParams fill=new LinearLayout.LayoutParams(0,-2,1);
+        fill.setMarginEnd(a.dp(8));
+        tools.addView(search,fill);
+        Runnable submit=HrShortcuts.guarded(h,()->{f.search=a.value(search); directory(f,1);});
+        search.setOnEditorActionListener((v,action,event)->{
+            if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)return false;
+            submit.run();
+            return true;
+        });
+        tools.addView(V3Icons.button(a,"search","Find employees",submit),a.dp(48),a.dp(48));
+        LinearLayout.LayoutParams icon=new LinearLayout.LayoutParams(a.dp(48),a.dp(48));
+        icon.setMarginStart(a.dp(6));
+        tools.addView(V3Icons.button(a,"filter","Filter employees",HrShortcuts.guarded(h,()->{
+            f.search=a.value(search);
+            chooseFilter(f,FILTERS,()->directory(f,1));
+        })),icon);
+        if(f.values.length()>0){
+            ArrayList<String> active=new ArrayList<>();
+            for(String k:FILTERS) if(f.values.has(k))active.add(title(k)+" · "+str(f.labels,k));
+            a.subtitle(android.text.TextUtils.join("   ",active));
+            a.action("Clear filters",()->{
+                Filters cleared=new Filters();
+                cleared.search=a.value(search);
+                directory(cleared,1);
+            },false);
+        }
         h.subjectRead(cmd,result->{
             JSONArray rows=result.getJSONArray("rows");
             if(rows.length()==0) a.subtitle("No employees match these filters.");
@@ -77,8 +112,12 @@ final class EmployeeRecords extends HrView {
                 JSONObject row=rows.getJSONObject(i);
                 long id=row.getLong("employeeId"); String name=str(row,"name");
                 LinearLayout panel=identity(name, id, row, str(row,"designation"), 48);
-                a.detail(panel,"Employment status",status(str(row,"status")));
-                button(panel,"Open "+name,()->record(id,"Overview",new DirectoryBack(restore)));
+                LinearLayout header=(LinearLayout) panel.getChildAt(0);
+                header.setMinimumHeight(a.dp(56));
+                header.addView(V3Icons.view(a,"chevron",18,a.getColor(R.color.erp_text_secondary)));
+                HrShortcuts.bind(h,header,join(name,str(row,"employeeCode"),str(row,"designation"),
+                    str(row,"company"),str(row,"branch"),status(str(row,"status"))),
+                    ()->record(id,"Overview",new DirectoryBack(restore)));
                 call(panel,"Call "+name,str(row,"phone"));
             }
             h.pagination(page,result,n->directory(f,n));
@@ -98,7 +137,7 @@ final class EmployeeRecords extends HrView {
         space.setMarginStart(a.dp(12)); identity.addView(labels,space);
         a.add(labels,a.text(name,18,a.getColor(R.color.erp_text),true),0);
         String role = join(str(row,"employeeCode"),designation);
-        String location = join(str(row,"company"),str(row,"branch"));
+        String location = join(str(row,"company"),str(row,"branch"),status(str(row,"status")));
         if (!role.isEmpty()) a.add(labels,a.text(role,14,a.getColor(R.color.erp_text_secondary),false),4);
         if (!location.isEmpty()) a.add(labels,a.text(location,14,a.getColor(R.color.erp_text_secondary),false),4);
         return panel;
@@ -145,11 +184,10 @@ final class EmployeeRecords extends HrView {
             a.action("Section · "+current,()->h.pick("Employee record sections",labels,i->record(employee,labels[i],back)),false);
             Runnable again=()->record(employee,current,back);
             if ("Overview".equals(current)) {
+                contacts(sections,"contacts","Contact",name,employee,again);
                 h.showFields("Personal details",sections.getJSONArray("personal"));
                 JSONArray medical=sections.optJSONArray("medical");
                 if(medical!=null) h.showFields("Medical details",medical);
-                else a.subtitle("Medical details are restricted.");
-                contacts(sections,"contacts","Contact",name,employee,again);
             } else if ("Employment and contact".equals(current)){
                 h.showFields("Employment",job);
                 contacts(sections,"contacts","Contact",name,employee,again);
@@ -222,8 +260,9 @@ final class EmployeeRecords extends HrView {
         for(int i=0;i<rows.length();i++){
             JSONObject f=rows.getJSONObject(i);
             String value=str(f,"value"),label=str(f,"label");
-            a.detail(card,label,first(value,"No value recorded"));
-            if(f.optBoolean("dialable"))call(card,"Call "+name+" · "+label,value);
+            if(value.isEmpty())continue;
+            if(f.optBoolean("dialable") && call(card,"Call "+name+" · "+label,value))continue;
+            a.detail(card,label,value);
         }
         if (employee > 0) a.communications.addEmployeeMessage(card, employee, back);
     }

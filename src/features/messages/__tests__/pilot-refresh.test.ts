@@ -20,7 +20,7 @@ const profile: Profile = {
   canReviewHistory: false,
   isGlobalSystemAdmin: false,
   canCreateGroup: false,
-  chat: { configured: true, eligible: true, availability: "requiresAdmission", reason: "", refreshMode: "manual" },
+  chat: { configured: true, eligible: true, availability: "requiresAdmission", reason: "", refreshMode: "manual", activityConfigured: true },
 };
 const conversation = { id: "thread", kind: "direct", title: "Pilot thread", unreadCount: 0, changeSeq: "2" };
 const messages = {
@@ -195,12 +195,127 @@ it("sends a single pilot typing pulse when a draft starts despite continued typi
   expect(calls.filter((op) => op === "chat.pulse")).toEqual(["chat.pulse"]);
 });
 
-it("keeps ordinary live transcript and presence refresh", async () => {
+it.each([
+  { refreshMode: "manual", activityConfigured: false },
+  { refreshMode: "live", activityConfigured: false },
+  { refreshMode: "manual", activityConfigured: undefined },
+] as const)("keeps activity off when it is unconfigured for $refreshMode", async (capability) => {
+  const { element } = thread({ ...profile, chat: { ...profile.chat, ...capability } });
+  await act(async () => { render(element); });
+  expect(screen.queryByRole("button", { name: "Check activity" })).toBeNull();
+  await act(async () => {
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Test text" } });
+    await vi.advanceTimersByTimeAsync(13_000);
+  });
+  expect(calls.filter((op) => op === "chat.pulse" || op === "chat.activity")).toEqual([]);
+});
+
+it.each([
+  { status: 413, code: "response_size_limit" },
+  { status: 429, code: "rate_limited" },
+  { status: 503, code: "budget_limit_reached" },
+])("waits for an explicit refresh after a live transcript receives $status", async ({ status, code }) => {
   const { element } = thread({ ...profile, chat: { ...profile.chat, refreshMode: "live" } });
+  responses["chat.messages"] = Response.json({
+    error: { code, message: "Refresh when the service is available." },
+  }, { status });
+  await act(async () => { render(element); });
+  expect(screen.getByText("Refresh when the service is available.")).toBeTruthy();
+  expect(screen.queryByText("Current chat")).toBeNull();
+
+  responses["chat.messages"] = messages;
+  await act(async () => {
+    fireEvent(window, new Event("focus"));
+    fireEvent(window, new Event("online"));
+    await vi.advanceTimersByTimeAsync(35_000);
+  });
+  expect(calls.filter((op) => op === "chat.messages")).toHaveLength(1);
+  expect(screen.getByText("Refresh when the service is available.")).toBeTruthy();
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversation" }));
+  });
+  expect(screen.getByText("Current chat")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(13_000); });
+  expect(calls.filter((op) => op === "chat.messages")).toHaveLength(3);
+});
+
+it("keeps ordinary live transcript and presence refresh", async () => {
+  const { element } = thread({
+    ...profile, chat: { ...profile.chat, refreshMode: "live", activityConfigured: undefined },
+  });
   await act(async () => { render(element); });
   await act(async () => { await vi.advanceTimersByTimeAsync(13_000); });
   expect(calls.filter((op) => op === "chat.messages")).toHaveLength(2);
   expect(calls.filter((op) => op === "chat.activity")).toHaveLength(3);
+});
+
+function automaticPilotThread() {
+  vi.mocked(document.hasFocus).mockReturnValue(true);
+  return thread({ ...profile, chat: { ...profile.chat, pilotRefreshConfigured: true } });
+}
+
+it("shows a changed pilot snapshot with two probes and no follow-on requests", async () => {
+  const { element, vault } = automaticPilotThread();
+  const sequences: string[] = [];
+  responses["chat.refresh"] = ({ afterChangeSeq }: { afterChangeSeq: string }) => {
+    sequences.push(afterChangeSeq);
+    return {
+      version: 1, conversationId: "thread", changeSeq: "3", changed: afterChangeSeq === "2",
+      ...(afterChangeSeq === "2" && { messages: {
+        items: [{ ...messages.items[0], id: "new-message", seq: "3", body: "New message" }],
+        nextCursor: "3",
+      } }),
+    };
+  };
+  await act(async () => { render(element); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+  expect(screen.getByText("New message")).toBeTruthy();
+  expect(screen.queryByText("Current chat")).toBeNull();
+  expect(vault.clear).toHaveBeenCalledWith("cache/thread/");
+  await act(async () => { await vi.advanceTimersByTimeAsync(27_000); });
+  expect(sequences).toEqual(["2", "3"]);
+  expect(calls).toEqual(["chat.conversation", "chat.members", "chat.messages", "chat.refresh", "chat.refresh"]);
+});
+
+it("stops the automatic pilot after denial and clears the current transcript", async () => {
+  const { element, vault } = automaticPilotThread();
+  responses["chat.refresh"] = Response.json({ error: { message: "Conversation unavailable" } }, { status: 403 });
+  await act(async () => { render(element); });
+  expect(screen.getByText("Current chat")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+  expect(screen.queryByText("Current chat")).toBeNull();
+  expect(screen.getByText("Conversation unavailable")).toBeTruthy();
+  expect(vault.clear).toHaveBeenCalledWith("cache/thread/");
+  expect(calls.filter((op) => op === "chat.refresh")).toHaveLength(1);
+});
+
+it("cancels the pending probe on hide and only rearms after a deliberate refresh", async () => {
+  const { element } = automaticPilotThread();
+  responses["chat.refresh"] = { version: 1, conversationId: "thread", changeSeq: "2", changed: false };
+  await act(async () => { render(element); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+  hidden = true;
+  fireEvent(document, new Event("visibilitychange"));
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+  hidden = false;
+  fireEvent(document, new Event("visibilitychange"));
+  expect(calls.filter((op) => op === "chat.refresh")).toHaveLength(1);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh conversation" })); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+  expect(calls.filter((op) => op === "chat.refresh")).toHaveLength(3);
+});
+
+it("does not send the second probe under a replacement ERP session", async () => {
+  bindTransportSession("s");
+  const { element } = automaticPilotThread();
+  responses["chat.refresh"] = { version: 1, conversationId: "thread", changeSeq: "2", changed: false };
+  await act(async () => { render(element); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+  expect(calls.filter((op) => op === "chat.refresh")).toHaveLength(1);
+  bindTransportSession("replacement-session");
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+  expect(calls.filter((op) => op === "chat.refresh")).toHaveLength(1);
 });
 
 it("only fetches a pilot alert page on open or explicit refresh and skips the sidebar count", async () => {

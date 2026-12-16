@@ -65,6 +65,7 @@ export interface Message {
 export interface Profile {
   profileId: string;
   canCreateGroup: boolean;
+  canCreatePttChannel?: boolean;
   canReviewHistory: boolean;
   isGlobalSystemAdmin: boolean;
   chat: {
@@ -73,6 +74,8 @@ export interface Profile {
     availability: string;
     reason: string;
     refreshMode?: "manual" | "live";
+    activityConfigured?: boolean;
+    pilotRefreshConfigured?: boolean;
   };
 }
 export interface Policy {
@@ -80,6 +83,7 @@ export interface Policy {
   currentVersion: string | null;
   termsText: string | null;
   privacyPath: string;
+  privacyDisclosureStatus?: "pending";
   canModerate: boolean;
 }
 export interface SearchHit {

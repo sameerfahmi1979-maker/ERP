@@ -4,7 +4,7 @@ import { POST as dms } from "@/app/api/mobile/dms/v1/route";
 import { POST as hr } from "@/app/api/mobile/hr/v1/route";
 import type { AuthContext } from "@/lib/rbac/check";
 import { dispatchHr } from "../hr";
-import { employeeContext, leaveRead, timeRead, type Db } from "../hr-reads";
+import { capabilities, employeeContext, leaveRead, timeRead, type Db } from "../hr-reads";
 const { createClient,rpc,auth }=vi.hoisted(()=>({createClient:vi.fn(),rpc:vi.fn(),auth:vi.fn()}));
 vi.mock("@/lib/rbac/check",async original=>({...await original<typeof import("@/lib/rbac/check")>(),getAuthContext:auth}));
 vi.mock("@/lib/rbac/employee-access",async original=>({...await original<typeof import("@/lib/rbac/employee-access")>(),getLinkedEmployeeId:async()=>12}));
@@ -41,8 +41,11 @@ describe("exact subject reads",()=>{
     expect(r.rows[0]).toMatchObject({date:"2026-11-20",detail:"In 2026-11-20 00:30 +04:00 · Out 2026-11-21 01:15 +04:00 · 24.75 h"});
   });
   it.each([["Annual",2,null,null],["Sick",5,"Original integrity verified","DMS #71 / version #3"]])("opens the authoritative %s leave context",async(leaveType,totalDays,certificateStatus,certificateReference)=>{
-    rpc.mockResolvedValue({error:null,data:[{id:31,employeeId:12,kind:"leave",employeeLabel:"EMP12",revision:"4",label:"Leave",status:"pending",canDecide:true,startDate:"2026-11-20",endDate:"2026-11-24",leaveType,totalDays,certificateStatus,certificateReference}]});
+    rpc.mockResolvedValueOnce({error:null,data:[{id:31,employeeId:12,kind:"leave",employeeLabel:"EMP12",revision:"4",label:"Leave",status:"pending",canDecide:true,startDate:"2026-11-20",endDate:"2026-11-24",leaveType,totalDays,certificateStatus,certificateReference}]})
+      .mockResolvedValueOnce({error:null,data:[{id:31,revision:4,can_approve:true,can_reject:false}]});
     const r=await dispatchHr({op:"opening",kind:"leave",id:31,employeeId:12,revision:"4"},ctx);
+    expect(rpc).toHaveBeenLastCalledWith("global_hr_inbox_authority",{p_kind:"leave-request",p_ids:[31]});
+    expect(r).toMatchObject({canApprove:true,canReject:false,canDecide:false});
     expect(r).toHaveProperty("fields",expect.arrayContaining([{label:"Leave type",value:leaveType},{label:"Charged days",value:String(totalDays)}]));
     const text=JSON.stringify(r);
     if(certificateStatus){expect(text).toContain(certificateStatus);expect(text).toContain(certificateReference);}
@@ -50,6 +53,29 @@ describe("exact subject reads",()=>{
   });
   const actor={...ctx,permissionCodes:["hr.employees.view.team"],roleAssignments:[{roleId:1,roleCode:"manager",ownerCompanyId:1,branchId:1,permissionCodes:["hr.employees.view.team"]}]};
   const report={id:10,owner_company_id:1,branch_id:1,reporting_manager_id:5};
+  it("does not join independent document grants for HR evidence",async()=>{
+    const subject=await employeeContext(source(report),actor,10,5);
+    const grant=(id:number,...codes:string[])=>({...actor.roleAssignments[0],roleId:id,permissionCodes:codes});
+    const view="dms.documents.view",preview="dms.documents.preview";
+    expect(capabilities({...actor,roleAssignments:[grant(1,view),grant(2,preview)]},subject).evidence).toBe(false);
+    expect(capabilities({...actor,roleAssignments:[grant(1,view,preview)]},subject).evidence).toBe(true);
+  });
+  it.each([
+    {grant:[{id:7,revision:12,can_approve:false,can_reject:true}],approved:false,rejected:true},
+    {grant:[{id:7,revision:12,can_approve:true,can_reject:true}],approved:true,rejected:true},
+    {grant:[],approved:false,rejected:false},
+  ])("offers only the authorized actions for an employee request",async({grant,approved,rejected})=>{
+    rpc.mockResolvedValueOnce({error:null,data:[staffRequest]}).mockResolvedValueOnce({error:null,data:grant});
+    const opened=await dispatchHr({op:"opening",kind:"approval",id:7,employeeId:12,revision:"12"},ctx);
+    expect(rpc).toHaveBeenLastCalledWith("global_hr_inbox_authority",{p_kind:"approval",p_ids:[7]});
+    expect(opened).toMatchObject({canApprove:approved,canReject:rejected,canDecide:approved&&rejected});
+  });
+  const staffRequest={id:7,employeeId:12,kind:"approval",employeeLabel:"EMP12",revision:"12",label:"Request",status:"pending",
+    canDecide:true,startDate:null,endDate:null,leaveType:null,totalDays:null,certificateStatus:null,certificateReference:null};
+  it.each([13,11])("rejects changed authority revision %i",async revision=>{
+    rpc.mockResolvedValueOnce({error:null,data:[staffRequest]}).mockResolvedValueOnce({error:null,data:[{id:7,revision,can_approve:true,can_reject:true}]});
+    await expect(dispatchHr({op:"opening",kind:"approval",id:7,employeeId:12,revision:"12"},ctx)).rejects.toMatchObject({status:409});
+  });
   it("requires the actual direct manager and exact assigned branch",async()=>{
     expect((await employeeContext(source(report),actor,10,5)).own).toBe(false);
     for(const other of [{...report,branch_id:2},{...report,owner_company_id:2},{...report,reporting_manager_id:6}])
@@ -185,9 +211,34 @@ describe("current HR wire admissions",()=>{
     rpc.mockResolvedValueOnce({ data: eligible })
       .mockResolvedValueOnce({ data: [{ id: 71, versionId: 3, label: "Synthetic certificate" }] })
       .mockResolvedValueOnce({ data: { ...eligible, medical: false } });
-    expect(await dispatchHr(query, ctx)).toMatchObject({ rows: [{ id: 71, versionId: 3 }] });
-    await expect(dispatchHr(query, ctx)).rejects.toMatchObject({ status: 403 });
+    const actor={...ctx,roleAssignments:[{roleId:3,roleCode:"employee",ownerCompanyId:1,branchId:1,
+      permissionCodes:["dms.documents.view","dms.documents.preview"]}]};
+    expect(await dispatchHr(query, actor)).toMatchObject({ rows: [{ id: 71, versionId: 3 }] });
+    await expect(dispatchHr(query, actor)).rejects.toMatchObject({ status: 403 });
     expect(rpc.mock.calls.map(([name]) => name)).toEqual(["mobile_hr_own_access", "mobile_hr_evidence", "mobile_hr_own_access"]);
+  });
+  it("withholds own evidence when read and preview come from different roles",async()=>{
+    const grant=(roleId:number,code:string)=>({roleId,roleCode:"employee",ownerCompanyId:1,branchId:1,permissionCodes:[code]});
+    const actor={...ctx,roleAssignments:[grant(1,"dms.documents.view"),grant(2,"dms.documents.preview")]};
+    const eligible={...own,leave:true,evidence:true,submit:true,medical:true};
+    rpc.mockImplementation(async(name:string)=>({data:name==="mobile_hr_staff_capabilities"?staff:eligible,error:null}));
+    expect(await dispatchHr({op:"home"},actor)).toMatchObject({capabilities:{evidence:false,leaveCertificate:false}});
+    await expect(dispatchHr({op:"evidence",employeeId:own.employeeId,purpose:"leave",page:1},actor)).rejects.toMatchObject({status:403});
+    expect(rpc.mock.calls.map(([name])=>name)).not.toContain("mobile_hr_evidence");
+  });
+  it.each([true,false])("combines attendance authority with the roster's own independent check (%s)",async canApprove=>{
+    const opening={company:1,date:"2026-12-16",row:{id:5,employee_id:19,employee_code:"E19",full_name_en:"Reviewer test",
+      revision:"9",approval_status:"pending",eligible:true,approved_leave:false,entered:null,schedule:null,context_warning:null,fingerprint:"a".repeat(64)}};
+    rpc.mockImplementation(async(name:string)=>({data:name==="f12_attendance_entry_opening"?opening:
+      name==="global_hr_inbox_authority"?[{id:5,revision:9,can_approve:canApprove,can_reject:false}]:own,error:null}));
+    const source={id:5,employee_id:19,workspace_revision:9,created_by:98,updated_by:98,approval_status:"pending"};
+    const q={select:()=>q,in:()=>q,limit:async()=>({error:null,data:[source]})};
+    createClient.mockResolvedValue({rpc,from:()=>q});
+    const command={op:"rosterOpening",employeeId:19,id:5} as const;
+    expect(await dispatchHr(command,ctx)).toMatchObject({row:{canApprove}});
+    expect(rpc).toHaveBeenCalledWith("global_hr_inbox_authority",{p_kind:"attendance-summary",p_ids:[5]});
+    source.updated_by=ctx.profile!.id;
+    expect(await dispatchHr(command,ctx)).toMatchObject({row:{canApprove:false}});
   });
   it("sends the exact certificate version and rejects a receipt bound to a different employee", async () => {
     const request = { employeeId: 12, operationId: uid, leaveTypeId: 4, startDate: "2026-12-10", endDate: "2026-12-10",

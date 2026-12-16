@@ -33,13 +33,13 @@ final class HrServices extends HrView {
         if(h.can("serviceReview") || h.can("requestsTeam"))a.card("Team services","Permitted team requests",()->requests("team",0,"all",0,parent));
     }
     void startAction(long e,String kind,JSONObject source,long caseId,String label,Runnable back){
-        if(HrV5Rules.selfAction(e,h.ownEmployee,h.can("services")))a.action(name(kind),()->new HrServiceForm(h,e,kind,source,caseId,label,back).open(),false);
+        if(HrV5Rules.selfAction(e,h.ownEmployee,h.canOwn("services")))a.action(name(kind),()->new HrServiceForm(h,e,kind,source,caseId,label,back).open(),false);
     }
     void startButton(LinearLayout panel,long e,String kind,JSONObject source,long caseId,String label,Runnable back){
-        if(HrV5Rules.selfAction(e,h.ownEmployee,h.can("services")))button(panel,name(kind),()->new HrServiceForm(h,e,kind,source,caseId,label,back).open());
+        if(HrV5Rules.selfAction(e,h.ownEmployee,h.canOwn("services")))button(panel,name(kind),()->new HrServiceForm(h,e,kind,source,caseId,label,back).open());
     }
     void acknowledgeButton(long e,JSONObject source,String item,Runnable back){
-        if(!h.can("services") || e!=h.ownEmployee)return;
+        if(!h.canOwn("services") || e!=h.ownEmployee)return;
         a.action("Acknowledge receipt",()->h.confirm("I confirm I received the item shown.",item,"Confirm receipt",()->h.submit("Item receipt acknowledgment",
             "ack:"+e+":"+str(source,"kind")+":"+source.optLong("id")+":"+str(source,"revision"),
             object("op","issueAcknowledge","employeeId",e,"source",source,"confirmed",true,"statementVersion","receipt-v1"),back)),false);

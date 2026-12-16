@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { launchChatStageWorker, runChatStagePolls, sweepChatStage } from "../chat-stage-cleanup";
+import { launchChatStageWorker, runChatStagePolls, sweepChatStage, sweepContinuousChatStage } from "../chat-stage-cleanup";
 import type { SignedWorkerBoot } from "../worker-boot-ticket";
 
 const io = vi.hoisted(() => ({ rpc: vi.fn(), reply: vi.fn(), signals: vi.fn(), del: vi.fn(), info: vi.fn(), bucket: vi.fn() }));
@@ -20,6 +20,37 @@ beforeEach(() => {
   io.del.mockResolvedValue(ok([]));
   io.info.mockResolvedValue({ data: null, error: { status: 404, statusCode: "NoSuchKey" } });
   io.reply.mockImplementation((op, args) => op === "erp_chat_stage_claim" ? ok({ coveredUntil: new Date(until()).toISOString(), job: job(args.p_attempt) }) : ok({ confirmed: true }));
+});
+
+describe("continuous cleanup of a durable private stage", () => {
+  it("returns an empty poll without touching Storage", async () => {
+    io.reply.mockReturnValueOnce(ok({ coveredUntil: new Date(until()).toISOString(), job: null }));
+    await sweepContinuousChatStage(boot);
+    expect(io.rpc).toHaveBeenCalledExactlyOnceWith("erp_chat_stage_manual_claim", {
+      p_deployment: boot, p_attempt: expect.any(String),
+    });
+    expect(io.bucket).not.toHaveBeenCalled();
+  });
+
+  it("confirms only the original deployment, claim, and verified absent object", async () => {
+    io.reply.mockImplementationOnce((_, args) => ok({
+      coveredUntil: new Date(until()).toISOString(), job: job(args.p_attempt),
+    }));
+    await sweepContinuousChatStage(boot);
+    const attempt = io.rpc.mock.calls[0][1].p_attempt;
+    expect(io.del).toHaveBeenCalledExactlyOnceWith([upload]);
+    expect(io.info).toHaveBeenCalledExactlyOnceWith(upload);
+    expect(io.rpc.mock.calls[1]).toEqual(["erp_chat_stage_manual_finish", {
+      p_deployment: boot, p_upload: upload, p_attempt: attempt, p_absent: true,
+    }]);
+  });
+
+  it("does not delete under a claim with a different attempt", async () => {
+    io.reply.mockReturnValueOnce(ok({ coveredUntil: new Date(until()).toISOString(), job: job(worker) }));
+    await expect(sweepContinuousChatStage(boot)).rejects.toMatchObject({ status: 409 });
+    expect(io.bucket).not.toHaveBeenCalled();
+    expect(io.rpc).toHaveBeenCalledTimes(1);
+  });
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 

@@ -51,7 +51,8 @@ export function readSignedNotificationTick(
   token: string, nonce: string, env: Env = process.env, now = Date.now(),
 ): SignedNotificationTick | null {
   try {
-    if (env.ERP_COMM_NOTIFICATION_SCHEDULER_ENABLED !== "true" || !token || token.length > 4096) return null;
+    if (env.ERP_COMM_MANUAL_COST_ENABLED === "true" ||
+        env.ERP_COMM_NOTIFICATION_SCHEDULER_ENABLED !== "true" || !token || token.length > 4096) return null;
     const parts = token.split(".");
     const raw = env.ERP_COMM_WORKER_BOOT_PUBLIC_KEY;
     if (parts.length !== 2 || !raw || raw.length > 256) return null;

@@ -8,12 +8,12 @@ import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Bundle;
@@ -59,6 +59,7 @@ public final class LauncherActivity extends Activity {
     private static final int TEXT = InputType.TYPE_CLASS_TEXT;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService offlineRevalidation = Executors.newSingleThreadExecutor();
+    private final ExecutorService accessWorker = Executors.newSingleThreadExecutor();
     private final TrackedInput trackedInput = new TrackedInput(this::admitTrackedInput, this::isCurrentLockedControl);
     volatile ErpApi api;
     LocalDraft draft;
@@ -90,6 +91,12 @@ public final class LauncherActivity extends Activity {
     String query = "", draftName = "";
     boolean busy;
     private volatile long foregroundGeneration;
+    private long sessionDisplayGeneration;
+    private boolean signingOut;
+    private final SharedPreferences.OnSharedPreferenceChangeListener sessionObserver = (prefs, key) -> {
+        refreshSessionMask();
+        if ("session".equals(key)) scheduleAccessCheck(0);
+    };
     private boolean incomingHandled, externalActivity;
     private volatile boolean unlocking;
     private volatile boolean active, hrResumed;
@@ -109,8 +116,14 @@ public final class LauncherActivity extends Activity {
     private JSONObject displayedUploadStatus;
     private boolean sendAfterScope;
     private TextView uploadStatus;
+    private int uploadPollCount;
+    private final ExecutorService uploadChecks = Executors.newSingleThreadExecutor();
     private Button startAi, refreshAi, viewUploaded, uploadAnother, reviewUpload;
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
+    private final V3Access accessChecks = new V3Access();
+    private final Runnable accessCheck = this::checkAccess;
+    private String profileGrants = "";
+    private boolean accessReloadPending;
     private final Runnable appLockCheck = () -> updateAppLock(false);
     private final Runnable pollUpload = () -> {
         if (busy) scheduleUploadPoll();
@@ -128,8 +141,7 @@ public final class LauncherActivity extends Activity {
         hr = new HrWorkspace(this);
         communications.mount(new ChatWorkspace(this), new PttWorkspace(this));
         communications.mountNotifications(new NotificationWorkspace(this));
-        communications.mountBudget(new CommunicationBudgetWorkspace(this));
-        if (LocalSecurity.enabled(this)) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         primary = getColor(R.color.erp_primary);
         primarySurface = getColor(R.color.erp_primary_surface);
         surface = getColor(R.color.erp_surface);
@@ -164,9 +176,11 @@ public final class LauncherActivity extends Activity {
             if (!api.user().isEmpty()) draft = new LocalDraft(this, api.user());
             return api.signedIn();
         }, signedIn -> {
+            api.observeSession(sessionObserver);
+            api.observeAccessDenials(() -> statusHandler.post(() -> scheduleAccessCheck(0)));
             if (updateAppLock(false)) return;
             if (!consumePendingExternal()) {
-                if (signedIn) unlockAndOpen();
+                if (signedIn && api.signedIn()) unlockAndOpen();
                 else signIn();
             }
         });
@@ -218,10 +232,15 @@ public final class LauncherActivity extends Activity {
         workspace.startOfflineConnectivityMonitor(offlineRevalidation);
         PlayUpdates.resumeIfNeeded(this);
         hrResumed = true;
+        refreshSessionMask();
         if(!updateAppLock(false)&&!unlocking)dms.foreground();
         if (!updateAppLock(false) && !unlocking && externalFence == null && pendingExternal == null) {
             if (!consumePreviewReturn()) hr.resume();
-            if (profile != null) refreshCommunicationsAccess();
+            if (profile != null) {
+                scheduleAccessCheck(0);
+                refreshCommunicationsAccess();
+                NotificationWorkspace.refreshRegistration(this);
+            } else resumeAccessReload();
             communications.drain();
         }
     }
@@ -234,6 +253,7 @@ public final class LauncherActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        statusHandler.removeCallbacks(accessCheck);
         workspace.stopOfflineConnectivityMonitor();
         hrResumed = false;
         foregroundGeneration++;
@@ -267,7 +287,7 @@ public final class LauncherActivity extends Activity {
     private boolean updateAppLock(boolean userInteraction) {
         statusHandler.removeCallbacks(appLockCheck);
         if(userInteraction&&onlineForeground()&&!unlocking&&hr!=null)hr.files.interacted();
-        if (!hrForeground() || unlocking || api == null || !LocalSecurity.enabled(this)) return false;
+        if (!hrForeground() || unlocking || api == null || signingOut || (at(BOOT) && busy)) return false;
         String account = api.user();
         if (account.isEmpty()) {
             if (at(BOOT) || at(SIGN_IN)) return false;
@@ -296,7 +316,7 @@ public final class LauncherActivity extends Activity {
         statusHandler.removeCallbacks(pollUpload);
         statusHandler.removeCallbacks(appLockCheck);
         if (api != null && !api.user().isEmpty() && !unlocking && !externalActivity) {
-            if (accountNeedsUnlock()) showLocked();
+            if (!at(SIGN_IN) && accountNeedsUnlock()) showLocked();
             if (preview != null) {
                 preview.delete(); preview = null;
                 if(at(LEGACY_PREVIEW)){content.removeAllViews(); root.setVisibility(View.INVISIBLE); previewReturn.deleted(routes.current());}
@@ -312,6 +332,13 @@ public final class LauncherActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (api != null) {
+            api.stopObservingSession(sessionObserver);
+            api.observeAccessDenials(null);
+        }
+        statusHandler.removeCallbacks(accessCheck);
+        accessWorker.shutdownNow();
+        uploadChecks.shutdown();
         statusHandler.removeCallbacks(pollUpload);
         statusHandler.removeCallbacks(appLockCheck);
         dismissTrackedDialog();
@@ -333,7 +360,7 @@ public final class LauncherActivity extends Activity {
         view.setText(value);
         view.setTextSize(size);
         view.setTextColor(color);
-        view.setTypeface(Typeface.create(bold ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        view.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
         return view;
     }
 
@@ -356,13 +383,15 @@ public final class LauncherActivity extends Activity {
     }
 
     void title(String value) {
-        TextView heading = text(value, 24, foreground, true);
+        TextView heading = text(value, 26, foreground, true);
+        heading.setLetterSpacing(-0.02f);
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         add(content, heading, 4);
     }
     void subtitle(String value) { if (!value.isEmpty()) add(content, text(value, 16, muted, false), 8); }
     void section(String label) {
-        TextView heading = text(label, 19, foreground, true);
+        TextView heading = text(label, 20, foreground, true);
+        heading.setLetterSpacing(-0.015f);
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         add(content, heading, 24);
     }
@@ -376,15 +405,20 @@ public final class LauncherActivity extends Activity {
         view.setEllipsize(null);
         view.setText(label);
         view.setTextSize(16);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        view.setLetterSpacing(0);
+        view.setStateListAnimator(null);
+        view.setElevation(0);
+        view.setBackgroundTintList(null);
         view.setTextColor(filled ? panel : primary);
-        view.setBackground(ui.surface(filled ? primary : panel, filled ? primary : border, true));
-        view.setPadding(dp(12), dp(8), dp(12), dp(8));
+        view.setBackground(ui.surface(filled ? primary : panel, filled ? 0 : border, true));
+        view.setPadding(dp(12), dp(10), dp(12), dp(10));
         BooleanSupplier hrOwner = hr == null ? null : hr.actionTicket();
         view.setOnClickListener(v -> { if (!busy && (hrOwner == null || hrOwner.getAsBoolean())) action.run(); });
         return view;
     }
 
-    void action(String label, Runnable work, boolean primary) { add(content, button(label, work, primary), 4); }
+    void action(String label, Runnable work, boolean primary) { add(content, button(label, work, primary), 8); }
 
     void inline(LinearLayout parent, String label, Runnable work, boolean active) {
         boolean stacked = !routes.current().id.viewer() && (getResources().getConfiguration().screenWidthDp < 420
@@ -403,11 +437,19 @@ public final class LauncherActivity extends Activity {
         edit.setSingleLine((inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) == 0);
         edit.setInputType(inputType);
         edit.setTextSize(16);
+        edit.setTextColor(foreground);
+        edit.setHintTextColor(muted);
+        edit.setBackgroundTintList(null);
+        android.graphics.drawable.StateListDrawable fieldSurface = new android.graphics.drawable.StateListDrawable();
+        fieldSurface.addState(new int[]{android.R.attr.state_focused}, ui.surface(panel, primary, false));
+        fieldSurface.addState(new int[0], ui.surface(panel, border, false));
+        edit.setBackground(fieldSurface);
+        edit.setPadding(dp(14), dp(12), dp(14), dp(12));
         edit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(limit)});
         edit.setText(value);
         edit.setId(View.generateViewId()); caption.setLabelFor(edit.getId());
         edit.setMinHeight(dp(48));
-        add(parent, edit, 0);
+        add(parent, edit, 5);
         return edit;
     }
 
@@ -417,6 +459,7 @@ public final class LauncherActivity extends Activity {
     private JSONObject command(String op) { return object("op", op); }
 
     boolean capability(String name) {
+        if (api != null && api.sessionUnavailable()) return false;
         JSONObject capabilities = profile == null ? null : profile.optJSONObject("capabilities");
         return capabilities != null && capabilities.optBoolean(name);
     }
@@ -448,7 +491,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean communicationUiAllowed() {
-        return hrResumed && active && !unlocking && LocalSecurity.unlocked(this);
+        return hrResumed && active && !unlocking && api != null && !api.sessionUnavailable() && LocalSecurity.unlocked(this);
     }
 
     boolean notificationReady() {
@@ -478,6 +521,7 @@ public final class LauncherActivity extends Activity {
     }
 
     void page(MobileRoute.Id id, Runnable onBack, boolean navigation) {
+        communications.unbindView();
         if(hr!=null)hr.leaving(content);
         if(dms!=null)dms.leaving();
         if (communications.chat != null) communications.chat.leaving();
@@ -487,11 +531,10 @@ public final class LauncherActivity extends Activity {
         previewReturn.clear();
         MobileRoute.Visit visit = routes.enter(id, routeScope(), onBack);
         statusHandler.removeCallbacks(pollUpload);
-        if (!LocalSecurity.enabled(this)) statusHandler.removeCallbacks(appLockCheck);
         uploadStatus = null;
         startAi = refreshAi = viewUploaded = uploadAnother = reviewUpload = null;
         root = column();
-        root.setBackgroundColor(surface);
+        root.setBackgroundColor(panel);
         root.setFocusableInTouchMode(true);
         ui.systemBack(visit.hasBack());
         ui.header(visit, () -> goBack(visit));
@@ -505,6 +548,7 @@ public final class LauncherActivity extends Activity {
         notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(root, notice, 0);
         content = column();
+        content.setBackgroundColor(surface);
         scroll = null;
         uploadForm = null;
         if (id.viewer()) {
@@ -513,7 +557,7 @@ public final class LauncherActivity extends Activity {
         } else {
             scroll = new ScrollView(this);
             scroll.setFillViewport(true);
-            content.setPadding(dp(16), dp(12), dp(16), dp(24));
+            if (id != HOME_PAGE) content.setPadding(dp(16), dp(12), dp(16), dp(24));
             scroll.addView(content);
             root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         }
@@ -546,6 +590,7 @@ public final class LauncherActivity extends Activity {
         if (busy) return;
         if (root == null) page(BOOT, null, false);
         busy = true;
+        long displayGeneration = sessionDisplayGeneration;
         if (!quiet) {
             progress.setVisibility(View.VISIBLE);
             message(status, false);
@@ -559,7 +604,12 @@ public final class LauncherActivity extends Activity {
                         return;
                     }
                     ready(quiet);
-                    if (accountNeedsUnlock()) {
+                    if (displayGeneration != sessionDisplayGeneration) {
+                        if (result instanceof File) ((File) result).delete();
+                        return;
+                    }
+                    // The bootstrap callback registers session observers before it checks the lease.
+                    if (!at(BOOT) && accountNeedsUnlock()) {
                         if (result instanceof File) ((File) result).delete();
                         if (active) unlockAndOpen();
                         return;
@@ -571,7 +621,9 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isDestroyed() || isFinishing()) return;
                     ready(quiet);
-                    if (accountNeedsUnlock()) {
+                    if ("Signing out".equals(status)) signingOut = false;
+                    if (displayGeneration != sessionDisplayGeneration) return;
+                    if (!at(SIGN_IN) && accountNeedsUnlock()) {
                         showLocked();
                         return;
                     }
@@ -591,6 +643,7 @@ public final class LauncherActivity extends Activity {
 
     private void ready(boolean quiet) {
         busy = false;
+        if (accessReloadPending) statusHandler.post(this::resumeAccessReload);
         statusHandler.post(this::consumePreviewReturn);
         statusHandler.post(communications::drain);
         if (!quiet || at(LOCKED)) {
@@ -599,8 +652,23 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    private void refreshSessionMask() {
+        if (signingOut || api == null || isFinishing() || isDestroyed() || at(BOOT) || at(SIGN_IN)) return;
+        if (api.sessionRetired() || !api.signedIn() && profile != null) {
+            foregroundGeneration++;
+            sessionDisplayGeneration++;
+            signIn();
+        } else if (api.sessionUnavailable() && !at(CONNECT) && !at(LOCKED)) {
+            foregroundGeneration++;
+            sessionDisplayGeneration++;
+            dismissTrackedDialog();
+            DmsPrivateFiles.sweep(this,false);
+            connectionPage();
+        }
+    }
+
     private void showError(Exception error) {
-        if (api != null && !api.signedIn() && !at(SIGN_IN)) signIn();
+        refreshSessionMask();
         String detail = error.getMessage();
         if (error instanceof java.net.SocketTimeoutException || error instanceof java.net.UnknownHostException
                 || error instanceof java.net.ConnectException || error instanceof javax.net.ssl.SSLException) {
@@ -612,6 +680,8 @@ public final class LauncherActivity extends Activity {
     }
 
     private void signIn() {
+        accessReloadPending = false;
+        statusHandler.removeCallbacks(accessCheck);
         communications.lock();
         captureOrigin = null;
         workspace.resetFilters();
@@ -626,12 +696,27 @@ public final class LauncherActivity extends Activity {
         displayedUploadId = 0;
         sendAfterScope = false;
         page(SIGN_IN, null, false);
-        title("Sign in");
-        subtitle("Use your ERP account to open your workspace.");
-        EditText email = field(content, "ERP email", "", 254, TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        EditText password = field(content, "Password", "", 1024, TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        
-        action("Sign in", () -> {
+        LinearLayout form = column();
+        form.setPadding(dp(20), dp(22), dp(20), dp(20));
+        form.setBackground(ui.surface(panel, border, false));
+        LinearLayout.LayoutParams formBox = new LinearLayout.LayoutParams(-1, -2);
+        formBox.gravity = Gravity.CENTER_HORIZONTAL;
+        if (getResources().getConfiguration().screenWidthDp >= 600) formBox.width = dp(480);
+        formBox.topMargin = dp(20);
+        content.addView(form, formBox);
+        TextView heading = text("Sign in", 28, foreground, true);
+        if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        add(form, heading, 0);
+        add(form, text(api != null && api.sessionRetired()
+            ? "Your previous session ended. Sign in again to continue."
+            : "Use your ALGT ERP account.", 16, muted, false), 6);
+        EditText email = field(form, "ERP email", "", 254, TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        EditText password = field(form, "Password", "", 1024, TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        email.setAutofillHints(View.AUTOFILL_HINT_USERNAME);
+        password.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        email.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
+        password.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        Button submit = button("Sign in", () -> {
             String account = value(email), secret = password.getText().toString();
             if (account.isEmpty()) { email.setError("Enter your ERP email."); email.requestFocus(); return; }
             if (secret.isEmpty()) { password.setError("Enter your password."); password.requestFocus(); return; }
@@ -641,39 +726,149 @@ public final class LauncherActivity extends Activity {
                 LocalSecurity.activateAccount(this, api.user());
                 OfflineDocuments.onCredentialSignIn(this, api.user());
                 draft = new LocalDraft(this, api.user());
+                LocalSecurity.afterCredentialSignIn(this, api.user());
                 return null;
             }, ignored -> unlockAndOpen());
         }, true);
-        if (api != null && !api.user().isEmpty()) action("Open saved offline documents", this::unlockAndOpen, false);
+        submit.setBackground(ui.surface(getColor(R.color.erp_yellow), 0, true));
+        submit.setTextColor(primary);
+        submit.setTypeface(Typeface.DEFAULT_BOLD);
+        add(form, submit, 20);
+        password.setOnEditorActionListener((v, actionId, key) ->
+                actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE && submit.performClick());
+        if (api != null && !api.sessionRetired() && !api.user().isEmpty() && LocalSecurity.enabled(this))
+            action("Open saved offline documents", this::unlockAndOpen, false);
     }
 
-    private void openProfile() {
-        communications.invalidateAccess();
+    private void connectionPage() {
+        communications.lock();
+        profile = null;
         dms.onlinePage(CONNECT,null,this::openProfile,false);
         title("Connect to ERP");
+        if (api != null && api.sessionUnavailable())
+            subtitle("The ERP could not verify your session. Retry to continue with your current account.");
         action("Retry connection", this::openProfile, true);
         if (draft != null) action("Open saved upload", this::capture, false);
         if (api != null && api.signedIn()) {
             action("Open offline documents", () -> workspace.offlineRoot(), false);
-            action("Open offline Messages", () -> communications.openOfflineMessages(this::openProfile), false);
+            if (!api.sessionUnavailable())
+                action("Open offline Messages", () -> communications.openOfflineMessages(this::openProfile), false);
         }
         action("Sign out", this::logout, false);
+    }
+
+    private void openProfile() {
+        accessReloadPending = false;
+        connectionPage();
         run("Checking your ERP account", () -> {
             JSONObject result = api.get(command("profile"));
+            // Compare raw ERP grants before HR enriches the in-memory view.
+            String grants = grantSummary(result);
             JSONObject caps = result.optJSONObject("capabilities");
             if (caps != null && (DmsApi.VERSION.equals(str(result,"dmsContractVersion"))||caps.optBoolean("hr"))) {
                 try {
                     JSONObject access = api.hrGet(object("op", "home"));
                     HrWorkspace.applyHomeAccess(result,access);
                 } catch (ErpApi.Rejected denied) {
-                    if (denied.status == 401) throw denied;
+                    if (denied.status == 401 || denied.terminalSession() || denied.unavailableSession()) throw denied;
                     if(denied.status==403)caps.put("hr",false);
                 } catch (IOException unavailable) {
                     // HR entry independently refreshes access and can discover available work later.
                 }
             }
-            return result;
-        }, this::home);
+            return (Runnable) () -> { profileGrants = grants; home(result); };
+        }, Runnable::run);
+    }
+
+    private static String grantSummary(JSONObject result) {
+        // JSON key order can change midway through a rollout without changing access.
+        java.util.TreeMap<String, String> grants = new java.util.TreeMap<>();
+        for (String group : new String[]{"capabilities", "dmsFeatures"}) {
+            JSONObject flags = result.optJSONObject(group);
+            if (flags == null) continue;
+            java.util.Iterator<String> keys = flags.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                grants.put(group + "." + key, str(flags, key));
+            }
+        }
+        grants.put("employee", str(result.optJSONObject("employee"), "id"));
+        return grants.toString();
+    }
+
+    private void scheduleAccessCheck(long delay) {
+        statusHandler.removeCallbacks(accessCheck);
+        if (profile != null && !signingOut && onlineForeground())
+            statusHandler.postDelayed(accessCheck, delay);
+    }
+
+    /** Keep the current page and draft intact on a short app switch. A probe
+     * never renews the inactivity timer and never authorizes a record itself. */
+    private void checkAccess() {
+        if (profile == null || signingOut || !hrActive()) return;
+        if (externalActivity || externalFence != null || pendingExternal != null) {
+            scheduleAccessCheck(1000);
+            return;
+        }
+        if (!accessChecks.begin()) return;
+        final JSONObject mounted = profile;
+        final BooleanSupplier current = communicationsSessionTicket();
+        final ErpApi owner = api;
+        accessWorker.execute(() -> {
+            JSONObject response = null;
+            boolean denied = false;
+            try { response = owner.accessSnapshot(current); }
+            catch (ErpApi.Rejected rejection) {
+                denied = rejection.status == 401 || rejection.status == 403 || rejection.unavailableSession();
+            } catch (Exception offline) {
+                // A disconnected phone may still open policy-valid offline files.
+            }
+            final JSONObject next = response;
+            final boolean restricted = denied;
+            statusHandler.post(() -> {
+                boolean pending = accessChecks.finish();
+                if (isDestroyed() || isFinishing() || signingOut || profile == null) return;
+                if (profile == mounted && current.getAsBoolean() && (restricted || next != null &&
+                        V3Access.changed(str(mounted, "accessRevision"), str(next, "accessRevision"),
+                            profileGrants, grantSummary(next)))) {
+                    retireAccessView();
+                } else {
+                    scheduleAccessCheck(pending ? 250 : V3Access.FOREGROUND_INTERVAL);
+                }
+            });
+        });
+    }
+
+    /** Feed and profile reads can straddle an assignment change. Reject the
+     * stale combination rather than mixing records from different scopes. */
+    boolean currentAccessRevision(JSONObject envelope) {
+        if (profile == null || signingOut || !hrActive()) return false;
+        String mounted = profile.has("accessRevision") ? str(profile, "accessRevision") : null;
+        String revision = envelope.has("accessRevision") ? str(envelope, "accessRevision") : null;
+        if (V3Access.compatible(mounted, revision)) return true;
+        message("Your access changed. Checking your ERP account.", false);
+        scheduleAccessCheck(0);
+        return false;
+    }
+
+    private void retireAccessView() {
+        foregroundGeneration++;
+        sessionDisplayGeneration++;
+        hrUploadReturn = null;
+        captureOrigin = null;
+        workspace.resetFilters();
+        dismissTrackedDialog();
+        hr.reset();
+        dms.locked();
+        accessReloadPending = true;
+        // Defer until the existing action settles. Never resubmit it.
+        if (busy) connectionPage();
+        else resumeAccessReload();
+    }
+
+    private void resumeAccessReload() {
+        if (accessReloadPending && !busy && !signingOut && onlineForeground() && !updateAppLock(false)
+                && !unlocking && api != null && api.signedIn() && !api.sessionUnavailable()) openProfile();
     }
 
     void reconnect() { openProfile(); }
@@ -682,6 +877,7 @@ public final class LauncherActivity extends Activity {
 
     void unlockAndOpen() {
         if (api == null || api.user().isEmpty()) return;
+        if (api.sessionRetired()) { signIn(); return; }
         if (updateAppLock(false)) return;
         if (accountNeedsUnlock()) {
             showLocked();
@@ -704,6 +900,8 @@ public final class LauncherActivity extends Activity {
     }
 
     private void showLocked() {
+        accessReloadPending = false;
+        statusHandler.removeCallbacks(accessCheck);
         statusHandler.removeCallbacks(appLockCheck);
         if (at(LOCKED)) return;
         dms.locked();
@@ -714,6 +912,11 @@ public final class LauncherActivity extends Activity {
         dismissTrackedDialog();
         hr.reset();
         profile = null;
+        if (!LocalSecurity.enabled(this)) {
+            signIn();
+            subtitle("Sign in again to unlock your private workspace.");
+            return;
+        }
         page(LOCKED, null, false);
         title("Unlock your workspace");
         credentialButton = button("Unlock with device credential", this::requestAppUnlock, true);
@@ -738,7 +941,9 @@ public final class LauncherActivity extends Activity {
             unlockAccount = "";
             unlockGeneration = -1;
             LocalSecurity.lock(this);
-            message(error.getMessage(), true);
+            // Android lock credentials can be removed while the app is paused.
+            signIn();
+            message("Device unlock is unavailable. Sign in with your ERP account.", true);
         }
     }
 
@@ -780,7 +985,7 @@ public final class LauncherActivity extends Activity {
     void trackDialogInteraction(Dialog dialog) {
         Window window = dialog.getWindow();
         if (window == null) return;
-        if (LocalSecurity.enabled(this)) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         window.setCallback(new DialogInputCallback(window.getCallback()));
     }
 
@@ -910,6 +1115,7 @@ public final class LauncherActivity extends Activity {
 
     private void home(JSONObject result) {
         profile = result;
+        scheduleAccessCheck(V3Access.FOREGROUND_INTERVAL);
         ErpApi authenticatedApi = api;
         offlineRevalidation.execute(() -> workspace.onReauthenticated(authenticatedApi));
         scheduleTaskChecks(false);
@@ -921,7 +1127,8 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean hasBusinessWorkspace() {
-        return capability("upload") || capability("view") || capability("tasks") || capability("hr");
+        return capability("upload") || capability("view") || capability("tasks")
+            || capability("inbox") || capability("hr");
     }
 
     private void refreshCommunicationsAccess() {
@@ -945,7 +1152,7 @@ public final class LauncherActivity extends Activity {
     boolean hrForeground() { return active && !isDestroyed() && !isFinishing(); }
 
     boolean hrActive() {
-        if (!hrResumed || !hrForeground() || api == null || !api.signedIn() || profile == null) return false;
+        if (!hrResumed || !hrForeground() || api == null || !api.signedIn() || api.sessionUnavailable() || profile == null) return false;
         String account = api.user();
         return !account.isEmpty() && LocalSecurity.remaining(this, account, false) != 0;
     }
@@ -957,10 +1164,41 @@ public final class LauncherActivity extends Activity {
 
     void openHrParent() { workspace.home(); }
 
+    void openAttendance() {
+        if (hrActive() && capability("hr")) hr.openAttendance();
+        else unlockAndOpen();
+    }
+
+    void openV3Request(JSONObject row, Runnable back) {
+        if (hrActive() && capability("hr")) V3Record.openHr(hr, row, back);
+        else unlockAndOpen();
+    }
+
     void employeeDirectory() { if (hrActive() && capability("hr")) hr.openEmployees(); else unlockAndOpen(); }
     void hrInbox() { if (hrActive() && capability("hr")) hr.inbox(); else unlockAndOpen(); }
     boolean hasHrReceipts() { return capability("hr") && HrOperationStore.hasOperations(this, api.user()); }
     void hrReceipts() { if (hrActive() && hasHrReceipts()) hr.pending(); }
+
+    /** Avoid blocking Back and tab changes while reading encrypted storage. */
+    void showStorageUse(TextView label) {
+        MobileRoute.Visit visit = routes.current();
+        String account = api.user();
+        offlineRevalidation.execute(() -> {
+            String value;
+            try {
+                long bytes = new OfflineDocuments(this, account).bytes();
+                value = android.text.format.Formatter.formatFileSize(this, bytes);
+            } catch (Exception unavailable) {
+                value = "Unavailable";
+            }
+            String size = value;
+            runOnUiThread(() -> {
+                if (!isDestroyed() && !isFinishing() && routes.current(visit, routeScope())
+                        && LocalSecurity.unlocked(this))
+                    label.setText(join("Offline storage", size));
+            });
+        });
+    }
 
 
     void startHrUpload(JSONObject form, boolean service) {
@@ -1061,6 +1299,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void finishLogout() {
+        signingOut = true;
         NotificationWorkspace.clearDevice(this);
         communications.clearForSignOut();
         if (communications.ptt != null) communications.ptt.stopForSignOut(api.user());
@@ -1088,6 +1327,7 @@ public final class LauncherActivity extends Activity {
             }
             return outcome;
         }, outcome -> {
+            signingOut = false;
             signIn();
             String warning = join(
                 outcome.revocationConfirmed ? "" : "The ERP could not confirm session revocation.",
@@ -1114,19 +1354,14 @@ public final class LauncherActivity extends Activity {
 
     LinearLayout card(String heading, String detail, Runnable open) {
         LinearLayout card = column();
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(panel);
-        shape.setCornerRadius(dp(8));
-        shape.setStroke(dp(1), border);
-        card.setBackground(shape);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(ui.surface(panel, border, open != null));
         add(card, text(heading, 16, foreground, true), 0);
         if (!detail.isEmpty()) add(card, text(detail, 14, muted, false), 3);
         if (open != null) {
             BooleanSupplier ticket = hr == null ? null : hr.actionTicket();
             MobileRoute.Visit visit = routes.current();
             card.setMinimumHeight(dp(56)); card.setFocusable(true);
-            card.setBackground(ui.surface(panel, border, true));
             card.setOnClickListener(v -> {
                 if (!busy && visit == routes.current() && routeScope().matches(visit.scope)
                         && (ticket == null || ticket.getAsBoolean())) open.run();
@@ -1284,10 +1519,12 @@ public final class LauncherActivity extends Activity {
     }
 
     void openCaptureFrom(CaptureOrigin origin) {
-        ordinaryCapture(()->{captureOrigin=origin;hrUploadReturn=null;openUpload();});
+        ordinaryCapture(()->{captureOrigin=origin;hrUploadReturn=null;openUpload(origin==null || !origin.isTask());});
     }
 
-    void openUpload() {
+    void openUpload() { openUpload(false); }
+
+    private void openUpload(boolean newCapture) {
         if(dms.capture.review()){dms.capture.member(dms.capture.mountedReview.member);return;}
         if (draft == null) { openProfile(); return; }
         run("Opening saved upload", () -> {
@@ -1296,12 +1533,16 @@ public final class LauncherActivity extends Activity {
             }
             return null;
         }, ignored -> {
-            capture();
-            if (draft.lastUpload != null) refreshUpload(draft.lastUpload.optBoolean("startPending"));
+            boolean pending = draft.lastUpload != null && draft.lastUpload.optBoolean("startPending")
+                && draft.pages.isEmpty() && draft.frozen == null;
+            capture(!newCapture || pending);
+            if (uploadStatus != null) refreshUpload(pending);
         });
     }
 
-    void capture() {
+    void capture() { capture(false); }
+
+    private void capture(boolean receipt) {
         if (draft == null) { openProfile(); return; }
         boolean evidence = hasCurrentEvidence();
         CaptureOrigin origin=captureOrigin();
@@ -1314,14 +1555,13 @@ public final class LauncherActivity extends Activity {
             action("Leave HR evidence upload", ()->ordinaryCapture(this::capture),false);
             if (!evidence) return;
         }
-        if (draft.evidence==null && capability("records") && draft.frozen == null) {
-            action("Choose employee or site", () -> workspace.chooseRecord(), false);
-        }
-        if (draft.evidence==null && capability("personal") && draft.frozen == null && draft.record == null) {
-            action("File under my employee record", () -> workspace.selectMyRecord(), false);
-        }
-        if (profile != null && draft.lastUpload != null && (draft.evidence==null || draft.lastUpload.optLong("id")!=draft.evidence.previousUpload)) showUploadCard();
         boolean frozen = draft.frozen != null;
+        boolean hasReceipt = profile != null && draft.lastUpload != null &&
+            (draft.evidence == null || draft.lastUpload.optLong("id") != draft.evidence.previousUpload);
+        if (receipt && hasReceipt && !frozen) {
+            showUploadCard();
+            if (draft.pages.isEmpty()) return;
+        }
         boolean queued = frozen && queuedPreflight;
         uploadForm = text(queued ? "Queued on this phone. Upload and duplicate checks will continue when connected."
             : frozen ? "Resume the saved upload to finish the same transfer." : "Add one PDF or up to ten photos. Photos are combined in page order.", 15, muted, false);
@@ -1348,9 +1588,11 @@ public final class LauncherActivity extends Activity {
             }
         }
         if (!frozen && !draft.isPdf() && draft.pages.size() < LocalDraft.MAX_PAGES) {
-            LinearLayout add = row(content);
-            inline(add, "Take photo", this::camera, false);
-            inline(add, "Choose file", this::picker, false);
+            LinearLayout choices = row(content);
+            if (getResources().getConfiguration().fontScale > 1.25f ||
+                    getResources().getConfiguration().screenWidthDp < 330) choices.setOrientation(LinearLayout.VERTICAL);
+            sourceButton(choices,"camera",draft.pages.isEmpty() ? "Take photo" : "Add photo",this::camera);
+            sourceButton(choices,"attach","Choose file",this::picker);
         }
         JSONObject record = draft.record, scope = draft.scope;
         if (record != null || scope != null) {
@@ -1363,29 +1605,62 @@ public final class LauncherActivity extends Activity {
             if (name != null) name.setOnFocusChangeListener((v, focus) -> { if (!focus) draftName = value(name); });
             if (frozen) subtitle(str(draft.frozen.optJSONObject("metadata"), "original_filename"));
             if (profile != null) action(frozen ? "Resume upload" : "Upload document", () -> beginUpload(frozen ? "" : value(name)), true);
-            if (!frozen) action("Discard local draft", () -> dialogBuilder().setTitle("Discard local draft?")
-                .setMessage("The pages saved on this phone will be removed.").setNegativeButton("Cancel", null)
-                .setPositiveButton("Discard", (dialog, which) -> updateDraft(() -> { draft.clear(); draftName = ""; })).show(), false);
         }
+        if (draft.evidence == null && !frozen && profile != null && (capability("records") || (record == null && capability("personal")))) {
+            action(record == null ? "Link to a record (optional)" : "Change linked record", () -> {
+                if (!capability("personal") || draft.record != null) { workspace.chooseRecord(); return; }
+                if (!capability("records")) { workspace.selectMyRecord(); return; }
+                dialogBuilder().setTitle("Link document").setItems(new String[]{"My employee record", "Employee or site"},
+                    (dialog, choice) -> { if (choice == 0) workspace.selectMyRecord(); else workspace.chooseRecord(); })
+                    .setNegativeButton("Cancel", null).show();
+            }, false);
+        }
+        if (!draft.pages.isEmpty() && !frozen) action("Discard draft", () -> dialogBuilder().setTitle("Discard local draft?")
+            .setMessage("The pages saved on this phone will be removed.").setNegativeButton("Cancel", null)
+            .setPositiveButton("Discard", (dialog, which) -> updateDraft(() -> { draft.clear(); draftName = ""; })).show(), false);
+        if (!receipt && hasReceipt && draft.pages.isEmpty() && !frozen) {
+            card("Last upload", str(draft.lastUpload, "name"), this::openUpload);
+        }
+        if (draft.evidence == null && !frozen && draft.pages.isEmpty() && capability("tasks"))
+            action("Upload history", () -> workspace.tasks("uploads", 1), false);
         if (profile == null) action("Reconnect to ERP", this::openProfile, true);
     }
 
+    private void sourceButton(LinearLayout choices, String icon, String label, Runnable work) {
+        boolean vertical = choices.getOrientation() == LinearLayout.VERTICAL;
+        Button source = button(label, work, false);
+        android.graphics.drawable.Drawable glyph = getDrawable(V3Icons.id(icon));
+        if (glyph != null) {
+            glyph.mutate().setTint(primary);
+            glyph.setBounds(0,0,dp(28),dp(28));
+            source.setCompoundDrawablesRelative(null, glyph, null, null);
+        }
+        source.setCompoundDrawablePadding(dp(6));
+        source.setMinHeight(dp(88));
+        LinearLayout.LayoutParams layout = vertical ? new LinearLayout.LayoutParams(-1,-2)
+            : new LinearLayout.LayoutParams(0,-2,1);
+        layout.topMargin = dp(12);
+        if (!vertical && choices.getChildCount() > 0) layout.setMarginStart(dp(12));
+        choices.addView(source, layout);
+    }
+
     private void showUploadCard() {
-        LinearLayout receipt = card("Last upload", str(draft.lastUpload, "name"), null);
-        uploadStatus = text("Uploaded to ERP", 15, primary, true);
+        uploadPollCount = 0;
+        LinearLayout receipt = card(str(draft.lastUpload, "name"), "", null);
+        uploadStatus = text("Checking upload status…", 16, primary, true);
         uploadStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(receipt, uploadStatus, 8);
         reviewUpload = button("Review and save", this::openReview, true);
         viewUploaded = button("View uploaded file", this::viewUpload, false);
         uploadAnother = button("Upload another", this::chooseUploadSource, false);
-        refreshAi = button("Refresh AI status", () -> refreshUpload(draft.lastUpload.optBoolean("startPending")), false);
+        refreshAi = button("Refresh status", () -> refreshUpload(draft.lastUpload.optBoolean("startPending")), false);
         startAi = button("Start AI", () -> refreshUpload(true), true);
         for (Button button : new Button[]{reviewUpload, viewUploaded, uploadAnother, refreshAi, startAi}) add(receipt, button, 3);
         reviewUpload.setVisibility(View.GONE);
         viewUploaded.setVisibility(View.GONE);
-        uploadAnother.setVisibility(View.GONE);
+        uploadAnother.setVisibility(capability("upload") && draft.pages.isEmpty() ? View.VISIBLE : View.GONE);
         startAi.setVisibility(View.GONE);
-        if (displayedUploadId == draft.lastUpload.optLong("id") && displayedUploadStatus != null) showUploadStatus(displayedUploadStatus);
+        displayedUploadStatus = null;
     }
 
     private void chooseUploadSource() {
@@ -1394,6 +1669,7 @@ public final class LauncherActivity extends Activity {
             message("Finish or discard the current draft to start another document.", false);
             return;
         }
+        capture();
         dialogBuilder().setTitle("Upload another document")
             .setItems(new String[]{"Take photo", "Choose file"}, (dialog, choice) -> {
                 if (choice == 0) camera(); else picker();
@@ -1402,14 +1678,19 @@ public final class LauncherActivity extends Activity {
 
     private void viewUpload() {
         JSONObject upload = displayedUploadStatus;
-        if (upload == null || displayedUploadId != draft.lastUpload.optLong("id")) return;
+        if (upload == null || draft == null || draft.lastUpload == null || displayedUploadId != draft.lastUpload.optLong("id")) return;
         long documentId = upload.optLong("documentId");
         if (documentId > 0) {
-            openReview(dms.intakeSource(upload.optLong("id"),str(upload,"code")));
+            if (progressFor(upload).view) openFiledDocument(documentId, this::openUpload);
             return;
         }
         String name = first(str(upload, "name"), str(draft.lastUpload, "name"));
         previewFile(name, str(upload, "mime"), this::openUpload, target -> api.previewUpload(upload.getLong("id"), target));
+    }
+
+    private void openFiledDocument(long id, Runnable parent) {
+        if (dms.enabled("details")) dms.docs.openResult(id,null,parent);
+        else document(id,parent);
     }
 
     private interface Change { void apply() throws Exception; }
@@ -1502,7 +1783,7 @@ public final class LauncherActivity extends Activity {
                 return;
             }
             draftName = "";
-            capture();
+            capture(true);
             refreshUpload(true);
         });
     }
@@ -1534,96 +1815,140 @@ public final class LauncherActivity extends Activity {
             draft.useExistingUpload(upload, match);
             return upload;
         }, upload -> {
-            capture();
+            capture(true);
             showUploadStatus(upload);
         });
     }
 
-    private JSONObject readUpload() throws Exception {
-        JSONObject receipt = draft.lastUpload;
-        JSONObject status = api.get(object("op", "intake", "code", receipt.getString("code")));
-        if (status.getLong("id") != receipt.getLong("id")) throw new IOException("The ERP returned a different upload.");
+    private static JSONObject readUpload(ErpApi client, long id, String code, BooleanSupplier allowed) throws Exception {
+        JSONObject status = client.dmsOnce(object("op", "intake", "code", code),allowed);
+        if (id <= 0 || status.getLong("id") != id || !code.equals(status.getString("code")))
+            throw new IOException("The ERP returned a different upload.");
         return status;
     }
 
     private void refreshUpload(boolean start) { refreshUpload(start, false); }
 
     private void refreshUpload(boolean start, boolean quiet) {
-        if (draft.lastUpload == null || uploadStatus == null) return;
+        if (draft == null || draft.lastUpload == null || uploadStatus == null || !refreshAi.isEnabled()) return;
         statusHandler.removeCallbacks(pollUpload);
-        run(start ? "Checking and starting AI" : "Checking AI status", () -> {
-            JSONObject status = readUpload();
+        if (!quiet) uploadPollCount = 0;
+        TextView receipt = uploadStatus;
+        MobileRoute.Scope owner = routeScope();
+        ErpApi client = api;
+        LocalDraft local = draft;
+        long id = local.lastUpload.optLong("id");
+        String code = str(local.lastUpload, "code");
+        boolean pending = local.lastUpload.optBoolean("startPending");
+        boolean mayAttempt = UploadProgress.canAttempt(DmsQueue.startOutcome(local.lastUpload));
+        BooleanSupplier allowed = () -> !isDestroyed() && !isFinishing() && owner.matches(routeScope())
+            && client.signedIn() && !client.sessionUnavailable() && !accountNeedsUnlock();
+        refreshAi.setEnabled(false);
+        startAi.setVisibility(View.GONE);
+        if (!quiet) receipt.setText(start ? "Checking analysis… You can leave this screen." : "Checking filing status…");
+        Task<JSONObject> check = () -> {
+            JSONObject status = readUpload(client, id, code,allowed);
             if (!start) return status;
-            draft.markAiAttempted();
-            if (!status.optBoolean("canStart")) return status;
+            if (!status.optBoolean("canStart") || status.optBoolean("duplicate")
+                    || !"uploaded".equals(str(status,"status")) || status.optLong("documentId") > 0
+                    || !mayAttempt) {
+                if (pending && allowed.getAsBoolean()) local.recordAnalysis(id, code, null, null);
+                return status;
+            }
+            if (!allowed.getAsBoolean()) throw new IOException("Your sign-in has changed.");
+            String attempt = UUID.randomUUID().toString();
+            local.recordAnalysis(id, code, attempt, null);
+            runOnUiThread(()->{
+                if (receipt == uploadStatus && allowed.getAsBoolean())
+                    receipt.setText("Analysing the document… You can leave this screen.");
+            });
             try {
-                api.call(object("op", "start", "sessionId", status.getLong("id")));
-            } catch (IOException error) {
-                if (!api.signedIn()) throw error;
+                DmsQueue.startOnce(() -> client.dmsOriginal(object("op", "start", "sessionId", id),allowed),
+                    outcome -> local.recordAnalysis(id, code, attempt, outcome));
+            } catch (IOException failure) {
+                if (!allowed.getAsBoolean() || DmsWorkspace.accessDenied(failure)) throw failure;
                 JSONObject current;
-                try { current = readUpload(); }
-                catch (Exception unavailable) {
-                    return object("status", "unconfirmed");
-                }
-                if ("uploaded".equals(str(current, "status"))) {
-                    current.put("startError", error instanceof ErpApi.Rejected ? error.getMessage() : "AI start was not confirmed. Refresh the status.");
-                }
+                try { current = readUpload(client, id, code,allowed); }
+                catch (ErpApi.Rejected denied) { throw denied; }
+                catch (IOException unavailable) { return object("status", "unconfirmed", "id", id, "code", code); }
+                if ("uploaded".equals(str(current, "status")) && failure instanceof ErpApi.Rejected
+                        && "refused".equals(DmsQueue.refusedStart(failure))) current.put("startError", failure.getMessage());
                 return current;
             }
-            return readUpload();
-        }, this::showUploadStatus, quiet);
+            return readUpload(client, id, code,allowed);
+        };
+        // OCR can take minutes. Keep navigation and other work available, never the global busy lock.
+        uploadChecks.execute(() -> {
+            JSONObject value = null;
+            Exception problem = null;
+            try { value = check.run(); } catch (Exception failure) { problem = failure; }
+            JSONObject result = value;
+            Exception error = problem;
+            runOnUiThread(() -> {
+                if (receipt != uploadStatus || !owner.matches(routeScope()) || local != draft || isDestroyed() ||
+                        isFinishing() || local.lastUpload == null || local.lastUpload.optLong("id") != id ||
+                        !code.equals(str(local.lastUpload,"code"))) return;
+                refreshAi.setEnabled(true);
+                if (!allowed.getAsBoolean()) { refreshSessionMask(); return; }
+                if (error == null) { showUploadStatus(result); return; }
+                displayedUploadStatus = null;
+                reviewUpload.setVisibility(View.GONE);
+                viewUploaded.setVisibility(View.GONE);
+                boolean denied = error instanceof ErpApi.Rejected && ((ErpApi.Rejected)error).status < 500;
+                receipt.setText(denied ? "This upload is unavailable. Check your ERP access."
+                    : "Could not check this upload. Refresh to check again.");
+                if (!denied && (quiet || start)) scheduleUploadPoll();
+            });
+        });
     }
 
     private void scheduleUploadPoll() {
         statusHandler.removeCallbacks(pollUpload);
-        if (active && uploadStatus != null) statusHandler.postDelayed(pollUpload, 8000);
+        if (!active || uploadStatus == null) return;
+        if (uploadPollCount >= 12) {
+            String state = displayedUploadStatus == null ? "" : progressFor(displayedUploadStatus).message + "\n";
+            uploadStatus.setText(state + "Automatic checks paused. Refresh for the latest status.");
+            return;
+        }
+        statusHandler.postDelayed(pollUpload, uploadPollCount++ < 4 ? 8000L : 20000L);
     }
 
-    private static boolean needsPoll(JSONObject result) {
-        switch (str(result, "status")) {
-            case "uploading": case "ocr_pending": case "ocr_processing": case "ocr_complete":
-            case "ai_pending": case "ai_processing": case "queued": case "already_processing": case "unconfirmed":
-                return true;
-            default:
-                return false;
-        }
+    private boolean needsPoll(JSONObject result) {
+        if (result == null || uploadStatus == null || draft == null || draft.lastUpload == null) return false;
+        String state = str(result, "status");
+        return progressFor(result).poll || uploadPollCount < 4 &&
+            ("review_pending".equals(state) || "ai_complete".equals(state)) && !result.optBoolean("duplicate");
+    }
+
+    private UploadProgress progressFor(JSONObject result) {
+        // Older ERP releases have no explicit receipt flag. Require both the approved state and a document ID.
+        return UploadProgress.from(str(result,"status"), result.optLong("documentId"),
+            result.optBoolean("filed", !result.has("filed")), result.optBoolean("duplicate"),
+            result.optBoolean("canStart"), result.optBoolean("canReview"),
+            result.optBoolean("canPreview") && canRender(str(result,"mime")),
+            capability("view") && result.optBoolean("canOpenDocument", !result.has("canOpenDocument")),
+            DmsQueue.startOutcome(draft.lastUpload));
     }
 
     private void showUploadStatus(JSONObject result) {
+        if (uploadStatus == null || draft == null || draft.lastUpload == null ||
+                result.optLong("id") != draft.lastUpload.optLong("id") ||
+                !str(result,"code").equals(str(draft.lastUpload,"code"))) return;
         displayedUploadId = draft.lastUpload.optLong("id");
         displayedUploadStatus = result;
-        String state = str(result, "status");
-        String detail;
-        switch (state) {
-            case "uploaded":
-                if (result.optBoolean("duplicate")) detail = "Possible duplicate. Check the ERP Inbox.";
-                else if (result.optBoolean("canStart")) detail = first(str(result, "startError"), "Uploaded. Ready for AI.");
-                else detail = "Uploaded. An authorised ERP user can start AI from the Inbox.";
-                break;
-            case "uploading": detail = "Waiting for file verification."; break;
-            case "ocr_pending": case "ocr_processing": case "ocr_complete": case "ai_pending": case "ai_processing": case "queued": case "already_processing":
-                detail = "AI processing is in progress."; break;
-            case "ai_complete": case "review_pending":
-                detail = "AI processing complete. Your document is ready for review."; break;
-            case "review_in_progress":
-                detail = "AI processing complete. Review is in progress."; break;
-            case "approved": detail = "Saved in DMS."; break;
-            case "failed": detail = "AI processing failed. Check the ERP Inbox."; break;
-            case "unconfirmed": detail = "AI start is unconfirmed. Refresh the status."; break;
-            default: detail = first(status(state), "Upload status is unavailable.");
+        UploadProgress progress = progressFor(result);
+        startAi.setVisibility(progress.start ? View.VISIBLE : View.GONE);
+        reviewUpload.setVisibility(progress.review ? View.VISIBLE : View.GONE);
+        viewUploaded.setText(progress.saved ? "View document" : "View uploaded file");
+        viewUploaded.setVisibility(progress.view ? View.VISIBLE : View.GONE);
+        uploadAnother.setVisibility(progress.another && draft.pages.isEmpty() && capability("upload") ? View.VISIBLE : View.GONE);
+        refreshAi.setVisibility(progress.saved && progress.view ? View.GONE : View.VISIBLE);
+        String detail = progress.start ? first(str(result, "startError"), progress.message) : progress.message;
+        if (progress.saved && progress.view) {
+            String info = join(str(result, "documentTitle"), str(result, "documentNo"));
+            if (!info.isEmpty()) detail += "\n" + info;
         }
-        boolean maySave = result.optBoolean("canReview") && canRender(str(result, "mime"));
-        startAi.setVisibility(result.optBoolean("canStart") ? View.VISIBLE : View.GONE);
-        boolean complete = "ai_complete".equals(state) || "review_pending".equals(state) || "review_in_progress".equals(state);
-        boolean approved = "approved".equals(state) || result.optLong("documentId") > 0;
-        boolean canViewFile = approved ? capability("view") : result.optBoolean("canPreview") && canRender(str(result, "mime"));
-        reviewUpload.setVisibility(maySave && !approved ? View.VISIBLE : View.GONE);
-        viewUploaded.setVisibility(canViewFile && (complete || approved) ? View.VISIBLE : View.GONE);
-        if (complete && !approved && !maySave) detail += "\n\nAn authorised ERP reviewer can save this document from the Inbox.";
-        if (complete && !approved && !result.optBoolean("canPreview")) detail += "\n\nYour ERP account needs preview permission to view this file.";
-        viewUploaded.setText(approved ? "View document" : "View uploaded file");
-        uploadAnother.setVisibility(complete || approved ? View.VISIBLE : View.GONE);
-        refreshAi.setVisibility(approved ? View.GONE : View.VISIBLE);
+        uploadStatus.setTextColor(progress.saved ? Color.rgb(31,116,58) : primary);
         uploadStatus.setText(detail);
         if (needsPoll(result)) scheduleUploadPoll();
     }
@@ -1890,7 +2215,7 @@ public final class LauncherActivity extends Activity {
                         subtitle("The original approval receipt is unconfirmed.");
                         dms.action("Continue original approval",()->submitSave(source,null),true);break;
                     case CONFIRMED:
-                        savedDocument(source,result.receipt);return;
+                        savedDocument(source,result.receipt,live);return;
                     case SOURCE_CHANGED:
                         subtitle("The original approval was confirmed. The current intake does not identify the filed document.");break;
                     case INSPECT_ONLY:
@@ -1902,16 +2227,18 @@ public final class LauncherActivity extends Activity {
                 dms.action("Back to upload",this::openUpload,false);
             },null));
     }
-    private void savedDocument(DmsIntakeEntry source,JSONObject receipt) {
+    private void savedDocument(DmsIntakeEntry source,JSONObject receipt,JSONObject live) {
         boolean ownEvidence=hasCurrentEvidence() && draft.lastUpload!=null
             && draft.lastUpload.optLong("id")!=draft.evidence.previousUpload
             && source.code.equals(str(draft.lastUpload,"code"))
             && (source.session==0 || source.session==draft.lastUpload.optLong("id"));
         if(ownEvidence && !draft.evidence.service)hr.onRenewalDocumentUploaded(receipt);
-        title("Saved to DMS");
+        title("Document saved successfully");
+        subtitle(first(str(live,"documentTitle"),str(live,"name")));
         subtitle(str(receipt, "documentNo"));
-        dms.action("View document", () -> document(receipt.optLong("documentId"),()->pendingSave(source,false)), true);
-        dms.action("Upload another", () -> { capture(); chooseUploadSource(); }, false);
+        if (capability("view") && live.optBoolean("canOpenDocument", !live.has("canOpenDocument")))
+            dms.action("View document", () -> openFiledDocument(receipt.optLong("documentId"),()->pendingSave(source,false)), true);
+        if (capability("upload") && draft.pages.isEmpty()) dms.action("Upload another", this::chooseUploadSource, false);
         if (ownEvidence) dms.action("Return to HR request", this::returnToHr, false);
     }
 
@@ -2178,6 +2505,11 @@ public final class LauncherActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, grants);
         if (communications.chat != null && communications.chat.permissionResult(request, permissions, grants)) return;
         if (communications.ptt != null && communications.ptt.permissionResult(request, permissions, grants)) return;
+        if (request == NotificationWorkspace.PUSH_PERMISSION_REQUEST && grants.length > 0
+            && grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            NotificationWorkspace.refreshRegistration(this);
+            return;
+        }
         if (request == 15 && grants.length > 0 && grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             scheduleTaskChecks(true);
         }
@@ -2236,19 +2568,37 @@ public final class LauncherActivity extends Activity {
     interface ViewControl { void add(String label, Runnable work); }
     private LinearLayout viewerBar;
     void viewerButton(String label, Runnable work) {
-        viewerBar.addView(button(label, work, false));
+        int glyph;
+        switch (label) {
+            case "Previous page":
+            case "Next page": glyph = R.drawable.nav_forward; break;
+            case "Zoom out": glyph = R.drawable.v3_viewer_zoom_out; break;
+            case "Zoom in": glyph = R.drawable.v3_viewer_zoom_in; break;
+            case "Fit page": glyph = R.drawable.v3_viewer_fit; break;
+            default: viewerBar.addView(button(label, work, false)); return;
+        }
+        android.widget.ImageButton control = ui.icon(glyph, label, work);
+        if ("Previous page".equals(label)) control.setScaleX(-1f);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(48), dp(48));
+        size.setMarginStart(dp(4));
+        viewerBar.addView(control, size);
     }
     void viewerControls(DocumentPreview image, int index, int total,
             java.util.function.IntConsumer select, ViewControl controls) {
         android.widget.HorizontalScrollView scroller = new android.widget.HorizontalScrollView(this);
+        scroller.setFillViewport(true);
+        scroller.setBackgroundColor(android.graphics.Color.WHITE);
         viewerBar = new LinearLayout(this);
-        viewerBar.setGravity(Gravity.CENTER_VERTICAL);
+        viewerBar.setGravity(Gravity.CENTER);
+        viewerBar.setPadding(0, dp(6), dp(4), dp(6));
         scroller.addView(viewerBar);
         content.addView(scroller);
-        TextView count = text("Page " + (index + 1) + " of " + total, 14, foreground, true);
-        count.setPadding(dp(8), 0, dp(8), 0); viewerBar.addView(count);
-        if (index > 0) controls.add("Previous", () -> select.accept(index - 1));
-        if (index + 1 < total) controls.add("Next", () -> select.accept(index + 1));
+        if (index > 0) controls.add("Previous page", () -> select.accept(index - 1));
+        TextView count = text((index + 1) + " / " + total, 14, getColor(R.color.erp_primary), true);
+        count.setContentDescription("Page " + (index + 1) + " of " + total);
+        count.setPadding(dp(8), 0, dp(4), 0);
+        viewerBar.addView(count);
+        if (index + 1 < total) controls.add("Next page", () -> select.accept(index + 1));
         controls.add("Zoom out", () -> image.zoomBy(.67f));
         controls.add("Fit page", image::reset);
         controls.add("Zoom in", () -> image.zoomBy(1.5f));

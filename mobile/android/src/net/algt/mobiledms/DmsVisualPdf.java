@@ -35,7 +35,15 @@ final class DmsVisualPdf {
     }
     static Plan image(File f,String m)throws Exception{BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeFile(f.getPath(),o);DmsArchive.check(o.outWidth>0&&o.outHeight>0);return new Plan(f,m,0,o.outWidth,o.outHeight);}
     static Page preview(File f,String mime,int index)throws Exception{
-        if(mime.equals("application/pdf")){Plan plan;int n;try(PdfRenderer r=pdf(f);PdfRenderer.Page p=r.openPage(index)){n=r.getPageCount();plan=new Plan(f,mime,index,p.getWidth(),p.getHeight());}return new Page(render(plan,2000000),n);}
+        if(mime.equals("application/pdf")){
+            Plan plan;int n;
+            try(PdfRenderer r=pdf(f);PdfRenderer.Page p=r.openPage(index)){
+                n=r.getPageCount();
+                int[] raster=V3DocumentPolicy.pdfRaster(p.getWidth(),p.getHeight());
+                plan=new Plan(f,mime,index,raster[0],raster[1]);
+            }
+            return new Page(render(plan,2000000),n);
+        }
         DmsArchive.check(mime.startsWith("image/"));return new Page(render(image(f,mime),2000000),1);
     }
     static void assemble(List<DmsArchive.Member> files,List<String> mimes,File target,BooleanSupplier gate)throws Exception{

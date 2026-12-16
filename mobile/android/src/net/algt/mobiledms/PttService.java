@@ -30,20 +30,25 @@ public final class PttService extends Service {
     private volatile boolean selectedGroup, selectedArchived;
     private final PttIncoming incoming = new PttIncoming();
     private volatile long playbackGeneration;
+    private volatile long relayReceiveGeneration;
     private PttIncoming.Item delayed;
+    private String delayedEpisode="";
     private PttIncoming.Item waitingForAudio;
     private volatile boolean ended;
     private ErpApi erp;
-    private String account, epoch, profile;
+    private String account, epoch, profile, transport;
     private long login, revision, nextPoll;
     private volatile long lastMonitor = -1;
     private long reconnectDelay = 1000;
-    private boolean microphone, polling, syncingPause, remotePaused, mutating, accepted;
+    private volatile boolean remotePaused;
+    private boolean microphone, polling, syncingPause, mutating, accepted;
     private boolean phoneCall;
     private PttAudioEngine publisher, receiver;
+    private PttRelayAudioEngine relayPublisher, relayReceiver;
     private PttRecording recording;
     private String rxLease = "", rxChannel = "", rxLabel = "";
     private String rxStarted="";
+    private String rxEpisode="";
     private long rxUntil;
     String status = "Checking live connection";
     PttRouting routes;
@@ -78,16 +83,29 @@ public final class PttService extends Service {
     }
     boolean selectedGroup(String id) {return !id.isEmpty() && id.equals(state.selected) && selectedGroup && !selectedArchived;}
     static long now() { return SystemClock.elapsedRealtime(); }
-    static long remaining(JSONObject data) {
-        try { return Math.min(PttState.MAX_TURN_MS,Instant.parse(data.getString("expiresAt")).toEpochMilli()-System.currentTimeMillis()); }
+    static long expiresAt(JSONObject data) {
+        try { return Instant.parse(data.getString("expiresAt")).toEpochMilli(); }
         catch (Exception malformed) { return 0; }
+    }
+    static long remaining(JSONObject data) {
+        return Math.min(PttState.MAX_TURN_MS,expiresAt(data)-System.currentTimeMillis());
     }
     static JSONObject call(ErpApi api,String op,JSONObject args,BooleanSupplier current) throws Exception {
         Object result = api.communicationsCall(object("op","ptt."+op,"args",args),current);
         if (!(result instanceof JSONObject)) throw new IOException("Invalid Walkie-Talkie response.");
         return (JSONObject)result;
     }
-    static void start(LauncherActivity a,String grant,String availability,String profile,boolean accepted) {
+    static boolean knownTransport(String transport) {
+        return PttRelayAudioEngine.TRANSPORT.equals(transport) || "cloudflare_sfu".equals(transport);
+    }
+    private boolean relay() { return PttRelayAudioEngine.TRANSPORT.equals(transport); }
+    private boolean receiving() { return !rxLease.isEmpty(); }
+    private boolean relayAuthority() {
+        long sampled = lastMonitor;
+        return identity() && !remotePaused && sampled >= 0 && now() - sampled <= PttState.MAX_STATUS_AGE_MS && online();
+    }
+    static void start(LauncherActivity a,String grant,String availability,String profile,boolean accepted,String transport) {
+        if (!knownTransport(transport)) throw new IllegalArgumentException("Walkie-Talkie transport unavailable.");
         String account = a.api.user();
         SharedPreferences p = prefs(a);
         SharedPreferences.Editor edit = p.edit();
@@ -96,7 +114,7 @@ public final class PttService extends Service {
         edit.putString("account",account).putLong("login",a.api.sessionEpoch()).putString("epoch",grant)
             .putString("availability",availability).putBoolean("enabled",true).apply();
         Intent intent = new Intent(a,PttService.class).setAction(START)
-            .putExtra("epoch",grant).putExtra("profile",profile).putExtra("accepted",accepted);
+            .putExtra("epoch",grant).putExtra("profile",profile).putExtra("accepted",accepted).putExtra("transport",transport);
         a.startForegroundService(intent);
     }
     static void cancelReminder(Context c) { c.getSystemService(NotificationManager.class).cancel(RESUME); }
@@ -149,6 +167,8 @@ public final class PttService extends Service {
         erp = new ErpApi(this);
         if (!identity()) { clear(this,account); stopSelf(); return START_NOT_STICKY; }
         profile = intent.getStringExtra("profile");
+        transport = intent.getStringExtra("transport");
+        if (!knownTransport(transport)) { clear(this,account); stopRemote(); stopSelf(); return START_NOT_STICKY; }
         accepted=intent.getBooleanExtra("accepted",false);
         state.selected = p.getString("selected","");
         state.availability = p.getString("availability","available");
@@ -203,13 +223,17 @@ public final class PttService extends Service {
             if(phoneCall && !calling && "available".equals(state.availability)) routes.acquire();
             phoneCall=calling;
             focusChanged();
-            if((receiver!=null || delayed!=null) && !soundAllowed())interruptIncoming();
+            if((receiving() || delayed!=null) && !soundAllowed())interruptIncoming();
             if (!online()) offline();
             if (lastMonitor >= 0 && now()-lastMonitor > PttState.MAX_STATUS_AGE_MS) offline();
             if (state.hold != null && (!unlocked() || !online() || routes.interrupted())) release(false);
             if (state.hold != null && state.hold.deadline > 0 && now() >= state.hold.deadline) release(true);
-            if (receiver != null && now() >= rxUntil) closeReceive(true);
+            if (receiving() && now() >= rxUntil) {
+                if (relay()) finishRelayReceive();
+                else closeReceive(true);
+            }
             if (receiver != null) receiver.checkInbound();
+            if (relayReceiver != null) relayReceiver.checkInbound();
             if (online() && !polling && !mutating && now()>=nextPoll) monitor();
             if (overlay != null) overlay.update();
             main.postDelayed(this,900);
@@ -273,8 +297,13 @@ public final class PttService extends Service {
         }
         for (Map.Entry<String,JSONObject> old : previous.entrySet()) {
             JSONObject row=channels.get(old.getKey());
-            if (row!=null && !row.optString("joinedAt").equals(old.getValue().optString("joinedAt")))
+            if (row!=null && !row.optString("joinedAt").equals(old.getValue().optString("joinedAt"))) {
                 PttHistory.revoke(this,erp,account,old.getKey());
+                if (relay() && (old.getKey().equals(rxChannel)
+                    || delayed != null && old.getKey().equals(delayed.channel)
+                    || waitingForAudio != null && old.getKey().equals(waitingForAudio.channel))) interruptIncoming();
+                if (relay() && state.hold != null && old.getKey().equals(state.hold.channel)) release(false);
+            }
         }
         lastMonitor = sampled;
         JSONObject selected = channels.get(state.selected);
@@ -301,15 +330,22 @@ public final class PttService extends Service {
         }
         if (!state.available() || routes.interrupted() || remotePaused || !soundAllowed()) interruptIncoming();
         else {
-            if (delayed!=null && !channels.containsKey(delayed.channel)) interruptIncoming();
-            if (!rxLease.isEmpty() && !floors.containsKey(rxLease)) closeReceive(channels.containsKey(rxChannel));
+            if (delayed!=null && (!channels.containsKey(delayed.channel)
+                || relay() && !relayEpisodeAdmitted(channels.get(delayed.channel),delayedEpisode))) interruptIncoming();
+            if (receiving() && !floors.containsKey(rxLease)) {
+                JSONObject row = channels.get(rxChannel);
+                if (!relay()) closeReceive(row != null);
+                else if (!relayEpisodeAdmitted(row,rxEpisode)) closeReceive(false);
+                else if (relayReceiver != null) relayReceiver.finishInput();
+                else finishRelayReceive();
+            }
             List<PttIncoming.Item> observed=new ArrayList<>();
             for(Map.Entry<String,JSONObject> item : floors.entrySet()) {
                 JSONObject row=item.getValue(), floor=row.getJSONObject("floor");
                 observed.add(new PttIncoming.Item(item.getKey(),row.getString("channelId"),row.getString("name"),floor.optString("startedAt"),false));
             }
             observed.sort(Comparator.comparing(item->item.started));
-            boolean occupied=receiver!=null || delayed!=null || state.hold!=null;
+            boolean occupied=receiving() || delayed!=null || state.hold!=null;
             incoming.observe(observed,channels.keySet(),true,occupied || waitingForAudio!=null);
             if (!occupied) {
                 PttIncoming.Item next=waitingForAudio!=null ? waitingForAudio : incoming.poll();
@@ -323,7 +359,8 @@ public final class PttService extends Service {
                 }
             }
         }
-        if ("Checking live connection".equals(status) || "Connection unavailable".equals(status)) status = "";
+        if ("Checking live connection".equals(status) || "Connection unavailable".equals(status)
+                || "Channel busy".equals(status) && otherSpeaker().isEmpty()) status = "";
     }
     private void focusChanged() {
         if (!identity() || routes == null) return;
@@ -367,18 +404,20 @@ public final class PttService extends Service {
         prefs(this).edit().putString("selected",channel).apply();
     }
     void press() {
-        if (!identity() || !microphone || receiver != null && rxChannel.equals(state.selected)
+        if (!identity() || !microphone || receiving() && rxChannel.equals(state.selected)
             || checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED) {
-            status = receiver != null ? "Channel busy" : "Microphone access required"; if(receiver!=null) busyTone(); return;
+            status = receiving() ? "Channel busy" : "Microphone access required"; if(receiving()) busyTone(); return;
         }
         if (!accepted || mutating || selectedArchived || remotePaused || routes.interrupted() || delayed!=null) return;
         PttState.Hold h = state.down(online(),unlocked(),now());
         if (h == null) return;
-        if(receiver!=null)incoming.replayFirst(new PttIncoming.Item(rxLease,rxChannel,rxLabel,rxStarted,true));
-        closeReceive(false); status="Requesting to speak"; revision++;
+        PttIncoming.Item interrupted=receiving()?new PttIncoming.Item(rxLease,rxChannel,rxLabel,rxStarted,true):null;
+        boolean alreadyHeard=closeReceive(false);
+        if(interrupted!=null && (!relay() || !alreadyHeard)) incoming.replayFirst(interrupted);
+        status="Requesting to speak"; revision++;
         io.execute(() -> {
             try {
-                JSONObject grant = call(erp,"press",object("epoch",epoch,"channelId",h.channel,"pressId",h.id),this::identity);
+                JSONObject grant = call(erp,relay()?"relay.press":"press",object("epoch",epoch,"channelId",h.channel,"pressId",h.id),this::identity);
                 main.post(() -> granted(h,grant));
             } catch (Exception denied) { main.post(() -> { if (state.hold == h) { release(false); status="Talk unavailable"; } }); }
         });
@@ -394,11 +433,16 @@ public final class PttService extends Service {
         String lease=data.optString("leaseId");
         if (!identity() || !online() || !unlocked() || routes.interrupted() ||
             !state.grant(h,lease,remaining(data),now())) {
-            releaseRemote(h.channel,lease,null,false);
+            if (!lease.isEmpty()) releaseRemote(h.channel,lease,null,false);
             if (state.hold==h) release(false);
             return;
         }
         revision++;
+        if (relay()) {
+            startRelayPublisher(h, data);
+            main.postDelayed(() -> { if (state.hold==h) release(true); },Math.max(0,h.deadline-now()));
+            return;
+        }
         final PttRecording capture = new PttRecording(this,erp,account,epoch,h.channel,lease,this::sameLogin);
         recording=capture;
         status="Connecting audio";
@@ -420,27 +464,58 @@ public final class PttService extends Service {
         });
         main.postDelayed(() -> { if (state.hold==h) release(true); },Math.max(0,h.deadline-now()));
     }
+    private void startRelayPublisher(PttState.Hold hold, JSONObject data) {
+        try {
+            PttRelayAudioEngine.Grant grant = PttRelayAudioEngine.Grant.parse(data,hold.lease,hold.deadline,Long.MAX_VALUE,true);
+            hold.deadline = grant.deadline;
+            status = "Connecting audio";
+            relayPublisher = new PttRelayAudioEngine(erp,true,grant,() -> relayAuthority() && unlocked(),main,io,
+                () -> { if (state.hold==hold) { hold.connected=true; status="Transmitting"; } },
+                () -> { if (state.hold==hold) { release(false); status="Transmission interrupted"; } },
+                () -> { if (state.hold==hold) release(true); });
+            io.execute(relayPublisher::run);
+        } catch (Exception denied) {
+            release(false);
+            status="Talk unavailable";
+        }
+    }
     void release(boolean complete) {
         PttState.Hold h=state.release();
         if (h==null) return;
         revision++;
         PttRecording record=recording; recording=null;
         PttAudioEngine peer=publisher; publisher=null;
+        PttRelayAudioEngine relayPeer=relayPublisher; relayPublisher=null;
         if(peer!=null)peer.stopMicrophone();
         if(record!=null) record.endCapture();
         if (peer!=null) peer.close();
-        if (!h.lease.isEmpty()) releaseRemote(h.channel,h.lease,record,complete && h.connected && identity() && online());
+        if (relayPeer!=null) relayPeer.close();
+        boolean sent=h.connected || relayPeer!=null && relayPeer.sentSamples();
+        if (!h.lease.isEmpty()) releaseRemote(h.channel,h.lease,record,complete && sent && identity() && online());
         status="";
     }
     private void releaseRemote(String channel,String lease,PttRecording record,boolean complete) {
+        long releasedAt = revision;
         io.execute(() -> {
             boolean released=false;
             try {
-                JSONObject result=call(erp,"release",object("epoch",epoch,"channelId",channel,"leaseId",lease),this::sameLogin);
+                JSONObject result=relay()
+                    ? call(erp,"relay.release",object("epoch",epoch,"channelId",channel,"leaseId",lease,"complete",complete),this::sameLogin)
+                    : call(erp,"release",object("epoch",epoch,"channelId",channel,"leaseId",lease),this::sameLogin);
                 String reason=result.optString("endReason","");
                 released=result.getBoolean("released") || "released".equals(reason) || "expired".equals(reason);
-            } catch (Exception ignored) {}
+                if (relay() && complete && !"sent".equals(result.optString("recording")))
+                    relayReplayUnavailable(releasedAt);
+            } catch (Exception ignored) {
+                if (relay() && complete) relayReplayUnavailable(releasedAt);
+            }
             finally { if(record!=null) record.finish(complete && released); }
+        });
+    }
+    private void relayReplayUnavailable(long releasedAt) {
+        main.post(() -> {
+            if (identity() && releasedAt==revision && state.hold==null && !receiving() && delayed==null)
+                status="Replay unavailable for the last transmission";
         });
     }
     private boolean soundAllowed() {
@@ -459,54 +534,132 @@ public final class PttService extends Service {
         JSONObject floor=row.optJSONObject("floor");
         if(floor==null) return;
         rxChannel=row.optString("channelId"); rxLabel=row.optString("name"); rxLease=lease;rxStarted=floor.optString("startedAt");
+        rxEpisode=row.optString("joinedAt");
         rxUntil=now()+Math.max(0,remaining(floor));
         final long deadline=rxUntil;
+        if (relay()) { startRelayReceiver(lease,rxChannel,deadline,expiresAt(floor)); return; }
         receiver=new PttAudioEngine(this,erp,epoch,rxChannel,lease,false,() -> identity() && now()<deadline,
             new PttAudioEngine.Listener() {
                 public void connected() { if (lease.equals(rxLease)) status="Receiving · "+rxLabel; }
-                public void failed() { if (lease.equals(rxLease)) {
-                    boolean retry=!receiver.receivedSamples && liveControls() && state.available();
-                    PttIncoming.Item item=new PttIncoming.Item(lease,rxChannel,rxLabel,floor.optString("startedAt"),true);
-                    closeReceive(false);
-                    if(retry)playDelayed(item);else status="Incoming audio unavailable";
-                } }
+                public void failed() { if (lease.equals(rxLease)) receiveFailed(); }
                 public void samples(int rate,int channels,int format,byte[] data) {}
             });
         io.execute(receiver::negotiate);
     }
-    private void closeReceive(boolean endedNormally) {
-        if (receiver==null) return;
-        boolean delivered=endedNormally && receiver.receivedSamples && identity();
-        receiver.close(); receiver=null;
+    private void startRelayReceiver(String lease, String channel, long floorDeadline, long floorWall) {
+        long generation = ++relayReceiveGeneration;
+        BooleanSupplier current = () -> generation==relayReceiveGeneration && relayAuthority()
+            && now()<floorDeadline && System.currentTimeMillis()<floorWall && soundAllowed();
+        io.execute(() -> {
+            try {
+                JSONObject data = call(erp,"relay.listen",object("epoch",epoch,"channelId",channel,"leaseId",lease),current);
+                if (!data.optBoolean("granted") && "ended".equals(data.optString("reason"))) {
+                    main.post(() -> { if (generation==relayReceiveGeneration) finishRelayReceive(); });
+                    return;
+                }
+                PttRelayAudioEngine.Grant grant = PttRelayAudioEngine.Grant.parse(data,lease,floorDeadline,floorWall,false);
+                main.post(() -> {
+                    if (!current.getAsBoolean()) return;
+                    rxUntil=grant.deadline;
+                    relayReceiver = new PttRelayAudioEngine(erp,false,grant,current,main,io,
+                        () -> { if (current.getAsBoolean()) status="Receiving · "+rxLabel; },
+                        () -> { if (generation==relayReceiveGeneration) relayReceiveFailed(); },
+                        () -> { if (generation==relayReceiveGeneration) finishRelayReceive(); });
+                    io.execute(relayReceiver::run);
+                });
+            } catch (Exception denied) {
+                main.post(() -> { if (generation==relayReceiveGeneration && identity()) relayReceiveFailed(); });
+            }
+        });
+    }
+    private boolean heard() {
+        return receiver!=null && receiver.receivedSamples || relayReceiver!=null && relayReceiver.receivedSamples();
+    }
+    private void receiveFailed() {
+        boolean retry=!heard() && liveControls() && state.available() && soundAllowed();
+        PttIncoming.Item item=new PttIncoming.Item(rxLease,rxChannel,rxLabel,rxStarted,true);
+        closeReceive(false);
+        if(retry)playDelayed(item);else status="Incoming audio unavailable";
+    }
+    private boolean relayEpisodeAdmitted(JSONObject row, String episode) {
+        return row != null && !episode.isEmpty() && episode.equals(row.optString("joinedAt"))
+            && "live".equals(row.optString("admission"));
+    }
+    private void finishRelayReceive() {
+        boolean admitted=relayEpisodeAdmitted(channels.get(rxChannel),rxEpisode) && relayAuthority()
+            && state.available() && !routes.interrupted() && soundAllowed();
+        PttIncoming.Item saved=new PttIncoming.Item(rxLease,rxChannel,rxLabel,rxStarted,true);
+        boolean played=closeReceive(admitted);
+        if (replayAfterRelay(played,admitted)) playDelayed(saved);
+    }
+    static boolean replayAfterRelay(boolean heard, boolean authorized) {
+        return !heard && authorized;
+    }
+    private void relayReceiveFailed() {
+        closeReceive(false);
+        status="Incoming audio unavailable";
+    }
+    private boolean closeReceive(boolean endedNormally) {
+        if (!receiving()) return false;
+        relayReceiveGeneration++;
+        if (relayReceiver!=null) relayReceiver.close();
+        boolean played=heard();
+        if (receiver!=null) receiver.close();
+        receiver=null; relayReceiver=null;
         String lease=rxLease,channel=rxChannel;
-        rxLease=""; rxChannel=""; rxLabel="";
-        if (delivered) PttHistory.received(this,erp,account,epoch,channel,lease,this::sameLogin);
+        rxLease=""; rxChannel=""; rxLabel=""; rxEpisode="";
+        if (endedNormally && played && identity()) PttHistory.received(this,erp,account,epoch,channel,lease,this::sameLogin);
         if (status.startsWith("Receiving")) status="";
+        return played;
     }
     private void interruptIncoming() {
-        playbackGeneration++; delayed=null; waitingForAudio=null; incoming.interrupt(); closeReceive(false);
+        playbackGeneration++; delayed=null; delayedEpisode=""; waitingForAudio=null; incoming.interrupt(); closeReceive(false);
         if(status.startsWith("Delayed transmission"))status="";
     }
     private void playDelayed(PttIncoming.Item item) {
+        if (relay()) {
+            JSONObject row=channels.get(item.channel);
+            String episode=row==null?"":row.optString("joinedAt");
+            if (!relayEpisodeAdmitted(row,episode)) return;
+            delayedEpisode=episode;
+        }
         delayed=item;
         long generation=++playbackGeneration;
         status="Delayed transmission · "+item.name+(item.started.isEmpty()?"":" · "+item.started);
         PttHistory.playQueued(this,erp,account,epoch,item.channel,item.lease,
-            ()->playbackGeneration==generation && identity() && online(),()->main.post(()->{
-                if(playbackGeneration==generation){delayed=null;status="";}
+            ()->playbackGeneration==generation && identity() && online()
+                && (!relay() || relayAuthority() && soundAllowed()),()->main.post(()->{
+                if(playbackGeneration==generation){delayed=null;delayedEpisode="";status="";}
             }));
+    }
+    String otherSpeaker() {
+        if (!state.fresh(now())) return "";
+        JSONObject row=channels.get(state.selected);
+        JSONObject floor=row==null?null:row.optJSONObject("floor");
+        if (floor==null) return "";
+        String speaker=ErpApi.str(floor,"speakerProfileId");
+        return PttRadioRules.occupied(profile,speaker,remaining(floor)) ? speaker : "";
+    }
+    String radioStatus(String speaker) {
+        String detail = !online() ? "Offline · Talk unavailable" : state.paused ? "Audio paused" :
+            !"available".equals(state.availability) ? ("busy".equals(state.availability) ? "Busy" : "Off-duty") :
+            remotePaused ? "Audio paused" : selectedArchived ? "Archived" :
+            !state.fresh(now()) ? "Checking connection…" :
+            "waiting".equals(state.admission) ? "Channel full · waiting" :
+            !soundAllowed() ? "Incoming audio silenced by phone" :
+            !speaker.isEmpty() ? speaker+" is speaking" :
+            !otherSpeaker().isEmpty() ? "Channel busy" :
+            !status.isEmpty() ? status :
+            "live".equals(state.admission) ? "Listening" : "Disconnected";
+        if (state.hold!=null && state.hold.connected) detail="Transmitting · "+Math.max(0,(state.hold.deadline-now()+999)/1000)+" s";
+        if(state.hold!=null && !state.hold.connected)detail="Connecting microphone…";
+        return detail+(!microphone?" · Listen only":!accepted?" · Accept terms to talk":"");
     }
     String display() {
         String selected = state.name.isEmpty() ? "Select a Talk destination" : "Talk to "+state.name;
-        String detail = !online() ? "Offline · Talk unavailable" : state.paused ? "Audio paused" :
-            !"available".equals(state.availability) ? ("busy".equals(state.availability) ? "Busy" : "Off-duty") :
-            !status.isEmpty() ? status : selectedArchived ? "Archived" : "waiting".equals(state.admission) ? "Channel full · waiting" :
-            !soundAllowed() ? "Incoming audio silenced by phone" :
-            "live".equals(state.admission) ? "Connected" : "Disconnected";
-        if (state.hold!=null && state.hold.connected) detail="Transmitting · "+Math.max(0,(state.hold.deadline-now()+999)/1000)+" s";
-        return selected+"\n"+detail+(!microphone?" · Listen only":!accepted?" · Accept terms to talk":"");
+        return selected+"\n"+radioStatus("");
     }
     boolean canTalk() { return identity() && microphone && accepted && !mutating && !selectedArchived && !remotePaused && delayed==null && !routes.interrupted()
-        && state.canPress(online(),unlocked(),now()); }
+        && state.canPress(online(),unlocked(),now()) && otherSpeaker().isEmpty() && !(receiving() && rxChannel.equals(state.selected)); }
     void setOverlay(boolean enabled) { prefs(this).edit().putBoolean("overlay",enabled).apply(); overlay.update(); }
 }

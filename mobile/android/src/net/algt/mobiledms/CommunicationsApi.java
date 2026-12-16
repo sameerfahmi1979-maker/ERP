@@ -47,7 +47,8 @@ final class CommunicationsApi {
     }
     void upload(String upload, String mime, File file) throws Exception {
         if (!ChatRules.uuid(upload) || file.length() < 1 || file.length() > ChatRules.FILE_LIMIT) throw new IOException("Invalid upload.");
-        HttpsURLConnection conn = erp.communicationsConnection("/uploads/" + upload, "POST", current);
+        ErpApi.ProtectedConnection request = erp.communicationsConnection("/uploads/" + upload, "POST", current);
+        HttpsURLConnection conn = request.connection;
         try {
             conn.setDoOutput(true);
             conn.setFixedLengthStreamingMode(file.length());
@@ -55,11 +56,12 @@ final class CommunicationsApi {
             try (InputStream in = new FileInputStream(file); OutputStream out = conn.getOutputStream()) {
                 if (ChatRules.copy(in, out, file.length(), current) != file.length()) throw new IOException("The attachment changed.");
             }
-            status(conn);
+            status(request);
         } finally { conn.disconnect(); }
     }
     void download(String path, JSONObject body, File target, long max, long expected) throws Exception {
-        HttpsURLConnection conn = erp.communicationsConnection(path, body == null ? "GET" : "POST", current);
+        ErpApi.ProtectedConnection request = erp.communicationsConnection(path, body == null ? "GET" : "POST", current);
+        HttpsURLConnection conn = request.connection;
         boolean done = false;
         try {
             if (body != null) {
@@ -69,7 +71,7 @@ final class CommunicationsApi {
                 conn.setRequestProperty("Content-Type", "application/json");
                 try (OutputStream out = conn.getOutputStream()) { ChatRules.check(current); out.write(data); }
             }
-            status(conn);
+            status(request);
             if ("/export".equals(path) && !"application/zip".equalsIgnoreCase(String.valueOf(conn.getContentType()).split(";")[0].trim()))
                 throw new IOException("The ERP did not return a ZIP export.");
             long advertised = conn.getContentLengthLong();
@@ -85,10 +87,10 @@ final class CommunicationsApi {
             done = true;
         } finally { conn.disconnect(); if (!done) target.delete(); }
     }
-    private void status(HttpsURLConnection conn) throws Exception {
+    private void status(ErpApi.ProtectedConnection request) throws Exception {
         ChatRules.check(current);
-        int status = conn.getResponseCode();
-        if (status < 200 || status >= 300) throw new ErpApi.Rejected("ERP file service returned HTTP " + status + ".",status,null);
+        int status = request.connection.getResponseCode();
+        if (status < 200 || status >= 300) throw request.failure(status, "ERP file service returned HTTP " + status + ".");
         ChatRules.check(current);
     }
 }

@@ -5,6 +5,7 @@ import { useLoad, useTask } from "./hooks";
 import { Issue } from "./controls";
 import { Safety } from "./safety";
 import { Budget } from "./budget";
+import { RadioAdministration } from "./radio-administration";
 import { Alerts } from "./alerts";
 import {
   rememberMessagingSession,
@@ -272,6 +273,7 @@ export function Messages({
           {tab === "settings" ? (
             <>
               <Safety policy={policy.data} refresh={policy.refresh} global={actor.data.isGlobalSystemAdmin} />
+              {policy.data?.accepted && <RadioAdministration profile={actor.data} />}
               <Budget />
               <Issue text={offlineIssue} />
               <button

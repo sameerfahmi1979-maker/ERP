@@ -4,9 +4,9 @@ import { z } from "zod";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { CommunicationActor } from "./access";
 import { decimal, filename, id, MAX_CHAT_FILE_BYTES, type HistoryMode } from "./contracts";
-import { admitOperation, boundedBytes, communicationJson, CommunicationHttpError, privateHeaders, rpcFailure, userRpc } from "./http";
+import { admitOperation, communicationJson, CommunicationHttpError, privateHeaders, rpcFailure, userRpc } from "./http";
 import { verifiedMediaType } from "./media-format";
-import { boundedChatStorage } from "./media-storage";
+import { boundedChatStorage, boundedMediaBytes, remainingMediaTime } from "./media-storage";
 
 const binding = z.object({
   bucket: z.literal("erp-chat-media"), path: id, filename, mime: z.string().max(150),
@@ -21,13 +21,13 @@ const attachmentBinding = binding.extend({
 type BoundFile = z.infer<typeof binding>;
 export type ChatAttachmentBinding = z.infer<typeof attachmentBinding>;
 
-async function readOriginal(plan: BoundFile) {
-  const reader = createAdminClient().storage.from(plan.bucket).download(plan.path, {}, {
-    signal: AbortSignal.timeout(60000), cache: "no-store",
-  }).asStream();
-  const { data, error } = await reader;
+async function readOriginal(plan: BoundFile, expiresAt: number) {
+  const deadline = Math.min(expiresAt, Date.now() + 60000);
+  remainingMediaTime(deadline);
+  const storage = boundedChatStorage(deadline);
+  const { data, error } = await storage.from(plan.bucket).download(plan.path, {}, { cache: "no-store" }).asStream();
   if (error || !data) throw new CommunicationHttpError("temporarily_unavailable");
-  const bytes = await boundedBytes(data, plan.byteLength);
+  const bytes = await boundedMediaBytes(data, plan.byteLength, deadline);
   if (bytes.length !== plan.byteLength) throw new CommunicationHttpError("conflict");
   return bytes;
 }
@@ -49,21 +49,24 @@ export async function receiveUpload(request: Request, uploadId: string, actor: C
   const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   if (contentType !== plan.mime && contentType!=="application/octet-stream") throw new CommunicationHttpError("invalid_request");
   const permit = await admitOperation(actor, "media_upload", undefined, true);
-  const bytes = await boundedBytes(request.body, plan.byteLength, 120000);
+  let deadline = Math.min(permit.expiresAt.getTime(), Date.now() + 120000);
+  const bytes = await boundedMediaBytes(request.body, plan.byteLength, deadline);
   if (bytes.length!==plan.byteLength) throw new CommunicationHttpError("invalid_request");
   const mime = verifiedMediaType(bytes, plan.filename, plan.mime);
   const sha = digest(bytes);
   const fresh = await readBinding();
-  if (fresh.filename!==plan.filename || fresh.mime!==plan.mime || fresh.byteLength!==plan.byteLength ||
-      permit.expiresAt.getTime()<=Date.now()) throw new CommunicationHttpError("conflict");
+  if (fresh.filename!==plan.filename || fresh.mime!==plan.mime || fresh.byteLength!==plan.byteLength)
+    throw new CommunicationHttpError("conflict");
+  remainingMediaTime(deadline);
   const admin = createAdminClient();
   const principal={p_upload:uploadId,p_actor:actor.profileId,p_session:actor.authSessionId};
-  let opened=false, preserveCompetingOriginal=false;
+  let opened=false, writeAttempted=false, preserveCompetingOriginal=false;
   try {
     if (fresh.state==="reserved") {
       const stagePermit=await admitOperation(actor,"media_upload",undefined,true,{op:"chat.stageOpen",args:{
         uploadId,actorId:actor.profileId,sessionId:actor.authSessionId,
       }});
+      remainingMediaTime(deadline);
       const openedResult=await admin.rpc("erp_chat_stage_open",{...principal,p_permit:stagePermit.permitId});
       if (openedResult.error) rpcFailure(openedResult.error);
       const stage=z.object({uploadId:id,bucket:z.literal("erp-chat-media"),path:id,
@@ -71,10 +74,11 @@ export async function receiveUpload(request: Request, uploadId: string, actor: C
       if (stage.uploadId!==uploadId || stage.path!==uploadId) throw new CommunicationHttpError("conflict");
       if (stage.state==="reserved") {
         opened=true;
-        const until=Math.min(Date.parse(stage.stageExpiresAt ?? ""),stagePermit.expiresAt.getTime(),permit.expiresAt.getTime(),Date.now()+120000);
-        if (!Number.isFinite(until) || until<=Date.now()) throw new CommunicationHttpError("temporarily_unavailable");
+        deadline=Math.min(deadline,Date.parse(stage.stageExpiresAt ?? ""),stagePermit.expiresAt.getTime());
         // SQL has already bound this exact immutable object to funded cleanup. Creation is always insert-only.
-        const storage=boundedChatStorage(AbortSignal.timeout(Math.max(1,until-Date.now())));
+        remainingMediaTime(deadline);
+        const storage=boundedChatStorage(deadline);
+        writeAttempted=true;
         try {
           const stored=await storage.from(stage.bucket).upload(stage.path,bytes,{contentType:mime,upsert:false,cacheControl:"0"});
           if (!stored.error && stored.data?.path!==stage.path) throw new CommunicationHttpError("temporarily_unavailable");
@@ -83,17 +87,19 @@ export async function receiveUpload(request: Request, uploadId: string, actor: C
         }
       }
     }
-    const original=await readOriginal(plan);
+    const original=await readOriginal(plan,deadline);
     if (digest(original)!==sha) {
       preserveCompetingOriginal=true;
       throw new CommunicationHttpError("conflict");
     }
+    remainingMediaTime(deadline);
     const current=await readBinding();
-    if (permit.expiresAt.getTime()<=Date.now()) throw new CommunicationHttpError("temporarily_unavailable");
+    remainingMediaTime(deadline);
     if (current.state!=="reserved") return communicationJson({uploadId,state:current.state});
     const finalPermit=await admitOperation(actor,"media_upload",undefined,true,{op:"chat.uploadVerified",args:{
       uploadId,actorId:actor.profileId,sessionId:actor.authSessionId,byteLength:original.length,mime,sha256:sha,
     }});
+    remainingMediaTime(deadline);
     try {
       const result=await admin.rpc("erp_chat_upload_verified",{
         ...principal,p_permit:finalPermit.permitId,p_size:original.length,p_mime:mime,p_sha256:sha,
@@ -109,7 +115,9 @@ export async function receiveUpload(request: Request, uploadId: string, actor: C
     }
   } catch (error) {
     // No request ever directly deletes the original. If the hint is lost, the durable expiry still applies.
-    if (opened && !preserveCompetingOriginal) {
+    // A write that may have committed at cutoff is recoverable by a newly funded retry until stage expiry.
+    const recoverableWrite = writeAttempted && deadline <= Date.now();
+    if (opened && !preserveCompetingOriginal && !recoverableWrite) {
       try { await admin.rpc("erp_chat_stage_abort",principal); } catch { /* Expiry recovers the lost hint. */ }
     }
     throw error;
@@ -124,14 +132,18 @@ export async function authorizedAttachment(attachmentId: string, mode: HistoryMo
   if (bound.id!==attachmentId) throw new CommunicationHttpError("unavailable");
   return bound;
 }
-export async function readAttachment(attachmentId: string, mode: HistoryMode, actor: CommunicationActor) {
+export async function readAttachment(attachmentId: string, mode: HistoryMode, actor: CommunicationActor, exportExpiresAt?: number) {
+  if (exportExpiresAt !== undefined) remainingMediaTime(exportExpiresAt);
   const before = await authorizedAttachment(attachmentId,mode,actor);
+  if (exportExpiresAt !== undefined) remainingMediaTime(exportExpiresAt);
   const permit = await admitOperation(actor,"media_download");
-  const bytes = await readOriginal(before);
+  const expiresAt = Math.min(permit.expiresAt.getTime(), exportExpiresAt ?? Infinity);
+  const bytes = await readOriginal(before,expiresAt);
   if (digest(bytes)!==before.sha256) throw new CommunicationHttpError("conflict");
+  remainingMediaTime(expiresAt);
   const after = await authorizedAttachment(attachmentId,mode,actor);
   if (JSON.stringify(before)!==JSON.stringify(after)) throw new CommunicationHttpError("conflict");
-  if (permit.expiresAt.getTime()<=Date.now()) throw new CommunicationHttpError("temporarily_unavailable");
+  remainingMediaTime(expiresAt);
   return { plan: after, bytes };
 }
 

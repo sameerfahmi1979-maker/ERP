@@ -248,9 +248,13 @@ export function Safety({
   return (
     <div className="chat-settings">
       <h2>Privacy and safety</h2>
-      <a href="/communications-disclosure.html" target="_blank" rel="noreferrer">
-        Privacy disclosure
-      </a>
+      {policy?.privacyDisclosureStatus === "pending" ? (
+        <p>Privacy disclosure is pending.</p>
+      ) : (
+        <a href="/communications-disclosure.html" target="_blank" rel="noreferrer">
+          Privacy disclosure
+        </a>
+      )}
       <h3>Communication terms</h3>
       {policy?.currentVersion ? (
         <>

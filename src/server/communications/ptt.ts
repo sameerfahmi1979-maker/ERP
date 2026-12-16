@@ -6,7 +6,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import type { CommunicationActor } from './access';
 import { authorizeCommunicationCleanup, confirmCommunicationCleanup, reserveCommunicationBudget } from './budget';
 import { CommunicationHttpError, rpcFailure, userRpc } from './http';
-import { communicationFeatureEnabled } from './providers/config';
+import { communicationFeatureEnabled, manualCommunicationModeEnabled, pttRelayModeSelected } from './providers/config';
 import type { SignedWorkerBoot } from './worker-boot-ticket';
 import { pttCleanupBudget } from './ptt-worker-transport';
 import { CloudflarePtt, planShape, providerConfig, signalArgs } from './ptt-provider';
@@ -16,16 +16,38 @@ const runtime = globalThis as typeof globalThis & { __erpPttStarted?:boolean; __
 const unavailable = () => new CommunicationHttpError('temporarily_unavailable');
 const maxCycleMs = 30_000;
 const utc = z.iso.datetime({offset:true});
-type WorkerPlan = { worker:string; boot:string; until:number; maxPolls:number };
+const recordingEvidence = /^sha256:[0-9a-f]{64}\/ptt-recording-only$/;
+type WorkerPlan = { worker:string; boot:string; until:number; maxPolls:number; registerBy?:number; monotonicUntil?:number; recordingDeployment?:string };
 type TickResult = { until:number; healthy:boolean };
 
-type WorkerLaunch=Pick<SignedWorkerBoot,'kind'|'worker'|'boot'|'until'|'maxPolls'|'registerBy'>;
+type WorkerLaunch=Pick<SignedWorkerBoot,'kind'|'worker'|'boot'|'until'|'maxPolls'|'registerBy'>
+  & Partial<Pick<SignedWorkerBoot,'deploymentId'|'evidenceId'>>;
 export function pttWorkerSchedule(grant:WorkerLaunch,env: Readonly<Record<string,string|undefined>>=process.env,now=Date.now()):WorkerPlan|null {
-  if (grant.kind!=='ptt' || env.ERP_COMM_PTT_CLEANUP_ENABLED!=='true' || grant.worker!==env.ERP_COMM_PTT_WORKER_ID
+  if (manualCommunicationModeEnabled(env) || grant.kind!=='ptt' || env.ERP_COMM_PTT_CLEANUP_ENABLED!=='true' || grant.worker!==env.ERP_COMM_PTT_WORKER_ID
     || !z.uuid().safeParse(grant.worker).success || !z.uuid().safeParse(grant.boot).success
     || !Number.isSafeInteger(grant.maxPolls) || grant.maxPolls<1 || !Number.isSafeInteger(grant.until)
     || !Number.isSafeInteger(grant.registerBy) || grant.registerBy<=now || grant.until<=now+maxCycleMs) return null;
-  return {worker:grant.worker,boot:grant.boot,until:grant.until,maxPolls:grant.maxPolls};
+  const marked=recordingEvidence.test(grant.evidenceId ?? '');
+  const recording=env.ERP_COMM_PTT_RECORDING_CLEANUP_ONLY==='true';
+  if (marked!==recording || recording!==(env.ERP_COMM_PTT_RELAY_ENABLED==='true')) return null;
+  if (recording && (!z.uuid().safeParse(grant.deploymentId).success || grant.deploymentId!==env.RAILWAY_DEPLOYMENT_ID)) return null;
+  return {worker:grant.worker,boot:grant.boot,until:grant.until,maxPolls:grant.maxPolls,registerBy:grant.registerBy,
+    monotonicUntil:performance.now()+grant.until-now,...(recording?{recordingDeployment:grant.deploymentId}:{})};
+}
+
+function workerBinding(plan:WorkerPlan) {
+  const recording=process.env.ERP_COMM_PTT_RECORDING_CLEANUP_ONLY==='true';
+  if (recording!==Boolean(plan.recordingDeployment) || recording!==pttRelayModeSelected()) throw unavailable();
+  if (!recording) return {};
+  if (plan.recordingDeployment!==process.env.RAILWAY_DEPLOYMENT_ID) throw unavailable();
+  return {recordingOnly:true,deploymentId:plan.recordingDeployment};
+}
+
+/** Preserve the earliest wall-clock or elapsed-time cutoff across awaited transport. */
+function workerClock(plan:WorkerPlan) {
+  const wall=Date.now(), monotonic=performance.now();
+  return (until=plan.until)=>Math.floor(Math.min(until-Date.now(),
+    monotonic+until-wall-performance.now(),(plan.monotonicUntil??Infinity)-performance.now()));
 }
 
 async function providerRpc(cmd: string, data: Record<string, unknown>, signal?:AbortSignal) {
@@ -56,50 +78,69 @@ async function retireTrack(item:z.infer<typeof cleanupJob>, signal:AbortSignal) 
 export async function cleanupPtt(plan:WorkerPlan):Promise<TickResult> {
   runtime.__erpPttTickAt=undefined;
   const started=Date.now();
-  if (plan.until<=started+maxCycleMs) throw unavailable();
-  const config=providerConfig();
+  const timeLeft=workerClock(plan);
+  if (timeLeft()<=maxCycleMs) throw unavailable();
+  const binding=workerBinding(plan);
+  const recording=Boolean(plan.recordingDeployment);
+  const config=recording ? null : providerConfig();
   const poll=randomUUID();
-  const identity={worker:plan.worker,boot:plan.boot,poll};
-  const response=await providerRpc('tick',{...identity,enabled:!!config && communicationFeatureEnabled('ptt_live'),appId:config?.appId},AbortSignal.timeout(4000));
+  const identity={worker:plan.worker,boot:plan.boot,poll,...binding};
+  const response=await providerRpc('tick',recording ? identity : {...identity,
+    enabled:!!config && communicationFeatureEnabled('ptt_live'),appId:config?.appId},AbortSignal.timeout(4000));
   const busy=z.object({busy:z.literal(true),coveredUntil:utc}).safeParse(response);
   if (busy.success) return {until:Math.min(plan.until,Date.parse(busy.data.coveredUntil)),healthy:false};
   const claim=z.object({coveredUntil:utc,poll:z.literal(poll),job:cleanupJob.nullable()}).parse(response);
+  if (recording && claim.job) throw unavailable();
   const until=Math.min(plan.until,Date.parse(claim.coveredUntil));
   const deadline=Math.min(until,started+maxCycleMs);
-  const remaining=deadline-Date.now()-2000;
+  const remaining=timeLeft(deadline)-2000;
   if (remaining<=0) throw unavailable();
   const signal=AbortSignal.timeout(remaining);
+  const assertStorageTime=()=>{
+    signal.throwIfAborted();
+    if (timeLeft(deadline)<=2000) throw unavailable();
+  };
   const outcomes=await Promise.allSettled([
-    claim.job ? retireTrack(claim.job,signal):Promise.resolve(),
-    import('./ptt-recordings').then(({cleanupPttRecordings})=>cleanupPttRecordings(poll,signal)),
+    !recording && claim.job ? retireTrack(claim.job,signal):Promise.resolve(),
+    import('./ptt-recordings').then(({cleanupPttRecordings})=>cleanupPttRecordings(poll,signal,recording ? assertStorageTime : undefined)),
   ]);
-  const healthy=outcomes.every(result=>result.status==='fulfilled') && !signal.aborted;
-  if (deadline<=Date.now()) throw unavailable();
-  const finished=await providerRpc('finishTick',{...identity,healthy},AbortSignal.timeout(Math.max(1,Math.min(2000,deadline-Date.now()))));
+  const healthy=outcomes.every(result=>result.status==='fulfilled') && !signal.aborted && timeLeft(deadline)>2000;
+  const ackTime=Math.min(2000,timeLeft(deadline));
+  if (ackTime<=0) throw unavailable();
+  const finished=await providerRpc('finishTick',{...identity,healthy},AbortSignal.timeout(ackTime));
   const receipt=z.object({ok:z.literal(true),healthy:z.boolean()}).parse(finished);
-  if (deadline<=Date.now()) throw unavailable();
+  if (timeLeft(deadline)<=0) throw unavailable();
   const ready=healthy && receipt.healthy;
-  if (ready) runtime.__erpPttTickAt=Date.now();
+  if (ready && !recording) runtime.__erpPttTickAt=Date.now();
   return {until,healthy:ready};
 }
 
 type StartWindow={coveredUntil:string;cadenceSeconds:number};
+async function startPttWorker(plan:WorkerPlan) {
+  const timeLeft=workerClock(plan);
+  const startTime=Math.min(4000,timeLeft()-maxCycleMs,plan.registerBy===undefined?Infinity:timeLeft(plan.registerBy));
+  if (startTime<=0) throw unavailable();
+  return z.object({coveredUntil:utc,cadenceSeconds:z.number().int().min(1).max(plan.recordingDeployment?5:3600)}).parse(await providerRpc('startWorker',{
+    worker:plan.worker,boot:plan.boot,until:new Date(plan.until).toISOString(),maxPolls:plan.maxPolls,...workerBinding(plan),
+  },AbortSignal.timeout(startTime)));
+}
+
 export async function runPttWorker(plan:WorkerPlan,start:(plan:WorkerPlan)=>Promise<StartWindow>,tick:(plan:WorkerPlan)=>Promise<TickResult>) {
   let remaining=plan.maxPolls;
-  const startTime=Date.now();
-  if (remaining<1 || plan.until<=startTime+maxCycleMs) return;
+  const timeLeft=workerClock(plan);
+  if (remaining<1 || timeLeft()<=maxCycleMs) return;
   let window:StartWindow;
   try { window=await start(plan); } catch {return;}
   let cutoff=Math.min(plan.until,Date.parse(window.coveredUntil));
   const cadence=window.cadenceSeconds*1000;
-  if (!Number.isFinite(cutoff) || !Number.isInteger(cadence) || cadence<1000 || cadence>3600000) return;
+  if (!Number.isFinite(cutoff) || !Number.isInteger(cadence) || cadence<1000 || cadence>(plan.recordingDeployment?5000:3600000)) return;
   const run=async()=>{
-    if (remaining<=0 || Date.now()+maxCycleMs>=cutoff) return;
+    if (remaining<=0 || timeLeft(cutoff)<=maxCycleMs) return;
     remaining--;
     try {
-      const paid=await tick({...plan,until:cutoff});
+      const paid=await tick({...plan,until:cutoff,monotonicUntil:performance.now()+timeLeft(cutoff)});
       cutoff=Math.min(cutoff,paid.until);
-      if (remaining>0 && Date.now()+cadence+maxCycleMs<cutoff) setTimeout(()=>void run(),cadence).unref();
+      if ((!plan.recordingDeployment || paid.healthy) && remaining>0 && timeLeft(cutoff)>cadence+maxCycleMs) setTimeout(()=>void run(),cadence).unref();
     } catch { runtime.__erpPttTickAt=undefined; }
   };
   await run();
@@ -111,10 +152,9 @@ export async function launchPttWorker(grant:WorkerLaunch):Promise<boolean> {
   if (!plan || runtime.__erpPttStarted) return false;
   runtime.__erpPttStarted=true;
   try {
-    const window=z.object({coveredUntil:utc,cadenceSeconds:z.number().int().min(1).max(3600)}).parse(await providerRpc('startWorker',{
-      worker:plan.worker,boot:plan.boot,until:new Date(plan.until).toISOString(),maxPolls:plan.maxPolls,
-    },AbortSignal.timeout(4000)));
-    if (Date.parse(window.coveredUntil)<=Date.now()+maxCycleMs) return false;
+    const timeLeft=workerClock(plan);
+    const window=await startPttWorker(plan);
+    if (timeLeft(Date.parse(window.coveredUntil))<=maxCycleMs) return false;
     void runPttWorker(plan,async()=>window,cleanupPtt);
     return true;
   } catch { return false; }
@@ -126,27 +166,37 @@ export async function runSupervisedPttWorker(grant:WorkerLaunch,deps:{
 }={}):Promise<void> {
   const plan=pttWorkerSchedule(grant);
   if (!plan) return;
+  const timeLeft=workerClock(plan);
   try {
-    const start=deps.start??(async()=>z.object({coveredUntil:utc,cadenceSeconds:z.number().int().min(1).max(3600)}).parse(await providerRpc('startWorker',{
-      worker:plan.worker,boot:plan.boot,until:new Date(plan.until).toISOString(),maxPolls:plan.maxPolls,
-    },AbortSignal.timeout(4000))));
+    const start=deps.start??startPttWorker;
     const window=await start(plan);
-    if (!Number.isFinite(Date.parse(window.coveredUntil)) || !Number.isInteger(window.cadenceSeconds) || window.cadenceSeconds<1 || window.cadenceSeconds>3600) return;
+    if (!Number.isFinite(Date.parse(window.coveredUntil)) || !Number.isInteger(window.cadenceSeconds) || window.cadenceSeconds<1
+      || window.cadenceSeconds>(plan.recordingDeployment?5:3600)) return;
     let cutoff=Math.min(plan.until,Date.parse(window.coveredUntil));
     const cadence=window.cadenceSeconds*1000;
-    for (let remaining=plan.maxPolls; remaining>0 && Date.now()+maxCycleMs<cutoff; remaining--) {
-      const result=await (deps.tick??cleanupPtt)({...plan,until:cutoff});
+    for (let remaining=plan.maxPolls; remaining>0 && timeLeft(cutoff)>maxCycleMs; remaining--) {
+      const result=await (deps.tick??cleanupPtt)({...plan,until:cutoff,monotonicUntil:performance.now()+timeLeft(cutoff)});
       cutoff=Math.min(cutoff,result.until);
-      if (!result.healthy || remaining===1 || Date.now()+cadence+maxCycleMs>=cutoff) return;
+      if (!result.healthy || remaining===1 || timeLeft(cutoff)<=cadence+maxCycleMs) return;
       await (deps.wait??(ms=>supervisedDelay(ms,undefined,{ref:false})))(cadence);
     }
   } finally {runtime.__erpPttTickAt=undefined;}
 }
 
-function liveConfig() {
+function readyCloudConfig() {
+  if (manualCommunicationModeEnabled()) return undefined;
   const config = providerConfig();
-  if (!config || !communicationFeatureEnabled('ptt_live') || !runtime.__erpPttTickAt || Date.now() - runtime.__erpPttTickAt > 8000) throw unavailable();
-  return config;
+  return config && communicationFeatureEnabled('ptt_live') && runtime.__erpPttTickAt
+    && Date.now() - runtime.__erpPttTickAt <= 8000 ? config : undefined;
+}
+
+export async function configuredPttTransport() {
+  if (!communicationFeatureEnabled('ptt_live')) return undefined;
+  if (pttRelayModeSelected()) {
+    const {pttRelayCapability}=await import('./ptt-relay');
+    return pttRelayCapability();
+  }
+  return readyCloudConfig() ? 'cloudflare_sfu' : undefined;
 }
 
 type PttCommand = { op: string; args: Record<string, unknown> };
@@ -157,6 +207,19 @@ const realtimeCommands = new Set([
   'ptt.manage', 'ptt.reopenReview', 'ptt.scopeReconcile', 'ptt.leave',
 ]);
 const liveCommands = new Set(['ptt.join', 'ptt.press', 'ptt.status']);
+const floorReply = z.looseObject({ floor:z.looseObject({ leaseId:z.uuid(), mediaReady:z.boolean() }).nullish() });
+const monitorReply = z.looseObject({ items:z.array(floorReply) });
+
+async function relayReadiness(result:unknown, monitor:boolean) {
+  const {pttRelayMediaReady}=await import('./ptt-relay');
+  const confirm = (row:z.infer<typeof floorReply>) => row.floor?.mediaReady && !pttRelayMediaReady(row.floor.leaseId)
+    ? {...row, floor:{...row.floor, mediaReady:false}} : row;
+  if (monitor) {
+    const page=monitorReply.parse(result);
+    return {...page, items:page.items.map(confirm)};
+  }
+  return confirm(floorReply.parse(result));
+}
 
 async function budgetFor(actor: CommunicationActor, command: PttCommand, feature: 'ptt_live' | 'realtime') {
   const operation = `ptt:${command.op}:${randomUUID()}`;
@@ -172,34 +235,42 @@ async function budgetFor(actor: CommunicationActor, command: PttCommand, feature
 }
 
 export async function dispatchPtt(command: PttCommand, actor: CommunicationActor): Promise<unknown> {
+  const relay = pttRelayModeSelected();
   if (command.op !== 'ptt.signal') {
     if (['ptt.capabilities', 'ptt.state', 'ptt.stop', 'ptt.release', 'ptt.disconnect'].includes(command.op)
       || (command.op === 'ptt.pause' && command.args.paused === true)) {
       return userRpc('erp_ptt_v1', { p_request: command });
     }
     if (!realtimeCommands.has(command.op) && !liveCommands.has(command.op)) throw new CommunicationHttpError('invalid_request');
-    if (command.op === 'ptt.monitor' && providerConfig() && communicationFeatureEnabled('ptt_live')
-      && runtime.__erpPttTickAt && Date.now() - runtime.__erpPttTickAt <= 8000) {
-      const live = { op: 'ptt.monitorLive', args: command.args };
-      const guard = await budgetFor(actor, live, 'ptt_live');
-      if (guard) {
-        try { return await userRpc('erp_ptt_v1', { p_request: live, p_permit: guard.permit }); }
-        catch (error) {
-          // The live database switch or its original approval may have changed since reservation.
-          if (!(error instanceof CommunicationHttpError) || error.status !== 503) throw error;
+    if (relay && command.op === 'ptt.press') throw unavailable();
+    if (command.op === 'ptt.monitor') {
+      if (await configuredPttTransport()) {
+        const live = { op: 'ptt.monitorLive', args: command.args };
+        const guard = await budgetFor(actor, live, 'ptt_live');
+        if (guard) {
+          try {
+            const result=await userRpc('erp_ptt_v1', { p_request: live, p_permit: guard.permit });
+            return relay ? await relayReadiness(result,true) : result;
+          } catch (error) {
+            // The live database switch or its original approval may have changed since reservation.
+            if (!(error instanceof CommunicationHttpError) || error.status !== 503) throw error;
+          }
         }
       }
+      if (relay) throw unavailable();
     }
     const feature = liveCommands.has(command.op) ? 'ptt_live' : 'realtime';
-    if (feature === 'ptt_live') liveConfig();
+    if (feature === 'ptt_live' && !await configuredPttTransport()) throw unavailable();
     const guard = await budgetFor(actor, command, feature);
     if (!guard) throw unavailable();
-    return userRpc('erp_ptt_v1', { p_request: command, p_permit: guard.permit });
+    const result=await userRpc('erp_ptt_v1', { p_request: command, p_permit: guard.permit });
+    return relay && feature === 'ptt_live' ? relayReadiness(result,false) : result;
   }
   const parsed = signalArgs.safeParse(command.args);
   if (!parsed.success) throw new CommunicationHttpError('invalid_request');
   const args = parsed.data;
-  const config = liveConfig();
+  const config = relay ? undefined : readyCloudConfig();
+  if (!config) throw unavailable();
   const guard = await budgetFor(actor, command, 'ptt_live');
   if (!guard) throw unavailable();
   const plan = planShape.parse(await providerRpc('begin', { actor: actor.profileId, authSession: actor.authSessionId, appId: config.appId, ...args, ...guard }));

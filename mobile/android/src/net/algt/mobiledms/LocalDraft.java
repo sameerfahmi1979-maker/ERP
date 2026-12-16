@@ -327,10 +327,16 @@ final class LocalDraft {
     }
 
     void useExistingUpload(JSONObject upload, JSONObject match) throws Exception {
+        long id = upload.getLong("id");
+        String code = upload.getString("code");
+        if (id <= 0 || code.isEmpty() || (match != null && !code.equals(match.getString("sessionCode"))))
+            throw new IOException("The existing upload has changed. Check the file again.");
         JSONObject previous = lastUpload;
-        lastUpload = ErpApi.object("code", upload.getString("code"), "id", upload.getLong("id"),
-            "name", upload.getString("name"), "startPending", false,
-            "size", match.getLong("size"), "sha256", match.getString("sha256"));
+        // Opening a task or duplicate must not erase an unresolved analysis attempt.
+        if (previous != null && id == previous.optLong("id") && code.equals(previous.optString("code"))) return;
+        JSONObject next = ErpApi.object("code", code, "id", id, "name", upload.getString("name"), "startPending", false);
+        if (match != null) next.put("size", match.getLong("size")).put("sha256", match.getString("sha256"));
+        lastUpload = next;
         try { save(); }
         catch (IOException error) { lastUpload = previous; throw error; }
     }
@@ -366,12 +372,31 @@ final class LocalDraft {
         return new AtomicFile(new File(folder, "approval-" + sessionId + ".json"));
     }
 
-    void markAiAttempted() throws Exception {
-        if (!lastUpload.optBoolean("startPending")) return;
-        JSONObject previous = lastUpload;
-        lastUpload = new JSONObject(previous.toString()).put("startPending", false);
-        try { save(); }
-        catch (IOException error) { lastUpload = previous; throw error; }
+    /** Reserve a single attempt before sending. A restart only observes an unconfirmed operation. */
+    void recordAnalysis(long session, String code, String attempt, String outcome) throws Exception {
+        synchronized (LocalSecurity.STORAGE_LOCK) {
+            requireAccount();
+            JSONObject snapshot = read(manifest);
+            JSONObject receipt = snapshot == null ? null : snapshot.optJSONObject("lastUpload");
+            if (receipt == null || session <= 0 || receipt.optLong("id") != session ||
+                    !code.equals(receipt.optString("code")) || lastUpload == null || lastUpload.optLong("id") != session)
+                throw new IOException("The upload has changed. Open it again.");
+            if (attempt == null) {
+                // Another ERP worker already started, or this user has no authority to start.
+                receipt.put("startPending", false);
+            } else if (outcome == null) {
+                if (!UploadProgress.canAttempt(DmsQueue.startOutcome(receipt)))
+                    throw new IOException("The original AI request is still being checked. Refresh its status.");
+                receipt.put("startAttempt", attempt).put("startOutcome", "unknown").put("startPending", false);
+            } else {
+                if (!attempt.equals(receipt.optString("startAttempt")))
+                    throw new IOException("The original AI request has changed. Refresh its status.");
+                receipt.put("startOutcome", outcome);
+            }
+            // Preserve any other draft and evidence markers changed by a background upload.
+            write(manifest, snapshot);
+            lastUpload = receipt;
+        }
     }
 
     private void finishCapture(JSONObject receipt,String signature) throws Exception {

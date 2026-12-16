@@ -14,6 +14,7 @@ export class ChatError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -24,6 +25,7 @@ export async function check(response: Response) {
     throw new ChatError(
       response.status,
       envelope?.error?.message || "The ERP could not complete this request.",
+      typeof envelope?.error?.code === "string" ? envelope.error.code : undefined,
     );
   }
   return response;

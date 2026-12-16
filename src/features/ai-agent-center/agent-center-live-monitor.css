@@ -15,18 +15,18 @@
 
 .ac-live-monitor .ac-live-monitor-heading {
   display: flex;
-  min-block-size: 3.5rem;
+  min-block-size: 2.375rem;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0.35rem 0.7rem;
-  padding: 0.75rem clamp(0.75rem, 3.5cqi, 1.25rem) 0;
+  padding: .45rem clamp(.75rem, 3.5cqi, 1.25rem) 0;
 }
 
 .ac-live-monitor .ac-live-monitor-heading h2 {
   margin: 0;
   color: var(--monitor-text);
-  font-size: clamp(1.15rem, 3.55cqi, 1.45rem);
+  font-size: clamp(1rem, 3cqi, 1.2rem);
 }
 
 .ac-live-monitor .ac-live-monitor-heading > span {
@@ -36,7 +36,9 @@
 
 .ac-live-monitor .ac-live-monitor-figure {
   position: relative;
-  margin-block: 0.35rem 0.55rem;
+  /* Bound the graphic and its interactive labels as one coordinate system. */
+  max-inline-size: clamp(37rem, 74dvh, 54rem);
+  margin: .125rem auto .375rem;
 }
 
 .ac-live-monitor .ac-live-monitor-network {
@@ -240,14 +242,14 @@
 
 .ac-live-monitor .ac-live-monitor-footer {
   display: grid;
-  gap: 0.625rem;
-  margin: 0 clamp(0.65rem, 3.5cqi, 1.25rem) 0.75rem;
+  gap: .375rem;
+  margin: 0 clamp(.5rem, 2cqi, 1rem) .5rem;
 }
 
 .ac-live-monitor .ac-live-monitor-case,
 .ac-live-monitor .ac-live-monitor-progress {
   min-inline-size: 0;
-  padding: 0.65rem 0.75rem;
+  padding: .4rem .5rem;
   border: 1px solid var(--monitor-border);
   border-radius: 0.5rem;
   background: #102234;
@@ -305,6 +307,10 @@
 }
 
 @container ac-live-monitor (max-width: 36rem) {
+  .ac-live-monitor .ac-live-monitor-network {
+    max-block-size: clamp(9rem, 26dvh, 16rem);
+  }
+
   .ac-live-monitor .ac-live-monitor-lanes {
     position: static;
     display: grid;
@@ -336,6 +342,17 @@
   .ac-live-monitor .ac-live-monitor-lanes > [data-lane="catalog"] {
     grid-column: 1 / -1;
   }
+}
+
+@container ac-live-monitor (min-width: 23rem) and (max-width: 36rem) {
+  .ac-live-monitor .ac-live-monitor-lanes {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: .3rem;
+    padding-inline: .5rem;
+  }
+  .ac-live-monitor .ac-live-monitor-lanes > li[data-lane] { grid-column: span 2; }
+  .ac-live-monitor .ac-live-monitor-lanes > li[data-lane]:nth-last-child(-n+2) { grid-column: span 3; }
+  .ac-live-monitor .ac-live-monitor-lanes button { padding-inline: .35rem; block-size: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

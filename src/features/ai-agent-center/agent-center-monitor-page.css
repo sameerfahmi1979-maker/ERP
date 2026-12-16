@@ -4,7 +4,7 @@
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 0.5rem 1rem;
-  padding: 0.4rem clamp(0.75rem, 1.8cqi, 1.625rem);
+  padding: .25rem clamp(.75rem, 1.8cqi, 1.625rem);
   border-block-end: 1px solid var(--ac-divider);
 }
 
@@ -16,8 +16,24 @@
   font-size: 0.81rem;
 }
 
+.ac-business-outcomes {
+  margin: 0 clamp(.75rem, 1.8cqi, 1.625rem) .4rem;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.ac-business-outcomes > summary {
+  padding: .25rem .375rem;
+  color: var(--ac-muted);
+  cursor: pointer;
+}
+.ac-business-outcomes > summary > span { display: inline-block; margin-inline-start: .875rem; }
+.ac-business-outcomes strong, .ac-business-outcomes b { color: var(--ac-text); }
+.ac-business-outcomes > .ac-monitor-scope { margin: .25rem .375rem; }
+.ac-business-outcomes small { margin-inline: .375rem; color: var(--ac-muted); font-size: .75rem; }
+.agent-center summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
 .ac-totals.ac-monitor-totals {
-  grid-template-columns: minmax(0, 0.6fr) repeat(8, minmax(0, 1fr));
+  grid-template-columns: auto minmax(0,1.2fr) minmax(0,1.1fr) repeat(2,minmax(0,1fr)) minmax(0,1.65fr) repeat(3,minmax(0,1fr));
   gap: 0.25rem;
 }
 
@@ -37,15 +53,12 @@
 
 .ac-monitor-rail {
   display: grid;
-  gap: 0.625rem;
-  padding: 0.875rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .3rem;
+  padding: .5rem;
   border: 1px solid var(--ac-border);
   border-radius: 0.75rem;
   background: var(--ac-panel);
-}
-
-.ac-monitor-rail > h2 {
-  font-size: 1.125rem;
 }
 
 .ac-runtime-metrics {
@@ -87,21 +100,19 @@
 
 @container agent-center (min-width: 48rem) {
   .ac-view-grid[data-view="monitor"] {
-    grid-template-columns: minmax(12rem, 1fr) minmax(0, 2.4fr);
+    grid-template-columns: minmax(15.75rem, 1fr) minmax(0, 1.9fr);
   }
-
-  .ac-view-grid[data-view="monitor"] > .ac-inspector {
-    grid-column: 1 / -1;
+  .ac-view-grid[data-view="monitor"] > .ac-monitor-rail {
+    grid-row: 1 / span 2;
   }
 }
 
-@container agent-center (min-width: 73rem) {
-  .ac-view-grid[data-view="monitor"] {
-    grid-template-columns: minmax(13rem, 1fr) minmax(0, 2.2fr) minmax(16rem, 1.25fr);
+@container agent-center (min-width: 63rem) {
+  .agent-center .ac-view-grid[data-view="monitor"] {
+    grid-template-columns: clamp(16.25rem, 25cqi, 22rem) minmax(0, 1fr) clamp(17rem, 28cqi, 28rem);
   }
-
-  .ac-view-grid[data-view="monitor"] > .ac-inspector {
-    grid-column: auto;
+  .ac-view-grid[data-view="monitor"] > .ac-monitor-rail {
+    grid-row: auto;
   }
 }
 
@@ -128,15 +139,12 @@
 }
 
 
-/* Keep worker actions and scope controls reachable at normal zoom. */
-.agent-center .ac-titlebar, .agent-center .ac-toolbar {
-  min-block-size: 2.75rem;
-  padding-block: .3rem;
-  gap: .375rem .75rem;
+/* Keep setup actions outside the width budget of native selectors. */
+.ac-admin-actions > *, .ac-admin-actions button, .ac-catalog-setup button {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
-.agent-center .ac-titlebar h1 { font-size: 1.25rem; }
-.agent-center .ac-scope-controls { flex-wrap: wrap; gap: .45rem; }
-.ac-catalog-setup, .ac-catalog-setup button { max-inline-size: 100%; }
 .agent-center .ac-catalog-setup button, .agent-center .ac-grants-toggle {
   display: inline-flex;
   align-items: center;
@@ -154,27 +162,41 @@
   cursor: pointer;
 }
 .agent-center .ac-grants-toggle:hover, .agent-center .ac-catalog-setup button:hover { background: var(--ac-selected); }
-.ac-grants { padding: .35rem clamp(.75rem, 1.8cqi, 1.625rem); }
-.ac-grants > div:not([hidden]) { margin-block-start: .4rem; max-block-size: min(29rem, 54dvh); overflow: auto; }
-.ac-grants .ac-worker-settings { overflow-wrap: anywhere; }
+.ac-admin-actions .ac-grants { padding: 0; }
 .agent-center .ac-view-grid[data-view="monitor"] { gap: .6rem; }
-.ac-monitor-rail { padding: .625rem; gap: .45rem; }
 .agent-center .ac-monitor-rail > h2, .agent-center .ac-inspector :is(h2,h3) {
   font-size: 1rem;
   letter-spacing: -.01em;
 }
 .ac-monitor-rail .ac-worker-control.ac-controls {
-  gap: .3rem;
-  padding: .5rem .625rem;
+  grid-template-columns: minmax(0, 1fr);
+  min-block-size: 0;
+  gap: .2rem;
+  padding: .375rem .5rem;
   font-size: .8125rem;
   border-radius: .55rem;
 }
-.ac-monitor-rail .ac-worker-control[data-selected="true"] { border-color: var(--ac-brand); }
-.ac-monitor-rail .ac-worker-summary { align-items: center; gap: .25rem .4rem; }
+.ac-monitor-rail .ac-worker-control[data-selected="true"] {
+  border-color: var(--ac-brand);
+  background: var(--ac-hover);
+}
+.ac-monitor-rail .ac-worker-summary { align-items: center; gap: .125rem .375rem; }
+.ac-monitor-rail .ac-worker-summary .ac-status { font-size: .75rem; }
+.ac-monitor-rail .ac-worker-power { margin-inline-start: auto; }
+.ac-monitor-rail .ac-worker-power button[role="switch"] {
+  min-inline-size: 3.55rem;
+  min-block-size: 1.875rem;
+  padding-inline: .375rem;
+  font-size: .75rem;
+  font-weight: 700;
+}
+.ac-monitor-rail .ac-worker-commands button { padding: .25rem .45rem; }
+.ac-monitor-rail .ac-worker-receipt summary { padding-block: .15rem; color: var(--ac-brand); }
 .ac-monitor-rail .ac-worker-summary > strong { font-size: .75rem; }
 .ac-monitor-rail [data-paused="true"] .ac-worker-summary > strong { color: var(--ac-warning); }
 .ac-monitor-rail .ac-worker-control-detail { gap: .375rem; }
-.ac-monitor-rail .ac-worker-select { gap: .3rem; flex-wrap: wrap; }
+.ac-monitor-rail .ac-worker-select { gap: .3rem; flex-wrap: wrap; padding-inline: 0; }
+.ac-monitor-rail .ac-worker-select > strong { font-size: .875rem; }
 .ac-manage-hint { color: var(--ac-brand); font-size: .75rem; }
 .ac-monitor-rail .ac-runtime-metrics {
   display: flex;
@@ -184,9 +206,6 @@
 }
 .ac-monitor-rail .ac-runtime-metrics > div:not(.ac-queue-stat) { flex-basis: 100%; }
 .ac-monitor-rail .ac-runtime-metrics > .ac-queue-stat { gap: .25rem; }
-.ac-monitor-rail .ac-worker-control[data-selected="false"] .ac-runtime-metrics > div:not(.ac-queue-stat):not(:first-child) {
-  display: none;
-}
 .ac-monitor-rail .ac-queue-stat dd { font-weight: 600; }
 .ac-view-grid[data-view="monitor"] .ac-inspector {
   gap: .5rem;
@@ -202,9 +221,3 @@
 .ac-view-grid .ac-inspector .ac-list-row { padding: .2rem; row-gap: .125rem; column-gap: .35rem; }
 .ac-view-grid .ac-inspector .ac-monitor-event-link { margin-inline-start: 1.5rem; }
 .ac-view-grid .ac-inspector .ac-attention { padding: .5rem; gap: .3rem; }
-@container agent-center (min-width: 64rem) {
-  .agent-center .ac-view-grid[data-view="monitor"] {
-    grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.8fr) minmax(17rem, 1.16fr);
-  }
-  .ac-view-grid[data-view="monitor"] > .ac-inspector { grid-column: auto; }
-}

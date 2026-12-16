@@ -135,7 +135,7 @@ export function passportMrzWitnesses(pages: string[], observed: Reading[], defin
 
 // An orientation probe supplies only a rotation. Its output is never used
 // as text evidence. Keep every local process within the caller's deadline.
-async function readPage(png: Buffer, signal: AbortSignal, mode: "0" | "6" | "3", deadline: number) {
+async function readPage(png: Buffer, signal: AbortSignal, mode: "0" | "6" | "3", deadline: number, onUnsafe?: () => void) {
   const remaining = Math.floor(deadline - performance.now());
   if (signal.aborted || remaining <= 0) return;
   return new Promise<string | undefined>((resolve) => {
@@ -148,9 +148,10 @@ async function readPage(png: Buffer, signal: AbortSignal, mode: "0" | "6" | "3",
       // A timed-out read with no output may be retried. Never replace a
       // partial response, overflow, missing executable, or cancelled read.
       const emptyTimeout = error?.killed && error.signal === "SIGKILL" && !result && !signal.aborted;
+      if (error && (result || error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) onUnsafe?.();
       resolve(!error ? result : emptyTimeout ? "" : undefined);
     });
-    child.stdin?.on("error", () => resolve(undefined));
+    child.stdin?.on("error", () => { onUnsafe?.(); resolve(undefined); });
     child.stdin?.end(png);
   });
 }
@@ -172,6 +173,7 @@ const emptyScan = /^[ \t\r\n\u061c\u200e\u200f]*$/u;
 // It does not consult the embedded layer, choose a winner or retry itself.
 export async function readIndependentScanPages(
   content: ExtractedContent, signal: AbortSignal, mode: "block" | "layout" = "block",
+  onUnsafe?: () => void,
 ): Promise<string[] | undefined> {
   if (process.platform !== "linux" || signal.aborted || !content.hasContent || !content.images.length || content.images.length > 16 ||
       (mode === "layout" && (content.method !== "pdf-rendered-images" || content.images.length !== 1 ||
@@ -211,7 +213,7 @@ export async function readIndependentScanPages(
       const correction = orientation(report, 15);
       let png = await upright.png({ compressionLevel: 1 }).toBuffer();
       if (correction) png = await sharp(png).rotate(correction).png({ compressionLevel: 1 }).toBuffer();
-      let page = await readPage(png, signal, mode === "layout" ? "3" : "6", deadline);
+      let page = await readPage(png, signal, mode === "layout" ? "3" : "6", deadline, onUnsafe);
       // A blank single-block read can be a sparse or multicolumn scan.
       // Retry only a complete absence of text, never conflicting evidence.
       if (mode === "block" && !signal.aborted && performance.now() < deadline && page !== undefined && emptyScan.test(page)) {
@@ -220,11 +222,15 @@ export async function readIndependentScanPages(
         const alternate = await sharp(png).rotate(correction ? 0 : orientation(report, 5))
           .resize(1800, 1800, { fit: "inside", withoutEnlargement: true })
           .greyscale().normalize().png({ compressionLevel: 1 }).toBuffer();
-        page = await readPage(alternate, signal, "3", deadline);
+        page = await readPage(alternate, signal, "3", deadline, onUnsafe);
       }
-      if (signal.aborted || !page?.trim() || emptyScan.test(page) || /[\f\u0000\uFFFD]/u.test(page) || unsafeDirection.test(page)) return;
+      if (signal.aborted || !page || emptyScan.test(page)) return;
+      if (!page.trim() || /[\f\u0000\uFFFD]/u.test(page) || unsafeDirection.test(page)) {
+        onUnsafe?.();
+        return;
+      }
       textBytes += Buffer.byteLength(page);
-      if (textBytes > 1024 * 1024) return;
+      if (textBytes > 1024 * 1024) { onUnsafe?.(); return; }
       pages.push(page);
     }
     return pages;

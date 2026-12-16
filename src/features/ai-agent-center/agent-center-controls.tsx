@@ -136,19 +136,17 @@ function ScheduleFields({ value, disabled, onChange }: {
 }) {
   const alwaysOn = !value.dailyTime && !value.windowStart && !value.windowEnd;
   return <fieldset className="ac-worker-schedule-fields" disabled={disabled}>
-    <legend>Schedule and limits</legend>
-    <label>Mode
-      <select data-initial-control-focus value={value.mode} required onChange={event => onChange({
-        ...value, mode: event.target.value === "recommend" ? "recommend" : "observe",
-      })}>
-        <option value="observe">Observe</option>
-        <option value="recommend">Recommend</option>
-      </select>
-    </label>
-    <label>Interval in minutes (used when daily time is blank)
-      <input type="number" min={0.5} max={10080} step="any" required value={value.intervalMinutes}
+    <legend>Schedule</legend>
+    <label>Interval in minutes
+      <input data-initial-control-focus type="number" min={0.5} max={10080} step="any" required value={value.intervalMinutes}
         onChange={event => onChange({ ...value, intervalMinutes: event.target.value })} />
     </label>
+    <label>Daily run time
+      <input type="time" value={value.dailyTime} onChange={event => onChange({ ...value, dailyTime: event.target.value })} />
+    </label>
+    <p className="ac-status" style={{ gridColumn: "1 / -1" }}>
+      {value.dailyTime ? "The daily time overrides the interval." : "Leave daily time blank to use the interval."}
+    </p>
     <label>Schedule time zone
       <input required maxLength={128} value={value.timeZone} onChange={event => onChange({
         ...value, timeZone: event.target.value,
@@ -160,12 +158,9 @@ function ScheduleFields({ value, disabled, onChange }: {
         Always On
       </button>}
       <span className="ac-status" aria-live="polite">{alwaysOn
-        ? "The schedule sets when an enabled worker can run."
-        : "Use the interval around the clock instead of a daily time or working window."}</span>
+        ? "No time restrictions."
+        : "Clears the daily time and working window."}</span>
     </div>
-    <label>Daily run time
-      <input type="time" value={value.dailyTime} onChange={event => onChange({ ...value, dailyTime: event.target.value })} />
-    </label>
     <label>Working window start
       <input type="time" value={value.windowStart} onChange={event => onChange({
         ...value, windowStart: event.target.value,
@@ -174,14 +169,28 @@ function ScheduleFields({ value, disabled, onChange }: {
     <label>Working window end
       <input type="time" value={value.windowEnd} onChange={event => onChange({ ...value, windowEnd: event.target.value })} />
     </label>
-    <label>Concurrent jobs
-      <input type="number" min={1} max={4} required value={value.maxConcurrency}
-        onChange={event => onChange({ ...value, maxConcurrency: event.target.value })} />
-    </label>
-    <label>Batch limit
-      <input type="number" min={1} max={100} required value={value.batchLimit}
-        onChange={event => onChange({ ...value, batchLimit: event.target.value })} />
-    </label>
+    <details className="ac-worker-receipt ac-worker-advanced" style={{ gridColumn: "1 / -1" }}
+      onInvalidCapture={event => { event.currentTarget.open = true; }}>
+      <summary>Mode and limits · {modeLabels[value.mode]}</summary>
+      <div className="ac-worker-schedule-fields">
+        <label>Mode
+          <select value={value.mode} required onChange={event => onChange({
+            ...value, mode: event.target.value === "recommend" ? "recommend" : "observe",
+          })}>
+            <option value="observe">Observe</option>
+            <option value="recommend">Recommend</option>
+          </select>
+        </label>
+        <label>Concurrent jobs
+          <input type="number" min={1} max={4} required value={value.maxConcurrency}
+            onChange={event => onChange({ ...value, maxConcurrency: event.target.value })} />
+        </label>
+        <label>Batch limit
+          <input type="number" min={1} max={100} required value={value.batchLimit}
+            onChange={event => onChange({ ...value, batchLimit: event.target.value })} />
+        </label>
+      </div>
+    </details>
   </fieldset>;
 }
 

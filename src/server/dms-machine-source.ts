@@ -366,7 +366,8 @@ export async function readMachineSourcePages(
   bytes: Buffer, sourceHash: string, content: ExtractedContent, signal: AbortSignal,
   onHold?: (reason: "original_page_ocr_unavailable" | "original_layer_not_corroborated") => void,
   onDispute?: (detail: Dispute & { page: number }) => void,
-  alternateRead?: (png: Buffer, page: number, signal: AbortSignal) => Promise<string | undefined>,
+  alternateRead?: (png: Buffer, page: number, signal: AbortSignal) =>
+    Promise<string | OcrPageEvidence | { unsafe: true } | undefined>,
 ): Promise<string[] | undefined> {
   if (signal.aborted || !content.hasContent || !bytes.length || bytes.length > BATCH_MAX_BYTES ||
       createHash("sha256").update(bytes).digest("hex") !== sourceHash) return;
@@ -475,7 +476,12 @@ export async function readMachineSourcePages(
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],
         };
-        let scan = await readIndependentScanPages(raster, signal);
+        const dispute = (issue: Dispute): undefined => {
+          onHold?.("original_layer_not_corroborated");
+          onDispute?.({ ...issue, page: index + 1 });
+        };
+        let unsafeLocal = false;
+        let scan = await readIndependentScanPages(raster, signal, "block", () => { unsafeLocal = true; });
         if (signal.aborted) return;
         // Native evidence is already available. A missing OCR engine must
         // never hide a known dispute behind an availability-only retry.
@@ -483,16 +489,42 @@ export async function readMachineSourcePages(
           onDispute?.({ ok: false, reason: "original_content_incomplete", page: index + 1 });
           return;
         }
-        if (hasEmbeddedInstruction(text)) {
-          onHold?.("original_layer_not_corroborated");
-          onDispute?.({ ok: false, reason: "original_layer_unsafe_text", page: index + 1 });
-          return;
+        if (unsafeLocal || hasEmbeddedInstruction(text)) {
+          return dispute({ ok: false, reason: "original_layer_unsafe_text" });
         }
-        // An alternate read can fill an unavailable scan, never replace conflicting evidence.
-        if (alternateRead && !digital && !text.trim() && !projectedConflict && !scan?.some(value => value.trim())) {
+        // A blank local read is the only opportunity for the alternate reader.
+        // A layer requires independent word positions even for identical text.
+        let positioned = false;
+        if (alternateRead && !projectedConflict && (!text.trim() || printedRows(text, false)) &&
+            (!scan || (scan.length === 1 && /^[ \t\r\n]*$/u.test(scan[0])))) {
           const alternate = await alternateRead(png, index + 1, signal);
           if (signal.aborted) return;
-          if (alternate) scan = [alternate];
+          if (typeof alternate === "object" && "unsafe" in alternate) {
+            return dispute({ ok: false, reason: "original_layer_unsafe_text" });
+          }
+          if (typeof alternate === "object" && (alternate.engine !== "azure" ||
+              alternate.engineVersion !== "prebuilt-read@2024-11-30" || alternate.regionLevel !== "word" ||
+              alternate.sourceSha256 !== sourceHash || alternate.pageNumber !== index + 1 || alternate.side !== "unknown" ||
+              alternate.width !== width || alternate.height !== height ||
+              alternate.renderSha256 !== createHash("sha256").update(png).digest("hex"))) {
+            return dispute({ ok: false, reason: "original_layer_position_conflict" });
+          }
+          if (text.trim()) {
+            if (!alternate) {
+              // A specialist scan alone cannot corroborate an existing layer.
+              onHold?.("original_layer_not_corroborated");
+              return;
+            }
+            if (typeof alternate === "string" || alternate.orientation !== 0) {
+              return dispute({ ok: false, reason: "original_layer_position_conflict" });
+            }
+            const binding: RasterBinding = { sourceSha256: sourceHash, pageNumber: index + 1,
+              side: "unknown", width, height, renderSha256: createHash("sha256").update(png).digest("hex") };
+            const verified = comparePositionedLayer(regions, binding, alternate, true);
+            if (!verified.ok) return dispute(verified);
+            positioned = true;
+          }
+          if (alternate) scan = [typeof alternate === "string" ? alternate : alternate.text];
         }
         if (scan?.length !== 1 || !usable(scan[0])) {
           if (scan?.some(value => value.trim()) || projectedConflict || (text.trim() && !printedRows(text, false))) {
@@ -509,7 +541,7 @@ export async function readMachineSourcePages(
           onDispute?.({ ok: false, reason: "original_content_incomplete", page: index + 1 });
           return;
         }
-        let comparison = text.trim() ? comparePrintedLayer(text, visible, digital) : undefined;
+        let comparison = !positioned && text.trim() ? comparePrintedLayer(text, visible, digital) : undefined;
         if (hasEmbeddedInstruction(visible)) {
           onHold?.("original_layer_not_corroborated");
           onDispute?.({ ok: false, reason: "original_layer_unsafe_text", page: index + 1 });

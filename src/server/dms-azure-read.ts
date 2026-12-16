@@ -26,7 +26,7 @@ export function azureReaderConfigured() {
 
 // A page can be submitted once. Uncertain outcomes stay reserved for reconciliation.
 // The service key and page bytes never enter the database or client.
-export async function readAzurePage(scope: Scope, png: Buffer, page: number, parent: AbortSignal) {
+export async function readAzurePage(scope: Scope, png: Buffer, page: number, parent: AbortSignal, onUnsafe?: () => void) {
   if (scope.companyId !== 1 || scope.branchId !== 1 || !azureReaderConfigured() ||
       parent.aborted || !validId(scope.operationId) || !Number.isSafeInteger(scope.fence) ||
       !Number.isSafeInteger(page) || page < 1 || page > 16 || png.byteLength > 4_000_000) return;
@@ -82,8 +82,20 @@ export async function readAzurePage(scope: Scope, png: Buffer, page: number, par
       if (!response.ok || Number(response.headers.get("content-length")) > 8_000_000) return;
       const raw = await response.json();
       if (raw?.status === "running" || raw?.status === "notStarted") continue;
-      const evidence = azurePageEvidence(raw, raster, "prebuilt-read@" + version);
-      if (!evidence.text.trim() || /[\u0000\f\uFFFD]/u.test(evidence.text) || hasEmbeddedInstruction(evidence.text)) return;
+      // A returned reading that fails validation is a dispute. Never let
+      // a specialist treat unsafe or malformed evidence as missing OCR.
+      let evidence: ReturnType<typeof azurePageEvidence>;
+      try {
+        evidence = azurePageEvidence(raw, raster, "prebuilt-read@" + version);
+      } catch {
+        if (raw?.status === "succeeded" || raw?.analyzeResult) onUnsafe?.();
+        return;
+      }
+      if (!evidence.text.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\uFFFD\u202a-\u202e\u2066-\u2069]/u.test(evidence.text) ||
+          hasEmbeddedInstruction(evidence.text)) {
+        onUnsafe?.();
+        return;
+      }
       const digest = sha256(Buffer.from(JSON.stringify(evidence)));
       const saved = await record("confirm", { ticket, result, digest });
       if (!signal.aborted && saved?.state === "confirmed") return evidence;
@@ -92,4 +104,12 @@ export async function readAzurePage(scope: Scope, png: Buffer, page: number, par
   } catch {
     // Fail closed. A network error may contain credentials or page information.
   }
+}
+
+export async function readAzureReviewPage(
+  scope: Scope & { stage: "review" }, png: Buffer, page: number, signal: AbortSignal,
+) {
+  let unsafe = false;
+  const evidence = await readAzurePage(scope, png, page, signal, () => { unsafe = true; });
+  return unsafe ? { unsafe: true as const } : evidence;
 }

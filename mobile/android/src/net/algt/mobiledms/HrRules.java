@@ -13,6 +13,16 @@ final class HrRules {
 
     enum Delivery { SHOW, WAIT, DROP }
     enum PendingAccess { REDACTED, ORIGINAL, RECEIPT }
+    enum Attendance { PERSONAL, ROSTER, NONE }
+
+    static Attendance attendance(boolean own, long employee, boolean attendance, boolean roster) {
+        if (own && employee > 0 && attendance) return Attendance.PERSONAL;
+        return roster ? Attendance.ROSTER : Attendance.NONE;
+    }
+
+    static boolean mayDecide(String action, boolean canApprove, boolean canReject) {
+        return ("approve".equals(action) && canApprove) || ("reject".equals(action) && canReject);
+    }
 
     /** A lifecycle/denial boundary retires every read started before the private view was erased. */
     static final class PrivateView {

@@ -372,14 +372,14 @@ function M(e, t) {
 	});
 }
 var N = class extends Error {
-	constructor(e, t) {
-		super(t), this.status = e;
+	constructor(e, t, n) {
+		super(t), this.status = e, this.code = n;
 	}
 };
 async function P(e) {
 	if (!e.ok) {
 		let t = await e.json().catch(() => null);
-		throw new N(e.status, t?.error?.message || "The ERP could not complete this request.");
+		throw new N(e.status, t?.error?.message || "The ERP could not complete this request.", typeof t?.error?.code == "string" ? t.error.code : void 0);
 	}
 	return e;
 }

@@ -27,6 +27,22 @@ describe("communication safety command boundary", () => {
     expect(fake.permit).not.toHaveBeenCalled();
   });
 
+  it("keeps internal terms and acceptance fields while withholding the draft link", async () => {
+    const data = {
+      currentVersion: "terms-v1", acceptedVersion: null, accepted: false,
+      termsText: "Published employee terms", canModerate: true, privacyPath: "/communications-disclosure.html",
+    };
+    const command = {op: "policy.status", args: {}};
+    fake.rpc.mockResolvedValueOnce({ data, error: null });
+    await expect(dispatchPolicy(command, actor)).resolves.toEqual({
+      ...data, privacyPath: "", privacyDisclosureStatus: "pending",
+    });
+    const later = { ...data, currentVersion: "terms-v2" };
+    fake.rpc.mockResolvedValueOnce({ data: later, error: null });
+    await expect(dispatchPolicy(command, actor)).resolves.toEqual(later);
+    expect(fake.permit).not.toHaveBeenCalled();
+  });
+
   it("rejects forged identities, permits, invalid targets and excessive evidence before RPC", async () => {
     const report = {kind: "user", targetId: "24", reason: "privacy", clientMutationId: mutation};
     const candidates = [

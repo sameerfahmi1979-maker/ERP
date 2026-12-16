@@ -8,19 +8,22 @@ param(
     [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$PlayUploadCertificateSha256,
     [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
     [string]$PublicErpConfig = 'C:\dev\agt-erp\.env.local',
-    [string]$Bundletool = 'C:\dev\.cache\mobile-enhancement-20261123\bundletool\bundletool-all-1.18.3.jar',
+    [string]$Bundletool,
     [switch]$FirebaseConfigured,
-    [switch]$Offline
+    [switch]$Offline,
+    [string]$CacheRoot = 'C:\dev\.cache\mobile-enhancement-20261123'
 )
 
 $ErrorActionPreference = 'Stop'
 $versionName = '1.0'
-$releaseBuild = 1
-$versionCode = 14
+$releaseBuild = 7
+$versionCode = 20
 $employeeCertificate = '9a3131f646424868959a99c1e1f25ff00c52f7b6046dd58377dd9330ccccb234'
 $bundletoolSha256 = 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29'
 $wrapperSha256 = '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f'
-$cacheRoot = 'C:\dev\.cache\mobile-enhancement-20261123'
+if (!$Bundletool) {
+    $Bundletool = Join-Path $CacheRoot 'bundletool\bundletool-all-1.18.3.jar'
+}
 
 if (!$UploadSigningKey -and !$UploadSigningPasswordFile -and !$UploadKeyAlias) {
     $UploadSigningKey = $SigningKey

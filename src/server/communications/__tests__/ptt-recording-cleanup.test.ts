@@ -43,6 +43,25 @@ describe('funded recording drain',()=>{
     expect(mock.confirm).not.toHaveBeenCalled();
     expect(mock.rpc).toHaveBeenNthCalledWith(2,'erp_ptt_recording_cleanup_v1',{p_done:stage.objectId,p_poll:null,p_attempt:stage.attemptId,p_absent:true},signal);
   });
+  it('confirms a recording-only attempt under the original paid poll and live deadline',async()=>{
+    const signal=new AbortController().signal;
+    const check=vi.fn();
+    mock.rpc.mockResolvedValueOnce({data:stage}).mockResolvedValueOnce({data:{confirmed:true},error:null});
+    await cleanupPttRecordings(poll,signal,check);
+    expect(check).toHaveBeenCalledTimes(5);
+    expect(mock.rpc).toHaveBeenNthCalledWith(2,'erp_ptt_recording_cleanup_v1',{
+      p_done:stage.objectId,p_poll:poll,p_attempt:stage.attemptId,p_absent:true,
+    },signal);
+  });
+  it('preserves the object tombstone when the exact deadline closes after delete',async()=>{
+    const stop=vi.fn().mockImplementationOnce(()=>{}).mockImplementationOnce(()=>{}).mockImplementationOnce(()=>{})
+      .mockImplementation(()=>{throw Error('Deadline expired');});
+    mock.rpc.mockResolvedValue({data:stage});
+    await expect(cleanupPttRecordings(poll,new AbortController().signal,stop)).rejects.toThrow('Deadline expired');
+    expect(mock.remove).toHaveBeenCalledOnce();
+    expect(mock.info).not.toHaveBeenCalled();
+    expect(mock.rpc).toHaveBeenCalledOnce();
+  });
   it.each([{data:{size:20},error:null},{error:{status:404,message:'Bucket not found'}},{error:{status:503}}])('withholds the original receipt on uncertain provider absence',async info=>{
     mock.rpc.mockResolvedValue({data:{...stage,absent:true}});
     mock.info.mockResolvedValue(info);
@@ -61,6 +80,18 @@ describe('funded recording drain',()=>{
     mock.remove.mockImplementation(async()=>{controller.abort();controller.signal.throwIfAborted();});
     await expect(cleanupPttRecordings(poll,controller.signal)).rejects.toThrow();
     expect(mock.confirm).not.toHaveBeenCalled();
+    expect(mock.rpc).toHaveBeenCalledTimes(1);
+  });
+  it('does not start a second provider request after its separately funded cleanup cycle expires',async()=>{
+    const controller=new AbortController();
+    mock.rpc.mockResolvedValue({data:stage});
+    mock.remove.mockImplementation(async()=>{
+      controller.abort();
+      return {error:null};
+    });
+    await expect(cleanupPttRecordings(poll,controller.signal)).rejects.toThrow();
+    expect(mock.remove).toHaveBeenCalledTimes(1);
+    expect(mock.info).not.toHaveBeenCalled();
     expect(mock.rpc).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,9 +8,18 @@ export async function register() {
     const { recoverExportSpool } = await import('@/server/communications/export-spool');
     // Existing ERP startup remains available if this separately configured spool is inaccessible.
     void recoverExportSpool().catch(() => {});
-    // Communications startup is optional and never blocks or stops the existing ERP service.
-    void import('@/server/communications/worker-supervisor')
-      .then(({startCommunicationWorkerSupervisors}) => startCommunicationWorkerSupervisors()).catch(() => {});
+    // Optional communications workers must not block ERP startup.
+    if (process.env.ERP_COMM_MANUAL_COST_ENABLED === 'true') {
+      void import('@/server/communications/chat-stage-cleanup')
+        .then(({startContinuousChatStageWorker}) => startContinuousChatStageWorker()).catch(() => {});
+      void import('@/server/communications/continuous-notification-worker')
+        .then(({startContinuousNotificationWorker}) => startContinuousNotificationWorker()).catch(() => {});
+      void import('@/server/communications/ptt-relay')
+        .then(({startContinuousPttRelay}) => startContinuousPttRelay()).catch(() => {});
+    } else {
+      void import('@/server/communications/worker-supervisor')
+        .then(({startCommunicationWorkerSupervisors}) => startCommunicationWorkerSupervisors()).catch(() => {});
+    }
   }
 }
 

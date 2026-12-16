@@ -13,6 +13,37 @@ public final class NotificationRulesTest {
         check("ERP".equals(NotificationRules.safeLabel(" E\u202eR\u0001P ")));
         check(NotificationRules.safeLabel(new String(new char[130]).replace('\0','A')).length()==100);
         check(NotificationRules.safePreview(new String(new char[130]).replace('\0','A')).length()==120);
+        check(NotificationRules.deliveryCurrent(10_000,300,309_999));
+        check(!NotificationRules.deliveryCurrent(10_000,300,310_000));
+        check(NotificationRules.deliveryCurrent(0,0,1_000));
+        check(NotificationRules.canPreview(true,true,true,true,true));
+        check(!NotificationRules.canPreview(false,true,true,true,true));
+        check(!NotificationRules.canPreview(true,false,true,true,true));
+        check(!NotificationRules.canPreview(true,true,false,true,true));
+        check(!NotificationRules.canPreview(true,true,true,false,true));
+        check(!NotificationRules.canPreview(true,true,true,true,false));
+        check("Document update".equals(NotificationRules.fallbackTitle("intake")));
+        check("ALGT ERP".equals(NotificationRules.fallbackTitle("future-assignment")));
+        check("Planning  visit".equals(NotificationRules.safePreview("Planning\n visit")));
+        check(NotificationRules.safeLabel(new String(new char[99]).replace('\0','x')+"\uD83D\uDE80").length()==99);
+        registrationFence();
         System.out.println("Passed notification reference isolation, category and lock-screen text boundary fixtures");
+    }
+
+    private static void registrationFence() {
+        NotificationRules.RegistrationGate gate = new NotificationRules.RegistrationGate();
+        NotificationRules.RegistrationGate.Attempt first = gate.begin();
+        check(gate.current(first) && gate.begin() == null);
+        long issuedFor = gate.tokenRevision();
+        gate.tokenRotated();
+        check(gate.current(first) && gate.tokenRevision() != issuedFor);
+        gate.cancel();
+        check(!gate.current(first) && gate.begin() == null);
+        gate.finish(first);
+        NotificationRules.RegistrationGate.Attempt next = gate.begin();
+        gate.finish(first);
+        check(gate.current(next) && !gate.current(first));
+        gate.finish(next);
+        check(gate.begin() != null);
     }
 }

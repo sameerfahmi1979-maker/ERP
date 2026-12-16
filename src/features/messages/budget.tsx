@@ -16,6 +16,7 @@ const features = {
   ptt_replay: "Walkie-Talkie replay",
   sos: "SOS",
 } as const;
+type Feature = keyof typeof features;
 const scope = "communications";
 type Approval = {
   id: string;
@@ -28,7 +29,9 @@ type Approval = {
 type Status = {
   canApprove: boolean;
   canMonitor: boolean;
-  approval?: Approval;
+  costMode?: "manual";
+  manualUsage?: { since: string; byFeature: { feature: Feature; operation: string; units: string }[] };
+  approval?: Approval | null;
   paused?: Record<string, string>;
   heldReasons?: string[];
   disabledFeatures?: string[];
@@ -128,6 +131,7 @@ export function Budget() {
   if (!status.data?.canMonitor) return null;
   const data = status.data,
     a = data.approval,
+    manualCosts = data.costMode === "manual",
     recipients = edited ?? monitors.data?.recipientProfileIds ?? [];
   const apply = (op: string, args: Record<string, unknown>) =>
     void run(async () => {
@@ -141,7 +145,29 @@ export function Budget() {
     <details className="chat-settings">
       <summary>Communications usage and alerts</summary>
       <BudgetAlerts />
-      {a ? (
+      {manualCosts ? (
+        <>
+          <h3>Manual cost monitoring</h3>
+          <p>Communications are configured for ongoing operation. Review charges in the provider billing dashboards.</p>
+          {data.manualUsage && (
+            <section>
+              <h3>Recorded ERP activity</h3>
+              <p>Since {new Date(data.manualUsage.since).toLocaleString()}</p>
+              {data.manualUsage.byFeature.length ? (
+                <ul>
+                  {data.manualUsage.byFeature.map(({ feature, operation, units }) => (
+                    <li key={`${feature}:${operation}`}>
+                      {features[feature] ?? feature} · {operation.replaceAll("_", " ")} · {units}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No activity recorded in this period.</p>
+              )}
+            </section>
+          )}
+        </>
+      ) : a ? (
         <p>
           Approved {usd(a.maxMicros)} USD · Spent {usd(a.spentMicros)} · Reserved {usd(a.reservedMicros)} ·
           Ends {new Date(a.endsAt).toLocaleString()} · {a.features.join(", ")}
@@ -180,7 +206,7 @@ export function Budget() {
           Pause service
         </button>
       </fieldset>
-      {data.canApprove && (
+      {!manualCosts && data.canApprove && (
         <fieldset disabled={busy}>
           <legend>Owner spending approval</legend>
           {Object.entries(features).map(([key, name]) => (
@@ -240,7 +266,7 @@ export function Budget() {
           </li>
         ))}
       </ul>
-      {data.canApprove && monitors.data?.canEdit && (
+      {monitors.data?.canEdit && (
         <>
           <People
             exclude={recipients}

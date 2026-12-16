@@ -10,6 +10,7 @@ import type { CommunicationActor } from "./access";
 import { decimal, exportArgs, filename, id, type HistoryMode } from "./contracts";
 import { admitOperation, CommunicationHttpError, privateHeaders, userRpc } from "./http";
 import { authorizedAttachment, readAttachment } from "./media";
+import { remainingMediaTime } from "./media-storage";
 
 const metadata = z.object({ id, filename });
 const message = z.object({
@@ -40,21 +41,23 @@ function zipName(name: string) {
   return name.replace(/[\\/:*?"<>|\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu,"_").replace(/[. ]+$/g,"_").slice(0,180) || "attachment";
 }
 
-async function page(args: ExportArgs, actor: CommunicationActor, after: string | null, expected: string | null, limit=40) {
+async function page(args: ExportArgs, actor: CommunicationActor, after: string | null, expected: string | null, expiresAt: number, limit=40) {
   const from=args.from ? new Date(args.from) : null, until=args.until ? new Date(args.until) : null;
+  remainingMediaTime(expiresAt);
   const permit=await admitOperation(actor,"export",undefined,false,{op:"chat.exportPage",args:{
     conversationId:args.conversationId,mode:args.mode,from:from?.getTime().toString() ?? null,until:until?.getTime().toString() ?? null,after,expected,limit,
   }});
+  remainingMediaTime(expiresAt);
   return exportPage.parse(await userRpc("erp_chat_export_page", {
     p_permit:permit.permitId,p_conversation: args.conversationId, p_mode: args.mode, p_from:from?.toISOString() ?? null, p_until:until?.toISOString() ?? null,
     p_after:after, p_expected:expected, p_limit:limit,
   }));
 }
-export async function walkTranscript(args: ExportArgs, actor: CommunicationActor, initialRevision: string | null, visit: (row: Message)=>Promise<void>) {
+async function walkTranscript(args: ExportArgs, actor: CommunicationActor, initialRevision: string | null, expiresAt: number, visit: (row: Message)=>Promise<void>) {
   let revision=initialRevision, cursor: string | null=null, last=BigInt(-1);
   const hash = createHash("sha256");
   for (;;) {
-    const batch = await page(args,actor,cursor,revision);
+    const batch = await page(args,actor,cursor,revision,expiresAt);
     revision ??= batch.revision;
     if (batch.revision!==revision) throw new CommunicationHttpError("conflict");
     for (const raw of batch.items) {
@@ -71,7 +74,7 @@ export async function walkTranscript(args: ExportArgs, actor: CommunicationActor
   return { revision, digest:hash.digest("hex") };
 }
 
-async function mergePdf(parts:SealedPart[],spool:ExportSpool,send:typeof fetch) {
+async function mergePdf(parts:SealedPart[],spool:ExportSpool,send:typeof fetch,expiresAt:number) {
   if(parts.length===1)return parts[0];
   const {rendererUrl,timeoutMs}=getPdfTransportConfig(), boundary=randomUUID();
   async function* form() {
@@ -82,19 +85,21 @@ async function mergePdf(parts:SealedPart[],spool:ExportSpool,send:typeof fetch) 
     }
     yield Buffer.from("--"+boundary+"--\r\n");
   }
+  const signal=AbortSignal.any([AbortSignal.timeout(Math.min(timeoutMs,remainingMediaTime(expiresAt))),spool.signal]);
+  signal.throwIfAborted();
   const init:RequestInit & {duplex:"half"}={method:"POST",duplex:"half",redirect:"error",
     headers:{"Content-Type":"multipart/form-data; boundary="+boundary},
-    body:Readable.toWeb(Readable.from(form())) as ReadableStream<Uint8Array>,
-    signal:AbortSignal.any([AbortSignal.timeout(timeoutMs),spool.signal])};
+    body:Readable.toWeb(Readable.from(form(),{signal})) as ReadableStream<Uint8Array>,signal};
   const response=await send(rendererUrl+"/forms/pdfengines/merge",init);
-  if (!response.ok || !response.body || response.headers.get("content-type")?.split(";")[0]!=="application/pdf") {
+  if (signal.aborted || expiresAt<=Date.now() || !response.ok || !response.body || response.headers.get("content-type")?.split(";")[0]!=="application/pdf") {
     void response.body?.cancel().catch(()=>{});
     throw new CommunicationHttpError("temporarily_unavailable");
   }
-  const source=Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
+  const source=Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0],{signal});
   async function* verified() {
     let head=Buffer.alloc(0),tail=Buffer.alloc(0),size=0;
     for await(const chunk of source) {
+      remainingMediaTime(expiresAt);
       const b=Buffer.from(chunk);
       size+=b.length;
       if(size>maxZip)throw new CommunicationHttpError("size_limit");
@@ -113,7 +118,8 @@ export async function serveChatExport(input: unknown,actor: CommunicationActor, 
   if (!parsed.success) throw new CommunicationHttpError("invalid_request");
   const args=parsed.data;
   const permit=await admitOperation(actor,"export");
-  const ensurePermit=()=>{if (Date.now()>=permit.expiresAt.getTime()) throw new CommunicationHttpError("temporarily_unavailable");};
+  const expiresAt=permit.expiresAt.getTime();
+  const ensurePermit=()=>remainingMediaTime(expiresAt);
   const limits=exportSpoolLimits(), funded=permit.spool;
   if (!limits || !funded || limits.slots>funded.slotsPerVolume ||
       BigInt(Math.floor(limits.bytes/limits.slots))>BigInt(funded.bytesPerSlot) ||
@@ -127,20 +133,20 @@ export async function serveChatExport(input: unknown,actor: CommunicationActor, 
     let html="", archiveBytes=0;
     const spoolPdf=async()=>{
       ensurePermit();
-      const {buffer}=await gotenbergConvertHtml({html:docStart+html+"</body></html>"});
+      const {buffer}=await gotenbergConvertHtml({html:docStart+html+"</body></html>",deadline:{expiresAt,signal:spool.signal}});
       pdfs.push(await spool.save(buffer)); html="";
     };
     const addFile=(name:string,part:SealedPart)=>{
       zip.file(name,Readable.from((async function*(){yield* spool.read(part);})()),{createFolders:false});
     };
-    const first=await walkTranscript(args,actor,null,async row=>{
+    const first=await walkTranscript(args,actor,null,expiresAt,async row=>{
       ensurePermit();
       html+=transcriptEntry(row,args.mode);
       if (Buffer.byteLength(html)>192*1024) await spoolPdf();
       for (const a of row.attachments) {
         if (files.has(a.id)) continue;
         if (files.size>=65000) throw new CommunicationHttpError("size_limit");
-        const {plan,bytes}=await readAttachment(a.id,args.mode,actor);
+        const {plan,bytes}=await readAttachment(a.id,args.mode,actor,expiresAt);
         archiveBytes+=bytes.length;
         if (archiveBytes>maxZip) throw new CommunicationHttpError("size_limit");
         if (plan.filename!==a.filename) throw new CommunicationHttpError("conflict");
@@ -150,21 +156,23 @@ export async function serveChatExport(input: unknown,actor: CommunicationActor, 
       }
     });
     if (html || !pdfs.length) await spoolPdf();
-    const pdf=await mergePdf(pdfs,spool,sendToRenderer);
+    const pdf=await mergePdf(pdfs,spool,sendToRenderer,expiresAt);
     if (archiveBytes+pdf.size>maxZip) throw new CommunicationHttpError("size_limit");
     addFile("transcript.pdf",pdf);
     const output=await spool.save(zip.generateNodeStream({streamFiles:true,compression:"STORE"}) as Readable);
-    const second=await walkTranscript(args,actor,first.revision,async row=>{
+    const second=await walkTranscript(args,actor,first.revision,expiresAt,async row=>{
       ensurePermit();
-      for (const a of row.attachments)
+      for (const a of row.attachments) {
+        ensurePermit();
         if (JSON.stringify(await authorizedAttachment(a.id,args.mode,actor))!==files.get(a.id)) throw new CommunicationHttpError("conflict");
+      }
     });
-    if (first.digest!==second.digest || (await page(args,actor,null,first.revision,1)).revision!==first.revision)
+    if (first.digest!==second.digest || (await page(args,actor,null,first.revision,expiresAt,1)).revision!==first.revision)
       throw new CommunicationHttpError("conflict");
     ensurePermit();
     const size=output.size;
     const stream=spool.read(output);
-    const timer=setTimeout(()=>stream.destroy(new Error("Export transfer expired.")),Math.max(1,permit.expiresAt.getTime()-Date.now()));
+    const timer=setTimeout(()=>stream.destroy(new Error("Export transfer expired.")),ensurePermit());
     timer.unref();
     stream.once("close",()=>{clearTimeout(timer);void spool.close().catch(()=>{});});
     const response=new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>,{headers:{

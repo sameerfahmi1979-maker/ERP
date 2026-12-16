@@ -143,16 +143,29 @@ final class PttReplayCache {
             rows.sort((a,b)->b.optString("startedAt").compareTo(a.optString("startedAt")));return rows;
         }
     }
+    static byte[] readCheckedAudio(InputStream source, SecretKey key, String scope, int byteSize, String sha256) throws IOException {
+        if (byteSize <= 44 || byteSize > PttWave.LIMIT) throw new IOException("Invalid recording size.");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try {
+            EncryptedFiles.Info actual = EncryptedFiles.decrypt(source, out, key, scope, byteSize);
+            return actual.size == byteSize && actual.sha256.equals(sha256) ? out.toByteArray() : null;
+        } catch (IOException damaged) {
+            return null;
+        }
+    }
     byte[] read(JSONObject info) throws Exception {
-        synchronized(LocalSecurity.STORAGE_LOCK) {
-            String id=uuid(info.getString("id"));File f=meta(recordDir(id),"audio").getBaseFile();
-            if(!f.isFile())return null;
-            ByteArrayOutputStream out=new ByteArrayOutputStream();
-            try(InputStream in=new FileInputStream(f)){
-                EncryptedFiles.Info actual=EncryptedFiles.decrypt(in,out,key(),owner+"/"+scope()+id,PttWave.LIMIT);
-                if(!actual.sha256.equals(info.getString("sha256")))throw new IOException("Recording verification failed.");
+        synchronized (LocalSecurity.STORAGE_LOCK) {
+            String id = uuid(info.getString("id"));
+            AtomicFile audio = meta(recordDir(id), "audio");
+            if (!audio.getBaseFile().isFile()) return null;
+            byte[] bytes;
+            try (InputStream source = new FileInputStream(audio.getBaseFile())) {
+                bytes = readCheckedAudio(source, key(), owner + "/" + scope() + id, info.getInt("byteSize"), info.getString("sha256"));
             }
-            check();return out.toByteArray();
+            check();
+            // Keep the recording metadata and pending receipts so the authorized fetch can repair this exact copy.
+            if (bytes == null) audio.delete();
+            return bytes;
         }
     }
 }

@@ -30,32 +30,10 @@ final class MobileWorkspace implements OfflineOrigin.Host {
 
     void home() { home(true); }
 
-    void home(boolean loadChecklist) {
+    void home(boolean immediate) {
         if (a.capability("personal") && !a.capability("records") && entityId == 0) personal = true;
-        a.dms.onlinePage(HOME_PAGE,null,a::reconnect);
-        a.title("Home");
-        String name = str(a.profile, "name");
-        if (!name.isEmpty()) a.subtitle(name);
-        if (a.profile != null && a.profile.optInt("apiVersion", 1) < 2)
-            a.subtitle("The ERP mobile service is being updated. Existing upload and document actions remain available.");
-        a.section("Quick actions");
-        if (a.capability("upload")) a.action("Scan or upload a document", () -> a.openCaptureFrom(null), true);
-        if (a.capability("personal")) a.card("My documents", "Files linked to your employee record", () -> browse(true));
-        else if (a.capability("view")) a.card("Find documents", "Search by name, number or document type", () -> browse(false));
-        if (a.capability("hr") && a.profile.optBoolean("hrDirectoryAvailable"))
-            a.card("Employees", "Find an employee by name or code", a::employeeDirectory);
-        else if (a.capability("hr")) a.card("HR services", "Open your permitted employee and team services", a::openHr);
-        if (offers(MobileRoute.Destination.INBOX)) a.card("Inbox", "Open your work and requests", this::inbox);
-        communicationEntries(() -> home(false));
-        if (loadChecklist && a.capability("personal")) {
-            JSONObject employee = a.profile.optJSONObject("employee");
-            if (employee != null) a.run("Checking your document checklist",
-                () -> a.api.get(object("op", "folder", "entityType", "employee", "entityId", employee.optLong("id"), "page", 1)),
-                result -> {
-                    showSummary(result.optJSONObject("summary"));
-                    showMissing(result.optJSONArray("missing"), "employee", employee.optLong("id"), str(employee, "label"));
-                });
-        }
+        a.dms.onlinePage(HOME_PAGE, null, a::reconnect);
+        new V3Home(a).show(immediate);
     }
 
     boolean offers(MobileRoute.Destination destination) {
@@ -65,16 +43,22 @@ final class MobileWorkspace implements OfflineOrigin.Host {
             case DOCUMENTS: return a.capability("view") || a.capability("upload") || a.capability("records")
                 || a.capability("personal") || a.capability("review");
             case HR: return a.capability("hr");
-            case INBOX: return a.capability("tasks") || a.capability("hr") && a.profile.optBoolean("hrInboxAvailable");
+            case CHAT: return a.communications.canOpenChat();
+            case INBOX: return a.capability("inbox") || a.capability("tasks")
+                || a.capability("hr") && a.profile.optBoolean("hrInboxAvailable");
             default: return false;
         }
     }
 
     void destination(MobileRoute.Destination item) {
+        // A notification can outlive the originating tab's eligibility.
+        if (a.profile == null) { a.unlockAndOpen(); return; }
+        if (!offers(item)) { home(); return; }
         switch (item) {
             case HOME: home(); break;
             case DOCUMENTS: documentsHome(); break;
             case HR: a.openHr(); break;
+            case CHAT: a.communications.openChat(this::home); break;
             case INBOX: inbox(); break;
             case MORE: settings(); break;
         }
@@ -84,52 +68,43 @@ final class MobileWorkspace implements OfflineOrigin.Host {
 
     void documentsHome() {
         if (!offers(MobileRoute.Destination.DOCUMENTS)) { home(); return; }
-        a.page(DOCUMENTS_HOME, this::home, true);
-        a.title("Documents");
-        if (a.capability("upload")) {
-            a.section("Capture and upload");
-            a.action("Scan or upload a document", () -> a.openCaptureFrom(null), true);
-            if (a.dms.available()) a.card("Separate document uploads", "Keep each selected original as its own document", a.dms.capture::queue);
-        }
-        if (a.capability("view") || a.capability("records") || a.capability("personal")) {
-            a.section("Find documents");
-            if (a.capability("view")) a.action("Search documents", () -> browse(false), false);
-            if (a.capability("personal")) a.action("My documents", () -> browse(true), false);
-            if (a.capability("records")) a.action("Employee and site folders", () -> records("employee", "", false), false);
-            if (a.capability("view") && a.dms.enabled("naturalSearch")) a.action("Search in plain language", () -> a.dms.collections.natural("", null, 1), false);
-            if (a.capability("view") && a.dms.enabled("qr")) a.action("Scan document code", a.dms.capture::qr, false);
-        }
-        if (a.dms.enabled("requests") || a.capability("renewals")) {
-            a.section("Requests and renewals");
-            if (a.dms.enabled("requests")) a.action("Document requests and checklists", () -> a.dms.requests.list("mine", null, 1, 0, ""), false);
-            if (a.capability("renewals")) a.action("Renewal tasks", () -> tasks("renewals", 1), false);
-        }
-        a.section("Library");
+        resetFilters();
+        documents(1, this::home, true);
+    }
+
+    private void libraryActions() {
+        V3DocTools tools = new V3DocTools(a, a.content, true);
+        if (a.capability("upload")) tools.shortcut("upload", "Upload", () -> a.openCaptureFrom(null));
+        if (a.capability("personal")) tools.shortcut("person", "My docs", () -> browse(true));
+        if (folderAllowed("employee") || folderAllowed("site")) tools.shortcut("docs", "Folders",
+            () -> records(folderAllowed("employee") ? "employee" : "site", "", false));
+        tools.shortcut("offline", "Offline", () -> offline(OfflineOrigin.documents().search("")));
+
+        V3DocTools.Menu menu = new V3DocTools.Menu();
+        if (a.capability("renewals")) menu.add("Renewals", () -> tasks("renewals", 1));
+        if (a.dms.enabled("requests")) menu.add("Requests and checklists", () -> a.dms.requests.list("mine", null, 1, 0, ""));
         if (a.capability("view") && a.dms.enabled("collections")) {
-            a.action("Favourites", () -> a.dms.collections.favourites(1), false);
-            a.action("Saved searches", () -> a.dms.collections.filters(1), false);
+            menu.add("Favourites", () -> a.dms.collections.favourites(1));
+            menu.add("Saved searches", () -> a.dms.collections.filters(1));
         }
-        a.action("Saved offline documents", () -> offline(OfflineOrigin.documents().search("")), false);
-        if (a.dms.available()) {
-            a.section("Packs and sharing");
-            if (a.capability("view") && a.dms.enabled("packs")) a.action("Submission packs", a.dms.packs::home, false);
-            if(a.dms.sharing.incoming!=null){
-                if(a.dms.sharing.incoming.valid())a.action("Open incoming ERP link",a.dms.sharing::resolve,true);
-                else a.subtitle("This ERP link is invalid or unavailable.");
-            }
-            a.action("Submission receipts", a.dms::pending, false);
+        if (a.capability("view") && a.dms.enabled("naturalSearch"))
+            menu.add("Search in plain language", () -> a.dms.collections.natural("", null, 1));
+        if (a.capability("view") && a.dms.enabled("qr")) menu.add("Scan document code", a.dms.capture::qr);
+        if (a.capability("upload") && a.dms.available()) menu.add("Upload separate files", a.dms.capture::queue);
+        if (a.capability("view") && a.dms.enabled("packs")) menu.add("Submission packs", a.dms.packs::home);
+        if (a.dms.available()) menu.add("Submission receipts", a.dms::pending);
+        if (a.capability("tasks") && (a.capability("upload") || a.capability("view") || a.capability("review")))
+            menu.add("Upload history", () -> tasks("uploads", 1));
+        if (!menu.empty()) tools.shortcut("more", "Tools", () -> menu.open(a, "Document tools"));
+        if (a.dms.available() && a.dms.sharing.incoming != null) {
+            if (a.dms.sharing.incoming.valid()) a.action("Open incoming ERP link", a.dms.sharing::resolve, true);
+            else a.subtitle("This ERP link is invalid or unavailable.");
         }
     }
 
     void inbox() {
         if (!offers(MobileRoute.Destination.INBOX)) { home(); return; }
-        a.page(INBOX_HOME, this::home, true);
-        a.title("Inbox");
-        documentWork();
-        if (a.capability("hr") && a.profile.optBoolean("hrInboxAvailable")) {
-            a.section("HR work");
-            a.card("Requests and approvals", "Open your permitted queues and request history", a::hrInbox);
-        }
+        V3Inbox.show(a, this::home);
     }
 
     static boolean documentNotifications(boolean contract,boolean allowed) { return contract && allowed; }
@@ -166,47 +141,73 @@ final class MobileWorkspace implements OfflineOrigin.Host {
 
     void documents(int page) { documents(page,this::documentsHome); }
 
-    void documents(int page, Runnable parent) {
-        a.dms.onlinePage(DOCUMENT_LIST,parent,()->{
-            if(entityId>0)entityLabel=HrView.title(entityType)+" #"+entityId;
-            if(typeId>0)typeLabel="Type #"+typeId;
-            documents(page,parent);
-        });
+    void documents(int page, Runnable parent) { documents(page, parent, false); }
+
+    private void documents(int page, Runnable parent, boolean library) {
+        Runnable reopen = () -> {
+            if (entityId > 0) entityLabel = HrView.title(entityType) + " #" + entityId;
+            if (typeId > 0) typeLabel = "Type #" + typeId;
+            documents(page, parent, library);
+        };
+        a.dms.onlinePage(library ? DOCUMENTS_HOME : DOCUMENT_LIST, parent, reopen);
         a.title(personal ? "My documents" : "Documents");
-        EditText search = a.field(a.content, "Name, document number or keyword", a.query, 200, InputType.TYPE_CLASS_TEXT);
-        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-        Runnable find = () -> { a.query = a.value(search); documents(1,parent); };
-        search.setOnEditorActionListener((v, action, event) -> {
-            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH || a.busy) return false;
-            find.run(); return true;
-        });
-        a.action("Search", find, true);
-        LinearLayout filters = a.row(a.content);
-        a.inline(filters, typeLabel, () -> { a.query = a.value(search); chooseType(parent); }, false);
-        a.inline(filters, "Status · " + status(validity), () -> a.dialogBuilder()
-            .setTitle("Document validity").setItems(new String[]{"All", "Valid", "Expired", "Expiring within 30 days"}, (d, which) -> {
-                a.query = a.value(search); validity = new String[]{"all", "valid", "expired", "expiring"}[which]; documents(1,parent);
-            }).show(), false);
-        a.action("Saved offline", () -> {
-            JSONObject source=criteria(); DmsApi.put(source,"search",a.value(search));
-            offline(OfflineOrigin.list(source,entityLabel,typeLabel,page,parent).search(""));
-        }, false);
-        if(a.dms.available()){
-            
-            if(a.dms.enabled("collections"))a.action("Save this search",()->{a.query=a.value(search);a.dms.collections.save(null,criteria(),()->documents(page,parent));},false);
-            JSONObject p=currentParent();if(p!=null)a.action("Required documents and requests",()->a.dms.requests.checklist(p,1,()->documents(page,parent)),false);
+        if (!a.capability("view")) {
+            if (library) libraryActions();
+            else a.subtitle("Refresh ERP access to view documents.");
+            return;
         }
-        if (entityId > 0) a.action("Record checklist", () -> folderSummary(page,parent), false);
+        Runnable listParent = library ? this::documentsHome : parent;
+        Runnable here = () -> documents(page, parent, library);
+        V3DocTools tools = new V3DocTools(a, a.content);
+        EditText search = tools.search("Name, code or keyword", a.query, 200, query -> {
+            a.query = query;
+            documents(1, listParent);
+        });
+        tools.button("filter", "Filter documents", () -> {
+            V3DocTools.Menu menu = new V3DocTools.Menu();
+            menu.add("Type · " + typeLabel, () -> { a.query = a.value(search); chooseType(listParent); });
+            menu.add("Validity · " + status(validity), () -> a.dialogBuilder()
+                .setTitle("Document validity").setItems(new String[]{"All", "Valid", "Expired", "Expiring within 30 days"}, (d, which) -> {
+                    a.query = a.value(search);
+                    validity = new String[]{"all", "valid", "expired", "expiring"}[which];
+                    documents(1, listParent);
+                }).show());
+            if (typeId > 0 || !"all".equals(validity)) menu.add("Clear filters", () -> {
+                typeId = 0; typeLabel = "All types"; validity = "all"; a.query = a.value(search);
+                documents(1, listParent);
+            });
+            if (a.dms.enabled("collections")) menu.add("Save this search", () -> {
+                JSONObject selected = criteria();
+                DmsApi.put(selected, "search", a.value(search));
+                a.dms.collections.save(null, selected, here);
+            });
+            if (a.dms.enabled("naturalSearch")) menu.add("Search in plain language",
+                () -> a.dms.collections.natural(a.value(search), currentParent(), 1));
+            menu.open(a, "Search options");
+        });
+        if (library) {
+            libraryActions();
+            a.section("Recent documents");
+        } else {
+            tools.button("offline", "Saved offline", () -> {
+                JSONObject source = criteria(); DmsApi.put(source, "search", a.value(search));
+                offline(OfflineOrigin.list(source, entityLabel, typeLabel, page, parent).search(""));
+            });
+            if (entityId > 0 || typeId > 0 || !"all".equals(validity))
+                a.subtitle(join(entityLabel, typeId > 0 ? typeLabel : "", "all".equals(validity) ? "" : status(validity)));
+            JSONObject p = currentParent();
+            if (p != null && a.dms.enabled("requests"))
+                a.action("Required documents and requests", () -> a.dms.requests.checklist(p, 1, here), false);
+            if (entityId > 0) a.action("Record checklist", () -> folderSummary(page,parent), false);
+        }
         JSONObject request = object("op", "documents", "search", a.query, "page", page, "personal", personal, "validity", validity);
-        try {
-            if (typeId > 0) request.put("typeId", typeId);
-            if (entityId > 0) request.put("entityType", entityType).put("entityId", entityId);
-        } catch (Exception error) { a.message("Search could not be prepared.", true); return; }
-        a.run("Finding documents", () -> a.api.get(request), result -> {
-            if(entityId>0)a.title(entityLabel);
+        if (typeId > 0) DmsApi.put(request, "typeId", typeId);
+        if (entityId > 0) { DmsApi.put(request,"entityType",entityType); DmsApi.put(request,"entityId",entityId); }
+        a.dms.work(library ? "Loading recent documents" : "Finding documents", t -> t.api.get(request), result -> {
             JSONArray rows = result.getJSONArray("rows");
-            if (!result.isNull("total")) a.subtitle(result.getLong("total") + " matching documents");
-            if (rows.length() == 0) a.subtitle("Try a shorter name, document number, or a different filter.");
+            if (!library && !result.isNull("total")) a.subtitle(result.getLong("total") + " matching documents");
+            if (rows.length() == 0) a.subtitle(library ? "No documents are available for your account yet."
+                : "Try a shorter name, document number or a different filter.");
             JSONArray suggestions = result.optJSONArray("suggestions");
             if (suggestions != null && suggestions.length() > 0) {
                 a.subtitle("Possible name matches");
@@ -214,19 +215,26 @@ final class MobileWorkspace implements OfflineOrigin.Host {
                     JSONObject suggestion = suggestions.getJSONObject(i);
                     a.card(str(suggestion, "label"), str(suggestion, "code"), () -> {
                         resetFilters(); entityType = str(suggestion, "entityType"); entityId = suggestion.optLong("id");
-                        entityLabel = str(suggestion, "label"); documents(1,parent);
+                        entityLabel = str(suggestion, "label"); documents(1, listParent);
                     });
                 }
             }
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject doc = rows.getJSONObject(i);
+                long id = DmsApi.id(doc, "id");
                 a.card(first(str(doc, "title"), str(doc, "number")),
                     join(str(doc, "number"), str(doc, "type"), status(str(doc, "status")), expiry(str(doc, "expiry"))),
-                    () -> {if(a.dms.enabled("details"))a.dms.docs.detail(doc.optLong("id"),currentParent(),()->documents(page,parent));else a.document(doc.optLong("id"),()->documents(page,parent));});
+                    () -> {
+                        if (a.dms.enabled("details")) a.dms.docs.openResult(id, currentParent(), here);
+                        else a.document(id, here);
+                    });
             }
             LinearLayout paging = a.row(a.content);
-            if (page > 1) a.inline(paging, "Previous", () -> documents(page - 1,parent), false);
-            if (page * 25L < result.optLong("total")) a.inline(paging, "Next", () -> documents(page + 1,parent), false);
+            if (page > 1) a.inline(paging, "Previous", () -> documents(page - 1, listParent), false);
+            if (page * 25L < result.optLong("total")) a.inline(paging, "Next", () -> documents(page + 1, listParent), false);
+        }, failure -> {
+            a.dms.error(failure);
+            a.action("Try again", here, false);
         });
     }
 
@@ -241,17 +249,36 @@ final class MobileWorkspace implements OfflineOrigin.Host {
         });
     }
 
+    private boolean folderAllowed(String kind) {
+        if (!a.capability("records")) return false;
+        JSONObject capabilities = a.profile.optJSONObject("capabilities");
+        String key = "employee".equals(kind) ? "employeeFolders" : "siteFolders";
+        // Previous ERP releases advertise the combined entry. Record reads are still scoped on the server.
+        return capabilities != null && (!capabilities.has(key) || a.capability(key));
+    }
+
     void chooseRecord() {
+        if (!folderAllowed("employee") || !folderAllowed("site")) {
+            if (folderAllowed("employee")) records("employee", "", true);
+            else if (folderAllowed("site")) records("site", "", true);
+            else a.message("No folders are available with your current access.", true);
+            return;
+        }
         a.dialogBuilder().setTitle("File this document under")
             .setItems(new String[]{"Employee", "Work site"}, (d, which) -> records(which == 0 ? "employee" : "site", "", true)).show();
     }
 
     private void records(String kind, String query, boolean filing) {
+        if (!folderAllowed(kind)) {
+            if (filing) a.capture(); else documentsHome();
+            return;
+        }
         a.dms.onlinePage(DMS_PAGE,filing ? a::capture : this::documentsHome,()->records(kind,query,filing));
         a.title("employee".equals(kind) ? "Employees" : "Work sites");
-        EditText search = a.field(a.content, "Search name or code", query, 100, InputType.TYPE_CLASS_TEXT);
-        a.action("Search records", () -> records(kind, a.value(search), filing), true);
-        a.action("employee".equals(kind) ? "Find work sites" : "Find employees", () -> records("employee".equals(kind) ? "site" : "employee", "", filing), false);
+        new V3DocTools(a, a.content).search("Name or code", query, 100, term -> records(kind, term, filing));
+        String other = "employee".equals(kind) ? "site" : "employee";
+        if (folderAllowed(other)) a.action("employee".equals(kind) ? "Find work sites" : "Find employees",
+            () -> records(other, "", filing), false);
         a.run("Loading permitted records", () -> a.api.call(object("op", "records", "entityType", kind, "search", query)), value -> {
             JSONArray rows = value instanceof JSONArray ? (JSONArray)value : ((JSONObject)value).getJSONArray("rows");
             if (rows.length() == 0) a.subtitle("No matching records in your permitted scope.");
@@ -360,20 +387,31 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
 
     void reopenTask(CaptureOrigin origin) {
-        Runnable list=()->tasks(origin.list,origin.page);
-        if(!a.dms.taskPage(list,()->reopenTask(origin)))return;
-        a.dms.work("Checking the current task",t->t.api.get(origin.command()),result->
-            origin.show(origin.find(result.getJSONArray("rows")),row->taskDetails(origin,row),this::tasks),null);
+        reopenTask(origin, null);
     }
 
-    private void taskDetails(CaptureOrigin origin, JSONObject row) {
+    void reopenTask(CaptureOrigin origin, Runnable returnTo) {
+        Runnable list = returnTo != null ? returnTo : () -> tasks(origin.list, origin.page);
+        Runnable refresh = () -> reopenTask(origin, returnTo);
+        if (!a.dms.taskPage(list, refresh)) return;
+        a.dms.work("Checking the current task", t -> t.api.get(origin.command()), result -> {
+            JSONObject current = origin.find(result.getJSONArray("rows"));
+            if (current == null && returnTo != null) {
+                a.title("Task changed");
+                a.subtitle("This task moved or is no longer available. Refresh your work to check its status.");
+                a.action("Refresh work", list, true);
+                return;
+            }
+            origin.show(current, row -> taskDetails(origin, row, refresh), this::tasks);
+        }, null);
+    }
+
+    private void taskDetails(CaptureOrigin origin, JSONObject row, Runnable parent) {
         String kind=origin.list;
-        int page=origin.page;
-        Runnable parent=()->reopenTask(origin);
         a.title(str(row, "title")); a.subtitle(status(str(row, "status"))); a.subtitle(str(row, "description"));
         long documentId = row.optLong("documentId");
         if (documentId > 0) a.action("View document", () -> a.document(documentId, parent), true);
-        if (!str(row, "sessionCode").isEmpty()) a.action("Open upload and AI review", () -> openTaskUpload(row,a.dms::intakeSource,source->openTaskIntake(source,origin)), true);
+        if (!str(row, "sessionCode").isEmpty()) a.action("Open upload and AI review", () -> openTaskUpload(row,a.dms::intakeSource,source->openTaskIntake(source,origin,parent)), true);
         if ("approvals".equals(kind) && row.optBoolean("canAct")) {
             a.action("Approve", () -> approval(documentId, row.optLong("approvalId"), true), true);
             a.action("Return with reason", () -> approval(documentId, row.optLong("approvalId"), false), false);
@@ -399,15 +437,13 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     static void openTaskUpload(JSONObject task,IntakeSource scoped,java.util.function.Consumer<DmsIntakeEntry> open){
         open.accept(scoped.get(0,str(task,"sessionCode")));
     }
-    private void openTaskIntake(DmsIntakeEntry source,CaptureOrigin origin) {
-        Runnable back=()->reopenTask(origin);
-        a.dms.intakePage(INTAKE,source,"Open upload",back,()->openTaskIntake(source,origin),origin,(upload,parent)->{
-            if(a.draft.evidence!=null){a.ordinaryCapture(()->openTaskIntake(source,origin));return;}
+    private void openTaskIntake(DmsIntakeEntry source,CaptureOrigin origin,Runnable back) {
+        a.dms.intakePage(INTAKE,source,"Open upload",back,()->openTaskIntake(source,origin,back),origin,(upload,parent)->{
+            if(a.draft.evidence!=null){a.ordinaryCapture(()->openTaskIntake(source,origin,back));return;}
             a.dms.work("Opening upload",t->{
                 synchronized(UploadJobs.LOCK){
                     t.require();a.draft.reload();
-                    a.draft.lastUpload=object("id",upload.getLong("id"),"code",upload.getString("code"),"name",upload.getString("name"),"startPending",false);
-                    a.draft.save();
+                    a.draft.useExistingUpload(upload,null);
                 }
                 return true;
             },v->a.openCaptureFrom(parent),null);
@@ -510,8 +546,8 @@ final class MobileWorkspace implements OfflineOrigin.Host {
         a.dms.onlinePage(TASK,parent,()->chooseReplacement(requestId,oldId,query,before,parent,attempt));
         DmsWorkspace.Ticket owner=a.dms.current;
         a.title("Choose renewed document");
-        EditText search = a.field(a.content, "Search replacement", query, 100, InputType.TYPE_CLASS_TEXT);
-        a.action("Search", () -> chooseReplacement(requestId, oldId, a.value(search), null, parent, attempt), true);
+        new V3DocTools(a, a.content).search("Search replacement", query, 100,
+            term -> chooseReplacement(requestId, oldId, term, null, parent, attempt));
         a.action("Refresh renewal tasks", () -> tasks("renewals",1), false);
         if (query.trim().isEmpty()) { a.subtitle("Search for the replacement already saved in DMS."); return; }
         a.run("Finding replacements", () -> owner.api.dmsOnce(object(RenewalReview.search(requestId, query, before)),owner::visible), result -> {
@@ -581,7 +617,7 @@ final class MobileWorkspace implements OfflineOrigin.Host {
                         storage.save(permit, original,days,started);
                     } finally { original.delete(); }
                     return null;
-                }, ignored -> { a.message("Saved offline. Open Documents → Saved offline documents.", false); });
+                }, ignored -> { a.message("Saved offline · "+(days==0?"Permanent":days==1?"1 day":days+" days"), false); });
             }).show();
     }
 
@@ -599,77 +635,82 @@ final class MobileWorkspace implements OfflineOrigin.Host {
         try { offline(OfflineOrigin.documents().search(""),Long.parseLong(fileId)); }
         catch(NumberFormatException invalid){ a.message("Invalid saved document.",true); }
     }
+    private volatile OfflineLibraryPanel offlinePanel;
+
     private void offline(OfflineOrigin.Library library,long selectedFileId) {
-        String query=library.query;
+        offline(library,selectedFileId,null);
+    }
+    private void offline(OfflineOrigin.Library library,long selectedFileId,Boolean checked) {
         ErpApi libraryApi=a.api; String owner=libraryApi.user(); long generation=LocalSecurity.generation(a);
         a.page(OFFLINE, ()->library.origin.back(this), a.profile!=null); a.title("Saved offline");
         if(a.profile==null)a.action("Account and storage",()->settings(library),false);
-        a.subtitle("Copies are encrypted for this ERP account. Connect to refresh access and document versions.");
-        if(selectedFileId==0){
-            EditText search = a.field(a.content, "Search downloaded names or numbers", query, 200, InputType.TYPE_CLASS_TEXT);
-            a.action("Search offline", () -> offline(library.origin.search(a.value(search))), true);
-        } else a.action("All saved documents",()->offline(library),false);
+        if(selectedFileId!=0)a.action("All saved documents",()->offline(library),false);
+        OfflineLibraryPanel panel=new OfflineLibraryPanel(a,library,selectedFileId!=0,owner,generation,
+                (current,verified)->offline(current,selectedFileId,verified));
+        offlinePanel=panel;
+        panel.onDetach(()->{ if(offlinePanel==panel) offlinePanel=null; });
         a.run("Opening offline library", () -> {
             LocalSecurity.requireAccount(a,owner,generation);
             OfflineDocuments storage=new OfflineDocuments(a,owner);
-            if(online()) {
-                try { if(libraryApi.signedIn()) storage.reconcile(libraryApi,selectedFileId); else storage.lockSession(); }
-                catch(java.net.SocketTimeoutException | java.net.UnknownHostException | java.net.ConnectException temporary) { /* Check the stored grant below. */ }
+            boolean verified=Boolean.TRUE.equals(checked);
+            if(checked==null && online()) {
+                if(libraryApi.signedIn()) verified=storage.refreshAccess(libraryApi,selectedFileId);
+                else storage.lockSession();
             }
             showDueReminders(storage,owner,generation);
-            if(selectedFileId==0) return storage.list(query);
-            JSONArray one=new JSONArray(); JSONObject item=storage.item(selectedFileId);
-            if(item!=null)one.put(item);
-            return one;
-        }, rows -> {
-            LocalSecurity.requireAccount(a,owner,generation);
-            if (rows.length() == 0) a.subtitle(selectedFileId==0?"Open a permitted document while connected and choose Save offline.":"This saved document is unavailable.");
-            for (int i = 0; i < rows.length(); i++) {
-                JSONObject item = rows.getJSONObject(i);
-                long fileId = item.optLong("fileId");
-                long days=item.optLong("days");
-                String retention=days==0 ? "Permanent" : days + (days==1?" day":" days") + " · until "
-                    + android.text.format.DateFormat.format("dd MMM yyyy HH:mm",item.optLong("expiresAt"));
-                if(item.has("remainingMillis")){
-                    long minutes=(item.optLong("remainingMillis")+59_999)/60_000;
-                    retention+=" · "+(minutes<60?minutes+" min":(minutes+59)/60+" h")+" left";
-                }
-                LinearLayout card = a.card(first(str(item, "title"), str(item, "name")),
-                    join(str(item, "documentNo"), expiry(str(item, "expiry")), str(item, "offlineStatus"), retention),
-                    item.optBoolean("available") ? () -> openOffline(fileId, item, library) : null);
-                LinearLayout actions = a.row(card);
-                if(item.has("documentId")) a.inline(actions, "Refresh copy", () -> {
-                    a.document(item.optLong("documentId"), () -> offline(library));
-                }, false);
-                a.inline(actions, "Remove", () -> a.dialogBuilder().setTitle("Remove offline copy?")
-                    .setNegativeButton("Cancel", null).setPositiveButton("Remove", (d,w) -> a.run("Removing offline copy", () -> {
-                        LocalSecurity.requireAccount(a,owner,generation);
-                        new OfflineDocuments(a,owner).remove(fileId); return null;
-                    }, ignored -> offline(library))).show(), false);
+            JSONArray rows;
+            if(selectedFileId==0) rows=storage.list("");
+            else {
+                rows=new JSONArray();
+                JSONObject item=storage.item(selectedFileId);
+                if(item!=null) rows.put(item);
             }
+            return android.util.Pair.create(rows,verified);
+        }, result -> {
+            LocalSecurity.requireAccount(a,owner,generation);
+            if(offlinePanel!=panel || !LocalSecurity.unlocked(a)) return;
+            panel.show(result.first,result.second,
+                item->openOffline(item.optLong("fileId"),item,panel.library()),
+                item->a.dialogBuilder().setTitle("Remove offline copy?")
+                    .setMessage("The original stays in ERP.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Remove",(d,w)->{
+                        if(!panel.current()) return;
+                        a.run("Removing offline copy",()->{
+                            LocalSecurity.requireAccount(a,owner,generation);
+                            new OfflineDocuments(a,owner).remove(item.optLong("fileId")); return null;
+                        },ignored->offline(panel.library()));
+                    }).show());
         });
     }
 
     private void openOffline(long fileId, JSONObject item, OfflineOrigin.Library library) {
         ErpApi api=a.api; String owner=str(item,"authUserId"); long generation=LocalSecurity.generation(a);
+        OfflineLibraryPanel source=offlinePanel;
         OfflinePreview ticket=new OfflinePreview(owner,generation,fileId,library);
         a.previewFile(str(item, "name"), str(item, "mime"), () -> offline(library), target -> {
             LocalSecurity.requireAccount(a,owner,generation);
             OfflineDocuments storage = new OfflineDocuments(a, owner);
-            if (online()) {
-                if(!api.signedIn()){ storage.lockSession(); throw new java.io.IOException("Sign in to verify this saved document."); }
-                try {
-                    storage.reconcile(api,fileId);
-                } catch (java.net.SocketTimeoutException | java.net.UnknownHostException | java.net.ConnectException disconnected) {
-                    // A network failure cannot clear a stored lock or extend a deadline.
+            try {
+                if (online()) {
+                    if(!api.signedIn()){ storage.lockSession(); throw new java.io.IOException("Sign in to verify this saved document."); }
+                    storage.refreshAccess(api,fileId);
                 }
+                storage.open(fileId,item,target);
+                JSONObject refreshed=storage.item(fileId);
+                if(refreshed==null || !refreshed.optBoolean("available")) throw new java.io.IOException("This saved copy is locked.");
+                ticket.file=target;
+                if(refreshed.has("validUntilElapsed")) ticket.deadline=refreshed.getLong("validUntilElapsed");
+                activeOfflinePreview=ticket;
+            } catch(java.io.IOException failure) {
+                // A targeted read can discover loss of access before the next full recheck.
+                // Redraw from the sanitized index instead of keeping a revoked title visible.
+                JSONObject remaining=null;
+                try { remaining=storage.item(fileId); }
+                catch(Exception unavailable){ failure.addSuppressed(unavailable); }
+                if(source!=null && (remaining==null || !remaining.optBoolean("available")))
+                    a.runOnUiThread(()->{ if(offlinePanel==source) source.refresh(false); });
+                throw failure;
             }
-            storage.open(fileId,item,target);
-            JSONObject refreshed=storage.item(fileId);
-            if(refreshed==null || !refreshed.optBoolean("available")) throw new java.io.IOException("This saved copy is locked.");
-            ticket.file=target;
-            if(refreshed.has("remainingMillis")) ticket.deadline=android.os.SystemClock.elapsedRealtime()+refreshed.getLong("remainingMillis");
-            activeOfflinePreview=ticket;
         }, () -> {
             if(ticket.closed || !owner.equals(LocalSecurity.currentAccount(a)) || generation!=LocalSecurity.generation(a) || !LocalSecurity.unlocked(a)
                     || (ticket.deadline!=null && android.os.SystemClock.elapsedRealtime()>=ticket.deadline))
@@ -709,6 +750,8 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
     void startOfflineConnectivityMonitor(java.util.concurrent.Executor executor){
         schedulePreviewExpiry(activeOfflinePreview);
+        OfflineLibraryPanel panel=offlinePanel;
+        if(panel!=null) panel.scheduleExpiry();
         connectionMonitor.start(a,()->a.runOnUiThread(()->{
             if(a.isFinishing() || a.isDestroyed() || a.api==null || a.api.user().isEmpty()) return;
             ErpApi active=a.api;
@@ -722,15 +765,23 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
     void onReauthenticated(ErpApi authenticatedApi) {
         OfflinePreview ticket=activeOfflinePreview;
+        OfflineLibraryPanel panel=offlinePanel;
         try {
             OfflineDocuments storage=new OfflineDocuments(a,authenticatedApi.user());
+            boolean verified=false;
             try {
                 if(authenticatedApi.signedIn()) {
-                    storage.reconcile(authenticatedApi,0);
+                    verified=storage.refreshAccess(authenticatedApi,0);
                     showDueReminders(storage,authenticatedApi.user(),LocalSecurity.generation(a));
                 }
                 else storage.lockSession();
             } finally {
+                if(panel!=null) {
+                    final boolean refreshed=verified;
+                    a.runOnUiThread(()->{
+                        if(offlinePanel==panel && a.api==authenticatedApi) panel.refresh(refreshed);
+                    });
+                }
                 if(ticket!=null && ticket.owner.equals(authenticatedApi.user()) && ticket.generation==LocalSecurity.generation(a)){
                     JSONObject saved=storage.item(ticket.fileId);
                     if(saved==null || !saved.optBoolean("available")) {
@@ -760,14 +811,42 @@ final class MobileWorkspace implements OfflineOrigin.Host {
     }
 
     void settings() { settings(null); }
+
+    private LinearLayout settingsGroup(String heading) {
+        a.section(heading);
+        LinearLayout rows = a.column();
+        rows.setBackground(a.ui.surface(a.getColor(R.color.erp_panel), a.getColor(R.color.erp_border), false));
+        rows.setPadding(a.dp(1), a.dp(1), a.dp(1), a.dp(1));
+        a.add(a.content, rows, 8);
+        return rows;
+    }
+
+    private void setting(LinearLayout group, String icon, String label, Runnable tap) {
+        if (group.getChildCount() != 0) {
+            android.view.View line = new android.view.View(a);
+            line.setBackgroundColor(a.getColor(R.color.erp_border));
+            LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(-1, a.dp(1));
+            rule.setMarginStart(a.dp(52));
+            rule.setMarginEnd(a.dp(14));
+            group.addView(line, rule);
+        }
+        android.widget.Button action = a.button(label, tap, false);
+        action.setBackground(a.ui.surface(a.getColor(R.color.erp_panel), 0, true));
+        action.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        action.setTextAlignment(android.view.View.TEXT_ALIGNMENT_GRAVITY);
+        action.setMinimumHeight(a.dp(52));
+        action.setCompoundDrawablesRelativeWithIntrinsicBounds(V3Icons.id(icon), 0, R.drawable.nav_forward, 0);
+        action.setCompoundDrawablePadding(a.dp(14));
+        action.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(a.getColor(R.color.erp_primary)));
+        a.add(group, action, 0);
+    }
+
     private void settings(OfflineOrigin.Library library) {
         if (!LocalSecurity.unlocked(a)) { a.unlockAndOpen(); return; }
         a.page(MORE_HOME, library!=null ? library.settingsBack(this::offline) : a.profile==null ? this::offlineRoot : this::home, a.profile != null); a.title("More");
-        if (a.profile != null) communicationEntries(() -> settings(library));
-        a.section("Account and security");
-        a.subtitle(str(a.profile, "name"));
-        a.subtitle("The optional app lock requires your device credential after 10 minutes of inactivity. Your ERP sign-in expires separately.");
-        a.action(LocalSecurity.enabled(a) ? "Turn off app lock" : "Turn on device-credential app lock", () -> {
+        if (a.profile != null) a.subtitle(str(a.profile, "name"));
+        LinearLayout preferences = settingsGroup("Preferences");
+        setting(preferences, "clock", LocalSecurity.enabled(a) ? "Use ERP sign-in to unlock" : "Use device credential to unlock", () -> {
             try {
                 boolean enabled = !LocalSecurity.enabled(a);
                 LocalSecurity.setEnabled(a, enabled);
@@ -775,55 +854,37 @@ final class MobileWorkspace implements OfflineOrigin.Host {
                     a.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
                     a.unlockAndOpen();
                 } else {
-                    a.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
                     settings(library);
                 }
             }
             catch (Exception error) { a.message(first(error.getMessage(), "Set up an Android device lock first."), true); }
-        }, false);
-        a.section("Notifications and connection");
-        if (a.capability("tasks")) a.action("Enable task notifications", () -> {
-            if (Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                a.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 15);
-            } else {
-                a.scheduleTaskChecks(true);
-            }
-        }, false);
-        a.action("Check ERP connection", a::reconnect, false);
-        a.section("Storage and receipts");
-        if (a.hasHrReceipts()) a.action("HR receipts and pending submissions", a::hrReceipts, false);
-        if (a.dms.available()) a.action("Document submission receipts", a.dms::pending, false);
-        a.action("Saved offline documents", () -> offline(library!=null?library:OfflineOrigin.more().search("")), false);
-        a.action("Remove all offline documents", () -> a.dialogBuilder().setTitle("Remove all downloaded copies?")
+        });
+        if (a.communications.canOpenNotifications())
+            setting(preferences, "bell", "Notification settings", () -> a.communications.openNotificationSettings(() -> settings(library)));
+        if (a.capability("tasks") && Build.VERSION.SDK_INT >= 33 &&
+                a.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            setting(preferences, "inbox", "Allow task alerts", () ->
+                a.requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 15));
+        }
+        a.subtitle("After 10 minutes of inactivity, " + (LocalSecurity.enabled(a)
+            ? "unlock with your device credential." : "sign in to ERP again."));
+        LinearLayout storage = settingsGroup("Storage and receipts");
+        if (a.hasHrReceipts()) setting(storage, "hr", "HR submissions", a::hrReceipts);
+        if (a.dms.available()) setting(storage, "docs", "Document submissions", a.dms::pending);
+        setting(storage, "offline", "Offline documents", () -> offline(library!=null?library:OfflineOrigin.more().search("")));
+        setting(storage, "close", "Remove offline copies", () -> a.dialogBuilder().setTitle("Remove all downloaded copies?")
             .setNegativeButton("Cancel", null).setPositiveButton("Remove", (d,w) -> a.run("Clearing offline library", () -> {
                 new OfflineDocuments(a, a.api.user()).clear(); return null;
-            }, ignored -> settings(library))).show(), false);
-        a.section("Help and version");
+            }, ignored -> settings(library))).show());
+        android.widget.TextView size = a.text("Checking storage…", 14, a.getColor(R.color.erp_text_secondary), false);
+        a.add(a.content, size, 8);
+        a.showStorageUse(size);
+        LinearLayout about = settingsGroup("About");
+        setting(about, "download", "Check for updates", () -> PlayUpdates.check(a));
+        setting(about, "refresh", "Check ERP connection", a::reconnect);
         a.subtitle(a.getString(R.string.app_release_label, a.getString(R.string.app_name),
                 BuildConfig.VERSION_NAME, BuildConfig.RELEASE_BUILD));
-        a.subtitle("Contact your ERP administrator for account access or the current signed app.");
-        a.action("Check for an app update", () -> PlayUpdates.check(a), false);
         a.action("Sign out", a::logout, false);
-        a.run("Checking storage use", () -> new OfflineDocuments(a, a.api.user()).bytes(), bytes -> a.subtitle("Offline storage · " + android.text.format.Formatter.formatFileSize(a, bytes)));
-    }
-
-    private void communicationEntries(Runnable back) {
-        LinearLayout entries = a.column();
-        a.add(a.content, entries, 16);
-        android.widget.TextView title = a.text("Communications", 19, a.getColor(R.color.erp_text), true);
-        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        a.add(entries, title, 0);
-        android.widget.Button messages = a.button("Messages", () -> a.communications.openMessages(back), false);
-        messages.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.nav_messages, 0, 0, 0);
-        messages.setCompoundDrawablePadding(a.dp(8));
-        a.add(entries, messages, 8);
-        android.widget.Button walkieTalkie = a.button("Walkie-Talkie", () -> a.communications.openPtt(back), false);
-        walkieTalkie.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.nav_walkie_talkie, 0, 0, 0);
-        walkieTalkie.setCompoundDrawablePadding(a.dp(8));
-        a.add(entries, walkieTalkie, 8);
-        android.widget.Button budget = a.button("Communications budget", a.communications.budgetEntry(this::settings), false);
-        a.add(entries, budget, 8);
-        a.communications.bindRows(entries, messages, walkieTalkie, budget);
     }
 
     EditText dateField(LinearLayout parent, String label, String value) {

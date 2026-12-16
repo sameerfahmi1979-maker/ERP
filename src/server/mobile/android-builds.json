@@ -7,8 +7,8 @@
     "profile": { "versionName": "5.0.0", "versionCode": 11 }
   },
   "signedCandidate": {
-    "file": "ALGT-ERP-System-1.0-Build-4-candidate.apk",
-    "sha256": "1849ade6b6401b7231a482ab65ee0c9a57412ab18469174ab9ad55ab1a156a1e",
-    "profile": { "versionName": "1.0", "versionCode": 17, "releaseBuild": 4 }
+    "file": "ALGT-ERP-System-1.0-Build-7-candidate.apk",
+    "sha256": "a64e30ceb8be0e9817eb2cc4cc65e48eca57307c539b8120c2dffd823c60e099",
+    "profile": { "versionName": "1.0", "versionCode": 20, "releaseBuild": 7 }
   }
 }

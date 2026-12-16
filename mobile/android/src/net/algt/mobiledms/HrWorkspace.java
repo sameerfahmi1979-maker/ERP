@@ -53,6 +53,7 @@ final class HrWorkspace {
     private String notice = "";
     private JSONObject personalCapability;
     private JSONObject capability = new JSONObject();
+    private boolean attendanceShortcut;
     private Dialog dialog;
     private Screen openScreen;
     private Runnable deferred;
@@ -79,6 +80,7 @@ final class HrWorkspace {
         routeAccount = "";
         routeEpoch = -1;
         ownEmployee = 0;
+        attendanceShortcut = false;
         files.retire();
         notice = "";
         capability = new JSONObject();personalCapability=null;
@@ -221,18 +223,20 @@ final class HrWorkspace {
 
     static boolean hasInbox(JSONObject access) {
         JSONObject caps = access.optJSONObject("capabilities");
-        if (caps == null) return false;
+        if (caps == null || !access.optBoolean("entryAvailable", true)) return false;
+        JSONObject personal = access.optJSONObject("personalCapabilities");
         return caps.optBoolean("approvals") || caps.optBoolean("requestsTeam") || caps.optBoolean("serviceReview")
             || access.optBoolean("own") && access.optLong("employeeId") > 0
-                && (caps.optBoolean("requests") || caps.optBoolean("services"));
+                && (caps.optBoolean("requests") || caps.optBoolean("leave")
+                    || (personal == null ? caps : personal).optBoolean("work")
+                    || (personal == null ? caps : personal).optBoolean("services"));
     }
 
-    private void access(LauncherActivity.Success<JSONObject> ready) {
+    void access(LauncherActivity.Success<JSONObject> ready) {
         get("Checking your HR access", object("op", "home"), access -> {
             capability = access.getJSONObject("capabilities");personalCapability=access.optJSONObject("personalCapabilities");
             ownEmployee = access.optBoolean("own") ? access.optLong("employeeId") : 0;
-            a.profile.put("hrInboxAvailable", hasInbox(access));
-            a.profile.put("hrDirectoryAvailable", can("directory") || can("employees"));
+            applyHomeAccess(a.profile, access);
             ready.show(access);
         });
     }
@@ -257,11 +261,11 @@ final class HrWorkspace {
         route(object("op", "workInbox"));
         access(result -> {
             if (!hasInbox(result)) { a.subtitle("No HR request queues are available with your current access."); return; }
-            if (ownEmployee > 0 && (can("requests") || can("services"))) {
+            if (ownEmployee > 0 && (can("requests") || canOwn("services"))) {
                 a.section("My requests");
                 long employee = ownEmployee;
                 if (can("requests")) a.action("My HR requests", () -> requestList("requests", "own", 0, this::inbox), false);
-                if (can("services")) a.action("My service requests", () -> services.requests("own",employee,"all",0,this::inbox), false);
+                if (canOwn("services")) a.action("My service requests", () -> services.requests("own",employee,"all",0,this::inbox), false);
             }
             if (can("approvals") || can("serviceReview") || can("requestsTeam")) {
                 a.section("Team and officer work");
@@ -273,31 +277,32 @@ final class HrWorkspace {
     }
 
     void home() {
+        attendanceShortcut = false;
         page(HR_HOME, "HR", a::openHrParent);
         access(access -> {
             long employee = ownEmployee;
-            if (can("directory") || can("employees") || can("teamReadiness") || can("teamCalendar")) {
-                a.section("People and team");
-                if (can("directory")) a.card("Employees", "Find a person by name, employee code or location", () -> people.directory(new EmployeeRecords.Filters(), 1));
-                else if (can("employees")) a.card("Employees", "Search permitted employee profiles", () -> employees("", 1));
+            HrShortcuts links = new HrShortcuts(this);
+            if (employee > 0) {
+                if (can("profile")) links.add("person", first(str(access,"name"),"My profile"), "My profile", () -> {
+                    if (canOwn("employeeRecord")) people.record(employee, "Overview", this::home); else profile(0);
+                });
+                if (can("leave")) links.add("leave", "Leave", "Balances and requests", () -> leaveHome(employee));
+                if (can("attendance")) links.add("clock", "Attendance", "Shifts, punches and history", () -> attendanceHome(employee));
+                if (can("renewals")) links.add("renewal", "Renewals", "Expiring documents", () -> renewalsHome(employee));
+            } else a.subtitle("Ask HR to link your employee record for personal services.");
+            if (can("directory")) links.add("hr", "Employees", "Find a colleague", () -> people.directory(new EmployeeRecords.Filters(), 1));
+            else if (can("employees")) links.add("hr", "Employees", "Find a colleague", () -> employees("", 1));
+            if (can("roster")) links.add("attendance", "Timesheets", "My team's attendance", this::startRoster);
+            boolean personalWork = employee > 0 && (can("leave") || canOwn("work"));
+            if (hasInbox(access) || personalWork && a.capability("inbox"))
+                links.add("inbox", "Inbox", "My work and requests", a.mobile()::inbox);
+            if (can("teamReadiness") || can("teamCalendar")) {
+                a.section("My team");
                 work.teamHome();
             }
-            a.section("My services");
             if (employee > 0) {
-                if (can("profile")) a.card("My profile", first(str(access,"name"), "Employment and contact information"), () -> {
-                    if (can("employeeRecord")) people.record(employee, "Overview", this::home); else profile(0);
-                });
                 services.ownHome(employee);
                 work.personalHome(employee);
-                if (can("leave")) a.card("Leave", "Balances, requests and new applications", () -> leaveHome(employee));
-                if (can("attendance")) a.card("Attendance and shifts", "History, punches and corrections", () -> attendanceHome(employee));
-                if (can("renewals")) a.card("Renewals", "Expiries and replacement evidence", () -> renewalsHome(employee));
-                if (can("requests")) a.action("My HR requests", () -> requestList("requests", "own", 0, this::home), false);
-            } else a.subtitle("Your ERP account has no linked employee profile.");
-            if (can("roster") || can("approvals") || can("requestsTeam") || can("serviceReview")) {
-                a.section("Officer tools");
-                if (can("roster")) a.card("Supervisor timesheets", "Record and review actual attendance", () -> roster(new RosterFilter(), 1));
-                if (hasInbox(access)) a.action("Requests and approvals in Inbox", this::inbox, false);
             }
             if (hasPending()) {
                 a.section("Continue work");
@@ -305,7 +310,10 @@ final class HrWorkspace {
                 if (hasRenewalUpload()) a.action("Continue renewal request", this::returnFromDocumentUpload, false);
                 if (hasServiceUpload()) a.action("Continue service evidence request", services::returnUpload, false);
             }
-            a.action("Refresh HR access", this::home, false);
+            if (!access.optBoolean("entryAvailable", true)) {
+                a.subtitle("No HR services are available with your current access.");
+                a.action("Refresh", this::home, false);
+            }
         });
     }
 
@@ -318,7 +326,16 @@ final class HrWorkspace {
         a.action("Refresh profile", () -> profile(employee,back), false);
         get("Loading profile", employee == 0 ? object("op", "profile") : object("op", "profile", "employeeId", employee), profile -> {
             if (profile.optLong("employeeId") == 0) { a.subtitle("No employee profile is linked to this account."); return; }
-            showFields(first(str(profile, "name"), "Employee"), profile.getJSONArray("fields"));
+            String name = first(str(profile,"name"), "Employee");
+            LinearLayout details = a.card(name,"",null);
+            JSONArray fields = profile.getJSONArray("fields");
+            for (int index = 0; index < fields.length(); index++) {
+                JSONObject field = fields.getJSONObject(index);
+                String value = str(field,"value"), label = str(field,"label");
+                if (value.isEmpty()) continue;
+                if (field.optBoolean("dialable") && people.call(details, "Call "+name+" · "+label,value)) continue;
+                a.detail(details,label,value);
+            }
             if (profile.optBoolean("own") && profile.getJSONObject("capabilities").optBoolean("profileCorrection") && validRevision(str(profile, "revision"))) {
                 a.action("Request a contact correction", () -> contactForm(profile), true);
             }
@@ -370,9 +387,10 @@ final class HrWorkspace {
     void leaveHome(long employee) {
         page("Leave", this::home);
         route(object("op","leaveHome","employeeId",employee));
-        a.card("Leave balances", "Track your used, reserved and available days", () -> leaveBalances(employee, 0));
-        a.card("My leave requests", "Status and eligible cancellations", () -> leaveRequests(employee, 1));
         if (can("leaveSubmit")) a.action("Request leave", () -> leaveForm(new LeaveForm(employee)), true);
+        HrShortcuts links = new HrShortcuts(this);
+        links.add("leave", "Leave balances", "Available, used and reserved", () -> leaveBalances(employee, 0));
+        links.add("inbox", "My leave requests", "Status and cancellations", () -> leaveRequests(employee, 1));
     }
 
     private void leaveBalances(long employee, long after) {
@@ -420,7 +438,7 @@ final class HrWorkspace {
         });
     }
 
-    private void cancelLeave(long employee, JSONObject row, int index) {
+    void cancelLeave(long employee, JSONObject row, int index) {
         page("Cancel leave request", () -> leaveRequests(employee, index));
         a.subtitle(join(str(row, "label"), range(str(row, "startDate"), str(row, "endDate"))));
         EditText reason = a.field(a.content, "Reason for cancellation", "", 500, MULTILINE);
@@ -468,13 +486,40 @@ final class HrWorkspace {
         }, true);
     }
 
+    void openAttendance() {
+        page(HR_PAGE, "Attendance", a::openHrParent);
+        attendanceShortcut = true;
+        access(result -> {
+            switch (attendanceFor(result)) {
+                case PERSONAL: attendanceHome(ownEmployee); break;
+                case ROSTER: startRoster(); break;
+                default:
+                    a.subtitle("Attendance access has changed.");
+                    a.action("Back to Home", a::openHrParent, false);
+            }
+        });
+    }
+
+    private static HrRules.Attendance attendanceFor(JSONObject home) {
+        JSONObject caps = home.optJSONObject("capabilities");
+        if (caps == null || !home.optBoolean("entryAvailable", true)) return HrRules.Attendance.NONE;
+        return HrRules.attendance(home.optBoolean("own"), home.optLong("employeeId"),
+            caps.optBoolean("attendance"), caps.optBoolean("roster"));
+    }
+
+    private void attendanceParent() {
+        if (attendanceShortcut) a.openHrParent(); else home();
+    }
+
     void attendanceHome(long employee) {
-        page("Attendance and shifts", this::home);
+        page("Attendance and shifts", this::attendanceParent);
         route(object("op","attendanceHome","employeeId",employee));
-        a.card("Attendance history", "Daily records and correction requests", () -> time(employee, "attendance", "Attendance history", 1));
-        a.card("Punch history", "Recorded punches", () -> time(employee, "punch", "Punch history", 1));
-        a.card("Shifts", "Shift assignments and recorded schedule", () -> time(employee, "shift", "Shifts", 1));
-        a.card("Overtime", "Overtime recorded in ERP", () -> time(employee, "overtime", "Overtime", 1));
+        HrShortcuts links = new HrShortcuts(this);
+        links.add("attendance", "Attendance history", "Daily records and corrections", () -> time(employee, "attendance", "Attendance history", 1));
+        links.add("clock", "Punch history", "", () -> time(employee, "punch", "Punch history", 1));
+        links.add("attendance", "Shifts", "", () -> time(employee, "shift", "Shifts", 1));
+        links.add("clock", "Overtime", "", () -> time(employee, "overtime", "Overtime", 1));
+        if (can("roster")) links.add("hr", "Team timesheets", "", this::startRoster);
         if (can("timeCorrection")) a.action("Report missing attendance", () -> timeCorrection(employee, null, () -> attendanceHome(employee)), false);
     }
 
@@ -651,7 +696,12 @@ final class HrWorkspace {
         });
     }
 
-    private void requestOpening(JSONObject row, Runnable back, boolean decisionMenu) {
+    private static boolean allowedDecision(JSONObject opening, String action) {
+        return HrRules.mayDecide(action, Boolean.TRUE.equals(opening.opt("canApprove")),
+                Boolean.TRUE.equals(opening.opt("canReject")));
+    }
+
+    void requestOpening(JSONObject row, Runnable back, boolean decisionMenu) {
         page(HR_REQUEST, "HR request", back);
         String kind = str(row, "kind"), revision = str(row, "revision");
         long employee = row.optLong("employeeId"), id = row.optLong("id");
@@ -664,16 +714,23 @@ final class HrWorkspace {
             String context = join(requestReference(result), requestSubject(result), status(str(result, "status")));
             a.subtitle(context);
             showFields(first(str(result, "label"), str(row, "label")), result.getJSONArray("fields"));
-            if (!decisionMenu || !result.optBoolean("canDecide")) return;
-            EditText reason = a.field(a.content, "Decision reason (required to reject)", "", 500, MULTILINE);
+            if (!decisionMenu) return;
+            boolean reject = allowedDecision(result, "reject");
+            if (!reject && !allowedDecision(result,"approve")) {
+                a.subtitle("No current decision is available. Refresh the Inbox to check this request.");
+                return;
+            }
+            EditText reason = reject ? a.field(a.content, "Reason if rejecting", "", 500, MULTILINE) : null;
             for (String decision : new String[]{"approve", "reject"}) {
+                if (!allowedDecision(result, decision)) continue;
                 a.action(status(decision), () -> {
-                    String problem = HrRules.decisionError(result.optBoolean("canDecide"), revision, original, decision.equals("reject"), a.value(reason));
+                    String note = decision.equals("reject") && reason != null ? a.value(reason) : "";
+                    String problem = HrRules.decisionError(allowedDecision(result,decision), revision, original, decision.equals("reject"), note);
                     if (problem != null) { a.message(problem, true); return; }
                     confirm(status(decision) + " this request?", context, status(decision), () ->
                         submit("HR decision", "decision:" + kind + ":" + id,
                             object("op", "decision", "kind", kind, "employeeId", employee, "id", id,
-                                "revision", revision, "decision", decision, "reason", a.value(reason)), back));
+                                "revision", revision, "decision", decision, "reason", note), back));
                 }, decision.equals("approve"));
             }
         });
@@ -705,11 +762,38 @@ final class HrWorkspace {
         }
     }
 
-    private void roster(RosterFilter input, int index) {
-        RosterFilter selected = new RosterFilter(input);
-        page("Supervisor timesheets", this::home);
-        route(object("op","roster","company",id(selected.company),"branch",id(selected.branch),"site",id(selected.site),"team",id(selected.team),"shift",id(selected.shift),
-            "date",selected.date,"page",index,"history",selected.history,"state",selected.state));
+    private void startRoster() {
+        page("Team timesheets", this::attendanceParent);
+        RosterFilter initial = new RosterFilter();
+        get("Loading your companies", initial.selections("company", "", 0), result -> {
+            JSONArray rows = result.getJSONArray("rows");
+            if (rows.length() == 0) {
+                a.subtitle("No team timesheets are available for this account.");
+                return;
+            }
+            if (rows.length() == 1 && !result.optBoolean("more") && rows.getJSONObject(0).optLong("id") > 0) {
+                initial.company = rows.getJSONObject(0);
+                roster(initial, 1);
+            } else {
+                a.subtitle("Choose a company");
+                HrShortcuts companies = new HrShortcuts(this);
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject company = rows.getJSONObject(i);
+                    companies.add("work",str(company,"label"),"",()->{
+                        initial.company = company;
+                        roster(initial,1);
+                    });
+                }
+                if (result.optBoolean("more")) a.action("Find another company", () ->
+                    chooseRoster("Choose company", "company", initial, "", 0, this::startRoster, company -> {
+                        initial.company = company;
+                        roster(initial, 1);
+                    }), false);
+            }
+        });
+    }
+
+    private void rosterFilters(RosterFilter selected) {
         bind(dateField("Attendance date (Dubai)", selected.date), value -> selected.date = value);
         rosterFilter("Company", "company", selected.company, selected, value -> {
             if (!java.util.Objects.equals(id(selected.company), id(value))) {
@@ -740,14 +824,28 @@ final class HrWorkspace {
             if (!HrRules.dateRange(selected.date, selected.date)) { a.message("Choose a valid attendance date.", true); return; }
             roster(selected, 1);
         }, true);
-        if (index < 1 || id(input.company) == null || !HrRules.dateRange(input.date, input.date)) return;
+    }
+
+    private void roster(RosterFilter input, int index) {
+        RosterFilter selected = new RosterFilter(input);
+        page("Team timesheets", this::attendanceParent);
+        route(object("op","roster","company",id(selected.company),"branch",id(selected.branch),"site",id(selected.site),"team",id(selected.team),"shift",id(selected.shift),
+            "date",selected.date,"page",index,"history",selected.history,"state",selected.state));
+        if (index < 1 || id(input.company) == null || !HrRules.dateRange(input.date, input.date)) {
+            rosterFilters(selected);
+            return;
+        }
+        String filters = join(str(selected.company,"label"),str(selected.branch,"label"),str(selected.site,"label"),
+            str(selected.shift,"label"),str(selected.team,"label"),selected.search,
+            "all".equals(selected.state) ? "" : status(selected.state), selected.history ? "Historical" : "");
+        new HrShortcuts(this).add("filter",selected.date+" · Dubai",filters,()->roster(selected,0));
         RosterFilter opening = new RosterFilter(input);
         get("Loading your permitted roster", object("op", "roster", "date", opening.date, "company", id(opening.company),
             "branch", id(opening.branch), "site", id(opening.site), "team", id(opening.team), "shift", id(opening.shift),
             "page", index, "search", opening.search, "state", opening.state, "history", opening.history), result -> {
             JSONArray rows = result.getJSONArray("rows");
             if (rows.length() == 0) a.subtitle("No employees match these permitted roster filters.");
-            else a.subtitle(join(opening.date, str(opening.company, "label"), result.isNull("total") ? "" : result.getLong("total") + " employees"));
+            else if (!result.isNull("total")) a.subtitle(result.getLong("total") + " employees");
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject row = rows.getJSONObject(i);
                 String summary = row.optBoolean("approved_leave") ? "Approved leave" : first(status(str(row, "approval_status")), "Not entered");
@@ -1095,7 +1193,7 @@ final class HrWorkspace {
         catch (Exception failure) { if (screen.visible()) showFailure(failure); }
     }
 
-    private void get(String label, JSONObject command, LauncherActivity.Success<JSONObject> done) {
+    void get(String label, JSONObject command, LauncherActivity.Success<JSONObject> done) {
         Screen screen = new Screen();
         load(label, () -> screen.api.hrGet(command), done);
     }
@@ -1248,7 +1346,7 @@ final class HrWorkspace {
                     String revision = str(body, "revision");
                     JSONObject opened = screen.api.hrGet(object("op", "opening", "kind", kind, "employeeId", entry.employeeId,
                         "id", entry.targetId, "revision", revision));
-                    return opened.optBoolean("canDecide") && kind.equals(str(opened, "kind"))
+                    return allowedDecision(opened, str(body, "decision")) && kind.equals(str(opened, "kind"))
                         && HrRules.exactRecord(entry.employeeId, entry.targetId, revision, opened.optLong("employeeId"),
                             opened.optLong("id"), str(opened, "revision"));
                 }
@@ -1517,6 +1615,7 @@ final class HrWorkspace {
 
     private boolean restoreLegacy(JSONObject r){
         String op=str(r,"op"),kind=str(r,"kind");long e=r.optLong("employeeId"),after=r.optLong("after");
+        attendanceShortcut = r.optBoolean("attendanceShortcut");
         int page=r.optInt("page",1);
         switch(op){
             case "workInbox":inbox();return true;
@@ -1549,6 +1648,7 @@ final class HrWorkspace {
     }
 
     void route(JSONObject descriptor) {
+        if (attendanceShortcut) put(descriptor, "attendanceShortcut", true);
         readRoute = descriptor;
         routeAccount = a.api.user();
         routeEpoch = a.api.hrSessionEpoch();
@@ -1697,6 +1797,7 @@ final class HrWorkspace {
         JSONObject capabilities=profile.getJSONObject("capabilities"),hr=home.getJSONObject("capabilities");
         if(home.has("entryAvailable"))capabilities.put("hr",home.getBoolean("entryAvailable"));
         profile.put("hrInboxAvailable",hasInbox(home));
+        profile.put("hrAttendanceAvailable",attendanceFor(home)!=HrRules.Attendance.NONE);
         profile.put("hrDirectoryAvailable",hr.has("directory")?hr.optBoolean("directory"):hr.optBoolean("employees"));
     }
     boolean canOwn(String permission){return personalCapability==null?can(permission):personalCapability.optBoolean(permission);}

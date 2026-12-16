@@ -96,14 +96,14 @@ final class DmsCapture {
     void queue(){
         parentMember=null; memberParent=null;
         endReview();if(!ui.page(QUEUE,"Separate document uploads",ui::parent,this::queue))return;
-        a.subtitle("Each original has its own duplicate check, intake, review and save.");
+        a.subtitle("Each file is checked for duplicates and tracked separately.");
         if(incoming!=null)ui.action("Choose how to file shared originals",this::incomingModes,true);
         ui.action("Archived unconfirmed originals",this::archives,false);
         ui.action("Choose filing location",()->scope("",null),false);
         ui.action("Choose employee or site folder",()->ui.subject("employee","",p->pickMode(p,null,null,this::queue),this::queue),false);
         ui.action("Scan pages into one PDF",()->a.openCaptureFrom(CaptureOrigin.queue(a.routeScope())),false);
         ui.work("Opening encrypted upload queue",t->new DmsQueue(t).read(),rows->{for(int i=0;i<rows.length();i++){JSONObject r=rows.getJSONObject(i),b=r.getJSONObject("request");String op=b.getString("operationId");
-            ui.card((i+1)+". "+str(b.getJSONObject("metadata"),"original_filename"),str(r,"state"),()->member(op));}},null);
+            ui.card(str(b.getJSONObject("metadata"),"original_filename"),UploadProgress.queueLabel(str(r,"state")),()->member(op));}},null);
     }
     static JSONObject scopeCursor(JSONObject loc){return object("companyId",loc.optLong("companyId"),"branchId",loc.isNull("branchId")?0:loc.optLong("branchId"));}
     void scope(String search,JSONObject after){
@@ -170,14 +170,25 @@ final class DmsCapture {
                 catch(IOException unavailable){/* A scoped advisory is optional for this retained state. */}
             }
             return r;},row->{
-            JSONObject request=row.getJSONObject("request"),meta=request.getJSONObject("metadata");ui.line(meta,"original_filename","mime_type","file_size_bytes","sha256_hash");ui.line(row,"state");a.subtitle("Operation "+op);
+            JSONObject request=row.getJSONObject("request"),meta=request.getJSONObject("metadata");
+            a.subtitle(str(meta,"original_filename"));
             String state=str(row,"state");boolean same=ui.current.epoch==row.getLong("epoch");
+            if(row.optJSONObject("current")==null)a.subtitle(UploadProgress.queueLabel(state));
             JSONObject offer=row.optJSONObject("offeredRecovery");
             if(same&&offer!=null && row.optJSONObject("approvedRecovery")==null){
                 ui.action("Review retained ERP admission",()->ui.confirm("Recover matching prior admission?","Original "+op+" · ERP recovery "+str(offer,"operationId"),()->ui.work("Retaining approved recovery",t->{DmsQueue q=new DmsQueue(t);JSONObject fresh=q.load(op);DmsArchive.check(DmsQueue.sameOriginal(fresh.getJSONObject("request"),offer));q.change(op,"approvedRecovery",offer);return true;},v->here.run(),null)),false);
-            }else if(same&&(state.equals("selected")||state.equals("admitting")))ui.action(state.equals("admitting")?"Recover original admission":"Check duplicates and upload",()->ui.work("Checking original admission",t->new DmsQueue(t).transfer(op),r->here.run(),null),true);
+            }else if(same&&(state.equals("selected")||state.equals("admitting"))){
+                boolean first=state.equals("selected");
+                ui.action(first?"Upload and analyse":"Resume original transfer",()->ui.work("Checking and uploading this file",t->{
+                    DmsQueue q=new DmsQueue(t);
+                    JSONObject result=q.transfer(op);
+                    // A recovered admission never implicitly requests a second AI job.
+                    if(first&&"uploaded".equals(str(result,"state")))q.start(op,true);
+                    return true;
+                },r->here.run(),problem->{here.run();ui.error(problem);}),true);
+            }
             if(row.has("saveOp")&&row.optJSONObject("saveReceipt")==null){
-                a.subtitle("Original approval "+str(row,"saveOp")+" · receipt unconfirmed.");
+                a.subtitle("The original approval is waiting for confirmation.");
                 if(row.optLong("saveEpoch",-1)==ui.current.epoch)ui.action("Continue original approval",()->{
                     try{DmsReviewContext ctx=new DmsReviewContext(ui.current.owner,ui.current.epoch,ui.current.generation,row);
                         ui.confirm("Continue the original ERP approval?","This can finish the canonical document save.",()->approve(ctx,null));
@@ -187,13 +198,24 @@ final class DmsCapture {
             JSONObject r=row.optJSONObject("current");
             boolean proven=DmsQueue.canFinish(row,ui.current.owner,r);
             if(!proven&&(DmsQueue.archivable(row)||(!same&&"uploaded".equals(state))||(r!=null&&r.optLong("documentId")>0)))ui.action("Archive local unconfirmed item",()->ui.confirm("Archive this original on this phone?","Its retained identity and receipt remain available for inspection; ERP state is unchanged.",()->ui.work("Archiving original",t->{new DmsQueue(t).archive(op);return true;},v->parentBack.run(),null)),false);
-            ui.line(row,"inspection");
+            if(row.has("inspection")){a.subtitle(str(row,"inspection"));ui.action("Refresh status",here,false);}
             if("admitting".equals(state)&&DmsQueue.inspectable(row))ui.action("Inspect retained intake (read only)",()->ui.work("Reading retained ERP intake",t->{DmsQueue q=new DmsQueue(t);return DmsQueue.inspect(q.load(op),q::intake);},live->ui.line(live,"code","status","documentId"),null),false);
-            if(r!=null){ui.line(r,"code","status","entityLabel","documentId","startError");ui.action("Refresh intake",here,false);
-                String attempted=DmsQueue.startOutcome(row);a.subtitle("AI start · "+attempted);
-                if(DmsQueue.canStart(row,r,ui.current.epoch))ui.action("Start AI for this original",()->ui.confirm("Start AI processing?",str(meta,"original_filename"),()->ui.work("Starting the selected intake once",t->{new DmsQueue(t).start(op);return true;},v->here.run(),null)),false);
-                if("uploaded".equals(state)&&r.optBoolean("canReview")&&!row.has("saveOp"))ui.action("Review and save this original",()->startReview(op,row,r),true);
-                if(r.optLong("documentId")>0){ui.action("Open saved document",()->ui.docs.detail(r.optLong("documentId"),request.optJSONObject("context"),here),false);
+            if(r!=null){
+                UploadProgress progress=UploadProgress.from(str(r,"status"),r.optLong("documentId"),
+                    r.optBoolean("filed",!r.has("filed")),r.optBoolean("duplicate"),DmsQueue.canStart(row,r,ui.current.epoch),
+                    same&&"uploaded".equals(state)&&r.optBoolean("canReview")&&!row.has("saveOp"),r.optBoolean("canPreview"),
+                    a.capability("view")&&r.optBoolean("canOpenDocument",!r.has("canOpenDocument")),DmsQueue.startOutcome(row));
+                a.subtitle(progress.message);
+                if(progress.start)ui.action("Start AI",()->ui.work("Starting analysis",t->{new DmsQueue(t).start(op);return true;},v->here.run(),problem->{here.run();ui.error(problem);}),true);
+                if(progress.review)ui.action("Review and save",()->startReview(op,row,r),true);
+                if(!progress.saved||!progress.view)ui.action("Refresh status",here,false);
+                if(progress.saved){
+                    if(progress.view){
+                        if(!str(r,"documentTitle").isEmpty())a.subtitle(str(r,"documentTitle"));
+                        if(!str(r,"documentNo").isEmpty())a.subtitle(str(r,"documentNo"));
+                        ui.action("View document",()->ui.docs.openResult(r.optLong("documentId"),request.optJSONObject("context"),here),true);
+                    }
+                    if(a.capability("upload"))ui.action("Upload another",()->a.openCaptureFrom(CaptureOrigin.queue(a.routeScope())),false);
                     if(row.optJSONObject("evidence")!=null&&proven)ui.action("Review evidence for original request",()->ui.requests.candidate(row.optJSONObject("evidence"),object("id",r.optLong("documentId")),here),false);
                     if(proven)ui.action("Finish this queue item",()->ui.work("Closing saved item",t->{new DmsQueue(t).finishVerified(op);return true;},v->parentBack.run(),null),false);}
             }
@@ -201,8 +223,8 @@ final class DmsCapture {
                 JSONObject match=row.optJSONObject("match");
                 if(match==null)a.subtitle("ERP detected a possible duplicate.");
                 else{
-                    ui.line(match,"status","documentNo");
-                    if(match.optLong("documentId")>0)ui.action("Open existing document",()->ui.docs.detail(match.optLong("documentId"),request.optJSONObject("context"),here),false);
+                    a.subtitle("An identical file is already in DMS. "+str(match,"documentNo"));
+                    if(match.optLong("documentId")>0&&a.capability("view"))ui.action("Open existing document",()->ui.docs.detail(match.optLong("documentId"),request.optJSONObject("context"),here),false);
                 }
             }
             if(state.equals("selected")||state.equals("duplicate"))ui.action("Remove from queue",()->ui.confirm("Remove this original?",str(meta,"original_filename"),()->ui.work("Removing encrypted original",t->{new DmsQueue(t).remove(op);return true;},v->parentBack.run(),null)),false);

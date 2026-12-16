@@ -1,12 +1,13 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { command, mutate, pages, ChatError } from "./client";
+import { command, mutate, pages, ChatError, errorText } from "./client";
 import { useLoad, useTask } from "./hooks";
 import { Issue } from "./controls";
 import { Report } from "./safety";
 import { AttachmentItem } from "./media";
 import { Composer } from "./composer";
 import { Details } from "./details";
+import { communicationSignal } from "./offline-session";
 import {
   canChange,
   type Conversation,
@@ -281,6 +282,121 @@ interface View extends History {
   offline: boolean;
 }
 const PILOT_HISTORY_SCAN_PAGES = 3;
+const PILOT_PROBE_DELAY_MS = [4_000, 12_000] as const;
+const PILOT_PROBE_PAGE_SIZE = 12;
+
+type PilotObservation = {
+  key: string;
+  baseline: View;
+  page?: Page<Message>;
+  issue?: string;
+  denied?: boolean;
+};
+type PilotResponse = {
+  version: 1;
+  conversationId: string;
+  changeSeq: string;
+  changed: boolean;
+  messages?: Page<Message>;
+};
+
+function isChangeSequence(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|[1-9]\d{0,18})$/.test(value);
+}
+
+function usePilotTranscript(
+  key: string,
+  eligible: boolean,
+  baseline: View | undefined,
+  validUntil: number | undefined,
+  vault: Vault,
+) {
+  const consumed = useRef("");
+  const [observation, setObservation] = useState<PilotObservation>();
+  useEffect(() => {
+    if (!key || !baseline || consumed.current === key) return;
+    consumed.current = key;
+    const activeBaseline = baseline;
+    const { conversation } = activeBaseline;
+    if (!eligible || activeBaseline.offline || validUntil === undefined ||
+        !isChangeSequence(conversation.changeSeq) || document.hidden || !document.hasFocus() || !navigator.onLine) return;
+
+    const controller = new AbortController();
+    const signal = communicationSignal(controller.signal);
+    const startedAt = Date.now();
+    const isCurrent = () =>
+      !signal.aborted && !document.hidden && document.hasFocus() && navigator.onLine && Date.now() < validUntil;
+    let since = conversation.changeSeq;
+    let timer: number | undefined;
+    function stop() {
+      controller.abort();
+      window.clearTimeout(timer);
+    }
+    function hide() {
+      if (document.hidden) stop();
+    }
+    function schedule(index: number) {
+      const offset = PILOT_PROBE_DELAY_MS[index];
+      if (offset === undefined) return;
+      const delay = startedAt + offset - Date.now();
+      if (delay > 0 && isCurrent()) timer = window.setTimeout(() => void probe(index), delay);
+    }
+    async function probe(index: number) {
+      if (!isCurrent()) return;
+      const cache = "cache/" + conversation.id + "/";
+      try {
+        const response = await command<PilotResponse>("chat.refresh", {
+          version: 1, conversationId: conversation.id, afterChangeSeq: since,
+        }, signal);
+        if (!isCurrent()) return;
+        if (response?.version !== 1 || response.conversationId !== conversation.id ||
+            !isChangeSequence(response.changeSeq) ||
+            (response.changed === false
+              ? response.changeSeq !== since || response.messages !== undefined
+              : response.changed !== true || BigInt(response.changeSeq) <= BigInt(since))) {
+          throw Error("The ERP could not confirm this refresh.");
+        }
+        if (response.changed) {
+          const page = response.messages;
+          if (!page || !Array.isArray(page.items) || page.items.length > PILOT_PROBE_PAGE_SIZE ||
+              (page.nextCursor !== null && !isChangeSequence(page.nextCursor))) {
+            throw Error("The ERP could not confirm this refresh.");
+          }
+          // A latest-page probe cannot reauthorize previously cached older messages or files.
+          await vault.clear(cache);
+          if (!isCurrent()) return;
+          since = response.changeSeq;
+          setObservation({ key, baseline: activeBaseline, page });
+        }
+        schedule(index + 1);
+      } catch (e) {
+        if (!isCurrent()) return;
+        const denied = e instanceof ChatError && [401, 403, 404, 409].includes(e.status);
+        setObservation((previous) => ({
+          key, baseline: activeBaseline, issue: errorText(e), denied,
+          page: !denied && previous?.key === key && previous.baseline === activeBaseline ? previous.page : undefined,
+        }));
+        stop();
+        if (denied) await vault.clear(cache).catch(() => {});
+      }
+    }
+    schedule(0);
+    document.addEventListener("visibilitychange", hide);
+    window.addEventListener("blur", stop);
+    window.addEventListener("offline", stop);
+    window.addEventListener("pagehide", stop);
+    window.addEventListener("algt-chat-reseal", stop);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", hide);
+      window.removeEventListener("blur", stop);
+      window.removeEventListener("offline", stop);
+      window.removeEventListener("pagehide", stop);
+      window.removeEventListener("algt-chat-reseal", stop);
+    };
+  }, [key, eligible, baseline, validUntil, vault]);
+  return observation?.key === key && observation.baseline === baseline ? observation : undefined;
+}
 
 type ActivityItem = { profileId: string; online: boolean; typing: boolean };
 
@@ -380,12 +496,16 @@ export function Transcript({
     [reply, setReply] = useState<Message>(),
     [depth, setDepth] = useState(1),
     [historyCursor, setHistoryCursor] = useState<string>(),
-    [pinned, setPinned] = useState(false);
+    [pinned, setPinned] = useState(false),
+    [pilotRefresh, setPilotRefresh] = useState(0);
   const manualRefresh = profile.chat.refreshMode === "manual";
+  const activityConfigured = profile.chat.activityConfigured ?? !manualRefresh;
+  const automaticPilot = manualRefresh && profile.chat.pilotRefreshConfigured === true;
+  const probeKey = automaticPilot ? JSON.stringify([vault.account, vault.session, id, pilotRefresh]) : "";
   const after = manualRefresh ? historyCursor : undefined;
   const findJump = !after && jump;
   const log = useLoad<View>(
-    JSON.stringify([id, mode, depth, findJump, pinned, after]),
+    JSON.stringify([id, mode, depth, findJump, pinned, after, probeKey]),
     async (signal) => {
       const cacheKey = "cache/" + id + "/history";
       if (!navigator.onLine && mode === "participant") {
@@ -441,7 +561,11 @@ export function Transcript({
     manualRefresh ? 0 : 12000,
     manualRefresh ? "pilotProtected" : "window",
   );
-  const latest = log.data?.messages.at(-1)?.seq;
+  const probe = usePilotTranscript(
+    probeKey, mode === "participant" && accepted && !after && !findJump && !pinned && !details && depth === 1,
+    log.data, log.validUntil, vault,
+  );
+  const latest = probe?.denied ? undefined : log.data?.messages.at(-1)?.seq;
   const unread = !manualRefresh || (!after && Boolean(log.data?.conversation.unreadCount));
   const [readIssue, setReadIssue] = useState("");
   useEffect(() => {
@@ -481,20 +605,26 @@ export function Transcript({
   useEffect(() => {
     if (found && jump) document.getElementById("message-" + jump)?.focus();
   }, [jump, found]);
-  const data = log.data,
-    refresh = () => {
-      log.refresh();
-      notify();
-    };
+  const data = probe?.denied ? undefined : log.data;
+  const visibleMessages = probe?.page ? probe.page.items.slice().reverse() : (data?.messages ?? []);
+  const visibleCursor = probe?.page ? probe.page.nextCursor : data?.nextCursor;
+  const refresh = () => {
+    log.refresh();
+    notify();
+  };
+  const refreshExplicitly = () => {
+    if (automaticPilot) setPilotRefresh((previous) => previous + 1);
+    else log.refresh();
+  };
   return (
     <section className="chat-thread">
       <div className="chat-actions">
         <button onClick={back}>Back to inbox</button>
-        <button onClick={manualRefresh ? log.refresh : refresh}>Refresh conversation</button>
+        <button onClick={manualRefresh ? refreshExplicitly : refresh}>Refresh conversation</button>
       </div>
-      <Issue text={log.issue || readIssue} />
+      <Issue text={log.issue || probe?.issue || readIssue} />
       {log.expired && <p role="status">Refresh to continue viewing this conversation.</p>}
-      {!data && !log.issue && !log.expired && <p role="status">Loading conversation…</p>}
+      {!data && !log.issue && !probe?.issue && !log.expired && <p role="status">Loading conversation…</p>}
       {data && (
         <>
           <header className="chat-head">
@@ -509,7 +639,7 @@ export function Transcript({
                       ? "Group conversation"
                       : "Private conversation"}
               </small>
-              {mode === "participant" && !data.offline && (
+              {activityConfigured && mode === "participant" && !data.offline && (
                 <ConversationActivity
                   key={String(manualRefresh)}
                   id={id}
@@ -548,13 +678,13 @@ export function Transcript({
               {after && !data.offline && (
                 <button onClick={() => setHistoryCursor(undefined)}>Latest messages</button>
               )}
-              {data.nextCursor && !data.offline && (
-                <button onClick={() => manualRefresh ? setHistoryCursor(data.nextCursor!) : setDepth((n) => n + 1)}>
+              {visibleCursor && !data.offline && (
+                <button onClick={() => manualRefresh ? setHistoryCursor(visibleCursor) : setDepth((n) => n + 1)}>
                   Load earlier messages
                 </button>
               )}
               <div className="chat-transcript" aria-label="Message history">
-                {data.messages
+                {visibleMessages
                   .filter((m) => !pinned || m.pinned)
                   .map((m) => (
                     <MessageActions
@@ -569,7 +699,7 @@ export function Transcript({
                       reply={() => setReply(m)}
                     />
                   ))}
-                {data.messages.filter((m) => !pinned || m.pinned).length === 0 && (
+                {visibleMessages.filter((m) => !pinned || m.pinned).length === 0 && (
                   <p>{pinned ? "No pinned messages." : "No messages yet."}</p>
                 )}
               </div>
@@ -583,7 +713,8 @@ export function Transcript({
                   accepted={accepted}
                   termsVersion={termsVersion}
                   manualRefresh={manualRefresh}
-                  refresh={refresh}
+                  activityConfigured={activityConfigured}
+                  refresh={automaticPilot ? () => { refreshExplicitly(); notify(); } : refresh}
                 />
               )}
             </>

@@ -20,6 +20,16 @@ public final class CommunicationPathTest {
         for (String path : rejected) { check(!CommunicationPath.valid(path, "GET")); check(!CommunicationPath.valid(path, "POST")); }
         check(!CommunicationPath.valid("/uploads/" + id, "GET"));
         check(!CommunicationPath.valid("/avatars/123", "DELETE"));
+        String relay = "/ptt/relay/" + id + "/frames/";
+        for (String method : new String[]{"GET", "PUT"}) {
+            check(CommunicationPath.valid(relay + "0", method));
+            check(CommunicationPath.valid(relay + "99", method));
+            check(CommunicationPath.valid(relay + "239", method));
+            for (String invalid : new String[]{"00", "-1", "240", "999", "%30", "1/2", "1?x=0", "1#fragment"})
+                check(!CommunicationPath.valid(relay + invalid, method));
+        }
+        check(!CommunicationPath.valid(relay + "0", "POST"));
+        check(!CommunicationPath.valid("/ptt/relay/not-a-lease/frames/0", "PUT"));
         check(!CommunicationPath.valid(null, "GET"));
         System.out.println("CommunicationPathTest passed");
     }

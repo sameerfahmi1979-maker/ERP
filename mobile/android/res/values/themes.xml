@@ -3,9 +3,11 @@
     <style name="ErpThemeBase" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:colorAccent">@color/erp_primary</item>
         <item name="android:windowBackground">@color/erp_panel</item>
-        <item name="android:statusBarColor">@color/erp_panel</item>
-        <item name="android:navigationBarColor">@color/erp_panel</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@color/erp_primary</item>
+        <item name="android:navigationBarColor">@color/erp_primary</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/erp_text</item>
+        <item name="android:textColorSecondary">@color/erp_text_secondary</item>
     </style>
     <style name="ErpTheme" parent="ErpThemeBase" />
 </resources>

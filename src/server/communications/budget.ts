@@ -3,13 +3,15 @@ import { z } from 'zod';
 import type { CommunicationActor } from './access';
 import type { CommunicationCommand } from './contracts';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { communicationFeatureEnabled, communicationFeatures, type CommunicationFeature } from './providers/config';
+import { communicationFeatureEnabled, communicationFeatures, manualCommunicationDeployment, manualCommunicationModeEnabled, type CommunicationFeature } from './providers/config';
 
 export type { CommunicationFeature };
 export type ReservationRequest = {
   feature: CommunicationFeature;
   operationId: string;
   binding?: { actorSessionId: string; command: Record<string, unknown> };
+  /** Server-authenticated session for a transfer that does not consume an actor RPC permit. */
+  transportActorSessionId?: string;
   actorId: string;
   scope: string;
   upperBoundMicros: bigint;
@@ -80,13 +82,18 @@ export async function reserveCommunicationBudget(
       (request.liabilityEndsAt !== null && (!(request.liabilityEndsAt instanceof Date) ||
         !Number.isFinite(request.liabilityEndsAt.getTime())))) return denied('invalid_reservation');
   if (!communicationFeatureEnabled(request.feature, dependencies.env)) return denied('feature_disabled');
+  const manual = manualCommunicationModeEnabled(dependencies.env);
+  const manualDeployment = manualCommunicationDeployment(dependencies.env);
+  if (manual && !manualDeployment) return denied('manual_deployment_unavailable');
   const hostDeploymentId = (dependencies.env ?? process.env).RAILWAY_DEPLOYMENT_ID;
   if (hostDeploymentId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(hostDeploymentId))
     return denied('invalid_host_deployment');
-  const serverRequest = { ...request } as ReservationRequest & { hostDeploymentId?: unknown };
-  delete serverRequest.hostDeploymentId;
   const result = await execute('reserve', {
-    ...serverRequest, ...(hostDeploymentId ? { hostDeploymentId: hostDeploymentId.toLowerCase() } : {}),
+    feature: request.feature, scope: request.scope, actorId: request.actorId, operationId: request.operationId,
+    ...(request.binding ? { binding: request.binding } : {}),
+    ...(manualDeployment ?? (hostDeploymentId ? { hostDeploymentId: hostDeploymentId.toLowerCase() } : {})),
+    ...(manual && !request.binding && request.transportActorSessionId
+      ? { transportActorSessionId: request.transportActorSessionId } : {}),
     upperBoundMicros: request.upperBoundMicros.toString(),
     liabilityEndsAt: request.liabilityEndsAt?.toISOString() ?? null,
   }, dependencies);

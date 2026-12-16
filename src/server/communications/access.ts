@@ -1,7 +1,9 @@
 import "server-only";
 import { z } from "zod";
-import { admitOperation } from "./http";
+import { admitOperation, isChatResponseSizeFailure, rpcFailure } from "./http";
 import { canUseApplication, getAuthContext } from "@/lib/rbac/check";
+import { requireMobileAuthContext } from "@/server/mobile/session-authority";
+import { mobileAccessToken } from "@/lib/supabase/mobile-request";
 import { createClient } from "@/lib/supabase/server";
 
 const profileId = z.string().regex(/^[1-9]\d{0,18}$/)
@@ -56,8 +58,8 @@ export class CommunicationAccessError extends Error {
 }
 
 async function activeProfile() {
-  // The existing ERP context calls auth.getUser and f03_current_session_valid under
-  // the cookie or AsyncLocalStorage bearer bound to this request.
+  // Native transport preserves the typed ERP session lifecycle independently of web cookies.
+  if (mobileAccessToken()) return (await requireMobileAuthContext()).profile;
   const ctx = await getAuthContext();
   if (!ctx.profile) throw new CommunicationAccessError("unauthenticated");
   if (!canUseApplication(ctx)) throw new CommunicationAccessError("permission_denied");
@@ -71,6 +73,7 @@ async function readProjection<T>(op: string, args: Record<string, unknown>, sche
   const db = await createClient();
   const { data, error } = await db.rpc("erp_chat_v1", { p_request: { ...command, ...(permit ? {_budgetPermitId:permit.permitId} : {}) } });
   if (error) {
+    if (isChatResponseSizeFailure(error)) rpcFailure(error);
     switch (error.code) {
       case "28000": case "PT401": case "PGRST301": case "PGRST303":
         throw new CommunicationAccessError("unauthenticated");

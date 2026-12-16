@@ -179,6 +179,8 @@ export interface GotenbergHtmlOptions {
   scale?: number;
   waitForExpression?: string;
   timeout?: number;
+  /** Earlier absolute deadline and cancellation authority for a funded operation. */
+  deadline?: { expiresAt: number; signal: AbortSignal };
   headerHtml?: string;
   footerHtml?: string;
 }
@@ -194,7 +196,7 @@ export async function gotenbergConvertHtml(options: GotenbergHtmlOptions): Promi
   fileSizeBytes: number;
 }> {
   const { rendererUrl: GOTENBERG_URL, timeoutMs } = getPdfTransportConfig();
-  const { html, css, timeout = timeoutMs } = options;
+  const { html, css, timeout = timeoutMs, deadline } = options;
 
   const form = new FormData();
   form.append(
@@ -227,18 +229,32 @@ export async function gotenbergConvertHtml(options: GotenbergHtmlOptions): Promi
   if (options.headerHtml) form.append("header.html", new Blob([options.headerHtml], { type: "text/html" }), "header.html");
   if (options.footerHtml) form.append("footer.html", new Blob([options.footerHtml], { type: "text/html" }), "footer.html");
 
+  const remaining = deadline ? deadline.expiresAt - Date.now() : timeout;
+  if (deadline && (!Number.isSafeInteger(remaining) || remaining <= 0)) {
+    throw new Error("[Gotenberg] Render deadline expired.");
+  }
+  const timeoutSignal = AbortSignal.timeout(Math.min(remaining, timeout));
+  const signal = deadline ? AbortSignal.any([deadline.signal, timeoutSignal]) : timeoutSignal;
+  signal.throwIfAborted();
+  const expired = () => deadline && (signal.aborted || deadline.expiresAt <= Date.now());
   const res = await fetch(`${GOTENBERG_URL}/forms/chromium/convert/html`, {
     method: "POST",
     body: form,
-    signal: AbortSignal.timeout(timeout),
+    signal,
+    ...(deadline ? { redirect: "error" } : {}),
   });
 
+  if (expired()) {
+    void res.body?.cancel().catch(() => {});
+    throw new Error("[Gotenberg] Render deadline expired.");
+  }
   if (!res.ok) {
     void res.body?.cancel().catch(() => {});
     throw new Error(`[Gotenberg] HTTP ${res.status}`);
   }
 
   const buffer = await readValidatedPdfResponse(res);
+  if (expired()) throw new Error("[Gotenberg] Render deadline expired.");
   const checksum = createHash("sha256").update(buffer).digest("hex");
 
   return { buffer, checksum, fileSizeBytes: buffer.byteLength };

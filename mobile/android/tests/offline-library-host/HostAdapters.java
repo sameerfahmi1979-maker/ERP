@@ -72,7 +72,9 @@ final class ErpApi {
     static final long MAX_FILE=52_428_800;
     static final class Rejected extends IOException {
         final int status; final JSONObject response;
-        Rejected(int status){this.status=status;response=object("code",status==403?"permission_denied":"unavailable");}
+        Rejected(int status){this(status,status==403?"permission_denied":"unavailable");}
+        Rejected(int status,String code){this.status=status;response=object("code",code);}
+        boolean terminalSession(){return NativeSessionAuthority.retire(status,response.optString("code"));}
     }
     static JSONObject object(Object... args){
         JSONObject result=new JSONObject();for(int i=0;i<args.length;i+=2)result.put((String)args[i],args[i+1]==null?JSONObject.NULL:args[i+1]);return result;

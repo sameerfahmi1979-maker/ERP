@@ -22,7 +22,8 @@ final class CaptureOrigin {
     static CaptureOrigin task(MobileRoute.Scope scope,String list,int page,JSONObject row){
         return new CaptureOrigin(Kind.TASK,scope,list,page,row.optLong("id"),ErpApi.str(row,"sessionCode"));
     }
-    CaptureOrigin memberParent(){return kind==Kind.TASK ? this : queue(scope);}
+    boolean isTask(){return kind==Kind.TASK;}
+    CaptureOrigin memberParent(){return isTask() ? this : queue(scope);}
     JSONObject command(){return object("op","tasks","kind",list,"page",page);}
     JSONObject find(JSONArray rows) {
         for(int i=0;i<rows.length();i++) {

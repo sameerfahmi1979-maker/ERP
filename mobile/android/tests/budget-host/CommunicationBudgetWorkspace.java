@@ -12,7 +12,7 @@ import java.util.function.*;
 import org.json.*;
 import static net.algt.mobiledms.ErpApi.object;
 
-/** Native presentation of the existing owner-authenticated ERP budget operator. */
+/** Legacy test fixture. Budget administration is web-only and excluded from the Android package. */
 final class CommunicationBudgetWorkspace {
     static final String PILOT_END="2026-11-30T19:59:00Z";
     static final long PILOT_END_MILLIS=Instant.parse(PILOT_END).toEpochMilli();
@@ -71,7 +71,7 @@ final class CommunicationBudgetWorkspace {
         }
         boolean canMonitor(){return live.getAsBoolean()&&status!=null&&Boolean.TRUE.equals(status.opt("canMonitor"));}
         boolean canApprove(){
-            return canMonitor()&&Boolean.TRUE.equals(status.opt("canApprove"))&&Boolean.TRUE.equals(status.opt("ownerBound"))
+            return canMonitor()&&!manualCosts(status)&&Boolean.TRUE.equals(status.opt("canApprove"))&&Boolean.TRUE.equals(status.opt("ownerBound"))
                 &&status.has("approval")&&status.isNull("approval")&&!decisions.confirmed&&now.getAsLong()<PILOT_END_MILLIS;
         }
         JSONObject approve()throws Exception{
@@ -119,9 +119,9 @@ final class CommunicationBudgetWorkspace {
     /** Integration entry: mount from More using this account's signed-in ERP session. */
     void home(Runnable back){
         if(closed||a.api==null||!a.api.signedIn())return;
-        a.page(MobileRoute.Id.MORE_HOME,back,true);a.title("Communications budget");
+        a.page(MobileRoute.Id.MORE_HOME,back,true);a.title("Communications controls");
         Screen s=new Screen();active=s;
-        a.subtitle("Owner approval and current operating holds");
+        a.subtitle("Cost monitoring and current operating holds");
         a.action("Refresh status",()->{if(s.current()&&!s.working)home(back);},false);
         run(s,"budget.status",s.control::load,status->render(s,status,back),()->home(back));
     }
@@ -141,8 +141,13 @@ final class CommunicationBudgetWorkspace {
         if(!s.control.canMonitor()){
             a.card("Access required","Only the bound owner and designated budget monitors can view communications spending.",null);return;
         }
+        boolean manualCosts=manualCosts(status);
         JSONObject approval=status.optJSONObject("approval");
-        if(approval==null)a.card("No active approval","New paid communications activity remains held until the owner records an authenticated approval and operating evidence is ready.",null);
+        if(manualCosts){
+            a.card("Manual cost monitoring","Communications are configured for ongoing operation. Review charges in the provider billing dashboards.",null);
+            renderManualUsage(status.optJSONObject("manualUsage"));
+        }
+        else if(approval==null)a.card("No active approval","New paid communications activity remains held until the owner records an authenticated approval and operating evidence is ready.",null);
         else{
             a.card("Current approval",money(approval.optString("maxMicros"))+" ceiling · Ends "+dubai(approval.optString("endsAt")),null);
             a.card("Current usage","Settled: "+money(approval.optString("spentMicros"))+"\nReserved: "+money(approval.optString("reservedMicros"))
@@ -155,15 +160,17 @@ final class CommunicationBudgetWorkspace {
         if(disabled!=null&&disabled.length()>0){a.card("Feature gates off",featureList(disabled),null);any=true;}
         if(paused!=null)for(String feature:FEATURES)if(paused.has(feature)){a.card(label(feature)+" paused",reason(paused.optString(feature)),null);any=true;}
         if(!any)a.subtitle("No additional holds were reported. ERP rechecks every new operation.");
-        a.section("Pilot approval");
-        a.subtitle(PILOT_CONFIRMATION);
-        if(s.control.canApprove()){
-            a.subtitle("Sign in as sameer@algt.net with your password or MFA, then confirm within 5 minutes. ERP verifies the bound owner and recent authentication.");
-            a.action("Review USD 5 pilot approval",()->confirmApproval(s,back),true);
-        }else if(Boolean.TRUE.equals(status.opt("canApprove"))){
-            a.subtitle(System.currentTimeMillis()>=PILOT_END_MILLIS?"This pilot period has ended. A new period requires separate owner approval.":
-                "An approval is already recorded or owner binding needs review. Refresh status before any further decision.");
-        }else a.subtitle("Only the bound spending owner can approve this pilot. Monitor access does not permit approval.");
+        if(!manualCosts){
+            a.section("Pilot approval");
+            a.subtitle(PILOT_CONFIRMATION);
+            if(s.control.canApprove()){
+                a.subtitle("Sign in as sameer@algt.net with your password or MFA, then confirm within 5 minutes. ERP verifies the bound owner and recent authentication.");
+                a.action("Review USD 5 pilot approval",()->confirmApproval(s,back),true);
+            }else if(Boolean.TRUE.equals(status.opt("canApprove"))){
+                a.subtitle(System.currentTimeMillis()>=PILOT_END_MILLIS?"This pilot period has ended. A new period requires separate owner approval.":
+                    "An approval is already recorded or owner binding needs review. Refresh status before any further decision.");
+            }else a.subtitle("Only the bound spending owner can approve this pilot. Monitor access does not permit approval.");
+        }
         a.section("Pause new activity");
         a.subtitle("A pause stops new work for that feature. Existing history is retained. This screen does not resume paused features.");
         for(String feature:FEATURES)if(paused==null||!paused.has(feature))a.action("Pause "+label(feature),()->{
@@ -174,6 +181,19 @@ final class CommunicationBudgetWorkspace {
                         ()->run(s,"budget.pause",()->s.control.pause(feature),r->home(back),()->home(back)));
                 }).show();
         },false);
+    }
+    private void renderManualUsage(JSONObject usage){
+        if(usage==null)return;
+        JSONArray counts=usage.optJSONArray("byFeature");
+        if(counts==null)return;
+        a.section("Recorded ERP activity");
+        a.subtitle("Since "+dubai(usage.optString("since")));
+        if(counts.length()==0)a.subtitle("No activity recorded in this period.");
+        for(int i=0;i<counts.length();i++){
+            JSONObject row=counts.optJSONObject(i);
+            if(row==null)continue;
+            a.card(label(row.optString("feature")),row.optString("operation").replace('_',' ')+" · "+row.optString("units"),null);
+        }
     }
     private void confirmApproval(Screen s,Runnable back){
         if(!s.current()||s.working||!s.control.canApprove())return;
@@ -196,8 +216,10 @@ final class CommunicationBudgetWorkspace {
             +"Sign out, sign in again as sameer@algt.net using your password or MFA, return here, and confirm within 5 minutes.";
         if(failure instanceof ErpApi.Rejected&&(((ErpApi.Rejected)failure).status==401||((ErpApi.Rejected)failure).status==403))
             return "ERP denied current access. Sign in again and refresh status; budget-monitor access must still be assigned.";
-        return "ERP could not confirm this request. Refresh status before retrying. Approval retries use the original request; no extra amount or renewal is requested.";
+        if("budget.approve".equals(op))return "ERP could not confirm the approval. Refresh status before retrying the original request.";
+        return "ERP could not confirm this request. Refresh status before retrying.";
     }
+    private static boolean manualCosts(JSONObject status){return "manual".equals(status.opt("costMode"));}
     private static BigInteger amount(String value){return value!=null&&value.matches("[0-9]{1,30}")?new BigInteger(value):null;}
     static String money(String micros){BigInteger n=amount(micros);return n==null?"Unavailable":"USD "+new BigDecimal(n,6).toPlainString();}
     static String remaining(JSONObject approval){

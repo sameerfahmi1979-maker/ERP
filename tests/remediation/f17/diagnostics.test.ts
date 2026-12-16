@@ -27,6 +27,7 @@ it.each([
   ["/api/mobile/communications/v1/attachments/private-attachment", "/api/mobile/communications/v1/attachments/[attachmentId]"],
   ["/api/mobile/communications/v1/avatars/private-profile", "/api/mobile/communications/v1/avatars/[profileId]"],
   ["/api/mobile/communications/v1/ptt/recordings/private-recording", "/api/mobile/communications/v1/ptt/recordings/[id]"],
+  ["/api/mobile/communications/v1/ptt/relay/lease-123/frames/17", "/api/mobile/communications/v1/ptt/relay/[leaseId]/frames/[sequence]"],
   ["/api/mobile/communications/v1/ptt/uploads/private-ptt-upload", "/api/mobile/communications/v1/ptt/uploads/[id]"],
   ["/api/mobile/communications/v1/uploads/private-upload", "/api/mobile/communications/v1/uploads/[uploadId]"],
 ])("masks communications route values for %s", (path, template) => {

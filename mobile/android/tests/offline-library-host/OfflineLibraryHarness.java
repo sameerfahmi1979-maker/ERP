@@ -68,7 +68,11 @@ public final class OfflineLibraryHarness {
         second.save(grant(0,6),original,0,80);
         api.failure=new ErpApi.Rejected(403); denied(()->second.reconcile(api,6)); check(second.item(6)==null);
         second.save(grant(0,6),original,0,80);
-        api.failure=new ErpApi.Rejected(401); denied(()->second.reconcile(api,6)); denied(()->second.open(6,saved,preview));
+        api.failure=new ErpApi.Rejected(503,"session_unavailable"); denied(()->second.reconcile(api,6));
+        second.open(6,saved,preview);
+        api.failure=new ErpApi.Rejected(401); denied(()->second.reconcile(api,6));
+        second.open(6,saved,preview);
+        api.failure=new ErpApi.Rejected(401,"session_revoked"); denied(()->second.reconcile(api,6)); denied(()->second.open(6,saved,preview));
         OfflineDocuments.onCredentialSignIn(c,A); api.failure=null; api.grant=grant(1,6);
         second.reconcile(api,6); second.remove(6); check(second.list("").length()==0);
         second.save(grant(0,6),original,0,80);
@@ -78,6 +82,53 @@ public final class OfflineLibraryHarness {
         OfflineDocuments.onCredentialSignIn(c,A); denied(()->third.open(6,saved,preview));
         api.grant=grant(1,6); third.reconcile(api,6); third.open(6,saved,preview);
         check(third.item(6).getBoolean("available"));
+        // Timed originals leave the encrypted store when their own grants end.
+        // A valid permanent copy in the same account survives every timed expiry.
+        for (int days : new int[]{1,15,30}) {
+            long start=SystemClock.elapsed;
+            JSONObject timed=grant(days,7).put("documentNo","TEST-000174");
+            third.save(timed,original,days,start);
+            check(third.list("Test-0001").length()==1);
+            check(third.list("nonsense").length()==0);
+            check(third.item(7).getLong("validUntilElapsed")<=start+days*DAY);
+            SystemClock.elapsed=start+days*DAY;
+            check(third.dueReminders().length()==1);
+            check(new File(new File(c.root,"offline"),A).listFiles().length==2);
+            check(third.item(7)==null);
+            denied(()->third.open(7,timed,preview));
+            check(third.item(6).getBoolean("available"));
+        }
+        third.save(grant(1,7),original,1,SystemClock.elapsed);
+        SystemClock.elapsed+=DAY;
+        check(third.list("").length()==1 && third.item(7)==null);
+        check(new File(new File(c.root,"offline"),A).listFiles().length==2);
+        // Failed replacement must leave the existing ciphertext and binding intact.
+        denied(()->third.save(grant(30,6).put("sha256",String.format("%064d",0)),
+            original,30,SystemClock.elapsed));
+        third.open(6,saved,preview);
+        check(third.item(6).getInt("days")==0);
+        // A transient transport failure does not grant new access or erase
+        // the existing grant. Confirmed revocation removes the copy.
+        api.failure=new ErpApi.Rejected(503,"temporarily_unavailable");
+        check(!third.refreshAccess(api,6));
+        third.open(6,saved,preview);
+        api.failure=new java.net.SocketTimeoutException();
+        check(!third.refreshAccess(api,6));
+        api.failure=new ErpApi.Rejected(429,"rate_limited");
+        check(!third.refreshAccess(api,6));
+        api.failure=new ErpApi.Rejected(401);
+        denied(()->third.refreshAccess(api,6));
+        api.failure=new ErpApi.Rejected(403,"gateway_error");
+        denied(()->third.refreshAccess(api,6));
+        api.failure=new ErpApi.Rejected(503,"temporarily_unavailable");
+        check(!third.refreshAccess(api,6));
+        denied(()->third.open(6,saved,preview));
+        api.failure=null; check(third.refreshAccess(api,6));
+        third.open(6,saved,preview);
+        api.failure=new ErpApi.Rejected(404);
+        denied(()->third.refreshAccess(api,6));
+        check(third.item(6)==null && third.list("").length()==0);
+        check(new File(new File(c.root,"offline"),A).listFiles().length==1);
         System.out.println("PASS OfflineLibraryHarness: "+checks+" encrypted-library checks");
     }
 }

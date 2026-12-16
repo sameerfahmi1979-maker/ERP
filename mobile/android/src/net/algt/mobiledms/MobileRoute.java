@@ -4,7 +4,13 @@ import java.util.function.Consumer;
 
 /** Foreground presentation only. Controllers retain all source, access and transfer checks. */
 final class MobileRoute {
-    enum Destination { HOME, DOCUMENTS, HR, INBOX, MORE }
+    enum Destination { HOME, DOCUMENTS, HR, CHAT, MORE, INBOX }
+
+    // Inbox remains a navigation scope for return paths, reached from Home.
+    static Destination[] tabs() {
+        return new Destination[]{Destination.HOME, Destination.DOCUMENTS, Destination.HR,
+            Destination.CHAT, Destination.MORE};
+    }
 
     enum Id {
         BOOT, SIGN_IN, LOCKED, CONNECT, ACCESS,
@@ -26,9 +32,11 @@ final class MobileRoute {
                 case HR_HOME: case HR_CAPTURE: case HR_EVIDENCE_RETURN: return Destination.HR;
                 case INBOX_HOME: case HR_INBOX: case TASK: case TASK_LIST: return Destination.INBOX;
                 case MORE_HOME: return Destination.MORE;
-                case CHAT_HOME: case CHAT_CONVERSATION: case CHAT_PAGE:
+                case CHAT_HOME: return Destination.CHAT;
+                case CHAT_CONVERSATION: case CHAT_PAGE:
+                    return from == null ? Destination.CHAT : from;
                 case PTT_HOME: case PTT_CHANNEL: case PTT_HISTORY: case NOTIFICATION_CENTER:
-                    return from == null ? Destination.MORE : from;
+                    return from == null ? Destination.HOME : from;
                 case DOCUMENTS_HOME: case INCOMING_LINK: return Destination.DOCUMENTS;
                 case QUEUE: case QUEUE_MEMBER: case CAPTURE:
                     return from == Destination.INBOX ? from : Destination.DOCUMENTS;
@@ -85,6 +93,7 @@ final class MobileRoute {
             this.parent = parent;
         }
         boolean hasBack() { return parent != null; }
+        Destination selectedTab() { return destination == Destination.INBOX ? Destination.HOME : destination; }
     }
 
     static final class PreviewReturn {

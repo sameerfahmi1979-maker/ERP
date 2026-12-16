@@ -194,7 +194,8 @@ final class DmsQueue {
     interface Outcome{void record(String state)throws Exception;}
     static boolean canStart(JSONObject row,JSONObject fresh,long epoch){
         return row.optLong("epoch",-1)==epoch&&"uploaded".equals(str(row,"state"))&&fresh.optBoolean("canStart")
-            &&Arrays.asList("ready","not_sent","refused").contains(startOutcome(row));
+            &&!fresh.optBoolean("duplicate") && fresh.optLong("documentId")==0
+            &&UploadProgress.canAttempt(startOutcome(row));
     }
     static void startOnce(Start send,Outcome store)throws Exception{
         try{send.run();}
@@ -204,9 +205,12 @@ final class DmsQueue {
         }
         store.record("accepted");
     }
-    void start(String op)throws Exception{
+    void start(String op)throws Exception{start(op,false);}
+    void start(String op,boolean automatic)throws Exception{
         JSONArray all=read();JSONObject row=member(all,op),fresh=intake(row);
-        DmsArchive.check(canStart(row,fresh,t.epoch));
+        boolean allowed=canStart(row,fresh,t.epoch)&&"uploaded".equals(str(fresh,"status"));
+        if(automatic&&(!allowed||!"ready".equals(startOutcome(row))))return;
+        DmsArchive.check(allowed);
         String attempt=UUID.randomUUID().toString();row.put("startAttempt",attempt).put("startOutcome","unknown");save(all);
         startOnce(()->t.api.dmsOriginal(cmd("start","sessionId",id(fresh,"id")),t::visible),outcome->noteStart(op,attempt,outcome));
     }

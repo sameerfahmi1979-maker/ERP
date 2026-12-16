@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- ALGT ERP Fluent light theme and its neutral surfaces. -->
-    <color name="erp_primary">#115EA3</color>
-    <color name="erp_primary_surface">#EBF3FC</color>
-    <color name="erp_surface">#F5F5F5</color>
+    <color name="erp_primary">#142744</color>
+    <color name="erp_yellow">#FFC928</color>
+    <color name="erp_primary_surface">#D8E9FA</color>
+    <color name="erp_selected">#FFF0C4</color>
+    <color name="erp_surface">#F7F8FA</color>
     <color name="erp_panel">#FFFFFF</color>
-    <color name="erp_text">#242424</color>
-    <color name="erp_text_secondary">#424242</color>
-    <color name="erp_border">#D1D1D1</color>
-    <color name="erp_error">#BC2F32</color>
+    <color name="erp_text">#081B38</color>
+    <color name="erp_text_secondary">#505765</color>
+    <color name="erp_border">#DBE3EB</color>
+    <color name="erp_warning">#884500</color>
+    <color name="erp_success">#237C3B</color>
+    <color name="erp_error">#AE2634</color>
+    <color name="erp_inverse_surface">#243957</color>
 </resources>

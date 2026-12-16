@@ -93,7 +93,26 @@ def exercise(sql):
     deny(lambda: request(7, 'status'), '42501')
     deny(lambda: sql("SET ROLE anon; SELECT public.erp_communications_policy_v1('{\"op\":\"policy.status\",\"args\":{}}');"), '42501')
     deny(lambda: request(2, 'status', _budgetPermitId=uid()), '22023')
-    sql("INSERT INTO erp_private.comms_policy_versions(version,is_current,terms_text) VALUES ('terms-v1',true,'Synthetic terms v1');")
+    terms_source = next(migrations.glob('*_erp_communications_internal_terms_v1.sql'))
+    terms_migration = terms_source.read_bytes()
+    terms_statement = terms_migration.decode('utf-8')
+    chat_gate = sql('SELECT enabled FROM erp_private.comms_chat_gate WHERE singleton;')
+    sql('ALTER TABLE erp_private.comms_policy_versions DISABLE TRIGGER comms_policy_immutable;')
+    deny(lambda: sql(terms_statement), 'PT409')
+    sql('ALTER TABLE erp_private.comms_policy_versions ENABLE TRIGGER comms_policy_immutable;')
+    for role in ('anon', 'authenticated', 'service_role'):
+        deny(lambda: sql(f"SET ROLE {role}; INSERT INTO erp_private.comms_policy_versions"
+                         "(version,is_current,terms_text) VALUES ('forged',true,'unapproved');"), '42501')
+    sql(terms_statement)
+    status = request(2, 'status')
+    assert status['currentVersion'] == 'terms-v1'
+    assert status['acceptedVersion'] is None and not status['accepted']
+    assert sha256(status['termsText'].encode('utf-8')).hexdigest() == (
+        '3ee9ebe8820977a46f32e6b2fb42971de3a8a979c3feb0562e9d47d46e5326c3'
+    )
+    assert sql('SELECT enabled FROM erp_private.comms_chat_gate WHERE singleton;') == chat_gate
+    deny(lambda: sql(terms_statement), 'PT409')
+    applied[terms_source.name] = sha256(terms_migration).hexdigest()
     deny(lambda: mutation(2, 'accept', version='terms-v1'), 'PT503')
     assert sql('SELECT count(*) FROM erp_private.comms_policy_acceptances') == '0'
     assert sql('SELECT count(*) FROM erp_comm_cost.control_debit') == '0'

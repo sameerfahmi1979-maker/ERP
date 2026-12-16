@@ -13,6 +13,7 @@ import uuid
 
 ROOT=Path(__file__).resolve().parents[2]
 HOST=ROOT/'supabase/migrations/20261124085200_erp_comm_pilot_host_window.sql'
+ADMISSION=ROOT/'supabase/migrations/20261130042840_erp_comm_host_permit_admission_recheck.sql'
 OWNER='10000000-0000-4000-8000-000000000001'
 SESSION='30000000-0000-4000-8000-000000000001'
 APPROVAL='20000000-0000-4000-8000-000000000001'
@@ -30,9 +31,11 @@ def main(owner_object=False):
         return p
     def sql(q,check=True):
         return docker('exec','-i',name,'psql','-h','127.0.0.1','-U','postgres','-d',database,'-XqAt','-v','ON_ERROR_STOP=1',data=q,check=check)
-    def deny(label,q):
+    def deny(label,q,error=None):
         p=sql('begin;'+q+';commit;',False)
         assert p.returncode, label+': forbidden action accepted'
+        if error is not None:
+            assert error in p.stderr,(label,p.stderr)
         checks.append(label)
     docker('run','--pull=never','--network','none','--name',name,'--detach','--tmpfs','/var/lib/postgresql/data','-e','POSTGRES_HOST_AUTH_METHOD=trust',os.environ.get('BUDGET_TEST_PG_IMAGE','051f7b7b3abd'))
     try:
@@ -58,10 +61,20 @@ def main(owner_object=False):
         sql(setup_sql)
         sql((ROOT/'supabase/migrations/20261123095158_erp_communication_budget_v1.sql').read_text(encoding='utf-8-sig'))
         sql((ROOT/'supabase/migrations/20261124085000_erp_comm_pilot_baseline_retention.sql').read_text(encoding='utf-8-sig'))
+        admission_sql=ADMISSION.read_text(encoding='utf-8-sig')
+        out=sql(admission_sql,False)
+        assert out.returncode and 'Unexpected service permit predecessor' in out.stderr,out.stderr
+        checks.append('admission migration refuses an incomplete predecessor')
         sql(HOST.read_text(encoding='utf-8-sig'))
         sql((ROOT/'supabase/migrations/20261124085300_erp_comm_pilot_baseline_collector.sql').read_text(encoding='utf-8-sig'))
         if owner_object:
             sql((ROOT/'supabase/migrations/20261124111336_erp_comm_object_storage_baseline.sql').read_text(encoding='utf-8-sig'))
+        permit_identity="""select oid,proowner,proacl,prosecdef,proconfig
+          from pg_proc where oid='erp_comm_cost.take_service_permit(uuid,text,text,text,uuid,jsonb)'::regprocedure;"""
+        original_identity=sql(permit_identity).stdout.strip()
+        sql(admission_sql)
+        assert original_identity and sql(permit_identity).stdout.strip()==original_identity
+        checks.append('private permit retains identity, owner, ACL, security mode and search path')
         sql(f"update erp_comm_cost.authority set owner_auth_id='{OWNER}',owner_binding_evidence='synthetic owner';")
         args=json.dumps({'scope':'communications','clientMutationId':APPROVAL,'currency':'USD','maxMicros':'5000000','endsAt':'2026-11-30T19:59:00Z','features':['chat','realtime','media_upload','media_download','export','push','ptt_live','ptt_replay','sos']})
         sql(f"set role authenticated;set test.actor='{OWNER}';select public.erp_comm_budget_operator('1','{SESSION}','budget.approve','{args}');")
@@ -87,7 +100,7 @@ def main(owner_object=False):
         assert sql(f"select consumed_at is not null from erp_comm_cost.reservation where permit_id='{FUND}';").stdout.strip()=='t'
         checks.append('host enrollment consumes the positive whole-host reservation')
         deny('immutable host deployment',"update erp_comm_cost.host_window set deployment_id=gen_random_uuid()")
-        sql(f"""insert into erp_comm_cost.proof values('dependent','communications','1','chat',null,now()+interval '1 hour',now()+interval '1 hour',interval '5 minutes','synthetic legacy retention','bounded op',0,'{APPROVAL}');
+        sql(f"""insert into erp_comm_cost.proof values('dependent','communications','1','chat',null,now()+interval '30 minutes',now()+interval '30 minutes',interval '5 minutes','synthetic legacy retention','bounded op',0,'{APPROVAL}');
           insert into erp_comm_cost.meter select 'dependent',dimension,case when unit='prepaid_host_operation_slots' then 'prepaid-host:{FUND}' else 'synthetic bounded egress/ledger' end,
           true,now(),now()+interval '1 hour',now()+interval '2 hours',case when unit='network_egress_bytes' then 1 else 0 end,id,
           case when unit='permanent_ledger_bytes' then 1000000 else 1 end from erp_comm_cost.capacity where unit in('prepaid_host_operation_slots','network_egress_bytes','permanent_ledger_bytes');""")
@@ -139,8 +152,27 @@ writeFileSync(process.argv[5],prepareProfiles(s,{now}).sql);
         assert sql("select host_deployment_id::text from erp_comm_cost.reservation where operation_id='new-dependent';").stdout.strip()==DEPLOYMENT
         assert sql("select count(*) from erp_comm_cost.host_proof_link where operation_id='new-dependent';").stdout.strip()=='1'
         checks.append('real reserve atomically clones protected host link and server deployment')
-        deny('permit consumption rejects a settled host prepayment',f"update erp_comm_cost.reservation set settled_micros=2400000,settlement_evidence='synthetic final',settled_at=now() where permit_id='{FUND}';select erp_comm_cost.take_service_permit('{response['permitId']}','chat','communications','1','{SESSION}','{{\"op\":\"chat.messages\",\"args\":{{}}}}');")
-        deny('ordinary user permit is not a cleanup continuation after revocation',f"update erp_comm_cost.approval set revoked_at=now() where id='{APPROVAL}';select erp_comm_cost.take_service_permit('{response['permitId']}','chat','communications','1','{SESSION}','{{\"op\":\"chat.messages\",\"args\":{{}}}}');")
+        permit=response['permitId']
+        take=f"select erp_comm_cost.take_service_permit('{permit}','chat','communications','1','{SESSION}','{{\"op\":\"chat.messages\",\"args\":{{}}}}');"
+        consumed=f"select consumed_at is not null from erp_comm_cost.reservation where permit_id='{permit}';"
+        assert sql('begin;'+take+consumed+'rollback;').stdout.strip()=='t'
+        checks.append('ordinary permit can be used while host admission is open')
+        disable_host=f"update erp_comm_cost.host_window set enabled=false where funding_permit='{FUND}';"
+        deny('disabling host closes already issued unused actor permit',disable_host+take,'budget_permit_unavailable')
+        # Move only the synthetic immutable host window to exercise the cutoff
+        # without waiting an hour. Retain active operation and cleanup coverage.
+        past_admission=f"""alter table erp_comm_cost.host_window disable trigger host_window_enrollment;
+          update erp_comm_cost.host_window set starts_at=starts_at-interval '61 minutes',
+          admission_ends_at=admission_ends_at-interval '61 minutes',ends_at=ends_at-interval '61 minutes'
+          where funding_permit='{FUND}';"""
+        cleanup_covered=f"select erp_comm_cost.host_reservation_covered(r) from erp_comm_cost.reservation r where r.permit_id='{permit}';"
+        assert sql('begin;'+past_admission+cleanup_covered+'rollback;').stdout.strip()=='t'
+        deny('admission cutoff closes unused actor permit within paid cleanup tail',past_admission+take,'budget_permit_unavailable')
+        assert sql(consumed).stdout.strip()=='f'
+        checks.append('closed admission leaves actor permit unconsumed')
+        deny('permit consumption rejects a settled host prepayment',f"update erp_comm_cost.reservation set settled_micros=2400000,settlement_evidence='synthetic final',settled_at=now() where permit_id='{FUND}';"+take,'budget_permit_unavailable')
+        deny('ordinary user permit is not a cleanup continuation after revocation',revoked+take,'budget_permit_unavailable')
+        deny('first-use guard keeps feature pause',"insert into erp_comm_cost.pause(scope,feature,reason) values('communications','chat','synthetic pause');"+take,'budget_permit_unavailable')
         # A fresh independent database rehearses full generated reserve -> positive
         # host enrollment -> linked feature issuance, including the real triggers.
         sql('create database compiled_host_case;');database='compiled_host_case'
@@ -149,6 +181,7 @@ writeFileSync(process.argv[5],prepareProfiles(s,{now}).sql);
             sql((ROOT/'supabase/migrations'/filename).read_text(encoding='utf-8-sig'))
         if owner_object:
             sql((ROOT/'supabase/migrations/20261124111336_erp_comm_object_storage_baseline.sql').read_text(encoding='utf-8-sig'))
+        sql(admission_sql)
         sql(f"update erp_comm_cost.authority set owner_auth_id='{OWNER}',owner_binding_evidence='synthetic owner';")
         sql(f"set role authenticated;set test.actor='{OWNER}';select public.erp_comm_budget_operator('1','{SESSION}','budget.approve','{args}');")
         fingerprint=sql(f"select encode(erp_comm_cost.baseline_approval_fingerprint(a),'hex') from erp_comm_cost.approval a where id='{APPROVAL}';").stdout.strip()
@@ -166,6 +199,10 @@ w.mode='command';w.commands=['chat.send'];w.effects=w.effects.filter(e=>e.comman
             sql(output.read_text(encoding='utf8'))
         assert sql('select count(*) from erp_comm_cost.host_window;').stdout.strip()=='1'
         payload['operationId']='compiled-active'
+        wrong_deployment={**payload,'hostDeploymentId':str(uuid.uuid4())}
+        held=json.loads(sql("set role service_role;select public.erp_comm_budget_command('reserve','"+json.dumps(wrong_deployment)+"');").stdout)
+        assert held=={'ok':False,'reason':'host_window_unavailable'},held
+        checks.append('final compiled evidence denies a different deployment before issuing a permit')
         response=json.loads(sql("set role service_role;select public.erp_comm_budget_command('reserve','"+json.dumps(payload)+"');").stdout)
         assert response.get('ok') is True,response
         assert sql("select count(*) from erp_comm_cost.host_proof_link where operation_id='compiled-active';").stdout.strip()=='1'
@@ -203,6 +240,9 @@ w.mode='command';w.commands=['chat.send'];w.effects=w.effects.filter(e=>e.comman
         sql(f"insert into erp_comm_cost.control_pool(permit_id,kind,subject,max_actions,valid_until,continuing_zero_evidence,poll_seconds,enabled) select '{funded['permitId']}','terms','1',2,w.ends_at,p.retained_at_zero_cost_evidence,30,true from erp_comm_cost.host_window w cross join erp_comm_cost.proof p where p.operation_id='funded-terms';")
         reduction="update erp_comm_cost.capacity set available_units=0 where unit='prepaid_host_operation_slots';"
         paid="select erp_comm_cost.debit_control('terms','1',gen_random_uuid()) is not null;"
+        p=sql('begin;update erp_comm_cost.host_window set enabled=false;'+paid+'rollback;').stdout.strip()
+        assert p=='t',('disabling host admission also blocked prepaid control',p)
+        checks.append('paid control survives host admission disable')
         p=sql('begin;'+reduction+paid+'rollback;').stdout.strip()
         assert p=='t',('already-funded control was blocked by changed admission capacity',p)
         checks.append('paid control survives current operation-slot capacity reduction')

@@ -73,9 +73,20 @@ abstract class HrView {
             a.detail(panel,"Filed evidence","Document #"+attachment.optLong("documentId")+" · version reference #"+attachment.optLong("documentVersionId"));
     }
 
-    void call(LinearLayout panel,String label,String number) {
+    boolean call(LinearLayout panel,String label,String number) {
         HrWorkspace.DialSource source = h.dialSource(number);
-        if (source!=null) a.add(panel,a.button(label,()->a.openDialler(source),false),4);
+        if (source == null) return false;
+        LinearLayout phone = a.row(panel);
+        phone.setMinimumHeight(a.dp(48));
+        phone.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        int color = a.getColor(R.color.erp_primary);
+        phone.addView(V3Icons.view(a,"phone",22,color));
+        android.widget.TextView value = a.text(number,16,color,true);
+        value.setTextDirection(android.view.View.TEXT_DIRECTION_LTR);
+        value.setPadding(a.dp(10),0,0,0);
+        phone.addView(value,new LinearLayout.LayoutParams(0,-2,1));
+        HrShortcuts.bind(h,phone,join(label,number),()->a.openDialler(source));
+        return true;
     }
 
     void button(LinearLayout panel, String label, Runnable action) { a.add(panel,a.button(label,action,false),4); }

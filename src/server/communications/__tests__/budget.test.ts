@@ -27,6 +27,42 @@ describe('communications budget boundary', () => {
       .toEqual({ ok: true, permitId: 'confirmed', newReservation: true, expiresAt });
     expect(store.transact).toHaveBeenCalledWith('reserve', { ...request, upperBoundMicros: '9007199254740993' });
   });
+
+  it('authorizes manual operation only with the actual Railway runtime identifiers', async () => {
+    const store = { transact: vi.fn().mockResolvedValue({ ok: false, reason: 'manual_authorization_unavailable' }) };
+    const env = {
+      ERP_COMM_PTT_LIVE_ENABLED: 'true', ERP_COMM_MANUAL_COST_ENABLED: 'true',
+      RAILWAY_SERVICE_ID: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+      RAILWAY_ENVIRONMENT_ID: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      RAILWAY_DEPLOYMENT_ID: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    };
+    const forged = { ...request, hostServiceId: 'foreign', hostEnvironmentId: 'foreign', hostDeploymentId: 'foreign' };
+    expect(await reserveCommunicationBudget(forged, { store, env })).toMatchObject({ reason: 'manual_authorization_unavailable' });
+    expect(store.transact).toHaveBeenCalledWith('reserve', expect.objectContaining({
+      hostServiceId: env.RAILWAY_SERVICE_ID.toLowerCase(), hostEnvironmentId: env.RAILWAY_ENVIRONMENT_ID,
+      hostDeploymentId: env.RAILWAY_DEPLOYMENT_ID,
+    }));
+    store.transact.mockClear();
+    expect(await reserveCommunicationBudget(request, { store, env: { ...env, RAILWAY_ENVIRONMENT_ID: undefined } }))
+      .toMatchObject({ reason: 'manual_deployment_unavailable' });
+    expect(store.transact).not.toHaveBeenCalled();
+  });
+
+  it('passes a transport session only in manual mode and ignores untrusted runtime fields in pilot mode', async () => {
+    const store = { transact: vi.fn().mockResolvedValue({ ok: false, reason: 'budget_held' }) };
+    const actorSessionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const transport = { ...request, feature: 'media_download' as const, transportActorSessionId: actorSessionId, hostServiceId: 'foreign' };
+    const env = { ERP_COMM_MEDIA_DOWNLOAD_ENABLED: 'true' };
+    await reserveCommunicationBudget(transport, { store, env });
+    expect(store.transact.mock.calls[0]?.[1]).not.toHaveProperty('hostServiceId');
+    expect(store.transact.mock.calls[0]?.[1]).not.toHaveProperty('transportActorSessionId');
+    await reserveCommunicationBudget(transport, { store, env: {
+      ...env, ERP_COMM_MANUAL_COST_ENABLED: 'true', RAILWAY_SERVICE_ID: actorSessionId,
+      RAILWAY_ENVIRONMENT_ID: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      RAILWAY_DEPLOYMENT_ID: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    } });
+    expect(store.transact.mock.calls[1]?.[1]).toMatchObject({ transportActorSessionId: actorSessionId });
+  });
   it('surfaces protected admission denial and handles an ambiguous transaction', async () => {
     const store = { transact: vi.fn().mockResolvedValueOnce({ ok: false, reason: 'meter_stale_or_incomplete' }).mockRejectedValueOnce(Error('secret')) };
     const deps = { store, env: { ERP_COMM_PTT_LIVE_ENABLED: 'true' } };

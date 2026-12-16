@@ -13,9 +13,18 @@ final class DmsRequests {
         Runnable here=()->checklist(p,page,back);if(!ui.page("Required documents",back,here))return;
         ui.action("Requests for this folder",()->list("parent",p,1,0,""),false);
         ui.read(cmd("requiredChecklist","parent",p,"page",page),r->{
-            a.subtitle("Coverage · "+str(r,"coverage")+"\nMissing · "+(r.isNull("missingCount")?"Unknown":str(r,"missingCount")));
-            for(JSONObject row:rows(r,"rows")){ui.card(str(row,"label"),str(row,"state"),null);
-                if(row.optBoolean("canRequest")&&"missing".equals(str(row,"state"))&&DmsRules.hash(str(row,"checklistHash")))ui.action("Request "+str(row,"label"),()->create(p,"missing",row,null,"",1,here),false);}
+            android.widget.LinearLayout card=a.card("Missing · "+(r.isNull("missingCount")?"Unknown":str(r,"missingCount")),
+                    "Coverage · "+str(r,"coverage"),null);
+            DmsWorkspace.Ticket visit=ui.current;
+            for(JSONObject row:rows(r,"rows")){
+                String state=str(row,"state");
+                V3Record.check(a,card,str(row,"label"),LauncherActivity.status(state),"present".equals(state));
+                if(row.optBoolean("canRequest")&&"missing".equals(state)&&DmsRules.hash(str(row,"checklistHash"))){
+                    a.add(card,a.button("Request "+str(row,"label"),()->{
+                        if(visit.visible()&&!visit.working)create(p,"missing",row,null,"",1,here);
+                    },false),6);
+                }
+            }
             ui.pages(r,page,n->checklist(p,n,back));});
     }
     static JSONObject renewalParent(JSONObject doc,JSONObject selected){
@@ -72,19 +81,54 @@ final class DmsRequests {
         ui.action("My requests",()->list("mine",null,1,target,kind),false);ui.action("Assigned to me",()->list("assigned",null,1,target,kind),false);
         ui.action("Choose folder checklist",()->ui.subject("employee","",p->checklist(p,1,here),here),false);
         ui.read(b,r->{for(JSONObject q:rows(r,"rows")){if(target>0&&(q.optLong("id")!=target||!kind.equals(str(q,"kind"))))continue;
-            ui.card(str(q,"kind")+" request #"+q.optLong("id"),str(q,"status")+" · "+str(q,"assigneeLabel")+" "+str(q,"dueDate"),()->detail(q,here));}
+            ui.card(requestName(q)+" #"+q.optLong("id"),LauncherActivity.join(LauncherActivity.status(str(q,"status")),
+                    str(q,"assigneeLabel"),str(q,"dueDate")),()->detail(q,here));}
             ui.pages(r,page,n->list(audience,parent,n,target,kind));});
     }
-    void detail(JSONObject q,Runnable back){
-        if(!ui.page("Request #"+q.optLong("id"),back,back))return;
-        ui.line(q,"kind","status","canonicalStatus","requesterLabel","assigneeLabel","dueDate","notes","createdAt","updatedAt","sourceDocumentId","sourceVersionId","submittedDocumentId","submittedVersionId");
+    private static String requestName(JSONObject request) {
+        return "renewal".equals(str(request,"kind")) ? "Document renewal" : "Missing document";
+    }
+    void detail(JSONObject q,Runnable back){ detail(q,back,back); }
+    void detail(JSONObject q,Runnable back,Runnable refresh){
+        if(!ui.page(requestName(q),back,refresh))return;
+        JSONObject parent=q.optJSONObject("parent");
+        String folder=parent==null?"":HrView.title(str(parent,"entityType"))+" #"+str(parent,"entityId");
+        V3Record.render(a,object("reference","Request #"+str(q,"id"),"summary",folder,
+                "status",str(q,"status"),"requester",str(q,"requesterLabel"),"assignee",str(q,"assigneeLabel"),
+                "due",str(q,"dueDate"),"fields",new JSONArray().put(object("label","Notes","value",str(q,"notes")))),back);
+        files(q,"source","Original document",refresh);
+        files(q,"submitted","Submitted evidence",refresh);
         JSONArray offers=q.optJSONArray("actions");if(offers==null)return;
-        for(int i=0;i<offers.length();i++){String act=offers.optString(i);
-            if("submit_document".equals(act)){
-                ui.action("Choose existing evidence",()->evidenceList(q,"",1,back),false);
-                if(a.capability("upload"))ui.action("Capture or upload request evidence",()->ui.capture.evidence(q,()->detail(q,back)),false);
-            }else if(Arrays.asList("start","fulfil","reject","cancel").contains(act))ui.action(act,()->act(q,act,null,back),false);
-        }
+        Set<String> available=new HashSet<>();
+        for(int i=0;i<offers.length();i++)available.add(offers.optString(i));
+        boolean submit=available.contains("submit_document")&&parent!=null&&DmsRules.positive(q.optLong("documentTypeId"));
+        V3Record.taskActions(a,
+                available.contains("start")?()->act(q,"start",null,back):null,
+                available.contains("fulfil")?()->act(q,"fulfil",null,back):null,
+                submit?()->evidenceList(q,"",1,back):null,
+                submit&&a.capability("upload")?()->ui.capture.evidence(q,refresh):null,
+                available.contains("reject")?()->act(q,"reject",null,back):null,
+                available.contains("cancel")?()->act(q,"cancel",null,back):null);
+    }
+    private void files(JSONObject request,String prefix,String title,Runnable back){
+        long doc=V3ErpRoute.id(request.opt(prefix+"DocumentId")),version=V3ErpRoute.id(request.opt(prefix+"VersionId"));
+        JSONObject parent=request.optJSONObject("parent");
+        if(doc==0||parent==null||!a.capability("view")||!ui.enabled("details"))return;
+        // Submitted evidence is tied to one exact version. Never fall back to a newer original.
+        if(version==0&&"submitted".equals(prefix))return;
+        ui.card(title+" #"+doc,version==0?"Current files":"View attached files",()->{
+            JSONObject query=cmd("documentDetails","documentId",doc);
+            boolean employee="employee".equals(str(parent,"entityType"));
+            if(employee)put(query,"employeeId",parent.optLong("entityId"));
+            ui.read(query,result->{
+                if(employee)put(result,"selectedEmployee",id(parent,"entityId"));
+                JSONObject rights=result.getJSONObject("actions");
+                if(!rights.optBoolean("preview")&&!rights.optBoolean("download")){
+                    a.message("You no longer have access to these files.",true);return;
+                }
+                ui.docs.files(result,version==0?id(result,"currentVersionId"):version,1,back);
+            });
+        });
     }
     void evidenceList(JSONObject q,String search,int p,Runnable back){
         JSONObject parent=q.optJSONObject("parent");if(parent==null||q.optLong("documentTypeId")<=0){a.message("Required evidence type is unavailable.",true);return;}
@@ -106,10 +150,12 @@ final class DmsRequests {
         },d->act(request,"submit_document",d,back),null);
     }
     void act(JSONObject q,String act,JSONObject evidence,Runnable back){
-        if(!ui.page("Review request action",back,back))return;
-        a.subtitle(act+" · "+str(q,"kind")+" #"+q.optLong("id"));if(evidence!=null)ui.line(evidence,"number","currentVersionId","sourceHash");
-        EditText notes=ui.input("Notes","",2000);
-        ui.action("Confirm "+act,()->{JSONObject b=cmd("documentRequestAct","requestId",q.optLong("id"),"kind",str(q,"kind"),"expectedRevision",q.optLong("revision"),"action",act,"notes",a.value(notes));
+        String label=V3ErpRoute.requestAction(act);
+        if(label==null||!ui.page(label,back,back))return;
+        a.subtitle(requestName(q)+" #"+q.optLong("id"));
+        if(evidence!=null)ui.card(str(evidence,"title"),str(evidence,"number"),null);
+        EditText notes=ui.input("Notes (optional)","",2000);
+        ui.action(label,()->{JSONObject b=cmd("documentRequestAct","requestId",q.optLong("id"),"kind",str(q,"kind"),"expectedRevision",q.optLong("revision"),"action",act,"notes",a.value(notes));
             if(evidence!=null){put(b,"documentId",evidence.optLong("id"));put(b,"versionId",evidence.optLong("currentVersionId"));}
             ui.mutate(b,"request/"+str(q,"kind")+"/"+q.optLong("id"),r->detail(r.getJSONObject("request"),back));
         },true);

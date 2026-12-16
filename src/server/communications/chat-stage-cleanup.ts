@@ -5,6 +5,7 @@ import { z } from "zod";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { CommunicationHttpError, rpcFailure } from "./http";
 import { boundedChatStorage } from "./media-storage";
+import { manualCommunicationDeployment } from "./providers/config";
 import type { SignedWorkerBoot } from "./worker-boot-ticket";
 
 const utc = z.iso.datetime({ offset: true });
@@ -15,6 +16,7 @@ const claim = z.object({ coveredUntil: utc, job: job.nullable() });
 const rpcMs = 5000, storageMs = 60000, busyMs = 2 * rpcMs + storageMs, idleMs = 30000;
 const unavailable = () => new CommunicationHttpError("temporarily_unavailable");
 type Plan = SignedWorkerBoot;
+type Claim = z.infer<typeof claim>;
 
 function timeLeft(until: number) {
   const remaining = Math.floor(until - Date.now());
@@ -54,7 +56,20 @@ export async function sweepChatStage(plan: Plan): Promise<number> {
   const result = claim.parse(await timedRpc("erp_chat_stage_claim", {
     p_worker: plan.worker, p_boot: plan.boot, p_attempt: attempt, p_until: new Date(plan.until).toISOString(),
   }, Math.min(plan.until, cycleEnd), cycle));
-  const coveredUntil = Math.min(plan.until, Date.parse(result.coveredUntil)), entry = result.job;
+  const coveredUntil = Math.min(plan.until, Date.parse(result.coveredUntil));
+  return finishClaimedStage(result, attempt, coveredUntil, cycleEnd, cycle, (entry, absent, deadline) =>
+    timedRpc("erp_chat_stage_finish", { p_upload: entry.uploadId, p_attempt: attempt, p_absent: absent }, deadline, cycle));
+}
+
+async function finishClaimedStage(
+  result: Claim,
+  attempt: string,
+  coveredUntil: number,
+  cycleEnd: number,
+  cycle: AbortSignal,
+  finish: (entry: z.infer<typeof job>, absent: boolean, deadline: number) => Promise<unknown>,
+): Promise<number> {
+  const entry = result.job;
   timeLeft(coveredUntil);
   if (!entry) return coveredUntil;
   if (entry.uploadId !== entry.path || entry.attemptId !== attempt) throw new CommunicationHttpError("conflict");
@@ -72,11 +87,48 @@ export async function sweepChatStage(plan: Plan): Promise<number> {
       absent = !signal.aborted && isAbsent(check.error);
     }
   } finally {
-    // An expired cycle cannot buy another RPC. A funded standby may recover the durable claim.
-    const finish = await timedRpc("erp_chat_stage_finish", { p_upload: entry.uploadId, p_attempt: attempt, p_absent: absent }, deadline, cycle);
-    if (!absent || !z.object({ confirmed: z.literal(true) }).safeParse(finish).success) throw unavailable();
+    // A replacement worker can recover the durable claim after its SQL lease expires.
+    const receipt = await finish(entry, absent, deadline);
+    if (!absent || !z.object({ confirmed: z.literal(true) }).safeParse(receipt).success) throw unavailable();
   }
   return coveredUntil;
+}
+
+export async function sweepContinuousChatStage(deploymentId: string): Promise<void> {
+  const attempt = randomUUID(), cycleEnd = Date.now() + busyMs, cycle = AbortSignal.timeout(busyMs);
+  const result = claim.parse(await timedRpc("erp_chat_stage_manual_claim", {
+    p_deployment: deploymentId, p_attempt: attempt,
+  }, cycleEnd, cycle));
+  await finishClaimedStage(result, attempt, Date.parse(result.coveredUntil), cycleEnd, cycle, (entry, absent, deadline) =>
+    timedRpc("erp_chat_stage_manual_finish", {
+      p_deployment: deploymentId, p_upload: entry.uploadId, p_attempt: attempt, p_absent: absent,
+    }, deadline, cycle));
+}
+
+let continuousWorkerStarted = false;
+
+/** One worker per process. PostgreSQL serializes polls from Railway replicas. */
+export function startContinuousChatStageWorker(env = process.env): void {
+  const deployment = manualCommunicationDeployment(env);
+  if (!deployment || env.ERP_COMM_MANUAL_CHAT_STAGE_CLEANUP_ENABLED !== "true" || continuousWorkerStarted) return;
+  continuousWorkerStarted = true;
+  void (async () => {
+    let registered = false;
+    for (;;) {
+      try {
+        if (!registered) {
+          registered = await timedRpc("erp_comm_manual_deployment", {
+            p_service: deployment.hostServiceId, p_environment: deployment.hostEnvironmentId,
+            p_deployment: deployment.hostDeploymentId,
+          }, Date.now() + rpcMs) === true;
+        }
+        if (registered) await sweepContinuousChatStage(deployment.hostDeploymentId);
+      } catch {
+        // SQL owns the bounded retry count and recovers a lost attempt after its lease.
+      }
+      await delay(idleMs, undefined, { ref: false });
+    }
+  })();
 }
 
 const runtime = { open: openBoot, poll: sweepChatStage, sleep: (ms: number): Promise<void> => delay(ms, undefined, { ref: false }) };

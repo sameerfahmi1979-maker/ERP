@@ -14,36 +14,142 @@ final class DmsDocuments {
     DmsDocuments(DmsWorkspace ui){this.ui=ui;a=ui.a;}
     final Map<Long,String> conflictedEdits=new HashMap<>();
     void clear(){conflictedEdits.clear();}
-    void detail(long id,JSONObject parent,Runnable back){
-        Runnable here=()->detail(id,parent,back);
-        if(!ui.page(DOCUMENT,"Document",back,here))return;
-        JSONObject request=cmd("documentDetails","documentId",id);if(parent!=null)put(request,"renewalParent",parent);
-        ui.read(request,d->{
-            a.card(str(d,"title"),LauncherActivity.join(str(d,"number"),str(d,"type"),LauncherActivity.status(str(d,"status"))),null);
-            ui.line(d,"issue","expiry","description");
-            JSONObject lifecycle = d.getJSONObject("lifecycle");
-            a.section("Filing status");
-            ui.line(lifecycle,"stage","next","owner","section","blocker");
-            JSONObject rights=d.getJSONObject("actions");long current=id(d,"currentVersionId");
-            a.section("Originals");
-            if(rights.optBoolean("preview"))ui.action("Preview original",()->files(d,current,1,false,here),true);
-            ui.action("Versions and files",()->versionFiles(d,1,here),false);
-            ui.action("Original file and offline options",()->a.legacyDocument(id,here),false);
-            a.section("Document record");
-            ui.action("Registered fields",()->metadata(d,here),false);ui.action("Tags",()->tags(d,false,"",1,here),false);
-            ui.action("Discussion",()->comments(d,1,here),false);ui.action("History",()->history(id,"all",1,here),false);
-            if(ui.enabled("processing"))ui.action("Processing",()->tracker(id,0,here),false);
-            if(rights.optBoolean("compare"))ui.action("Compare versions",()->compareChoice(new ArrayList<>(),id,here),false);
-            if(rights.optBoolean("ask"))ui.action("Ask a question",()->question(d,here),false);
-            else a.subtitle("Document questions are unavailable for this source, account or ERP configuration.");
-            ui.requests.renewalAction(d,parent,here);
-            if(rights.optBoolean("share") || ui.enabled("links") || ui.enabled("collections") || ui.enabled("packs")) a.section("Organise and share");
-            if(rights.optBoolean("share"))ui.action("Share ERP link",()->files(d,current,1,true,here),false);
-            if(ui.enabled("links"))ui.action("Manage ERP links",()->ui.sharing.list(id,1,here),false);
-            if(ui.enabled("collections"))ui.action("Add to favourites",()->ui.collections.favourite(id,true,here),false);
-            if(ui.enabled("packs"))ui.action("Add to submission pack",()->ui.packs.add(d),false);
+    void openResult(long id, JSONObject parent, Runnable back) {
+        showDocument(id, parent, back, true, 0);
+    }
+
+    void detail(long id, JSONObject parent, Runnable back) {
+        showDocument(id, parent, back, false, 0);
+    }
+
+    private void showDocument(long id, JSONObject parent, Runnable back, boolean direct, long employee) {
+        Runnable here = () -> showDocument(id, parent, back, false, employee);
+        if (!ui.page(DOCUMENT, "Document", back, here)) return;
+        JSONObject request = cmd("documentDetails", "documentId", id);
+        if (parent != null) put(request, "renewalParent", parent);
+        if (employee > 0) put(request, "employeeId", employee);
+        ui.read(request, doc -> {
+            if (employee > 0) put(doc, "selectedEmployee", employee);
+            long current = id(doc, "currentVersionId");
+            JSONObject rights = doc.getJSONObject("actions");
+            a.card(str(doc, "title"), LauncherActivity.join(str(doc, "number"), str(doc, "type"),
+                LauncherActivity.status(str(doc, "status"))), null);
+            LinearLayout originals = a.column();
+            a.add(a.content, originals, 6);
+            ui.line(doc, "issue", "expiry", "description");
+            if (employee == 0) {
+                JSONObject lifecycle = doc.getJSONObject("lifecycle");
+                ui.line(lifecycle, "stage", "next", "owner", "section", "blocker");
+            }
+            ui.requests.renewalAction(doc, parent, here);
+
+            V3DocTools.Menu options = new V3DocTools.Menu();
+            if (employee == 0) {
+                options.add("Versions and files", () -> versionFiles(doc, 1, here));
+                options.add("Registered fields", () -> metadata(doc, here));
+                options.add("Tags", () -> tags(doc, false, "", 1, here));
+                options.add("Discussion", () -> comments(doc, 1, here));
+                options.add("History", () -> history(id, "all", 1, here));
+                if (ui.enabled("processing")) options.add("Processing", () -> tracker(id, 0, here));
+                if (rights.optBoolean("compare")) options.add("Compare versions", () -> compareChoice(new ArrayList<>(), id, here));
+                if (rights.optBoolean("ask")) options.add("Ask a question", () -> question(doc, here));
+                if (ui.enabled("links")) options.add("Manage ERP links", () -> ui.sharing.list(id, 1, here));
+                if (ui.enabled("collections")) options.add("Add to favourites", () -> ui.collections.favourite(id, true, here));
+                if (ui.enabled("packs")) options.add("Add to submission pack", () -> ui.packs.add(doc));
+                if (!ui.enabled("requests") && a.capability("renewalsManage"))
+                    options.add("Renewal options", () -> a.legacyDocument(id, here));
+                ui.action("More options", () -> options.open(a, "Document options"), false);
+            }
+            if (!rights.optBoolean("preview") && !rights.optBoolean("download")) return;
+            ui.work("Checking current files", t -> fetch(t.api, fileRequest(doc, current, 1), t::visible), result -> {
+                List<JSONObject> files = rows(result, "rows");
+                JSONObject preview = null;
+                for (JSONObject file : files) {
+                    validateFile(file, current);
+                    if (preview == null && V3DocumentPolicy.direct(current, id(file, "versionId"), str(file, "role"),
+                            rights.optBoolean("preview"), canPreviewOriginal(file), id(file, "size"))) preview = file;
+                }
+                if (files.isEmpty()) {
+                    a.add(originals, a.text("No files attached to this version.", 14,
+                        a.getColor(R.color.erp_text_secondary), false), 4);
+                    return;
+                }
+                JSONObject selected = preview == null ? files.get(0) : preview;
+                fileTools(originals, doc, selected, 1, here, null);
+                if (result.optLong("totalCount") > 1) {
+                    a.add(originals, a.button("All files (" + result.getLong("totalCount") + ")",
+                        () -> files(doc, current, 1, here), false), 6);
+                }
+                if (direct && preview != null) ui.sharing.openPreview(doc, preview, 1, back, here);
+            }, error -> {
+                ui.error(error);
+                ui.action("Reload document", here, false);
+            });
         });
     }
+
+    private static void validateFile(JSONObject file, long version) throws IOException {
+        DmsArchive.check(id(file, "versionId") == version);
+        id(file, "id");
+        id(file, "size");
+        hash(file, "sourceHash");
+    }
+
+    void fileTools(LinearLayout panel, JSONObject doc, JSONObject file, int page, Runnable here,
+                   Runnable leavePreview) throws IOException {
+        long version = id(file, "versionId");
+        long documentId = id(doc, "id");
+        long fileId = id(file, "id");
+        String name = str(file, "name");
+        String label = LauncherActivity.join(leavePreview == null ? name : LauncherActivity.join(str(doc, "number"), name),
+            android.text.format.Formatter.formatShortFileSize(a, id(file, "size")));
+        android.widget.TextView heading = a.text(label, 14, a.getColor(R.color.erp_text), true);
+        if (leavePreview != null) {
+            heading.setMaxLines(1);
+            heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
+        a.add(panel, heading, 2);
+        V3DocTools tools = new V3DocTools(a, panel);
+        DmsWorkspace.Ticket visit = ui.current;
+        JSONObject rights = doc.optJSONObject("actions");
+        if (leavePreview != null) {
+            tools.button("docs", "Document details and files", () -> {
+                if (!visit.working) { leavePreview.run(); here.run(); }
+            });
+        } else if (canPreviewOriginal(file)) {
+            tools.button("preview", "Preview " + name, () -> ui.sharing.file(doc, file, page, "preview", here));
+        } else if (file.optBoolean("canPreview")) {
+            a.add(panel, a.text("Preview unavailable for this format.", 14,
+                a.getColor(R.color.erp_text_secondary), false), 2);
+        }
+        if (file.optBoolean("canDownload")) {
+            tools.button("download", "Download " + name, () -> {
+                if (!visit.working) ui.sharing.file(doc, file, page, "save", here);
+            });
+            tools.button("share", "Share " + name, () -> {
+                if (visit.working) return;
+                Runnable sendFile = () -> ui.sharing.file(doc, file, page, "share", here);
+                if (!V3DocumentPolicy.link(rights != null && rights.optBoolean("share"), doc.has("selectedEmployee"),
+                        doc.optLong("currentVersionId"), version, file.optBoolean("canPreview"), file.optBoolean("canDownload"))) {
+                    sendFile.run();
+                    return;
+                }
+                V3DocTools.Menu options = new V3DocTools.Menu();
+                options.add("Share ERP link", () -> {
+                    if (leavePreview != null) leavePreview.run();
+                    ui.sharing.recipients(doc, file, "", 1, here);
+                });
+                options.add("Share original file", sendFile);
+                options.open(a, "Share document");
+            });
+        }
+        String offlinePath = a.capability("offline") ? offlineAttachmentPath(doc, file) : null;
+        if (offlinePath != null) tools.button("offline", "Save offline · " + name, () -> {
+            if (!visit.working)
+                a.mobile().saveOffline(documentId, fileId, version, offlinePath, visit::visible);
+        });
+    }
+
     void employeeFolder(long employee,int page,Runnable back){
         Runnable here=()->employeeFolder(employee,page,back);
         if(!ui.page(DOCUMENT_LIST,"Employee documents",back,here))return;
@@ -54,24 +160,15 @@ final class DmsDocuments {
             ui.pages(r,page,next->employeeFolder(employee,next,back));
         },null);
     }
-    private void employeeDocument(long employee,long document,Runnable back){
-        Runnable here=()->employeeDocument(employee,document,back);
-        if(!ui.page(DOCUMENT,"Employee document",back,here))return;
-        JSONObject parent=object("entityType","employee","entityId",employee);
-        ui.read(cmd("documentDetails","documentId",document,"employeeId",employee,"renewalParent",parent),doc->{
-            a.card(str(doc,"title"),str(doc,"number"),null);ui.line(doc,"type","status","issue","expiry","description");
-            put(doc,"selectedEmployee",employee);
-            long version=id(doc,"currentVersionId");
-            ui.action("Current files",()->files(doc,version,1,false,here),true);
-            ui.requests.renewalAction(doc,parent,here);
-        });
+    private void employeeDocument(long employee, long document, Runnable back) {
+        showDocument(document, object("entityType", "employee", "entityId", employee), back, true, employee);
     }
     static JSONObject fileRequest(JSONObject doc,long version,int page){
         JSONObject query=cmd("documentSources","documentId",doc.optLong("id"),"kind","files","versionId",version,"page",page);
         if(doc.has("selectedEmployee"))put(query,"employeeId",doc.optLong("selectedEmployee"));return query;
     }
     private void versionFiles(JSONObject doc,int page,Runnable back) {
-        versions(doc.optLong("id"),page,v->files(doc,v.optLong("id"),1,false,
+        versions(doc.optLong("id"),page,v->files(doc,v.optLong("id"),1,
             ()->versionFiles(doc,v.optInt("selectionPage",1),back)),back);
     }
     static String offlineAttachmentPath(JSONObject doc, JSONObject file) throws IOException {
@@ -92,29 +189,18 @@ final class DmsDocuments {
             ui.pages(r,page,n->versions(doc,n,select,back));
         });
     }
-    void files(JSONObject doc,long version,int page,boolean share,Runnable back){
-        if(!ui.page(DOCUMENT_FILES,share?"Choose file to share":"Document files",back,()->files(doc,version,page,share,back)))return;
-        ui.read(fileRequest(doc,version,page),r->{
-            for(JSONObject f:rows(r,"rows")){
-                DmsArchive.check(id(f,"versionId")==version);id(f,"id");id(f,"size");hash(f,"sourceHash");
-                LinearLayout card = a.card(str(f,"name"),str(f,"role")+" · "+str(f,"size")+" bytes",null);
-                if(share){if(f.optBoolean("canDownload")&&f.optBoolean("canPreview"))ui.action("Choose recipient",()->ui.sharing.recipients(doc,f,"",1,()->files(doc,version,page,true,back)),false);}
-                else{
-                    String offlinePath = a.capability("offline") ? offlineAttachmentPath(doc,f) : null;
-                    if (offlinePath != null) {
-                        DmsWorkspace.Ticket ticket = ui.current;
-                        card.addView(a.ui.icon(R.drawable.action_offline, "Save offline: " + str(f,"name"), () -> {
-                            if (ticket.visible() && !ticket.working) {
-                                a.mobile().saveOffline(doc.optLong("id"), f.optLong("id"), version, offlinePath, ticket::visible);
-                            }
-                        }), new LinearLayout.LayoutParams(a.dp(48), a.dp(48)));
-                    }
-                    Runnable here=()->files(doc,version,page,false,back);
-                    if(canPreviewOriginal(f))ui.action("Preview "+str(f,"name"),()->ui.sharing.file(doc,f,page,"preview",here),true);
-                    else if(f.optBoolean("canPreview"))a.subtitle(DmsSharing.previewUnavailable(f.optBoolean("canDownload"),"Save original"));
-                    if(f.optBoolean("canDownload")){ui.action("Save original",()->ui.sharing.file(doc,f,page,"save",here),false);ui.action("Share original file",()->ui.sharing.file(doc,f,page,"share",here),false);}
-                }
-            }ui.pages(r,page,n->files(doc,version,n,share,back));
+    void files(JSONObject doc, long version, int page, Runnable back) {
+        Runnable here = () -> files(doc, version, page, back);
+        if (!ui.page(DOCUMENT_FILES, "Document files", back, here)) return;
+        ui.read(fileRequest(doc, version, page), result -> {
+            List<JSONObject> files = rows(result, "rows");
+            if (files.isEmpty()) a.subtitle("No files are available in this version.");
+            for (JSONObject file : files) {
+                validateFile(file, version);
+                LinearLayout card = a.card(LauncherActivity.status(str(file, "role")), "", null);
+                fileTools(card, doc, file, page, here, null);
+            }
+            ui.pages(result, page, n -> files(doc, version, n, back));
         });
     }
     void metadata(JSONObject doc,Runnable back){

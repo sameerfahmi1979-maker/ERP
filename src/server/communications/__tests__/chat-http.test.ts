@@ -15,16 +15,17 @@ vi.mock("../export-spool",async load=>{
   const testVolume=await mkdtemp(join(root,"a08-test-export-"));
   return {...actual,exportSpoolLimits:()=>({root:testVolume,slots:2,bytes:8*1024*1024,recoverySeconds:30})};
 });
-vi.mock("../media-storage",()=>({boundedChatStorage:()=>({from:()=>({upload:fake.upload})})}));
+vi.mock("../media-storage",async original=>({
+  ...await original<typeof import("../media-storage")>(),
+  boundedChatStorage:()=>({from:()=>({upload:fake.upload,download:()=>({asStream:fake.original})})}),
+}));
 vi.mock("../access",async load=>({...await load<typeof import("../access")>(),requireCommunicationActor:fake.actor}));
 vi.mock("../budget",()=>({reserveCommunicationBudget:fake.permit}));
 vi.mock("@/lib/supabase/server",()=>({createClient:async()=>({rpc:fake.rpc})}));
-vi.mock("@/lib/supabase/admin",()=>({createAdminClient:()=>({rpc:fake.adminRpc,storage:{from:()=>({
-  upload:fake.upload,download:()=>({asStream:fake.original}),
-})}})}));
+vi.mock("@/lib/supabase/admin",()=>({createAdminClient:()=>({rpc:fake.adminRpc})}));
 vi.mock("@/lib/pdf/gotenberg",()=>({gotenbergConvertHtml:fake.render}));
 
-import { communicationRoute, communicationJson, CommunicationHttpError, boundedBytes, readCommunicationJson } from "../http";
+import { communicationRoute, communicationJson, CommunicationHttpError, boundedBytes, readCommunicationJson, rpcFailure } from "../http";
 import { dispatchChat } from "../chat";
 import { communicationProfile } from "../profile";
 import { chatOperations, MAX_CHAT_FILE_BYTES } from "../contracts";
@@ -130,14 +131,16 @@ describe("shared authorization and command transport",()=>{
     expect(fake.permit.mock.calls[0][0].operationId).not.toBe(fake.permit.mock.calls[1][0].operationId);
     expect(fake.permit.mock.calls[1][0].binding).toEqual({actorSessionId:actor.authSessionId,command});
   });
-  it("returns navigation eligibility when operations are held and returns a truthful cost error on send",async()=>{
+  it("shows navigation without exposing operator-only failure reasons",async()=>{
     fake.rpc.mockResolvedValue(ok({profileId:actor.profileId,isGlobalSystemAdmin:false,canReviewHistory:false,canCreateGroup:true,canCreatePttChannel:false,authSessionId:actor.authSessionId}));
     const p=await communicationProfile({},actor);
     expect(p.chat.eligible && p.ptt.eligible).toBe(true);
     expect(p).not.toHaveProperty("authSessionId");
     expect(fake.permit).not.toHaveBeenCalled();
     fake.permit.mockResolvedValue({ok:false,reason:"feature_disabled"});
-    await expect(dispatchChat({op:"chat.activity",args:{conversationId:conversation}},actor)).rejects.toThrow("feature_disabled");
+    await expect(dispatchChat({op:"chat.activity",args:{conversationId:conversation}},actor)).rejects.toMatchObject({
+      code:"temporarily_unavailable", message:"This communications service is temporarily unavailable. Try again.",
+    });
     expect(fake.rpc).toHaveBeenCalledTimes(3);
   });
   it("reports bounded pilot refresh separately from ordinary live chat",async()=>{
@@ -176,6 +179,70 @@ describe("shared authorization and command transport",()=>{
     const req=new Request(url,{method:"POST",headers:{"content-type":"application/json"},body:new Uint8Array([255])});
     await expect(readCommunicationJson(req)).rejects.toMatchObject({status:400});
   });
+  it("bounds the full encoded chat success envelope while preserving uncertain outcomes", async () => {
+    const maximum = 2 * 1024 * 1024;
+    const overhead = Buffer.byteLength(JSON.stringify({ success: true, data: { body: "" } }));
+    const available = maximum - overhead;
+    const body = "é".repeat(Math.floor(available / 2)) + (available % 2 === 0 ? "" : "a");
+    const response = communicationJson({ body }, maximum);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(Buffer.byteLength(await response.text())).toBe(maximum);
+    expect(() => communicationJson({ body: body + "é" }, maximum)).toThrow(
+      expect.objectContaining({ status: 503, code: "temporarily_unavailable" }),
+    );
+  });
+  it("distinguishes upstream chat response limits from general size failures", async () => {
+    const responseLimit = { code: "PT413", message: "Chat response exceeds supported size" };
+    expect(() => rpcFailure(responseLimit)).toThrow(
+      expect.objectContaining({ status: 413, code: "response_size_limit" }),
+    );
+    expect(() => rpcFailure({ code: "PT413", message: "Private provider detail" })).toThrow(
+      expect.objectContaining({ status: 413, code: "size_limit", message: "The request exceeds the supported size." }),
+    );
+    fake.rpc.mockResolvedValueOnce({ data: null, error: responseLimit });
+    await expect(dispatchChat({ op: "chat.directory", args: {} }, actor)).rejects.toMatchObject({
+      status: 413,
+      code: "response_size_limit",
+    });
+  });
+  it.each([
+    "billing_evidence_unavailable",
+    "budget_exhausted",
+    "command_profile_unavailable",
+    "feature_paused",
+    "host_window_unavailable",
+    "liability_exceeds_approval",
+    "meter_accounting_bound_unavailable",
+    "meter_stale_or_incomplete",
+    "owner_alert_capacity_unavailable",
+    "owner_approval_invalid",
+    "owner_approval_required",
+    "proof_expired",
+    "provider_capacity_exhausted",
+  ])(
+    "stops funded chat admissions before the original command runs (%s)", async reason => {
+      fake.permit.mockResolvedValueOnce({ ok: false, status: 503, reason });
+      await expect(dispatchChat({ op: "chat.send", args: { conversationId: conversation, body: "Hello", clientMutationId: mutation } }, actor))
+        .rejects.toMatchObject({ status: 503, code: "budget_limit_reached" });
+      expect(fake.rpc).not.toHaveBeenCalled();
+    },
+  );
+  it("reports an emergency pause in manual mode while retaining the mobile retry fence", async () => {
+    vi.stubEnv("ERP_COMM_MANUAL_COST_ENABLED", "true");
+    try {
+      fake.permit.mockResolvedValueOnce({ ok: false, status: 503, reason: "feature_paused" });
+      await expect(dispatchChat({ op: "chat.send", args: { conversationId: conversation, body: "Hello", clientMutationId: mutation } }, actor))
+        .rejects.toMatchObject({ status: 503, code: "budget_limit_reached", message: "This communications service is paused." });
+      expect(fake.rpc).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each(["budget_transaction_unavailable", "invalid_budget_response"])("leaves ambiguous reservation failures retryable (%s)", async reason => {
+    fake.permit.mockResolvedValueOnce({ ok: false, status: 503, reason });
+    await expect(dispatchChat({ op: "chat.send", args: { conversationId: conversation, body: "Hello", clientMutationId: mutation } }, actor))
+      .rejects.toMatchObject({ status: 503, code: "temporarily_unavailable" });
+    expect(fake.rpc).not.toHaveBeenCalled();
+  });
 });
 
 describe("private byte handling",()=>{
@@ -210,6 +277,32 @@ describe("private byte handling",()=>{
     expect(verifiedMediaType(sample,"voice.wav","audio/wav")).toBe("audio/wav");
     expect(()=>verifiedMediaType(sample.subarray(0,-1),"voice.wav","audio/wav")).toThrow();
     expect(()=>verifiedMediaType(sample,"voice.webm","audio/webm")).toThrow();
+  });
+  it("leaves an expired upload for funded recovery without starting a fresh storage read",async()=>{
+    const now=Date.now();
+    const clock=vi.spyOn(Date,"now");
+    fake.rpc.mockResolvedValue(ok(binding));
+    const common=fake.adminRpc.getMockImplementation()!;
+    fake.adminRpc.mockImplementation(async (name,...args)=>name==="erp_chat_stage_open" ? ok({
+      uploadId:upload,bucket:base.bucket,path:upload,state:"reserved",stageExpiresAt:new Date(now+600000).toISOString(),
+    }) : common(name,...args));
+    fake.upload.mockImplementationOnce(async()=>{
+      clock.mockReturnValue(now+121000);
+      throw Error("upload receipt lost at the funded cutoff");
+    });
+    try {
+      await expect(receiveUpload(raw(),upload,actor)).rejects.toMatchObject({status:503});
+      expect(fake.upload).toHaveBeenCalledTimes(1);
+      expect(fake.original).not.toHaveBeenCalled();
+      expect(fake.adminRpc.mock.calls.map(([name])=>name)).toEqual(["erp_chat_stage_open"]);
+
+      const renewed={ok:true,permitId:mutation,expiresAt:new Date(now+241000),newReservation:true};
+      fake.permit.mockResolvedValue(renewed);
+      fake.upload.mockResolvedValueOnce({error:{message:"already exists"}});
+      const response=await receiveUpload(raw(),upload,actor);
+      expect(await response.json()).toEqual({success:true,data:{uploadId:upload,state:"verified"}});
+      expect(fake.original).toHaveBeenCalledTimes(1);
+    } finally { clock.mockRestore(); }
   });
   it("attests stored originals with trusted session, exact bytes and digest",async()=>{
     fake.rpc.mockResolvedValue(ok(binding));
@@ -266,6 +359,25 @@ describe("private byte handling",()=>{
 });
 
 describe("snapshot ZIP",{timeout:45000},()=>{
+  it("does not fetch an attachment once the enclosing export funding expires",async()=>{
+    const deadline=Date.now()+30000;
+    const clock=vi.spyOn(Date,"now");
+    const permit=fake.permit.getMockImplementation();
+    if (!permit) throw new Error("Missing fixture permit");
+    fake.permit.mockImplementationOnce(async (...args)=>({...await permit(...args),expiresAt:new Date(deadline)}));
+    const row={...message,attachments:[{id:attachment,filename:"invoice.pdf"}]};
+    fake.rpc.mockImplementation(async name=>{
+      if (name!=="erp_chat_attachment_bind") return ok({revision:"8",items:[row],nextSeq:null});
+      clock.mockReturnValue(deadline);
+      return ok(attached);
+    });
+    try {
+      await expect(serveChatExport({conversationId:conversation,mode:"participant"},actor)).rejects.toMatchObject({status:503});
+      expect(fake.rpc.mock.calls.some(([name])=>name==="erp_chat_attachment_bind")).toBe(true);
+      expect(fake.original).not.toHaveBeenCalled();
+      expect(fake.render).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
+  });
   it("refuses a configured spool larger than the verified finite cost envelope",async()=>{
     fake.permit.mockResolvedValueOnce({ok:true,permitId:mutation,expiresAt:new Date(Date.now()+120000),newReservation:true,spool:{bytesPerSlot:"1",slotsPerVolume:1,maxVolumes:1,cleanupTailSeconds:60}});
     await expect(serveChatExport({conversationId:conversation,mode:"participant"},actor)).rejects.toMatchObject({status:503});
@@ -279,6 +391,7 @@ describe("snapshot ZIP",{timeout:45000},()=>{
     expect(response.headers.get("content-type")).toBe("application/zip");
     const archive=await JSZip.loadAsync(await response.arrayBuffer());
     expect(Object.keys(archive.files)).toEqual(["transcript.pdf"]);
+    expect(fake.render.mock.calls[0][0].deadline).toEqual({expiresAt:expect.any(Number),signal:expect.any(AbortSignal)});
     const html=fake.render.mock.calls[0][0].html;
     expect(html).toContain("&lt;script&gt;quote&lt;/script&gt;");
     expect(html).toContain("Message deleted");

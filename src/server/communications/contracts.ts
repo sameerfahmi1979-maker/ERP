@@ -44,6 +44,7 @@ export const chatOperations = {
   "chat.conversation": object(history),
   "chat.members": object({ ...paging, ...history }),
   "chat.messages": object({ ...paging, ...history }),
+  "chat.refresh": object({ version: z.literal(1), conversationId: id, afterChangeSeq: decimal }),
   "chat.send": object({ ...mutation, conversationId: id, body: text.optional(), replyToMessageId: id.optional(), uploadIds: z.array(id).optional(), mentionProfileIds: members.optional(), dmsRef: object({shareId: person, token: z.string().regex(/^[A-Za-z0-9_-]{43}$/)}).optional() })
     .refine(a => Boolean(a.body?.trim() || a.uploadIds?.length || a.dmsRef)),
   "chat.edit": object({ ...mutation, ...revision, messageId: id, body: text, mentionProfileIds: members.optional() }),

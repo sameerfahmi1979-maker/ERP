@@ -2,5 +2,6 @@
 <resources>
     <style name="ErpTheme" parent="ErpThemeBase">
         <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">@color/erp_panel</item>
     </style>
 </resources>

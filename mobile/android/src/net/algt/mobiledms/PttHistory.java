@@ -4,6 +4,13 @@ import android.content.Context;
 import android.media.*;
 import android.os.*;
 import android.view.View;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.FormatStyle;
 import java.io.*;
 import java.nio.*;
 import java.util.*;
@@ -23,19 +30,27 @@ final class PttHistory {
     private final LauncherActivity a;
     private final AtomicLong viewGeneration=new AtomicLong(), playGeneration=new AtomicLong();
     PttHistory(LauncherActivity a){this.a=a;}
+    private boolean groupChannel;
     void home(String channel,Runnable back){page(channel,"participant",null,back);}
-    void review(String channel,Runnable back){page(channel,"review",null,back);}
-    void stopPlayback(){playGeneration.incrementAndGet();}
+    void home(String channel,boolean group,Runnable back){groupChannel=group;home(channel,back);}
+    private Button currentButton;
+    private String currentLabel;
+    void stopPlayback(){
+        playGeneration.incrementAndGet();
+        if(currentButton!=null)currentButton.setText(currentLabel);
+        currentButton=null;
+    }
     static void openNotice(LauncherActivity a,String channel,String id) {
         if(!ChatRules.uuid(channel) || !ChatRules.uuid(id) || !a.communicationsSessionTicket().getAsBoolean())return;
         PttHistory screen=new PttHistory(a);
         Runnable back=()->screen.home(channel,()->a.mobile().home());
-        a.page(MobileRoute.Id.PTT_HISTORY,back,false);a.title("PTT transmission");
+        a.page(MobileRoute.Id.PTT_HISTORY,back,false);a.title("Radio transmission");
+        PttWorkspace.onReturn(a,()->openNotice(a,channel,id));
         ErpApi erp=a.api;String owner=erp.user();BooleanSupplier visible=a.communicationsTicket();
         IO.execute(()->{try{
             JSONObject info=authorize(new CommunicationsApi(erp,visible),id,"participant",false);
             if(!channel.equals(info.getString("channelId")))throw new IOException("Transmission unavailable.");
-            MAIN.post(()->{if(!visible.getAsBoolean())return;a.subtitle(info.optString("sender")+" · "+info.optString("startedAt"));
+            MAIN.post(()->{if(!visible.getAsBoolean())return;a.subtitle(info.optString("sender")+" · "+localTime(info.optString("startedAt")));
                 a.action("Play transmission",()->{long play=screen.playGeneration.incrementAndGet();BooleanSupplier valid=()->visible.getAsBoolean() && play==screen.playGeneration.get();
                     IO.execute(()->{try{run(a,erp,owner,channel,id,"participant",valid,null,false);}catch(Exception e){screen.error(valid,e);}});},true);
             });
@@ -44,24 +59,24 @@ final class PttHistory {
     private void page(String channel,String mode,String cursor,Runnable back) {
         stopPlayback();long generation=viewGeneration.incrementAndGet();
         a.page(MobileRoute.Id.PTT_HISTORY,()->{stopPlayback();back.run();},false);
-        a.title(mode.equals("review")?"PTT history review":"PTT history");
+        PttWorkspace.onReturn(a,()->page(channel,mode,cursor,back));
+        a.title("Replay transmissions");
         if (!ChatRules.uuid(channel)) {a.message("Select a channel to open history.",true);return;}
         BooleanSupplier ticket=a.communicationsTicket();
         BooleanSupplier current=()->generation==viewGeneration.get() && ticket.getAsBoolean();
         ErpApi erp=a.api;String owner=erp.user();
         PttService service=PttService.forAccount(erp);
         String liveEpoch=service==null?null:service.epoch();
-        SosControl.history(a,channel,mode);
-        a.action("Clear saved PTT audio on this phone",()->{
-            android.app.AlertDialog d=new android.app.AlertDialog.Builder(a).setTitle("Clear saved PTT audio?")
-                .setMessage("This removes all PTT audio saved on this phone for your account.")
+        Runnable clear=()->{
+            android.app.AlertDialog d=new android.app.AlertDialog.Builder(a).setTitle("Clear saved radio audio?")
+                .setMessage("This removes radio recordings saved on this phone for your account.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Clear",(dialog,which)->{
                     if(!current.getAsBoolean())return;
                     stopPlayback();
                     IO.execute(()->{try{new PttReplayCache(a,erp,owner,channel,mode,current).clearAccount();
                         MAIN.post(()->{if(current.getAsBoolean())page(channel,mode,null,back);});}catch(Exception e){error(current,e);}});
                 }).create();a.showTrackedDialog(d);
-        },false);
+        };
         a.content.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
             public void onViewAttachedToWindow(View v){}
             public void onViewDetachedFromWindow(View v){if(generation==viewGeneration.get())stopPlayback();v.removeOnAttachStateChangeListener(this);}
@@ -85,27 +100,78 @@ final class PttHistory {
                 MAIN.post(()->{
                     if(!current.getAsBoolean())return;
                     if(items.isEmpty())a.subtitle("No transmissions available.");
-                    for(JSONObject row:items) {
-                        String id=row.optString("id"),state=row.optString("state","sent");
-                        String title=row.optString("sender","User "+row.optString("senderProfileId"))+" · "+row.optString("startedAt");
-                        a.section(title);
-                        if(state.equals("sent"))a.action("Play · "+Math.max(1,Math.round(row.optLong("durationMs")/1000f))+" s",()->{
-                            long play=playGeneration.incrementAndGet();
-                            BooleanSupplier playing=()->playGeneration.get()==play && current.getAsBoolean();
-                            IO.execute(()->{try{run(a,erp,owner,channel,id,mode,playing,null,false);}
-                              catch(Exception e){error(playing,e);}});
-                        },false);
-                        else a.subtitle(state.equals("failed")?"Transmission interrupted · no recording":"Processing recording");
-                        if(mode.equals("participant") && PttService.online(a))
-                            a.action("Report transmission",()->report(id,current),false);
-                        if(row.optBoolean("mine") && mode.equals("participant") && PttService.online(a))
-                            a.action("Recipient status",()->recipients(id,null,current),false);
-                        if(!row.isNull("played") && !row.optBoolean("mine"))a.subtitle(row.optBoolean("played")?"Played":"Unheard");
-                    }
+                    for(JSONObject row:items) replayRow(row,channel,mode,erp,owner,current);
                     if(!next.isEmpty())a.action("Older transmissions",()->page(channel,mode,next,back),false);
+                    if(groupChannel || service!=null && service.selectedGroup(channel))SosControl.history(a,channel,mode);
+                    a.action("Clear saved radio audio",clear,false);
                 });
-            }catch(Exception e){invalidateOnDenial(cache,e);error(current,e);}
+            }catch(Exception e){invalidateOnDenial(cache,e);error(current,e);
+                MAIN.post(()->{if(current.getAsBoolean()){
+                    a.action("Try again",()->page(channel,mode,cursor,back),false);
+                    a.action("Clear saved radio audio",clear,false);
+                }});
+            }
         });
+    }
+    private static String localTime(String time) {
+        try {
+            return OffsetDateTime.parse(time).atZoneSameInstant(ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT));
+        } catch(java.time.DateTimeException malformed) { return ""; }
+    }
+    private void replayRow(JSONObject row,String channel,String mode,ErpApi erp,String owner,BooleanSupplier current) {
+        String id=ErpApi.str(row,"id"),state=row.optString("state","sent");
+        String sender=row.optBoolean("mine")?"You":row.optString("sender","Channel member");
+        String time=localTime(row.optString("startedAt"));
+        String heading=sender+(time.isEmpty()?"":" · "+time);
+        boolean mine=row.optBoolean("mine");
+        String played=mine || row.isNull("played")?"":row.optBoolean("played")?" · Played":" · Unheard";
+        LinearLayout line=new LinearLayout(a);
+        line.setGravity(Gravity.CENTER_VERTICAL);a.add(a.content,line,8);
+        if("sent".equals(state) && ChatRules.uuid(id)) {
+            String duration=" · "+Math.max(1,Math.round(row.optLong("durationMs")/1000f))+" s";
+            String label=heading+"\nPlay"+duration+played;
+            Button play=a.button(label,()->{},false);
+            play.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+            play.setOnClickListener(v->{
+                if(!current.getAsBoolean())return;
+                boolean same=currentButton==play;
+                stopPlayback();
+                if(same)return;
+                long generation=playGeneration.get();
+                currentButton=play;currentLabel=label;
+                play.setText(heading+"\nStop"+duration);
+                BooleanSupplier playing=()->playGeneration.get()==generation && current.getAsBoolean();
+                IO.execute(()->{
+                    boolean success=false;
+                    try{run(a,erp,owner,channel,id,mode,playing,null,false);success=true;}
+                    catch(Exception e){error(playing,e);}
+                    final boolean completed=success;
+                    MAIN.post(()->{
+                        if(!playing.getAsBoolean())return;
+                        if(completed && !mine)currentLabel=heading+"\nPlay"+duration+" · Played";
+                        stopPlayback();
+                    });
+                });
+            });
+            line.addView(play,new LinearLayout.LayoutParams(0,-2,1));
+        } else {
+            String detail="failed".equals(state)?"Interrupted · no recording":"Processing recording";
+            line.addView(a.text(heading+"\n"+detail,16,a.getColor(R.color.erp_text_secondary),false),
+                new LinearLayout.LayoutParams(0,-2,1));
+        }
+        if(ChatRules.uuid(id) && PttService.online(a)) {
+            String[] options=mine?new String[]{"Recipient status","Report transmission"}:new String[]{"Report transmission"};
+            LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(a.dp(48),a.dp(48));
+            params.setMarginStart(a.dp(8));
+            line.addView(V3Icons.button(a,"more","Options for "+heading,()->{
+                if(!current.getAsBoolean())return;
+                a.dialogBuilder().setTitle(heading).setItems(options,(d,i)->{
+                    if(!current.getAsBoolean())return;
+                    if(mine && i==0)recipients(id,null,current);else report(id,current);
+                }).show();
+            }),params);
+        }
     }
     private void report(String id,BooleanSupplier current) {
         String[] labels={"Harassment or threats","Hate or discrimination","Privacy misuse","Other"};
@@ -134,7 +200,7 @@ final class PttHistory {
         }catch(Exception e){error(current,e);}});
     }
     private void error(BooleanSupplier current,Exception e){
-        MAIN.post(()->{if(current.getAsBoolean())a.message("PTT history is unavailable. Check your connection and current access.",true);});
+        MAIN.post(()->{if(current.getAsBoolean())a.message("Radio replay is unavailable. Check your connection and current access.",true);});
     }
     private static void invalidateItem(PttReplayCache cache,CommunicationsApi api,String channel,String id,String mode,Exception error) {
         if(!(error instanceof ErpApi.Rejected))return;
@@ -203,10 +269,11 @@ final class PttHistory {
     private static byte[] fetch(ErpApi erp,JSONObject info,String mode,BooleanSupplier current) throws Exception {
         String id=CommunicationsApi.id(info,"id");int limit=info.getInt("byteSize");
         if(limit<=44 || limit>PttWave.LIMIT)throw new IOException("Invalid recording size.");
-        HttpsURLConnection c=erp.communicationsConnection("/ptt/recordings/"+id+"?mode="+mode,"GET",current);
+        ErpApi.ProtectedConnection request=erp.communicationsConnection("/ptt/recordings/"+id+"?mode="+mode,"GET",current);
+        HttpsURLConnection c=request.connection;
         try{
             int status=c.getResponseCode();
-            if(status!=200)throw new ErpApi.Rejected("Recording unavailable.",status,null);
+            if(status!=200)throw request.failure(status,"Recording unavailable.");
             if(!"audio/wav".equals(c.getContentType()) || c.getContentLengthLong()!=limit)throw new IOException("Invalid audio response.");
             try(InputStream in=c.getInputStream()){
                 byte[] b=new byte[limit];int pos=0;
@@ -254,6 +321,7 @@ final class PttHistory {
             bytes=cache.read(info);
             if(bytes==null && online)bytes=fetch(erp,info,mode,authorized);
             if(bytes==null)throw new IOException("Connect to load this recording.");
+            ChatRules.check(authorized);
             if(online && mode.equals("participant"))receipt(client,id,"delivered");
             if(!alreadyHeard){
                 ScheduledFuture<?> watcher=RECHECK.scheduleWithFixedDelay(()->{

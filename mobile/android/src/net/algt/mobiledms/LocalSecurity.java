@@ -16,10 +16,9 @@ import java.security.KeyStore;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
-/** Account ownership is independent of a refreshable ERP token and of the optional UI lock. */
+/** Every private view requires an active lease for this account generation. */
 final class LocalSecurity {
     static final Object STORAGE_LOCK = new Object();
-    private static final long LOCK_DISABLED = -1;
     private static final String PREFERENCES = "mobile-local-security";
     private static final String KEY_PREFIX = "algt-mobile-dms-account-";
     private static final InactivityLease LEASE = new InactivityLease();
@@ -73,11 +72,22 @@ final class LocalSecurity {
         if (!isAccount(context, user) || generation != generation(context)) throw new IOException("This local copy belongs to a closed ERP account. Open the current account again.");
     }
     static void requireAccount(Context context, String user) throws IOException { requireAccount(context, user, generation(context)); }
-    static boolean enabled(Context context) { return preferences(context).getBoolean("appLock", false); }
+    // This setting selects device credentials in place of another ERP login.
+    // It can no longer disable the ten-minute inactivity deadline.
+    static boolean enabled(Context context) {
+        KeyguardManager keyguard = (KeyguardManager) context.getSystemService(Context.KEYGUARD_SERVICE);
+        return keyguard != null && keyguard.isDeviceSecure() && preferences(context).getBoolean("appLock", true);
+    }
+    static void afterCredentialSignIn(Context context, String account) throws IOException {
+        synchronized (LEASE) {
+            requireAccount(context, account);
+            if (!LEASE.confirmed(true, generation(context), SystemClock.elapsedRealtime()))
+                throw new IOException("Sign in again to unlock this account.");
+        }
+    }
     static boolean unlocked(Context context) { return remaining(context, null, false) != 0; }
     static long remaining(Context context, String account, boolean userInteraction) {
         synchronized (LEASE) {
-            if (!enabled(context)) return LOCK_DISABLED;
             if (account != null && !isAccount(context, account)) return 0;
             long generation = generation(context);
             long now = SystemClock.elapsedRealtime();
@@ -96,9 +106,9 @@ final class LocalSecurity {
         if (enabled && (keyguard == null || !keyguard.isDeviceSecure())) throw new IOException("Set a screen lock in Android Settings before enabling app lock.");
         synchronized (LEASE) {
             boolean wasEnabled = enabled(context);
-            if (!enabled && wasEnabled && !unlocked(context)) throw new IOException("Unlock the app before turning off its app lock.");
+            if (!enabled && wasEnabled && !unlocked(context)) throw new IOException("Unlock the app before changing your unlock method.");
             if (!preferences(context).edit().putBoolean("appLock", enabled).commit()) throw new IOException("The phone could not save the app-lock setting.");
-            if (wasEnabled != enabled) LEASE.reset();
+            if (!wasEnabled && enabled) LEASE.reset();
         }
     }
     static void unlock(Activity activity, int requestCode) throws IOException {

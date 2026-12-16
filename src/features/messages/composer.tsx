@@ -18,6 +18,7 @@ export function Composer({
   accepted,
   termsVersion,
   manualRefresh,
+  activityConfigured,
   refresh,
 }: {
   id: string;
@@ -28,6 +29,7 @@ export function Composer({
   accepted: boolean;
   termsVersion?: string;
   manualRefresh: boolean;
+  activityConfigured: boolean;
   refresh: () => void;
 }) {
   const [draft, setDraft] = useState<Draft>(blank),
@@ -210,7 +212,7 @@ export function Composer({
               const shouldPulse = manualRefresh
                 ? accepted && starting && now - typingAt.current >= 60_000
                 : now - typingAt.current > 3500;
-              if (online && shouldPulse) {
+              if (activityConfigured && online && shouldPulse) {
                 typingAt.current = now;
                 void mutate(
                   "chat.pulse",

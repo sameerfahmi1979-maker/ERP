@@ -11,9 +11,12 @@ $classes=Join-Path $resolved 'classes'
 $data=Join-Path $resolved 'data'
 New-Item -ItemType Directory -Force $classes,$data | Out-Null
 $src=Join-Path $PSScriptRoot '../../src/net/algt/mobiledms'
-$production=@('OfflineDocuments','OfflineGrant','LeasePolicy','EncryptedFiles') | ForEach-Object { Join-Path $src "$_.java" }
+$production=@('OfflineDocuments','OfflineGrant','LeasePolicy','EncryptedFiles','NativeSessionAuthority') | ForEach-Object { Join-Path $src "$_.java" }
 $hostFiles=@(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -Filter '*.java' -File)
-& javac --release 8 -encoding UTF-8 -classpath $JsonJar -d $classes @production $hostFiles.FullName
+$retention=Join-Path $PSScriptRoot '../net/algt/mobiledms/OfflineRetentionTest.java'
+& javac --release 8 -encoding UTF-8 -classpath $JsonJar -d $classes @production $hostFiles.FullName $retention
+if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+& java -classpath "$classes;$JsonJar" net.algt.mobiledms.OfflineRetentionTest
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 & java -classpath "$classes;$JsonJar" net.algt.mobiledms.OfflineLibraryHarness $data
 exit $LASTEXITCODE

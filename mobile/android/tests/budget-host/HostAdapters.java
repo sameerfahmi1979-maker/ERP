@@ -42,6 +42,7 @@ final class MobileRoute {
 }
 final class LauncherActivity {
     ErpApi api=new ErpApi();
+    JSONObject profile = new JSONObject();
     final MobileCommunications communications=new MobileCommunications(this);
     volatile long visit;
     final Map<String,Runnable> actions=new java.util.concurrent.ConcurrentHashMap<>();

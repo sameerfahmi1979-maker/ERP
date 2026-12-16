@@ -21,9 +21,9 @@ public final class CommunicationsRouteTest {
 
         route.enter(MobileRoute.Id.LOCKED, staleAccount, null);
         MobileRoute.Visit ptt = route.enter(MobileRoute.Id.PTT_CHANNEL, account, null);
-        check(ptt.destination == MobileRoute.Destination.MORE);
+        check(ptt.destination == MobileRoute.Destination.HOME);
         route.enter(MobileRoute.Id.HOME_PAGE, account, null);
-        check(route.enter(MobileRoute.Id.CHAT_HOME, account, null).destination == MobileRoute.Destination.HOME);
+        check(route.enter(MobileRoute.Id.CHAT_HOME, account, null).destination == MobileRoute.Destination.CHAT);
         route.enter(MobileRoute.Id.MORE_HOME, account, null);
         check(route.enter(MobileRoute.Id.NOTIFICATION_CENTER, account, null).destination == MobileRoute.Destination.MORE);
         System.out.println("CommunicationsRouteTest passed");

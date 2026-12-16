@@ -51,7 +51,8 @@ final class PttRecording {
                 JSONObject plan=call("prepare");
                 if ("sent".equals(plan.optString("state"))) return;
                 if (!"ready".equals(plan.optString("state"))) throw new IOException("Transmission cannot be saved.");
-                HttpsURLConnection c=api.communicationsConnection("/ptt/uploads/"+lease,"POST",current);
+                ErpApi.ProtectedConnection request=api.communicationsConnection("/ptt/uploads/"+lease,"POST",current);
+                HttpsURLConnection c=request.connection;
                 try {
                     c.setDoOutput(true);
                     c.setFixedLengthStreamingMode(bytes.length);
@@ -64,7 +65,8 @@ final class PttRecording {
                             ChatRules.check(current);out.write(bytes,pos,Math.min(32768,bytes.length-pos));
                         }
                     }
-                    if(c.getResponseCode()/100!=2) throw new IOException("Recording was not confirmed.");
+                    int status=c.getResponseCode();
+                    if(status/100!=2) throw request.failure(status,"Recording was not confirmed.");
                 } finally {c.disconnect();}
             } catch(Exception unavailable) {
                 // Ambiguous finalization is resolved by the ERP. Never resend speech after loss.

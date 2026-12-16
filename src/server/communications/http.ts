@@ -3,8 +3,10 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { isSameOriginAuthRequest } from "@/lib/auth/http-boundary";
 import { withMobileToken } from "@/lib/supabase/mobile-request";
 import { createClient } from "@/lib/supabase/server";
+import { MobileSessionError } from "@/server/mobile/session-authority";
 import { CommunicationAccessError, requireCommunicationActor, type CommunicationActor } from "./access";
 import { reserveCommunicationBudget, type CommunicationFeature } from "./budget";
+import { manualCommunicationModeEnabled } from "./providers/config";
 
 const errors = {
   invalid_request: [400, "Check the request fields and selected file."],
@@ -13,8 +15,10 @@ const errors = {
   unavailable: [404, "The requested item is unavailable."],
   conflict: [409, "The item or original request changed. Refresh before retrying."],
   size_limit: [413, "The request exceeds the supported size."],
+  response_size_limit: [413, "This chat view exceeds the supported response size."],
   range_unavailable: [416, "The requested byte range is unavailable."],
   rate_limited: [429, "Too many requests. Try again later."],
+  budget_limit_reached: [503, "This communications service is on hold. Contact your ERP administrator."],
   temporarily_unavailable: [503, "The service could not confirm this request. Retry using the original operation."],
 } as const;
 export type CommunicationErrorCode = keyof typeof errors;
@@ -29,10 +33,24 @@ export const privateHeaders = {
   "Cache-Control": "private, no-store, max-age=0", "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer", Vary: "Authorization, Cookie",
 };
-export function communicationJson(data: unknown) {
-  return Response.json({ success: true, data }, { headers: privateHeaders });
+// Keep the complete chat envelope within the installed Android client's read limit.
+export const MAX_CHAT_RESPONSE_BYTES = 2 * 1024 * 1024;
+export function communicationJson(data: unknown, maximumBytes?: number) {
+  const envelope = { success: true, data };
+  if (maximumBytes === undefined) return Response.json(envelope, { headers: privateHeaders });
+  const body = JSON.stringify(envelope);
+  if (Buffer.byteLength(body, "utf8") > maximumBytes) {
+    // A successful RPC may have committed. Keep the original mutation retryable.
+    throw new CommunicationHttpError("temporarily_unavailable");
+  }
+  return new Response(body, { headers: { ...privateHeaders, "Content-Type": "application/json" } });
 }
-export function rpcFailure(error: { code?: string; message?: string }): never {
+type RpcError = { code?: string; message?: string };
+export function isChatResponseSizeFailure(error: RpcError): boolean {
+  return error.code === "PT413" && error.message === "Chat response exceeds supported size";
+}
+export function rpcFailure(error: RpcError): never {
+  if (isChatResponseSizeFailure(error)) throw new CommunicationHttpError("response_size_limit");
   // Only translate the current actor's terms check. Keep blocks and other denials private.
   if (error.code === "42501" && error.message === "Current terms required") {
     throw new CommunicationHttpError("permission_denied",
@@ -91,20 +109,45 @@ export async function communicationRoute(request: Request, work: (actor: Communi
       return work(actor);
     });
   } catch (error) {
+    if (error instanceof MobileSessionError) return error.response(privateHeaders, true);
     const failure = error instanceof CommunicationAccessError || error instanceof CommunicationHttpError
       ? error : new CommunicationHttpError("temporarily_unavailable");
     return Response.json({ success: false, error: { code: failure.code, message: failure.message } }, { status: failure.status, headers: privateHeaders });
   }
 }
 
+const fundedStopReasons = new Set([
+  "billing_evidence_unavailable",
+  "budget_exhausted",
+  "command_profile_unavailable",
+  "feature_paused",
+  "host_window_unavailable",
+  "liability_exceeds_approval",
+  "meter_accounting_bound_unavailable",
+  "meter_stale_or_incomplete",
+  "owner_alert_capacity_unavailable",
+  "owner_approval_invalid",
+  "owner_approval_required",
+  "proof_expired",
+  "provider_capacity_exhausted",
+]);
 export async function admitOperation(actor: CommunicationActor, feature: CommunicationFeature, operation = randomUUID() as string, retained = false, command?: Record<string,unknown>) {
   const binding = command ? {actorSessionId:actor.authSessionId,command} : undefined;
+  const manual = manualCommunicationModeEnabled();
   const result = await reserveCommunicationBudget({
     feature, scope: "communications", actorId: actor.profileId, operationId: operation,
     upperBoundMicros: BigInt(0), liabilityEndsAt: retained ? null : new Date(Date.now() + 120000),
-    ...(binding ? {binding} : {}),
+    ...(binding ? {binding} : manual ? {transportActorSessionId:actor.authSessionId} : {}),
   });
-  if (!result.ok) throw new CommunicationHttpError("temporarily_unavailable", "Communications cost control currently holds this operation (" + result.reason + ").");
+  if (!result.ok) {
+    // Existing mobile releases use this response code to stop automatic retries.
+    if (manual && result.reason === "feature_paused")
+      throw new CommunicationHttpError("budget_limit_reached", "This communications service is paused.");
+    if (manual && ["manual_authorization_unavailable", "manual_deployment_unavailable", "command_profile_unavailable"].includes(result.reason))
+      throw new CommunicationHttpError("budget_limit_reached", "This communications operation is currently unavailable.");
+    if (fundedStopReasons.has(result.reason)) throw new CommunicationHttpError("budget_limit_reached");
+    throw new CommunicationHttpError("temporarily_unavailable", "This communications service is temporarily unavailable. Try again.");
+  }
   return result;
 }
 

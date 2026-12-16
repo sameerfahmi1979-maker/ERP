@@ -25,6 +25,7 @@ import static net.algt.mobiledms.CommunicationsApi.*;
 /** Ordinary company chat. Every network operation and UI completion belongs to one signed-in visit. */
 final class ChatWorkspace {
     final LauncherActivity a;
+    final ChatViews ui;
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     final Handler main = new Handler(Looper.getMainLooper());
     volatile Screen active;
@@ -38,6 +39,10 @@ final class ChatWorkspace {
     ConnectivityManager watching;
     final ConnectivityManager.NetworkCallback connectivity=new ConnectivityManager.NetworkCallback(){
         @Override public void onAvailable(Network network){main.post(()->resumeForeground());}
+        @Override public void onLost(Network network){main.post(()->{
+            Screen s=active;
+            if(s!=null && !online())s.cancelInteractiveRefresh();
+        });}
     };
     final android.app.Application.ActivityLifecycleCallbacks lifecycle=new android.app.Application.ActivityLifecycleCallbacks(){
         public void onActivityResumed(Activity activity){if(activity==a)main.post(()->resumeForeground());}
@@ -51,7 +56,10 @@ final class ChatWorkspace {
     boolean pumping,pumpAgain;
     void resumeForeground(){
         Screen s=active;
-        if(s!=null && s.pilot && s.current() && s.refresh!=null)s.refresh.run();
+        if(s!=null && s.current() && s.refresh!=null && (s.pilot||s.interrupted)){
+            s.interrupted=false;
+            s.refresh.run();
+        }
         resumeOutbox();
     }
     void resumeOutbox(){
@@ -63,22 +71,28 @@ final class ChatWorkspace {
         int stamp=interruption;
         worker.execute(()->{
             operationStamp.set(stamp);
+            boolean held=false;
             try{
                 for(JSONObject d:s.store.drafts())if(s.store.pending(d)){
-                    try{send(s,d);}catch(Exception error){if(!s.current()||!online())break;}
+                    try{send(s,d);}catch(Exception error){
+                        held=holdAutomaticPolling(error);
+                        if(held||!s.current()||!online())break;
+                    }
                 }
             }catch(Exception ignored){/* Existing draft and error details remain available in the outbox. */}
             finally{
                 operationStamp.remove();
+                boolean retry=!held;
                 main.post(()->{
                     pumping=false;
-                    if(pumpAgain){pumpAgain=false;resumeOutbox();}
+                    if(pumpAgain){pumpAgain=false;if(retry)resumeOutbox();}
                 });
             }
         });
     }
     ChatWorkspace(LauncherActivity a) {
         this.a=a;
+        ui=new ChatViews(a);
         a.getApplication().registerActivityLifecycleCallbacks(lifecycle);
         watching=(ConnectivityManager)a.getSystemService(Context.CONNECTIVITY_SERVICE);
         if(watching!=null)watching.registerDefaultNetworkCallback(connectivity);
@@ -88,6 +102,82 @@ final class ChatWorkspace {
     }
 
     static long pollDelay(boolean manual, long interval) { return manual ? 0 : interval; }
+    static boolean allowChatPrefetch(boolean manual) { return !manual; }
+    static boolean holdAutomaticPolling(int status, String code) {
+        return (status == 413 && "response_size_limit".equals(code))
+            || (status == 503 && "budget_limit_reached".equals(code));
+    }
+    static boolean holdAutomaticPolling(Exception error) {
+        if (!(error instanceof ErpApi.Rejected)) return false;
+        ErpApi.Rejected refusal=(ErpApi.Rejected)error;
+        return holdAutomaticPolling(refusal.status,ChatManifest.errorCode(refusal));
+    }
+
+    static final class InteractiveRefresh {
+        static final long FIRST_PROBE_MS=4_000, SECOND_PROBE_MS=12_000, WINDOW_MS=15_000;
+        private volatile long ticket;
+        private int next;
+
+        long arm(){next=1;return ++ticket;}
+        void cancel(){next=0;ticket++;}
+        long ticket(){return ticket;}
+        boolean current(long expected){return expected==ticket;}
+        boolean begin(long expected,int step){
+            if(!current(expected) || next==0 || step!=next)return false;
+            next=0;
+            return true;
+        }
+        void complete(long expected,int step){
+            if(!current(expected))return;
+            if(step==1)next=2;
+            else cancel();
+        }
+    }
+
+    static long pilotChangeSeq(String value)throws IOException{
+        if(value==null || !value.matches("0|[1-9][0-9]{0,18}"))throw new IOException("Invalid chat revision.");
+        try{return Long.parseLong(value);}
+        catch(NumberFormatException e){throw new IOException("Invalid chat revision.",e);}
+    }
+
+    static boolean validPilotChange(long previous,long current,boolean changed){
+        return changed ? current>previous : current==previous;
+    }
+
+    static void validateInteractiveRefresh(JSONObject result,String conversation,String after)throws IOException{
+        Object changed=result.opt("changed");
+        if(!Integer.valueOf(1).equals(result.opt("version")) || !conversation.equals(id(result,"conversationId"))
+                || !(changed instanceof Boolean)
+                || !validPilotChange(pilotChangeSeq(after),pilotChangeSeq(text(result,"changeSeq")),(boolean)changed))
+            throw new IOException("Invalid chat refresh response.");
+        JSONObject page=result.optJSONObject("messages");
+        if(!(boolean)changed){
+            if(result.has("messages"))throw new IOException("Unexpected chat history.");
+            return;
+        }
+        JSONArray items=page==null?null:page.optJSONArray("items");
+        if(items==null || items.length()>12 || !page.has("nextCursor")
+                || !page.isNull("nextCursor") && !ChatRules.profile(text(page,"nextCursor")))
+            throw new IOException("Invalid chat history.");
+        for(int i=0;i<items.length();i++){
+            JSONObject message=items.optJSONObject(i);
+            if(!conversation.equals(id(message,"conversationId")) || !ChatRules.profile(required(message,"seq")))
+                throw new IOException("Invalid chat history.");
+            id(message,"id");
+        }
+    }
+
+    static boolean interactiveAuthorityDenied(int status,String code){
+        return status==401 && "unauthenticated".equals(code)
+            || status==403 && "permission_denied".equals(code)
+            || status==404 && "unavailable".equals(code);
+    }
+
+    static boolean interactiveAuthorityDenied(Exception error){
+        if(!(error instanceof ErpApi.Rejected))return false;
+        ErpApi.Rejected refused=(ErpApi.Rejected)error;
+        return interactiveAuthorityDenied(refused.status,ChatManifest.errorCode(refused));
+    }
 
     /** Limits a connected pilot view locally and coalesces simultaneous resume/connectivity events. */
     static final class PilotRefresh {
@@ -131,10 +221,14 @@ final class ChatWorkspace {
         final boolean outboxOnly;
         final boolean pilot=a.communications.chatManualRefresh();
         final PilotRefresh pilotRefresh=new PilotRefresh();
-        Runnable refresh, hideProtected;
+        Runnable refresh, hideProtected, cancelProbes, showRefresh;
+        boolean interrupted;
         AlertDialog dialog;
         final Runnable expire=()->{
-            if(active==this && (!current() || !historyVisible()))hide();
+            if(active==this && (!current() || !historyVisible())){
+                hide();
+                if(current() && showRefresh!=null)showRefresh.run();
+            }
         };
         Screen() {this(false);}
         Screen(boolean outboxOnly) {
@@ -156,6 +250,8 @@ final class ChatWorkspace {
                 && generation==LocalSecurity.generation(a);
         }
         boolean historyVisible(){ return !pilot || hideProtected==null || pilotRefresh.visible(SystemClock.elapsedRealtime(),online()); }
+        boolean allowPrefetch(){ return allowChatPrefetch(pilot || a.communications.chatManualRefresh()); }
+        void cancelInteractiveRefresh(){if(cancelProbes!=null)cancelProbes.run();}
         void hide(){
             if(dialog!=null){dialog.dismiss();dialog=null;}
             if(hideProtected!=null)hideProtected.run();
@@ -193,7 +289,21 @@ final class ChatWorkspace {
             finally{operationStamp.remove();}
         });
     }
-    void notice(Screen s,Exception e) { if(s.current()) a.message(e.getMessage()==null?"Chat request failed.":e.getMessage(),true); }
+    String messageFor(Exception e){
+        if(!online())return "You’re offline. Reconnect and try again.";
+        if(e instanceof ErpApi.Rejected){
+            ErpApi.Rejected response=(ErpApi.Rejected)e;
+            String code=ChatManifest.errorCode(response);
+            if(holdAutomaticPolling(e)||"feature_disabled".equals(code)||response.status>=500)
+                return "Messaging is unavailable. Try again later.";
+            if(response.status==401)return "Sign in again to use Chat.";
+            if(response.status==403||response.status==404)return "This conversation or action is unavailable.";
+            if(response.status==409)return "This conversation changed. Refresh and try again.";
+            if(response.status==429)return "Please wait a moment and retry.";
+        }
+        return e.getMessage()==null?"Chat request failed. Try again.":e.getMessage();
+    }
+    void notice(Screen s,Exception e) { if(s.current()) a.message(messageFor(e),true); }
     void button(Screen s,String label,Runnable action) { a.action(label,()->{if(s.current()) action.run();},false); }
     void choice(Screen s,String title,List<String> names,Consumer<Integer> pick) {
         if(!s.current())return;
@@ -227,7 +337,7 @@ final class ChatWorkspace {
         return caps!=null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !cm.isActiveNetworkMetered();
     }
     String conversationFolder(String mode,String cid) throws IOException {
-        if(!ChatRules.uuid(cid)||!("participant".equals(mode)||"review".equals(mode)))throw new IOException("Invalid conversation.");
+        if(!ChatRules.uuid(cid)||!"participant".equals(mode))throw new IOException("Invalid conversation.");
         return "cache/"+mode+"/"+cid;
     }
     static String revision(JSONObject obj) { return text(obj,"revision"); }
@@ -237,38 +347,47 @@ final class ChatWorkspace {
         int status=((ErpApi.Rejected)e).status;
         return status==401 || status==403 || status==404;
     }
-    void home(Runnable back){ list("participant",false,back); }
-    void list(String mode,boolean archived,Runnable back){
-        boolean review=mode.equals("review");
-        Screen s=page(MobileRoute.Id.CHAT_HOME,review?"Review chat history":archived?"Archived chats":"Company chat",back);
-        Runnable here=()->list(mode,archived,back);
-        if(!review){
-            button(s,"People",()->directory("People",here,null));
-            button(s,"Unsent messages",()->outbox(here));
-            button(s,"Starred messages",()->stars(here));
-            button(s,archived?"Active chats":"Archived chats",()->list(mode,!archived,here));
-            button(s,"Privacy and safety",()->safety(here));
-        }
-        button(s,"Search",()->search(mode,here));
-        run(s,()->{
-            if(!online())return s.store.snapshot("cache", "capabilities");
-            JSONObject caps=s.api.call("chat.capabilities",args());
-            if(!caps.optBoolean("canReviewHistory")&&!caps.optBoolean("isGlobalSystemAdmin"))s.store.clear("cache/review");
-            s.store.snapshot("cache","capabilities",caps);
-            return caps;
-        },caps->{
-            if(!review && caps.optBoolean("canCreateGroup"))button(s,"Create group",()->contribute(s,here,()->createGroup(here)));
-            if(!review && (caps.optBoolean("canReviewHistory")||caps.optBoolean("isGlobalSystemAdmin")))button(s,"Review chat history",()->list("review",false,here));
-            if(!review && caps.optBoolean("isGlobalSystemAdmin"))button(s,"Named permissions",()->directory("Select employee",here,p->grant(p,here)));
+    void home(Runnable back){ list(false,back); }
+    void list(boolean archived,Runnable back){
+        a.page(archived?MobileRoute.Id.CHAT_PAGE:MobileRoute.Id.CHAT_HOME,back,true);
+        Screen s=new Screen(); active=s;
+        String mode="participant";
+        Runnable here=()->list(archived,back);
+        LinearLayout heading=ui.bar();
+        ui.heading(heading,archived?"Archived":"Chats");
+        ui.icon(heading,"search","Search chats",false,()->{if(s.current())search(mode,here);});
+        if(!archived)ui.icon(heading,"plus","New message",true,()->{if(s.current())directory("New message",here,p->openDirect(text(p,"profileId"),here));});
+        ui.icon(heading,"more","Chat options",false,()->{
+            LinkedHashMap<String,Runnable> menu=new LinkedHashMap<>();
+            menu.put("Refresh",here);
+            if(!archived)menu.put("Archived chats",()->list(true,here));
+            menu.put("Starred messages",()->stars(here));
+            menu.put("Unsent messages",()->outbox(here));
+            menu.put("Privacy and safety",()->safety(here));
+            choice(s,"Chat",new ArrayList<>(menu.keySet()),index->new ArrayList<>(menu.values()).get(index).run());
         });
-        LinearLayout chats=a.column();a.add(a.content,chats,8);
+        a.add(a.content,heading,0);
+        LinearLayout chats=a.column();
+        chats.setBackground(ui.shape(ChatViews.PAPER,18));
+        a.add(a.content,chats,12);
+        // Retire history-review data from earlier builds even for administrators.
+        run(s,()->{
+            s.store.clear("cache/review");
+            return true;
+        },ok->{},e->{});
         if(s.pilot){
-            a.subtitle("Pilot mode · Refresh conversations to check for updates.");
             s.hideProtected=chats::removeAllViews;
-            s.refresh=()->refreshManifest(s,chats,mode,archived,here,"",true,true);
-            button(s,"Refresh conversations",()->refreshManifest(s,chats,mode,archived,here,"",true,false));
+            s.showRefresh=()->a.add(chats,a.button("Refresh chats",here,false),0);
         }
+        s.refresh=()->{
+            if(s.pilot||!a.communications.chatManualRefresh())refreshManifest(s,chats,mode,archived,here,"",true,true);
+        };
         refreshManifest(s,chats,mode,archived,here,"",true,false);
+        // The participant index does not depend on photo or prefetch capabilities.
+        if(online()&&s.allowPrefetch())run(s,()->{
+            s.store.snapshot("cache","capabilities",s.api.call("chat.capabilities",args()));
+            return true;
+        },ok->{},e->{});
     }
     void refreshManifest(Screen s,LinearLayout chats,String mode,boolean archived,Runnable here,String old,boolean first,boolean automatic){
         if(!s.current())return;
@@ -277,13 +396,7 @@ final class ChatWorkspace {
         if(!s.historyVisible())s.hide();
         run(s,()->{
             boolean connected=s.pilot?connectedAtStart:online();
-            ChatManifest.Result manifest=ChatManifest.list(s,mode,archived,connected);
-            if(connected && mode.equals("participant") && !s.store.conversationIds("review").isEmpty()){
-                try{ChatManifest.list(s,"review",false,true);}catch(ErpApi.Rejected e){
-                    if(e.status!=403 || !"permission_denied".equals(ChatManifest.errorCode(e)) || e.getSuppressed().length>0)throw e;
-                }
-            }
-            return manifest;
+            return ChatManifest.list(s,mode,archived,connected);
         },manifest->{
             s.completeRefresh(true,connectedAtStart);
             if(s.pilot && !s.historyVisible()){
@@ -294,10 +407,14 @@ final class ChatWorkspace {
             if(first||!sign.equals(old)){
                 chats.removeAllViews();
                 if(!online())chats.addView(a.text("Offline · saved conversations",14,a.getColor(R.color.erp_text_secondary),false));
-                if(manifest.rows.isEmpty())chats.addView(a.text("No conversations.",16,a.getColor(R.color.erp_text_secondary),false));
+                if(manifest.rows.isEmpty()){
+                    TextView empty=a.text(archived?"No archived chats.":"Start a conversation with the + button.",16,ChatViews.SLATE,false);
+                    empty.setPadding(a.dp(16),a.dp(22),a.dp(16),a.dp(22));
+                    chats.addView(empty);
+                }
                 showConversationRows(s,chats,manifest.rows,0,mode,here);
             }
-            if(online() && (!s.pilot||connectedAtStart))run(s,()->{
+            if(online() && s.allowPrefetch())run(s,()->{
                 for(JSONObject c:manifest.all)ChatManifest.refreshPages(s,c,mode);
                 return true;
             },ok->{});
@@ -307,11 +424,12 @@ final class ChatWorkspace {
                     if(!s.pilot)drain(s);
                     else if(!automatic)resumeOutbox();
                 }
-                if(wifi())cacheIncoming(s,manifest.all);
+                if(s.allowPrefetch() && wifi())cacheIncoming(s,manifest.all);
             }
             long delay=pollDelay(s.pilot||a.communications.chatManualRefresh(),20_000);
+            final int lease=interruption;
             if(delay>0)main.postDelayed(()->{
-                if(s.current() && !a.communications.chatManualRefresh())refreshManifest(s,chats,mode,archived,here,sign,false,true);
+                if(s.current() && lease==interruption && !a.communications.chatManualRefresh())refreshManifest(s,chats,mode,archived,here,sign,false,true);
             },delay);
         },e->{
             s.completeRefresh(false,connectedAtStart);
@@ -320,15 +438,23 @@ final class ChatWorkspace {
                 if(ChatManifest.deniedHistoryFolder(mode,failure.status,ChatManifest.errorCode(failure))!=null)chats.removeAllViews();
             }
             if(s.pilot && !connectedAtStart && online()){s.refresh.run();return;}
+            if(!s.pilot && holdAutomaticPolling(e))s.refresh=null;
             notice(s,e);
-            if(!s.pilot)button(s,"Reload conversations",here);
+            button(s,"Retry",here);
         });
     }
     void showConversationRows(Screen s,LinearLayout list,List<JSONObject> rows,int offset,String mode,Runnable here){
         int end=Math.min(rows.size(),offset+40);
         for(int n=offset;n<end;n++){
             JSONObject c=rows.get(n);int unread=c.optInt("unreadCount");
-            a.add(list,a.button(rowLabel(c)+(unread>0?" · "+unread+" unread":""),()->{if(s.current()&&s.historyVisible())thread(c,mode,"",here);},false),4);
+            String peer=text(c,"peerProfileId");
+            boolean group="group".equals(text(c,"kind"));
+            String preview=ChatDisplay.preview(text(c,"lastPreview"),false,false,false);
+            if(preview.isEmpty())preview=group?"Group":"Private chat";
+            if(c.optBoolean("muted"))preview="Muted · "+preview;
+            ImageView picture=ui.row(list,rowLabel(c),preview,ChatDisplay.time(text(c,"lastSentAt")),unread,group,
+                ()->{if(s.current()&&s.historyVisible())thread(c,mode,"",here);});
+            if(!group && c.optBoolean("peerPhoto"))avatar(s,peer,picture);
         }
         if(end<rows.size()){
             Button more=a.button("More conversations",()->{},false);
@@ -365,27 +491,78 @@ final class ChatWorkspace {
     void directory(String title,Runnable back,Consumer<JSONObject> select){
         people(title,"",back,select);
     }
+    EditText searchBar(Screen s,String hint,String value,int length,Consumer<String> search,Runnable filter){
+        LinearLayout row=ui.bar();
+        EditText input=a.editText();
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setHint(hint);
+        input.setSaveEnabled(false);
+        input.setTextColor(ChatViews.NAVY);
+        input.setHintTextColor(ChatViews.SLATE);
+        input.setTextSize(16);
+        input.setMinHeight(a.dp(48));
+        input.setBackground(ui.shape(ChatViews.PAPER,16));
+        input.setPadding(a.dp(12),a.dp(8),a.dp(12),a.dp(8));
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(length)});
+        input.setText(value);
+        input.setSelection(input.length());
+        Runnable submit=()->{if(s.current())search.accept(input.getText().toString().trim());};
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        input.setOnEditorActionListener((v,id,key)->{
+            if(id!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)return false;
+            submit.run();return true;
+        });
+        ui.flex(row,input);
+        if(filter!=null)ui.icon(row,"filter","Search filters",false,filter);
+        ui.icon(row,"search","Search",true,submit);
+        a.add(a.content,row,10);
+        return input;
+    }
     void people(String title,String query,Runnable back,Consumer<JSONObject> select){
         Screen s=page(MobileRoute.Id.CHAT_PAGE,title,back);
-        EditText name=a.field(a.content,"Employee name",query,128,1);
-        button(s,"Find people",()->people(title,name.getText().toString(),back,select));
+        searchBar(s,"Employee name",query,128,q->people(title,q,back,select),null);
+        LinearLayout results=a.column();results.setBackground(ui.shape(ChatViews.PAPER,18));a.add(a.content,results,8);
         paged(s,"chat.directory",args("query",query),null,"",p->{
-            if(!ChatRules.profile(text(p,"profileId")))return;
-            String label=text(p,"name");
-            for(String key:new String[]{"jobTitle","companyName","branchName"})if(!text(p,key).isEmpty())label+=" · "+text(p,key);
-            button(s,label,()->{if(select!=null)select.accept(p);else person(p,()->people(title,query,back,null));});
+            String peer=text(p,"profileId");
+            if(!ChatRules.profile(peer))return;
+            List<String> extras=new ArrayList<>();
+            for(String key:new String[]{"jobTitle","companyName","branchName"})if(!text(p,key).isEmpty())extras.add(text(p,key));
+            ImageView picture=ui.row(results,text(p,"name"),String.join(" · ",extras),"",0,false,()->{
+                if(!s.current())return;
+                if(select!=null)select.accept(p);else openDirect(peer,back);
+            });
+            if(!text(p,"photoRef").isEmpty())avatar(s,peer,picture);
         });
     }
-    void person(JSONObject p,Runnable back){
-        Screen s=page(MobileRoute.Id.CHAT_PAGE,text(p,"name"),back);
-        a.subtitle(text(p,"jobTitle")+"  "+text(p,"companyName")+"  "+text(p,"branchName"));
-        String peer=text(p,"profileId");
-        if(!text(p,"photoRef").isEmpty()) avatar(s,peer);
-        button(s,"Message",()->openDirect(peer,back));
-        button(s,"Report user",()->report(s,"user",peer));
-        button(s,"Block private contact",()->block(s,peer,true,back));
+    void avatar(Screen s,String peer,ImageView image){
+        if(!online()||!ChatRules.profile(peer))return;
+        // Defer the authorized photo fetch until the row can actually be seen. The profile ID
+        // is used with the fixed avatar endpoint and no external photo URL is followed.
+        android.view.ViewTreeObserver.OnScrollChangedListener visible=new android.view.ViewTreeObserver.OnScrollChangedListener(){
+            boolean started;
+            public void onScrollChanged(){
+                if(started||!s.current()||!s.historyVisible()||!image.isAttachedToWindow()||!image.getGlobalVisibleRect(new android.graphics.Rect()))return;
+                started=true;
+                image.getViewTreeObserver().removeOnScrollChangedListener(this);
+                fetchAvatar(s,peer,image);
+            }
+        };
+        image.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            public void onViewAttachedToWindow(View view){
+                image.getViewTreeObserver().addOnScrollChangedListener(visible);
+                image.post(visible::onScrollChanged);
+            }
+            public void onViewDetachedFromWindow(View view){
+                image.getViewTreeObserver().removeOnScrollChangedListener(visible);
+            }
+        });
+        if(image.isAttachedToWindow()){
+            image.getViewTreeObserver().addOnScrollChangedListener(visible);
+            image.post(visible::onScrollChanged);
+        }
     }
-    void avatar(Screen s,String peer) {
+    void fetchAvatar(Screen s,String peer,ImageView image) {
         run(s,()->{
             File tmp=s.store.temp();
             try {
@@ -394,17 +571,32 @@ final class ChatWorkspace {
                 options.inJustDecodeBounds=true;
                 android.graphics.BitmapFactory.decodeFile(tmp.getPath(),options);
                 options.inSampleSize=1;
-                while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>512)options.inSampleSize*=2;
+                while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>144)options.inSampleSize*=2;
                 options.inJustDecodeBounds=false;
                 return android.graphics.BitmapFactory.decodeFile(tmp.getPath(),options);
             } finally { tmp.delete(); }
-        },bitmap->{if(bitmap!=null){ImageView image=new ImageView(a);image.setImageBitmap(bitmap);image.setContentDescription("ERP profile photo");a.content.addView(image,new LinearLayout.LayoutParams(a.dp(72),a.dp(72)));}});
+        },bitmap->{if(bitmap!=null&&s.historyVisible()&&image.isAttachedToWindow())image.setImageBitmap(bitmap);},ignored->{});
     }
     void openDirect(String peer,Runnable back){
         Screen s=page(MobileRoute.Id.CHAT_CONVERSATION,"Private conversation",back);
         if(!ChatRules.profile(peer)){a.message("Invalid ERP profile.",true);return;}
         JSONObject fields=args("peerProfileId",peer);
-        run(s,()->s.api.mutate("chat.direct",fields),c->thread(c,"participant","",back));
+        run(s,()->s.api.mutate("chat.direct",fields),c->thread(c,"participant","",back),failure->{
+            if(!(failure instanceof ErpApi.Rejected) || ((ErpApi.Rejected)failure).status!=403
+                    || !"permission_denied".equals(((ErpApi.Rejected)failure).code())){
+                notice(s,failure);
+                return;
+            }
+            run(s,()->policyStatus(s),policy->{
+                if(acceptedCurrentTerms(policy) || text(policy,"currentVersion").isEmpty()
+                        || text(policy,"termsText").isEmpty()){
+                    notice(s,failure);
+                    return;
+                }
+                a.subtitle("Accept the current Communications Terms to continue to this conversation.");
+                policyDetails(s,policy,()->openDirect(peer,back));
+            },policyFailure->notice(s,failure));
+        });
     }
     void openConversation(String id,String message,Runnable back){
         Screen s=page(MobileRoute.Id.CHAT_CONVERSATION,"Open conversation",back);
@@ -425,103 +617,289 @@ final class ChatWorkspace {
     }
 
     void thread(JSONObject c,String mode,String focus,Runnable back){
-        Screen s=page(MobileRoute.Id.CHAT_CONVERSATION,a.communications.chatManualRefresh()?"Conversation":rowLabel(c),back);
+        a.page(MobileRoute.Id.CHAT_CONVERSATION,back,false);
+        Screen s=new Screen();active=s;
         try { new ThreadView(s,c,mode,focus,back).show(); }catch(Exception e){notice(s,e);}
     }
     final class ThreadView {
-        final Screen s; JSONObject c; final String cid,mode,folder; final boolean review;
+        final Screen s; JSONObject c; final String cid,mode,folder;
         final Runnable back;
         String focus,reply="",self="",readThrough="",visibleJson="",dmsToken="";
         final LinkedHashSet<String> mentions=new LinkedHashSet<>();
         final Map<String,String> names=new HashMap<>();
         LinearLayout rows; EditText editor; TextView activity,replyLabel,conversationTitle;
-        String cursor="",pageStart=""; boolean polling, loading;
+        Button retryRefresh;
+        ScrollView history;
+        LinearLayout identity, voiceBar, composer;
+        TextView sendStatus;
+        ImageView mic,sendIcon,camera;
+        String avatarKey="";
+        boolean sentLocally;
+        String cursor="",pageStart="",peerRead=""; boolean polling, loading;
+        boolean automaticRefreshHeld;
+        final InteractiveRefresh interactiveRefresh=new InteractiveRefresh();
+        Runnable firstProbe,secondProbe;
+        String probeChangeSeq="";
         volatile long typedAt;
         int lastLease;
         final Runnable expireActivity=()->activity.setText("");
+        final Runnable automaticPoll=this::pollCurrentThread;
         ThreadView(Screen s,JSONObject c,String mode,String focus,Runnable back)throws Exception{
             this.s=s;this.c=c;this.mode=mode;this.focus=focus;this.back=back;
-            cid=id(c,"id");folder=conversationFolder(mode,cid);review=mode.equals("review");
+            cid=id(c,"id");folder=conversationFolder(mode,cid);
         }
         Runnable here(){return ()->thread(c,mode,"",back);}
         void show(){
-            if(review)a.subtitle("Authorized history review");
-            if(s.pilot){
-                conversationTitle=a.text("",18,a.getColor(R.color.erp_text),true);
-                a.add(a.content,conversationTitle,4);
-                a.subtitle("Pilot mode · Refresh messages to check for updates.");
-                button(s,"Refresh messages",()->load("",true));
-                if(!review)button(s,"Check activity",()->{if(online())pulse(true);});
-            }
-            button(s,"Conversation details",()->{
-                if(!s.historyVisible())return;
-                if(!s.pilot || !online()){details(c,mode,here());return;}
-                run(s,()->findConversation(s,cid,mode),latest->details(latest,mode,here()),e->{
-                    if(blockedAccess(e))s.completeRefresh(false,true);
-                    notice(s,e);
-                });
-            });
-            activity=a.text("",14,a.getColor(R.color.erp_text_secondary),false); a.add(a.content,activity,4);
-            rows=a.column();a.add(a.content,rows,8);
+            history=(ScrollView)a.content.getParent();
+            LinearLayout top=ui.bar();
+            top.setPaddingRelative(a.dp(16),a.dp(4),a.dp(8),a.dp(4));
+            top.setBackgroundColor(ChatViews.PAPER);
+            identity=ui.bar();
+            ui.flex(top,identity);
+            ui.tap(identity,this::openDetails);
+            ui.icon(top,"more","Conversation options",false,this::options);
+            a.root.addView(top,a.root.indexOfChild(history),new LinearLayout.LayoutParams(-1,-2));
+            activity=ui.shortText("",13,ChatViews.SLATE,false);
+            conversationTitle=ui.shortText("Conversation",17,ChatViews.NAVY,true);
+            if(!s.pilot)bindIdentity(c);
+            retryRefresh=a.button("Refresh messages",this::loadLatestInteractively,false);
+            retryRefresh.setVisibility(View.GONE);
+            a.add(a.content,retryRefresh,4);
+            rows=a.column();a.add(a.content,rows,0);
+            a.content.setPadding(a.dp(10),a.dp(8),a.dp(10),a.dp(8));
             if(s.pilot){
                 s.hideProtected=this::hideHistory;
+                s.showRefresh=()->retryRefresh.setVisibility(View.VISIBLE);
                 s.refresh=()->load(pageStart,true,true);
-            }
-            if(!review){
-                replyLabel=a.text("",14,a.getColor(R.color.erp_text_secondary),false);a.add(a.content,replyLabel,8);
-                editor=a.field(a.content,"Message","",32000,android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-                editor.addTextChangedListener(new TextWatcher(){
-                    public void beforeTextChanged(CharSequence v,int start,int count,int after){}
-                    public void afterTextChanged(Editable e){}
-                    public void onTextChanged(CharSequence v,int start,int before,int count){
-                        long now=SystemClock.elapsedRealtime();boolean wasIdle=now-typedAt>4000;typedAt=now;
-                        if(wasIdle && v.length()>0 && s.current() && online())pulse(!s.pilot);
+                s.cancelProbes=this::cancelInteractiveRefresh;
+            }else{
+                s.refresh=()->{
+                    if(!automaticRefreshHeld && !a.communications.chatManualRefresh()){
+                        load(pageStart,false,true);
+                        schedule();
                     }
-                });
-                button(s,"Mention member",()->pickMember(s,cid,mode,"Mention",p->{
-                    String id=text(p,"profileId");if(ChatRules.profile(id)){mentions.add(id);editor.append("@"+text(p,"name")+" ");}
-                }));
-                button(s,"Add protected DMS link",()->ask(s,"Paste the recipient’s ERP document link","",link->{
-                    String token=DmsRules.parseLink(link);
-                    if(token==null){a.message("Select a valid ERP document share link.",true);return;}
-                    dmsToken=token;replyLabel.setText("Protected ERP document attached");
-                }));
-                button(s,"Send",()->contribute(s,here(),()->queue(null,"","",false)));
-                button(s,"Attach file",()->contribute(s,here(),()->pickFile(this)));
-                button(s,"Record voice note",()->contribute(s,here(),()->microphone(this)));
+                };
             }
-            load("",true);
-            if(!review)run(s,()->{
+            composer();
+            run(s,()->{
                 JSONObject caps=online()?s.api.call("chat.capabilities",args()):s.store.snapshot("cache","capabilities");
                 if(online())s.store.snapshot("cache","capabilities",caps);
                 return required(caps,"profileId");
             },v->{self=v;if(!s.pilot&&online())pulse(true);});
+            loadLatestInteractively();
             schedule();
         }
+        void bindIdentity(JSONObject conversation){
+            String label=rowLabel(conversation);
+            String key=label+"|"+conversation.optBoolean("peerPhoto");
+            conversationTitle.setText(label);
+            if(key.equals(avatarKey))return;
+            avatarKey=key;
+            identity.removeAllViews();
+            ImageView avatar=ui.avatar(identity,label,"group".equals(text(conversation,"kind")),42);
+            if(conversation.optBoolean("peerPhoto"))avatar(s,text(conversation,"peerProfileId"),avatar);
+            LinearLayout name=a.column();
+            conversationTitle=ui.shortText(label,17,ChatViews.NAVY,true);
+            name.addView(conversationTitle);
+            if(activity.getParent() instanceof LinearLayout)((LinearLayout)activity.getParent()).removeView(activity);
+            name.addView(activity);
+            ui.flex(identity,name);
+        }
+        void openDetails(){
+            if(!s.current()||!s.historyVisible())return;
+            if(!s.pilot||!online()){details(c,mode,here());return;}
+            run(s,()->findConversation(s,cid,mode),latest->details(latest,mode,here()),e->{
+                if(blockedAccess(e))s.completeRefresh(false,true);
+                notice(s,e);
+            });
+        }
+        void options(){
+            LinkedHashMap<String,Runnable> menu=new LinkedHashMap<>();
+            menu.put("Refresh",this::loadLatestInteractively);
+            if(s.historyVisible()){
+                menu.put("Conversation details",this::openDetails);
+                menu.put("Shared files",()->media(c,mode,here()));
+            }
+            menu.put("Unsent messages",()->outbox(here()));
+            choice(s,"Chat",new ArrayList<>(menu.keySet()),i->new ArrayList<>(menu.values()).get(i).run());
+        }
+        void composer(){
+            LinearLayout dock=a.column();
+            dock.setBackgroundColor(ChatViews.PAPER);
+            dock.setPadding(a.dp(6),a.dp(6),a.dp(6),a.dp(6));
+            a.add(a.root,dock,0);
+            sendStatus=a.text("",14,ChatViews.SLATE,false);
+            sendStatus.setGravity(android.view.Gravity.CENTER);
+            sendStatus.setVisibility(View.GONE);
+            sendStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            a.add(dock,sendStatus,0);
+            replyLabel=ui.shortText("",14,ChatViews.BLUE,true);
+            replyLabel.setVisibility(View.GONE);
+            replyLabel.setMinHeight(a.dp(48));
+            replyLabel.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            replyLabel.setPadding(a.dp(8),0,a.dp(8),0);
+            ui.tap(replyLabel,()->{reply="";dmsToken="";replyLabel.setVisibility(View.GONE);updateSend();});
+            a.add(dock,replyLabel,0);
+            voiceBar=ui.bar();
+            a.add(dock,voiceBar,0);
+            composer=ui.bar();
+            ui.icon(composer,"attach","Add attachment",false,this::attachments);
+            editor=a.editText();
+            editor.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            editor.setHint("Message");
+            editor.setTextColor(ChatViews.NAVY);
+            editor.setHintTextColor(ChatViews.SLATE);
+            editor.setTextSize(16);
+            editor.setMinHeight(a.dp(48));
+            editor.setMaxLines(4);
+            editor.setSaveEnabled(false);
+            editor.setBackground(ui.shape(0xfff0f4f9,23));
+            editor.setPadding(a.dp(14),a.dp(9),a.dp(10),a.dp(9));
+            editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(32000)});
+            ui.flex(composer,editor);
+            camera=ui.icon(composer,"camera","Take a photo",false,()->contribute(s,here(),()->capture(this)));
+            mic=ui.icon(composer,"mic","Record voice note",true,()->contribute(s,here(),()->microphone(this)));
+            sendIcon=ui.icon(composer,"send","Send message",true,()->contribute(s,here(),()->queue(null,"","",false)));
+            updateSend();
+            editor.addTextChangedListener(new TextWatcher(){
+                public void beforeTextChanged(CharSequence v,int start,int count,int after){}
+                public void afterTextChanged(Editable e){updateSend();}
+                public void onTextChanged(CharSequence v,int start,int before,int count){
+                    long now=SystemClock.elapsedRealtime();boolean wasIdle=now-typedAt>4000;typedAt=now;
+                    if(wasIdle && v.length()>0 && s.current() && online())pulse(!s.pilot);
+                }
+            });
+            a.add(dock,composer,0);
+        }
+        void updateSend(){
+            boolean send=TextUtils.getTrimmedLength(editor.getText())>0||!dmsToken.isEmpty();
+            camera.setVisibility(send?View.GONE:View.VISIBLE);
+            mic.setVisibility(send?View.GONE:View.VISIBLE);
+            sendIcon.setVisibility(send?View.VISIBLE:View.GONE);
+        }
+        void context(String label){
+            replyLabel.setVisibility(View.VISIBLE);
+            replyLabel.setText("×   "+label);
+            replyLabel.setContentDescription("Remove reply and document link. "+label);
+            updateSend();
+        }
+        void attachments(){
+            LinkedHashMap<String,Runnable> menu=new LinkedHashMap<>();
+            menu.put("Photo or video",()->contribute(s,here(),()->pickFile(this,true)));
+            menu.put("Choose file",()->contribute(s,here(),()->pickFile(this,false)));
+            menu.put("Take a photo",()->contribute(s,here(),()->capture(this)));
+            menu.put("Protected document",()->ask(s,"Paste the recipient’s ERP document link","",link->{
+                String token=DmsRules.parseLink(link);
+                if(token==null){a.message("Select a valid ERP document share link.",true);return;}
+                dmsToken=token;context("Protected ERP document attached");
+            }));
+            if("group".equals(text(c,"kind")))menu.put("Mention member",()->pickMember(s,cid,mode,"Mention",p->{
+                String id=text(p,"profileId");if(ChatRules.profile(id)){mentions.add(id);editor.append("@"+text(p,"name")+" ");}
+            }));
+            choice(s,"Add to message",new ArrayList<>(menu.keySet()),i->new ArrayList<>(menu.values()).get(i).run());
+        }
+        void sending(String value,boolean retry){
+            sendStatus.setText(value);
+            sendStatus.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);
+            sendStatus.setMinHeight(a.dp(retry?48:24));
+            sendStatus.setTextColor(retry?ChatViews.BLUE:ChatViews.SLATE);
+            sendStatus.setOnClickListener(retry?v->{if(s.current())outbox(here());}:null);
+            sendStatus.setClickable(retry);
+        }
         void hideHistory(){
+            cancelInteractiveRefresh();
             rows.removeAllViews();
             visibleJson="";
             names.clear();
             conversationTitle.setText("");
+            avatarKey="";identity.removeAllViews();
             main.removeCallbacks(expireActivity);
             activity.setText("");
-            if(replyLabel!=null && !reply.isEmpty())replyLabel.setText("Reply selected");
+            if(!reply.isEmpty())context("Reply selected");
+        }
+        void cancelInteractiveRefresh(){
+            interactiveRefresh.cancel();
+            if(firstProbe!=null)main.removeCallbacks(firstProbe);
+            if(secondProbe!=null)main.removeCallbacks(secondProbe);
+            firstProbe=null;secondProbe=null;
+        }
+        boolean interactiveEligible(){
+            return s.pilot && !loading && pageStart.isEmpty() && s.current() && online()
+                && s.historyVisible() && a.communications.chatPilotRefreshConfigured();
+        }
+        void scheduleInteractiveRefresh(long loadTicket,String changeSeq){
+            if(!interactiveRefresh.current(loadTicket) || !interactiveEligible())return;
+            try{pilotChangeSeq(changeSeq);}catch(IOException invalid){return;}
+            long ticket=interactiveRefresh.arm();
+            probeChangeSeq=changeSeq;
+            long deadline=SystemClock.elapsedRealtime()+InteractiveRefresh.WINDOW_MS;
+            firstProbe=()->probe(ticket,1,deadline);
+            secondProbe=()->probe(ticket,2,deadline);
+            main.postDelayed(firstProbe,InteractiveRefresh.FIRST_PROBE_MS);
+            main.postDelayed(secondProbe,InteractiveRefresh.SECOND_PROBE_MS);
+        }
+        void probe(long ticket,int step,long deadline){
+            if(!interactiveRefresh.current(ticket))return;
+            if(!interactiveEligible() || SystemClock.elapsedRealtime()>=deadline){cancelInteractiveRefresh();return;}
+            if(!interactiveRefresh.begin(ticket,step))return;
+            String previous=probeChangeSeq;
+            BooleanSupplier allowed=()->interactiveRefresh.current(ticket) && s.current() && online()
+                && SystemClock.elapsedRealtime()<deadline;
+            run(s,()->{
+                try{
+                    JSONObject result=new CommunicationsApi(s.erp,allowed).call("chat.refresh",
+                        args("version",1,"conversationId",cid,"afterChangeSeq",previous));
+                    validateInteractiveRefresh(result,cid,previous);
+                    return result;
+                }catch(Exception e){
+                    if(interactiveAuthorityDenied(e)){
+                        try{s.store.clearDeniedHistory(folder,s::accountCurrent);}
+                        catch(IOException purge){e.addSuppressed(purge);}
+                    }
+                    throw e;
+                }
+            },result->{
+                if(!interactiveRefresh.current(ticket))return;
+                if(!interactiveEligible() || SystemClock.elapsedRealtime()>=deadline){cancelInteractiveRefresh();return;}
+                JSONObject page=result.optJSONObject("messages");
+                if(page!=null){
+                    probeChangeSeq=text(result,"changeSeq");
+                    cursor=text(page,"nextCursor");
+                    // Probe pages update the current view. Full refresh updates offline authority and receipts.
+                    String updated=page.toString();
+                    if(!updated.equals(visibleJson)){visibleJson=updated;render(page,"");}
+                }
+                interactiveRefresh.complete(ticket,step);
+            },e->{
+                if(!interactiveRefresh.current(ticket))return;
+                cancelInteractiveRefresh();
+                if(interactiveAuthorityDenied(e))s.completeRefresh(false,true);
+                if(interactiveAuthorityDenied(e) || holdAutomaticPolling(e))notice(s,e);
+            });
         }
         void schedule(){
+            main.removeCallbacks(automaticPoll);
             long delay=pollDelay(s.pilot||a.communications.chatManualRefresh(),12_000);
-            if(delay==0)return;
-            main.postDelayed(()->{
-                if(active!=s || a.communications.chatManualRefresh())return;
-                if(lastLease!=interruption){loading=false;polling=false;lastLease=interruption;}
-                if(s.current()&&online()&&!loading){
-                    if(pageStart.isEmpty())load("",false,true);
-                    if(!review){pulse(true);drain(s);}
-                }
-                schedule();
-            },delay);
+            if(delay>0 && !automaticRefreshHeld)main.postDelayed(automaticPoll,delay);
+        }
+        void offerManualRefreshAfterLimit(Exception failure){
+            if(retryRefresh==null || !holdAutomaticPolling(failure))return;
+            automaticRefreshHeld=true;
+            main.removeCallbacks(automaticPoll);
+            retryRefresh.setVisibility(View.VISIBLE);
+        }
+        void pollCurrentThread(){
+            if(active!=s || automaticRefreshHeld || a.communications.chatManualRefresh())return;
+            if(lastLease!=interruption){loading=false;polling=false;lastLease=interruption;}
+            if(s.current()&&online()&&!loading){
+                if(pageStart.isEmpty())load("",false,true);
+                else {pulse(true);drain(s);}
+            }
+            schedule();
         }
         void pulse(boolean activityRequested){
-            if(polling || !s.current() || !s.historyVisible())return;
+            if(polling || automaticRefreshHeld || !a.communications.chatActivityConfigured()
+                    || !s.current() || !s.historyVisible())return;
             if(s.pilot && !s.pilotRefresh.beginActivity(SystemClock.elapsedRealtime()))return;
             polling=true;
             run(s,()->{
@@ -543,20 +921,25 @@ final class ChatWorkspace {
                 }
             },e->{polling=false;activity.setText("");});
         }
+        void loadLatestInteractively(){load("",true,false,true);}
         void load(String start,boolean jump){load(start,jump,false);}
-        void load(String start,boolean jump,boolean automatic){
-            if(s.pilot && lastLease!=interruption){loading=false;polling=false;lastLease=interruption;}
+        void load(String start,boolean jump,boolean automatic){load(start,jump,automatic,false);}
+        void load(String start,boolean jump,boolean automatic,boolean deliberateLatest){
+            if(lastLease!=interruption){loading=false;polling=false;lastLease=interruption;}
             if(!s.current() || loading)return;
             boolean connectedAtStart=online();
+            boolean allowPrefetch=s.allowPrefetch();
             if(s.pilot && !s.pilotRefresh.begin(SystemClock.elapsedRealtime(),connectedAtStart,automatic))return;
             if(!s.historyVisible())s.hide();
+            cancelInteractiveRefresh();
+            long loadTicket=interactiveRefresh.ticket();
             loading=true;
             String requested=focus;
             run(s,()->{
                 boolean connected=s.pilot?connectedAtStart:online();
                 JSONObject latest=connected?findConversation(s,cid,mode):s.store.snapshot(folder,"conversation");
                 String change=required(latest,"changeSeq");
-                if(connected&&!s.pilot)ChatManifest.refreshPages(s,latest,mode);
+                if(connected&&allowPrefetch)ChatManifest.refreshPages(s,latest,mode);
                 String at=start;
                 Set<String> seen=new HashSet<>();
                 JSONObject data;
@@ -586,74 +969,137 @@ final class ChatWorkspace {
                 return args("page",data,"start",at,"online",connected,"conversation",latest);
             },result->{
                 loading=false;
+                if(automaticRefreshHeld && result.optBoolean("online")){
+                    automaticRefreshHeld=false;
+                    retryRefresh.setVisibility(View.GONE);
+                    schedule();
+                }
                 s.completeRefresh(true,result.optBoolean("online"));
                 if(!s.historyVisible()){
                     if(!connectedAtStart && online())s.refresh.run();
                     return;
                 }
-                if(s.pilot){c=result.optJSONObject("conversation");conversationTitle.setText(rowLabel(c));}
+                c=result.optJSONObject("conversation");
+                String previousRead=peerRead;
+                peerRead=text(c,"peerReadThrough");
+                bindIdentity(c);
+                retryRefresh.setVisibility(View.GONE);
                 pageStart=text(result,"start");
                 JSONObject p=result.optJSONObject("page");
                 if(p==null)return;
                 cursor=text(p,"nextCursor");
-                if(!p.toString().equals(visibleJson)||jump){visibleJson=p.toString();render(p,requested);}
-                if(!review && result.optBoolean("online") && p.optJSONArray("items")!=null){
+                if(!p.toString().equals(visibleJson)||jump||!previousRead.equals(peerRead)){visibleJson=p.toString();render(p,requested);}
+                String changeSeq=text(result.optJSONObject("conversation"),"changeSeq");
+                Runnable arm=()->{
+                    if(deliberateLatest && result.optBoolean("online"))scheduleInteractiveRefresh(loadTicket,changeSeq);
+                };
+                boolean awaitingReceipt=false;
+                if(result.optBoolean("online") && p.optJSONArray("items")!=null){
                     JSONObject newest=p.optJSONArray("items").optJSONObject(0);
                     String seq=text(newest,"seq");
                     if(!seq.isEmpty()&&!seq.equals(readThrough)){
-                        run(s,()->s.api.mutate("chat.read",args("conversationId",cid,"upToSeq",seq)),r->readThrough=seq);
+                        awaitingReceipt=true;
+                        run(s,()->s.api.mutate("chat.read",args("conversationId",cid,"upToSeq",seq)),r->{readThrough=seq;arm.run();},e->{
+                            offerManualRefreshAfterLimit(e);
+                            notice(s,e);
+                        });
                     }
+                    // A failed transcript read must not queue extra work from the same poll.
+                    if(automatic && !s.pilot && !a.communications.chatManualRefresh()){pulse(true);drain(s);}
                 }
                 focus="";
+                if(!awaitingReceipt)arm.run();
             },e->{
                 loading=false;
+                offerManualRefreshAfterLimit(e);
                 s.completeRefresh(false,connectedAtStart);
                 if(s.pilot && !connectedAtStart && online()){s.refresh.run();return;}
-                if(!s.pilot && blockedAccess(e)){rows.removeAllViews();visibleJson="";run(s,()->{s.store.clear(folder);return true;},v->{});}
+                if(!s.pilot && blockedAccess(e)){hideHistory();run(s,()->{s.store.clear(folder);return true;},v->{});}
+                retryRefresh.setVisibility(View.VISIBLE);
                 notice(s,e);
             });
         }
         void render(JSONObject p,String selected){
+            boolean follow=rows.getChildCount()==0 || sentLocally || !history.canScrollVertically(1);
+            sentLocally=false;
             rows.removeAllViews();
-            if(!online())rows.addView(a.text("Offline · cached history",14,a.getColor(R.color.erp_text_secondary),false));
+            if(!online())rows.addView(a.text("Offline · saved messages",14,ChatViews.SLATE,false));
             if(!cursor.isEmpty())rows.addView(a.button("Earlier messages",()->load(cursor,false),false));
             JSONArray items=p.optJSONArray("items"); if(items==null)return;
-            if(items.length()==0) rows.addView(a.text("No messages yet.",16,a.getColor(R.color.erp_text_secondary),false));
+            if(items.length()==0)rows.addView(a.text("No messages yet.",16,ChatViews.SLATE,false));
+            String day="";
             for(int i=items.length()-1;i>=0;i--){
                 JSONObject m=items.optJSONObject(i);if(m==null)continue;
-                boolean tomb=m.optBoolean("deleted")&&!review;
-                if(!text(m,"senderName").isEmpty())names.put(text(m,"senderProfileId"),text(m,"senderName"));
-                String label=text(m,"senderName")+"   "+text(m,"sentAt");
-                if(m.optBoolean("forwarded")&&!tomb)label+=" · Forwarded";
-                if(m.optBoolean("pinned")&&!tomb)label+=" · Pinned";
-                if(m.optBoolean("starred")&&!tomb)label+=" · Starred";
-                if(!text(m,"editedAt").isEmpty()&&!tomb)label+=" · Edited";
-                if(m.optBoolean("deleted")&&review)label+=" · Deleted";
-                JSONObject quote=m.optJSONObject("reply");
-                if(!tomb&&quote!=null)label+="\n↳ "+(quote.optBoolean("deleted")?"Message deleted":text(quote,"body"));
-                label+="\n"+(tomb?"Message deleted":text(m,"body"));
-                JSONArray reactions=m.optJSONArray("reactions");
-                if(!tomb&&reactions!=null)for(int j=0;j<reactions.length();j++)label+=" "+text(reactions.optJSONObject(j),"emoji");
+                boolean tomb=m.optBoolean("deleted");
+                String sender=text(m,"senderName"),senderId=text(m,"senderProfileId");
+                if(!sender.isEmpty())names.put(senderId,sender);
+                boolean mine=!self.isEmpty()&&self.equals(senderId);
                 boolean highlight=text(m,"id").equals(selected);
-                Button view=a.button(label,()->messageMenu(m),highlight);a.add(rows,view,6);
-                if(highlight)view.post(()->{if(s.current())view.requestRectangleOnScreen(new android.graphics.Rect(0,0,view.getWidth(),view.getHeight()));});
+                String timestamp=text(m,"sentAt");
+                Instant instant=ChatDisplay.instant(timestamp);
+                String when="";
+                if(!Instant.MIN.equals(instant)){
+                    try{
+                        ZonedDateTime sent=instant.atZone(ZoneId.systemDefault());
+                        String date=java.time.format.DateTimeFormatter.ofPattern("EEE, d MMM yyyy").format(sent);
+                        if(!date.equals(day)){
+                            day=date;
+                            TextView chip=a.text(date,12,ChatViews.SLATE,true);
+                            chip.setGravity(android.view.Gravity.CENTER);
+                            a.add(rows,chip,8);
+                        }
+                        when=java.time.format.DateTimeFormatter.ofPattern("h:mm a").format(sent);
+                    }catch(DateTimeException invalid){when="";}
+                }
+                LinearLayout box=ui.bubble(rows,mine,highlight,tomb?null:()->messageMenu(m));
+                if(!mine&&!sender.isEmpty() && ("group".equals(text(c,"kind"))||self.isEmpty()))ui.caption(box,sender,ChatViews.BLUE,true);
+                if(!tomb){
+                    List<String> flags=new ArrayList<>();
+                    if(m.optBoolean("forwarded"))flags.add("Forwarded");
+                    if(m.optBoolean("pinned"))flags.add("Pinned");
+                    if(m.optBoolean("starred"))flags.add("Starred");
+                    if(!flags.isEmpty())ui.caption(box,String.join(" · ",flags),ChatViews.SLATE,false);
+                    JSONObject quote=m.optJSONObject("reply");
+                    if(quote!=null)ui.caption(box,"↳ "+ChatDisplay.preview(text(quote,"body"),quote.optBoolean("deleted"),false,false),ChatViews.BLUE,false);
+                }
+                String content=tomb?"Message deleted":text(m,"body");
+                if(!content.isEmpty())box.addView(a.text(content,16,tomb?ChatViews.SLATE:ChatViews.NAVY,false));
                 JSONArray files=m.optJSONArray("attachments");
                 if(!tomb&&files!=null)for(int j=0;j<files.length();j++){
                     JSONObject f=files.optJSONObject(j);if(f==null||!cid.equals(text(f,"conversationId")))continue;
-                    a.add(rows,a.button(text(f,"filename"),()->mediaAction(s,f,mode),false),2);
-                    if(!review&&!self.isEmpty()&&wifi()&&!self.equals(text(m,"senderProfileId")))autoDownload(s,f,mode);
+                    String label="voice".equals(text(f,"kind"))?"Voice note":text(f,"filename");
+                    ui.file(box,label,()->{if(s.current()&&s.historyVisible())mediaAction(s,f,mode);});
+                    if(s.allowPrefetch()&&!self.isEmpty()&&wifi()&&!mine)autoDownload(s,f,mode);
                 }
                 JSONObject ref=m.optJSONObject("dmsRef");
-                if(!tomb && ref!=null) a.add(rows,a.button("Open protected DMS document",()->openDms(s,ref),false),2);
+                if(!tomb && ref!=null)ui.file(box,"Protected document",()->{if(s.historyVisible())openDms(s,ref);});
+                JSONArray reactions=m.optJSONArray("reactions");
+                if(!tomb&&reactions!=null&&reactions.length()>0){
+                    StringBuilder emoji=new StringBuilder();
+                    for(int j=0;j<reactions.length();j++)emoji.append(text(reactions.optJSONObject(j),"emoji")).append(' ');
+                    ui.caption(box,emoji.toString(),ChatViews.NAVY,false);
+                }
+                if(!tomb&&!text(m,"editedAt").isEmpty())when="Edited · "+when;
+                boolean read=mine&&!tomb&&ChatDisplay.read(text(m,"seq"),peerRead);
+                if(mine&&!tomb)when+=read?"   ✓✓":"   ✓";
+                TextView time=a.text(when,12,read?ChatViews.BLUE:ChatViews.SLATE,false);
+                time.setGravity(android.view.Gravity.END);
+                if(mine&&!tomb)time.setContentDescription(when.replace("✓","")+(read?"Read":"Sent"));
+                a.add(box,time,3);
+                if(highlight)box.post(()->{if(s.current())box.requestRectangleOnScreen(new android.graphics.Rect(0,0,box.getWidth(),box.getHeight()));});
             }
-            if(!pageStart.isEmpty())rows.addView(a.button("Latest messages",()->load("",true),false));
+            if(!pageStart.isEmpty())rows.addView(a.button("Latest messages",this::loadLatestInteractively,false));
+            if(follow&&pageStart.isEmpty()&&selected.isEmpty())history.post(()->{
+                if(s.current()&&s.historyVisible())history.scrollTo(0,rows.getBottom());
+            });
         }
         void messageMenu(JSONObject m){
             if(!s.current() || !s.historyVisible())return;
             String mid=text(m,"id");
             LinkedHashMap<String,Runnable> actions=new LinkedHashMap<>();
-            if(!review && !m.optBoolean("deleted")){
-                actions.put("Reply",()->{reply=mid;replyLabel.setText("Reply to "+text(m,"senderName")+": "+text(m,"body"));editor.requestFocus();});
+            if(!m.optBoolean("deleted")){
+                actions.put("Reply",()->{reply=mid;context("Reply to "+text(m,"senderName")+" · "+
+                    ChatDisplay.preview(text(m,"body"),false,m.optJSONObject("dmsRef")!=null,false));editor.requestFocus();});
                 actions.put("Forward",()->forward(m,here()));
                 actions.put("React",()->ask(s,"Emoji reaction","",emoji->{
                     boolean enabled=true;JSONArray reactions=m.optJSONArray("reactions");
@@ -661,11 +1107,11 @@ final class ChatWorkspace {
                     write(s,"chat.reaction",args("messageId",mid,"emoji",emoji,"enabled",enabled),()->load(pageStart,true));
                 }));
                 actions.put(m.optBoolean("starred")?"Remove star":"Star",()->write(s,"chat.star",args("messageId",mid,"enabled",!m.optBoolean("starred")),()->load(pageStart,true)));
-                if(c.optBoolean("canPin")) actions.put(m.optBoolean("pinned")?"Unpin":"Pin",()->write(s,"chat.pin",args("messageId",mid,"enabled",!m.optBoolean("pinned")),()->load(pageStart,true)));
+
                 boolean own=!self.isEmpty()&&self.equals(text(m,"senderProfileId"));
                 boolean window=false;try{window=Instant.now().isBefore(Instant.parse(text(m,"sentAt")).plusSeconds(900));}catch(RuntimeException ignored){}
-                if(own && window)actions.put("Edit",()->ask(s,"Edit message",text(m,"body"),body->write(s,"chat.edit",args("messageId",mid,"body",body,"expectedRevision",revision(m),"mentionProfileIds",m.optJSONArray("mentions")),()->load(pageStart,true))));
-                if(own && window || !own && c.optBoolean("canManageMembers"))actions.put("Delete",()->confirm(s,"Delete message","Participants will see “Message deleted”.",()->write(s,"chat.delete",args("messageId",mid,"expectedRevision",revision(m)),()->load(pageStart,true))));
+                if(own && window&&!text(m,"body").isEmpty())actions.put("Edit",()->ask(s,"Edit message",text(m,"body"),body->write(s,"chat.edit",args("messageId",mid,"body",body,"expectedRevision",revision(m),"mentionProfileIds",m.optJSONArray("mentions")),()->load(pageStart,true))));
+                if(own && window)actions.put("Delete",()->confirm(s,"Delete message","Participants will see “Message deleted”.",()->write(s,"chat.delete",args("messageId",mid,"expectedRevision",revision(m)),()->load(pageStart,true))));
                 if(own)actions.put("Read by",()->readers(m,here()));
             }
             actions.put("Report message",()->report(s,"chat_message",mid));
@@ -673,14 +1119,15 @@ final class ChatWorkspace {
             choice(s,"Message",new ArrayList<>(actions.keySet()),i->new ArrayList<>(actions.values()).get(i).run());
         }
         void queue(InputStreamSource file,String name,String mime,boolean voice){
-            if(!s.current()||s.working)return;
+            if(!s.current()||s.working){if(file!=null)file.finish();return;}
             String originalText=editor.getText().toString();String body=originalText;
             String standalone=DmsRules.parseLink(body.trim());
             if(standalone!=null){dmsToken=standalone;body="";}
-            else if(body.contains("/api/mobile/dms/shared#")||body.contains("algt-erp://dms/share/")){
-                a.message("Use Add protected DMS link to attach this document.",true);return;
+            else if(ChatDisplay.containsDocumentLink(body)){
+                if(file!=null)file.finish();a.message("Use Attach → Protected document to add this link.",true);return;
             }
             if(body.trim().isEmpty()&&file==null&&dmsToken.isEmpty()){a.message("Enter a message or select an attachment.",true);return;}
+            cancelInteractiveRefresh();
             s.working=true;
             String key=ChatRules.nextId();
             JSONObject d=args("id",key,"conversationId",cid,"title",rowLabel(c),"created",System.currentTimeMillis(),
@@ -696,9 +1143,16 @@ final class ChatWorkspace {
                     s.store.saveDraft(d); return true;
                 }catch(Exception e){if(s.current())s.store.clear("outbox/"+key);throw e;}
                 finally{if(file!=null)file.finish();}
-            },ok->{s.working=false;if(editor.getText().toString().equals(originalText))editor.setText("");reply="";dmsToken="";replyLabel.setText("");mentions.clear();
-                a.message(online()?"Saved to outbox. Sending…":"Queued on this phone.",false);
-                if(online())run(s,()->send(s,d),v->{a.message("Message sent.",false);load("",true);});
+            },ok->{
+                s.working=false;
+                if(editor.getText().toString().equals(originalText))editor.setText("");
+                reply="";dmsToken="";replyLabel.setVisibility(View.GONE);mentions.clear();updateSend();
+                sending(online()?"Sending…":"Offline · view queued messages",!online());
+                if(online())run(s,()->send(s,d),v->{
+                    sending("",false);
+                    sentLocally=true;
+                    loadLatestInteractively();
+                },e->{sending("Unsent message · review and retry",true);notice(s,e);});
             },e->{s.working=false;notice(s,e);});
         }
     }
@@ -755,7 +1209,7 @@ final class ChatWorkspace {
                     int code=((ErpApi.Rejected)e).status;
                     if(code>=400&&code<500&&code!=429)draft.put("manual",true);
                 }
-                draft.put("lastError",e.getMessage());s.store.saveDraft(draft);
+                draft.put("lastError",messageFor(e));s.store.saveDraft(draft);
             }
             throw e;
         }
@@ -778,7 +1232,7 @@ final class ChatWorkspace {
                     d.put("availableOnVisit",true);
                 }catch(Exception e){
                     d.put("availableOnVisit",false);
-                    d.put("accessMessage",e.getMessage());
+                    d.put("accessMessage",messageFor(e));
                 }
             }
             return rows;
@@ -857,89 +1311,64 @@ final class ChatWorkspace {
             }});
         });
     }
-    void createGroup(Runnable back){
-        Screen s=page(MobileRoute.Id.CHAT_PAGE,"Create group",back);
-        EditText name=a.field(a.content,"Group name","",160,1);
-        TextView members=a.text("",16,a.getColor(R.color.erp_text),false);a.add(a.content,members,6);
-        LinkedHashMap<String,String> selected=new LinkedHashMap<>();
-        String[] lastIntent={"",""};
-        button(s,"Choose member",()->ask(s,"Find employee","",q->selectPage(s,"chat.directory",args("query",q),"Choose member",p->{
-            String id=text(p,"profileId");if(ChatRules.profile(id))selected.put(id,text(p,"name"));members.setText(String.join(", ",selected.values()));
-        })));
-        button(s,"Create",()->{
-            if(s.working)return;s.working=true;
-            JSONObject fields=args("name",name.getText().toString(),"memberProfileIds",new JSONArray(selected.keySet()));
-            String fingerprint=fields.toString();
-            if(!fingerprint.equals(lastIntent[0])){lastIntent[0]=fingerprint;lastIntent[1]=ChatRules.nextId();}
-            try{fields.put("clientMutationId",lastIntent[1]);}catch(JSONException e){s.working=false;notice(s,e);return;}
-            run(s,()->s.api.mutate("chat.groupCreate",fields),c->{s.working=false;thread(c,"participant","",back);},e->{s.working=false;notice(s,e);});
-        });
-    }
-    void grant(JSONObject target,Runnable back){
-        Screen s=page(MobileRoute.Id.CHAT_PAGE,"Named permissions",back);
-        a.subtitle(text(target,"name"));
-        for(String kind:new String[]{"historyReview","groupCreate"}){
-            String name=kind.equals("historyReview")?"Review all chat history":"Create chat groups";
-            a.section(name);
-            for(boolean enabled:new boolean[]{true,false})button(s,enabled?"Grant":"Revoke",()->confirm(s,name,(enabled?"Grant to ":"Revoke from ")+text(target,"name")+"?",()->write(s,"chat.namedGrant",args("targetProfileId",text(target,"profileId"),"kind",kind,"enabled",enabled),back)));
-        }
-    }
     void details(JSONObject c,String mode,Runnable back){
         Screen s=page(MobileRoute.Id.CHAT_PAGE,rowLabel(c),back);
-        String cid=text(c,"id");boolean participant=mode.equals("participant"),group=text(c,"kind").equals("group");
+        String cid=text(c,"id");
         Runnable refresh=()->run(s,()->findConversation(s,cid,mode),v->details(v,mode,back));
         button(s,"Shared media and files",()->media(c,mode,()->details(c,mode,back)));
-        button(s,"Export transcript and attachments",()->export(c,mode,()->details(c,mode,back)));
-        if(participant){
-            button(s,c.optBoolean("muted")?"Unmute":"Mute",()->write(s,"chat.personal",args("conversationId",cid,"muted",!c.optBoolean("muted")),refresh));
-            button(s,c.optBoolean("archived")?"Unarchive":"Archive",()->write(s,"chat.personal",args("conversationId",cid,"archived",!c.optBoolean("archived")),refresh));
-            if(!group){String peer=text(c,"peerProfileId");button(s,"Report user",()->report(s,"user",peer));button(s,"Block private contact",()->block(s,peer,true,refresh));}
-            else button(s,"Leave group",()->confirm(s,"Leave group?",rowLabel(c),()->groupChange(s,c,"leave","","",()->home(back))));
-        }
-        if(group){
+        button(s,c.optBoolean("muted")?"Unmute":"Mute",()->write(s,"chat.personal",args("conversationId",cid,"muted",!c.optBoolean("muted")),refresh));
+        button(s,c.optBoolean("archived")?"Unarchive":"Archive",()->write(s,"chat.personal",args("conversationId",cid,"archived",!c.optBoolean("archived")),refresh));
+        if("group".equals(text(c,"kind"))){
             button(s,"Report group",()->report(s,"chat_thread",cid));
-            if(c.optBoolean("canManageMembers")){
-                button(s,"Rename group",()->ask(s,"Group name",rowLabel(c),name->groupChange(s,c,"rename","",name,refresh)));
-                button(s,"Add member",()->ask(s,"Find employee","",q->selectPage(s,"chat.directory",args("query",q),"Add member",p->groupChange(s,c,"add",text(p,"profileId"),"",refresh))));
-            }
             a.section("Members");
-            paged(s,"chat.members",args("conversationId",cid,"mode",mode),null,"",p->button(s,text(p,"name")+" · "+text(p,"role"),()->{
-                LinkedHashMap<String,Runnable> options=new LinkedHashMap<>();String peer=text(p,"profileId"),role=text(p,"role");
-                options.put("Report user",()->report(s,"user",peer));
-                if(c.optBoolean("canManageMembers")&&!role.equals("owner"))options.put("Remove member",()->groupChange(s,c,"remove",peer,"",refresh));
-                if(c.optBoolean("canManageAdmins")&&!role.equals("owner"))options.put(role.equals("admin")?"Remove administrator":"Appoint administrator",()->groupChange(s,c,role.equals("admin")?"demote":"promote",peer,"",refresh));
-                if(c.optBoolean("canManageAdmins")&&text(c,"ownerProfileId").isEmpty())options.put("Appoint replacement owner",()->groupChange(s,c,"replaceOwner",peer,"",refresh));
-                choice(s,text(p,"name"),new ArrayList<>(options.keySet()),i->new ArrayList<>(options.values()).get(i).run());
-            }));
+            paged(s,"chat.members",args("conversationId",cid,"mode",mode),null,"",p->
+                button(s,text(p,"name"),()->choice(s,text(p,"name"),Arrays.asList("Private message","Report user"),i->{
+                    if(i==0)openDirect(text(p,"profileId"),()->details(c,mode,back));
+                    else report(s,"user",text(p,"profileId"));
+                })));
+        }else{
+            String peer=text(c,"peerProfileId");
+            button(s,"Report user",()->report(s,"user",peer));
+            button(s,"Block private contact",()->block(s,peer,true,refresh));
         }
-    }
-    void groupChange(Screen s,JSONObject c,String action,String target,String name,Runnable done){
-        JSONObject fields=args("conversationId",text(c,"id"),"action",action,"expectedRevision",revision(c));
-        try{if(!target.isEmpty())fields.put("targetProfileId",target);if(action.equals("rename"))fields.put("name",name);}catch(Exception e){notice(s,e);return;}
-        write(s,"chat.groupChange",fields,done);
     }
     void search(String mode,Runnable back){
         Screen s=page(MobileRoute.Id.CHAT_PAGE,"Search chats",back);
-        EditText query=a.field(a.content,"People, groups, messages or filenames","",240,1);
+        LinearLayout filters=a.column();
+        filters.setVisibility(View.GONE);
         final String[] sender={""};
-        button(s,"Filter by sender",()->ask(s,"Find sender","",q->selectPage(s,"chat.directory",args("query",q),"Select sender",p->{
-            sender[0]=text(p,"profileId");a.subtitle("Sender · "+text(p,"name"));
-        })));
-        EditText from=a.field(a.content,"From date (YYYY-MM-DD, optional)","",10,1);
-        EditText until=a.field(a.content,"Through date (YYYY-MM-DD, optional)","",10,1);
-        button(s,"Search",()->{
+        Button bySender=a.button("Filter by sender",()->{},false);
+        bySender.setOnClickListener(v->{
+            if(!sender[0].isEmpty()){sender[0]="";bySender.setText("Filter by sender");return;}
+            ask(s,"Find sender","",q->selectPage(s,"chat.directory",args("query",q),"Select sender",p->{
+                sender[0]=text(p,"profileId");bySender.setText("×   "+text(p,"name"));
+            }));
+        });
+        a.add(filters,bySender,8);
+        EditText from=a.field(filters,"From date (YYYY-MM-DD, optional)","",10,1);
+        EditText until=a.field(filters,"Through date (YYYY-MM-DD, optional)","",10,1);
+        EditText query=searchBar(s,"People, groups or messages","",240,q->{
+            if(q.isEmpty()){a.message("Enter a name or keyword to search.",true);return;}
             try{
-                JSONObject fields=args("mode",mode,"query",query.getText().toString());
+                JSONObject fields=args("mode",mode,"query",q);
                 dates(fields,from,until);
                 if(!sender[0].isEmpty())fields.put("senderProfileId",sender[0]);
                 Screen r=page(MobileRoute.Id.CHAT_PAGE,"Search results",()->search(mode,back));
                 Runnable returnTo=()->search(mode,back);
-                paged(r,"chat.search",fields,null,"",hit->button(r,text(hit,"label")+" "+text(hit,"snippet"),()->{
+                LinearLayout results=a.column();
+                results.setBackground(ui.shape(ChatViews.PAPER,18));
+                a.add(a.content,results,8);
+                paged(r,"chat.search",fields,null,"",hit->ui.row(results,text(hit,"label"),
+                    ChatDisplay.preview(text(hit,"snippet"),false,false,false),"",0,"group".equals(text(hit,"kind")),()->{
+                    if(!r.current())return;
                     if("person".equals(text(hit,"kind")))openDirect(text(hit,"id"),returnTo);
                     else run(r,()->findConversation(r,id(hit,"conversationId"),mode),c->thread(c,mode,text(hit,"messageId"),returnTo));
                 }));
-            }catch(Exception e){notice(s,e);}
-        });
+            }catch(DateTimeException e){a.message("Use a date like 2026-12-16.",true);}
+            catch(Exception e){notice(s,e);}
+        },()->filters.setVisibility(filters.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));
+        a.add(a.content,filters,4);
+        query.requestFocus();
     }
     void dates(JSONObject fields,EditText fromBox,EditText throughBox)throws Exception{
         String low=fromBox.getText().toString().trim(),high=throughBox.getText().toString().trim();
@@ -950,7 +1379,46 @@ final class ChatWorkspace {
         if(through!=null)fields.put("until",through.plusDays(1).atStartOfDay(zone).toInstant().toString());
     }
 
-    static final int ATTACH=7901, SAVE=7902, RECORD=7903;
+    static final int ATTACH=7901, SAVE=7902, RECORD=7903, CAPTURE=7904;
+    DmsPrivateFiles.Entry shot;
+    ThreadView capturing,voicing;
+    void releaseShot(){
+        if(shot!=null)shot.remove();
+        shot=null;capturing=null;
+    }
+    void capture(ThreadView t){
+        if(!t.s.current()||t.s.working||shot!=null||external!=null)return;
+        try{
+            shot=DmsPrivateFiles.create(a,t.s.erp,"Photo.jpg","image/jpeg",true,t.s::current);
+            capturing=t;
+            shot.published=true;
+            Intent camera=new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(android.provider.MediaStore.EXTRA_OUTPUT,shot.uri())
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            camera.setClipData(ClipData.newRawUri("Chat photo",shot.uri()));
+            a.startActivityForResult(camera,CAPTURE);
+        }catch(Exception error){releaseShot();notice(t.s,new IOException("Unable to open the camera."));}
+    }
+    void reviewPhoto(ThreadView t,DmsPrivateFiles.Entry result){
+        if(shot!=result||!result.valid()||result.file.length()<1||result.file.length()>ChatRules.FILE_LIMIT){
+            if(shot==result)releaseShot();
+            notice(t.s,new IOException("Capture a photo up to 50 MB."));
+            return;
+        }
+        t.s.dialog=a.dialogBuilder().setTitle("Send photo?").setMessage(rowLabel(t.c))
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Send",(dialog,button)->{
+                if(shot!=result||!t.s.current()||!result.valid())return;
+                shot=null;capturing=null;
+                t.queue(new InputStreamSource(){
+                    public InputStream open()throws Exception{
+                        ChatRules.check(result::valid);
+                        return new FileInputStream(result.file);
+                    }
+                    public void finish(){result.remove();}
+                },"Photo.jpg","image/jpeg",false);
+            }).setOnDismissListener(ignored->{if(shot==result)releaseShot();}).show();
+    }
     ThreadView micThread;
     static final class External {
         final int code;
@@ -964,6 +1432,15 @@ final class ChatWorkspace {
         try{a.startActivityForResult(intent,code);}catch(RuntimeException e){external=null;notice(s,e);}
     }
     boolean activityResult(int code,int result,Intent intent){
+        if(code==CAPTURE){
+            ThreadView t=capturing;
+            DmsPrivateFiles.Entry ready=shot;
+            if(t==null||ready==null||result!=Activity.RESULT_OK){releaseShot();return true;}
+            ready.published=false;
+            a.revokeUriPermission(ready.uri(),Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            onResumeResult(t.s,()->reviewPhoto(t,ready),0);
+            return true;
+        }
         if(code!=ATTACH && code!=SAVE)return false;
         External x=external;external=null;
         if(x==null||x.code!=code||result!=Activity.RESULT_OK||intent==null)return true;
@@ -976,8 +1453,9 @@ final class ChatWorkspace {
         if(s.current()){r.run();return;}
         if(attempt<30)main.postDelayed(()->onResumeResult(s,r,attempt+1),100);
     }
-    void pickFile(ThreadView t){
+    void pickFile(ThreadView t,boolean mediaOnly){
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        if(mediaOnly)i.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"image/*","video/*"});
         picker(t.s,ATTACH,i,uri->{
             run(t.s,()->{
                 String name="";
@@ -995,11 +1473,9 @@ final class ChatWorkspace {
     }
     void microphone(ThreadView t){
         if(recorder!=null || micRequest!=null)return;
-        confirm(t.s,"Record a voice note","Your microphone will record until you stop. You can review or discard the recording before sending.",()->{
-            if(a.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){record(t);return;}
-            micRequest=t.s;micThread=t;
-            a.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},RECORD);
-        });
+        if(a.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){record(t);return;}
+        micRequest=t.s;micThread=t;
+        a.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},RECORD);
     }
     boolean permissionResult(int code,String[] permissions,int[] results){
         if(code!=RECORD)return false;
@@ -1025,9 +1501,11 @@ final class ChatWorkspace {
             recorder.setOnErrorListener((r,w,e)->{if(recorder==r){stopAudio();notice(t.s,new IOException("Voice recording failed."));}});
             recorder.setOnInfoListener((r,w,e)->{if(recorder==r&&w==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)finishRecording(t);});
             recorder.prepare();recorder.start();
-            a.message("Recording voice note",false);
-            button(t.s,"Stop recording",()->finishRecording(t));
-            button(t.s,"Discard recording",this::stopAudio);
+            voicing=t;
+            t.voiceBar.removeAllViews();t.composer.setVisibility(View.GONE);
+            t.sending("Recording voice note",false);
+            ui.flex(t.voiceBar,a.button("Discard",this::stopAudio,false));
+            ui.flex(t.voiceBar,a.button("Stop",()->finishRecording(t),true));
         }catch(Exception e){stopAudio();notice(t.s,e);}
     }
     void finishRecording(ThreadView t){
@@ -1037,13 +1515,15 @@ final class ChatWorkspace {
         finally{r.release();}
         final File file=recording;
         if(file==null||file.length()==0||file.length()>ChatRules.FILE_LIMIT){stopAudio();notice(t.s,new IOException("Voice recording could not be saved."));return;}
-        a.message("Voice note ready.",false);
-        button(t.s,"Listen to recording",()->{if(file.equals(recording))play(t.s,file,false);});
-        button(t.s,"Send voice note",()->{
+        t.sending("Voice note ready",false);
+        t.voiceBar.removeAllViews();
+        ui.flex(t.voiceBar,a.button("Discard",this::stopAudio,false));
+        ui.flex(t.voiceBar,a.button("Listen",()->{if(file.equals(recording))play(t.s,file,false);},false));
+        ui.flex(t.voiceBar,a.button("Send",()->{
             if(!file.equals(recording)||t.s.working)return;
-            stopPlayer();recording=null;
+            recording=null;stopAudio();
             t.queue(new InputStreamSource(){public InputStream open()throws Exception{return new FileInputStream(file);} public void finish(){file.delete();}},"Voice note.m4a","audio/mp4",true);
-        });
+        },true));
     }
     void play(Screen s,File file,boolean remove){
         if(!s.current()){if(remove)file.delete();return;}
@@ -1053,7 +1533,7 @@ final class ChatWorkspace {
             player.setOnCompletionListener(p->{if(player==p)stopPlayer();});
             player.setOnErrorListener((p,w,e)->{if(player==p){stopPlayer();notice(s,new IOException("The audio file could not be played."));}return true;});
             player.prepare();player.start();
-            button(s,"Stop playback",this::stopPlayer);
+            if(remove)button(s,"Stop playback",this::stopPlayer);
         }catch(Exception e){stopPlayer();notice(s,e);}
     }
     void stopPlayer(){
@@ -1066,6 +1546,10 @@ final class ChatWorkspace {
         if(videoFile!=null){videoFile.delete();videoFile=null;}
         if(recorder!=null){try{recorder.stop();}catch(RuntimeException ignored){}recorder.release();recorder=null;}
         if(recording!=null){recording.delete();recording=null;}
+        if(voicing!=null){
+            voicing.voiceBar.removeAllViews();voicing.composer.setVisibility(View.VISIBLE);
+            voicing.sending("",false);voicing=null;
+        }
     }
     void media(JSONObject c,String mode,Runnable back){
         Screen s=page(MobileRoute.Id.CHAT_PAGE,"Shared media and files",back);
@@ -1213,21 +1697,6 @@ final class ChatWorkspace {
             return true;
         },ok->{});
     }
-    void export(JSONObject c,String mode,Runnable back){
-        Screen s=page(MobileRoute.Id.CHAT_PAGE,"Export conversation",back);
-        a.subtitle("The ZIP includes the PDF transcript and permitted attachments. Leave dates empty for all history. Dates use "+ZoneId.systemDefault()+".");
-        EditText from=a.field(a.content,"From date (YYYY-MM-DD)","",10,1);
-        EditText until=a.field(a.content,"Through date (YYYY-MM-DD)","",10,1);
-        button(s,"Save ZIP",()->{
-            try{
-                JSONObject filter=args("conversationId",id(c,"id"),"mode",mode);
-                dates(filter,from,until);
-                save(s,"Chat transcript.zip","application/zip",()->{
-                    File file=s.store.temp();s.api.download("/export",filter,file,file.getParentFile().getUsableSpace(),-1);return file;
-                });
-            }catch(Exception e){notice(s,e);}
-        });
-    }
     void save(Screen s,String name,String mime,Job<File> source){
         Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,ChatRules.filename(name));
         picker(s,SAVE,i,uri->run(s,()->{
@@ -1281,6 +1750,10 @@ final class ChatWorkspace {
         s.store.snapshot("policy","status",p);
         return p;
     }
+    static boolean acceptedCurrentTerms(JSONObject policy){
+        String version=text(policy,"currentVersion");
+        return !version.isEmpty() && policy.optBoolean("accepted") && version.equals(text(policy,"acceptedVersion"));
+    }
     void policyDetails(Screen s,JSONObject p,Runnable done){
         String version=text(p,"currentVersion"),terms=text(p,"termsText");
         if(!terms.isEmpty()){a.section("Terms of use");a.subtitle(terms);}
@@ -1289,18 +1762,26 @@ final class ChatWorkspace {
             catch(ActivityNotFoundException e){notice(s,e);}
         });
         if(version.isEmpty()||terms.isEmpty()){a.subtitle("Communications terms are awaiting publication.");return;}
-        if(p.optBoolean("accepted")&&version.equals(text(p,"acceptedVersion"))){a.subtitle("Accepted policy "+version);return;}
+        if(acceptedCurrentTerms(p)){a.subtitle("Accepted policy "+version);return;}
         button(s,"Accept terms",()->write(s,"policy.accept",args("version",version),done));
     }
     void contribute(Screen s,Runnable returnTo,Runnable action){
-        if(s.working)return;s.working=true;
+        if(!s.current()||s.working)return;s.working=true;
         run(s,()->policyStatus(s),p->{
             s.working=false;
             String version=text(p,"currentVersion");
-            if(!version.isEmpty()&&p.optBoolean("accepted")&&version.equals(text(p,"acceptedVersion")))action.run();
+            if(acceptedCurrentTerms(p))action.run();
             else{
-                a.message(version.isEmpty()?"Communications terms are awaiting publication.":"Accept the current communications terms before contributing.",true);
-                button(s,"Review terms and privacy",()->safety(returnTo));
+                String terms=text(p,"termsText");
+                if(version.isEmpty()||terms.isEmpty()||!online()){
+                    a.message(online()?"Communications terms are awaiting publication.":"Reconnect to review the communications terms.",true);
+                    return;
+                }
+                s.dialog=a.dialogBuilder().setTitle("Communications terms").setMessage(terms)
+                    .setNegativeButton("Cancel",null)
+                    .setPositiveButton("Accept terms",(dialog,b)->{
+                        if(s.current())write(s,"policy.accept",args("version",version),()->contribute(s,returnTo,action));
+                    }).show();
             }
         },e->{s.working=false;notice(s,e);});
     }
@@ -1333,17 +1814,19 @@ final class ChatWorkspace {
     final ThreadLocal<Integer> operationStamp=new ThreadLocal<>();
     void pause(){
         interruption++;
-        if(active!=null){active.working=false;active.suspend();}
+        if(active!=null){active.interrupted=true;active.working=false;active.suspend();}
         stopAudio();
     }
     void leaving(){
         if(active!=null)active.suspend();
         active=null;external=null;micRequest=null;micThread=null;
+        releaseShot();
         stopAudio();
     }
     void beforeSignOut(String account)throws IOException{
         if(active!=null)active.suspend();
         active=null;
+        releaseShot();
         closingEpoch=a.api.sessionEpoch();closingOwner=account;
         ChatStore.signOut(a,account);
     }

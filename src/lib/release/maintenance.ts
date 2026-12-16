@@ -29,6 +29,10 @@ export function releaseResponse(request: NextRequest): NextResponse | null {
 
 /** Preserve previous refresh exclusions only after the maintenance gate runs. */
 export function skipsSessionRefresh(pathname: string, method?: string): boolean {
+  if (method === "POST" && pathname === "/api/mobile/work/v3") return true;
+  // The exact binary relay handler validates an authorized handset bearer and a short-lived ticket.
+  if ((method === "GET" || method === "PUT") &&
+      /^\/api\/mobile\/communications\/v1\/ptt\/relay\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/frames\/(?:0|[1-9]\d?|1\d\d|2[0-3]\d)$/.test(pathname)) return true;
   if (method === "POST" && pathname === "/api/internal/communications/worker-launch") return true;
   if (method === "POST" && pathname === "/api/internal/communications/supervisor-launch") return true;
   if (method === "POST" && pathname === "/api/internal/communications/refresh-baseline") return true;

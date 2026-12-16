@@ -10,10 +10,14 @@ import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 import java.util.UUID;
 
 public final class ErpMessagingService extends FirebaseMessagingService {
+    static final NotificationRules.RegistrationGate REGISTRATION = new NotificationRules.RegistrationGate();
+
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("erp-notification-device",Context.MODE_PRIVATE); }
     static boolean permitted(Context c) {
         return (Build.VERSION.SDK_INT<33 || c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED)
@@ -21,34 +25,83 @@ public final class ErpMessagingService extends FirebaseMessagingService {
     }
     @Override public void onNewToken(String token) {
         // Only the unlocked ERP session may bind a rotated token. Never retain the token in application preferences.
-        prefs(this).edit().remove("registeredSession").apply();
+        synchronized (ErpMessagingService.class) {
+            REGISTRATION.tokenRotated();
+            prefs(this).edit().remove("registeredSession").apply();
+        }
+    }
+    private static final ExecutorService previews = Executors.newSingleThreadExecutor();
+    private boolean previewAllowed(String account, long generation, boolean chat) {
+        SharedPreferences p=prefs(this);
+        return NotificationRules.canPreview(!getSystemService(KeyguardManager.class).isDeviceLocked(),
+            LocalSecurity.unlocked(this),p.getBoolean((chat?"textPreview.":"erpPreview.")+account,!chat),
+            generation==LocalSecurity.generation(this) && account.equals(p.getString("bound","")),
+            LocalSecurity.isAccount(this,account) && p.getBoolean("enabled."+account,false));
+    }
+    private JSONObject fetchPreview(String account,String event,long generation,boolean chat,AtomicBoolean active) throws Exception {
+        if(!active.get() || !previewAllowed(account,generation,chat))return null;
+        ErpApi api=new ErpApi(this);
+        BooleanSupplier allowed=()->active.get() && previewAllowed(account,generation,chat)
+            && api.signedIn() && account.equals(api.user()) && !api.sessionUnavailable()
+            && (account+"."+api.sessionEpoch()).equals(prefs(this).getString("registeredSession",""));
+        if(!allowed.getAsBoolean())return null;
+        // No read receipt or task mutation. Only the authenticated, current event
+        // can supply preview content. FCM itself cannot supply text or destinations.
+        JSONObject args=chat?ErpApi.object("eventId",event,"installation",installation(this)):ErpApi.object("eventId",event);
+        Object row=api.communicationsCall(ErpApi.object("op",chat?"notifications.preview":"notifications.resolve","args",args),allowed);
+        if(!(row instanceof JSONObject)|| !allowed.getAsBoolean())return null;
+        JSONObject result=(JSONObject)row;
+        if(!chat && !event.equals(ErpApi.str(result,"eventId")))return null;
+        return result;
     }
     @Override public void onMessageReceived(RemoteMessage message) {
         Map<String,String> data=message.getData();
         String account=data.get("accountId"), event=data.get("eventId"), category=data.get("category");
-        String preview="";
-        if (NotificationRules.uuid(account) && NotificationRules.uuid(event) && NotificationRules.chat(category) && permitted(this) &&
-              account.equals(prefs(this).getString("bound","")) && prefs(this).getBoolean("textPreview."+account,false)) {
-            // Only this opt-in, one-event projection is requested. No chat history, local
-            // encrypted store, read receipts or navigation are touched by background delivery.
-            try {
-                ErpApi api=new ErpApi(this);
-                BooleanSupplier eligible=()->account.equals(prefs(this).getString("bound","")) && prefs(this).getBoolean("textPreview."+account,false)
-                    && api.signedIn() && account.equals(api.user());
-                if(eligible.getAsBoolean()){
-                    Object row=api.communicationsCall(ErpApi.object("op","notifications.preview","args",ErpApi.object("eventId",event,"installation",installation(this))),eligible);
-                    if(row instanceof JSONObject && eligible.getAsBoolean())preview=NotificationRules.safePreview(ErpApi.str((JSONObject)row,"text"));
+        SharedPreferences p=prefs(this);
+        if(!NotificationRules.uuid(account) || !NotificationRules.uuid(event) || !permitted(this)
+            || !account.equals(p.getString("bound","")) || !p.getBoolean("enabled."+account,false)
+            || p.getBoolean("seen."+account+"."+event,false)
+            || !NotificationRules.deliveryCurrent(message.getSentTime(),message.getTtl(),System.currentTimeMillis()))return;
+        final boolean chat=NotificationRules.chat(category);
+        final boolean control="control".equals(category)||"sos".equals(category);
+        final long generation=LocalSecurity.generation(this);
+        JSONObject row=null;
+        if(!control && !"ptt".equals(category) && previewAllowed(account,generation,chat)) {
+            AtomicBoolean active=new AtomicBoolean(true);
+            Future<JSONObject> request=previews.submit(()->fetchPreview(account,event,generation,chat,active));
+            try { row=request.get(3,TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted){Thread.currentThread().interrupt();}
+            catch (ExecutionException denied) {
+                Throwable cause=denied.getCause();
+                if(cause instanceof ErpApi.Rejected) {
+                    int status=((ErpApi.Rejected)cause).status;
+                    if(status==401 || status==403 || status==404 || status==410)return;
                 }
-            }catch(Exception unavailable){ /* Remain metadata-only when locked credentials, policy, budget or transport deny access. */ }
+            }
+            catch (TimeoutException offline) { /* Fall back to a discreet label. */ }
+            finally { active.set(false);request.cancel(true); }
         }
         synchronized (ErpMessagingService.class) {
-            if (!NotificationRules.uuid(account) || !NotificationRules.uuid(event) || !account.equals(prefs(this).getString("bound","")) || !permitted(this)) return;
-            if(!prefs(this).getBoolean("textPreview."+account,false))preview="";
-            if("control".equals(category)||"sos".equals(category))prefs(this).edit().putBoolean("control."+account+"."+event,true).apply();
-            boolean chat=NotificationRules.chat(category);
-            String label=chat ? NotificationRules.safeLabel(data.get("label")) : "";
-            post(this,account,event,chat,label.isEmpty()?(chat?"New message":"ERP notification"):label,
-                chat?(preview.isEmpty()?"Open Messages to view the update.":preview):"Open ALGT ERP to view the update.",!"false".equals(data.get("sound")),!"false".equals(data.get("vibrate")),false);
+            if(generation!=LocalSecurity.generation(this) || !account.equals(p.getString("bound",""))
+                || !p.getBoolean("enabled."+account,false) || !permitted(this)
+                || !NotificationRules.deliveryCurrent(message.getSentTime(),message.getTtl(),System.currentTimeMillis()))return;
+            if(control)p.edit().putBoolean("control."+account+"."+event,true).apply();
+            if(row!=null && row.optBoolean("read"))return;
+            if(!previewAllowed(account,generation,chat))row=null;
+            String title=NotificationRules.fallbackTitle(category);
+            String detail=chat?"Open Chat to read the message.":control?"Review the alert in ALGT ERP.":"Check your latest ERP activity.";
+            if(chat) {
+                String label=NotificationRules.safeLabel(data.get("label"));
+                if(!label.isEmpty())title=label;
+                String body=NotificationRules.safePreview(ErpApi.str(row,"text"));
+                if(!body.isEmpty())detail=body;
+            } else if(row!=null) {
+                String subject=NotificationRules.safeLabel(NotificationWorkspace.title(row));
+                String summary=NotificationRules.safePreview(NotificationWorkspace.summary(row));
+                if(!subject.isEmpty())title=subject;
+                if(!summary.isEmpty())detail=summary;
+            }
+            post(this,account,event,chat,title,detail,!"false".equals(data.get("sound")),!"false".equals(data.get("vibrate")),false);
         }
     }
     static synchronized void post(Context c,String account,String event,boolean chat,String title,String detail,boolean sound,boolean vibrate,boolean local) {
@@ -64,10 +117,10 @@ public final class ErpMessagingService extends FirebaseMessagingService {
         settings.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         manager.createNotificationChannel(settings);
         Notification.Builder b=new Notification.Builder(c,channel).setSmallIcon(R.drawable.action_notifications)
-            .setContentTitle(title).setContentText(detail).setContentIntent(intent(c,account,event))
+            .setContentTitle(title).setContentText(detail).setStyle(new Notification.BigTextStyle().bigText(detail)).setContentIntent(intent(c,account,event))
             .setVisibility(Notification.VISIBILITY_PRIVATE).setOnlyAlertOnce(true).setAutoCancel(true)
             .setPublicVersion(new Notification.Builder(c,channel).setSmallIcon(R.drawable.action_notifications)
-                .setContentTitle(chat && !title.equals("New message")?title:"ALGT ERP").setContentText(chat && p.getBoolean("textPreview."+account,false)?detail:chat?"New message":"ERP update").build());
+                .setContentTitle("ALGT ERP").setContentText(chat?"New message":local?"Offline document":"New activity").build());
         if (!local) {
             b.addAction(action(c,account,event,"read","Mark as read"));
             if (chat) b.addAction(action(c,account,event,"reply","Reply"));
@@ -100,4 +153,3 @@ public final class ErpMessagingService extends FirebaseMessagingService {
         }
     }
 }
-

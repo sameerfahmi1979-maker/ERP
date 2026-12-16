@@ -72,8 +72,11 @@ final class OfflineGrant {
                         long wall, long requestStarted, long elapsed, int boot) throws IOException, JSONException {
         if (days(current)!=1 || current.optInt("leaseVersion")!=2 || !sameBinding(saved,current)
                 || !LeasePolicy.account(owner).equals(LeasePolicy.account(current.optString("authUserId")))) throw invalid();
+        // A recheck validates the original grant. Only a fresh manual save can
+        // start another term once the original copy has expired.
+        if(saved.optBoolean("spent")) throw new LeasePolicy.Expired();
         if (requestStarted<0 || elapsed<requestStarted ||
-                (days(saved)!=0 && number(current,"authorizedAt")<number(saved,"authorizedAt"))) throw invalid();
+                (days(saved)!=0 && number(current,"authorizedAt")<saved.optLong("serverAnchor",number(saved,"authorizedAt")))) throw invalid();
         saved.put("serverAnchor",number(current,"authorizedAt")).put("anchorWall",wall-(elapsed-requestStarted))
             .put("anchorElapsed",requestStarted).put("lastElapsed",elapsed).put("lastWall",wall)
             .put("boot",boot).put("generation",generation).put("invalidated",false).put("spent",false);

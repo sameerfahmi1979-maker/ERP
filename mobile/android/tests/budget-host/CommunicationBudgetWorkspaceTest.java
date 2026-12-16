@@ -9,7 +9,7 @@ import java.util.function.BooleanSupplier;
 import org.json.*;
 import static net.algt.mobiledms.ErpApi.object;
 
-/** Exercises production request/state logic using a synthetic authenticated transport. */
+/** Archived budget interaction tests plus current production mobile shell access tests. */
 public final class CommunicationBudgetWorkspaceTest {
     static int assertions;
     static void check(boolean ok,String label){assertions++;if(!ok)throw new AssertionError(label);}
@@ -87,6 +87,29 @@ public final class CommunicationBudgetWorkspaceTest {
         live.set(true);server.after=()->live.set(false);denied(c::load,"Late response cannot replace status");
         check(!c.canMonitor(),"Hidden/stale session cannot expose cached detail");
     }
+    static void manualCostMonitoring()throws Exception{
+        JSONObject status=status(true,true,null).put("costMode","manual")
+            .put("manualUsage",object("since","2026-11-24T00:00:00Z","byFeature",new JSONArray()
+                .put(object("feature","push","operation","notification_delivery_attempt","units","12"))));
+        Server server=new Server();server.response=status;
+        CommunicationBudgetWorkspace.Control control=control(server,new AtomicBoolean(true),new AtomicLong(0));
+        control.load();check(control.canMonitor()&&!control.canApprove(),"Manual costs retain monitoring and disable the legacy owner approval");
+        denied(control::approve,"Manual costs never send an approval command");
+        check(server.requests.size()==1,"Manual approval refusal happens before transport");
+
+        LauncherActivity a=new LauncherActivity();
+        a.api.handler=command->"budget.pause".equals(command.getString("op"))?object("ok",true):status;
+        CommunicationBudgetWorkspace workspace=new CommunicationBudgetWorkspace(a);
+        try{
+            workspace.home(()->{});await(()->a.actions.containsKey("Pause Walkie-Talkie live"),"Manual costs keep the native pause control");
+            check(contains(a.cards,"Manual cost monitoring")&&contains(a.cards,"notification delivery attempt · 12"),"Native controls show manual costs and recorded units");
+            check(!contains(a.cards,"No active approval")&&!a.actions.containsKey("Review USD 5 pilot approval"),"Manual mode hides the cap and expiry controls");
+            a.actions.get("Pause Walkie-Talkie live").run();a.dialog.positive.accept(null,1);
+            await(()->a.api.requests.size()>1,"Native pause invokes the authenticated API");
+            JSONObject pause=a.api.requests.get(1);
+            check("budget.pause".equals(pause.getString("op"))&&"ptt_live".equals(pause.getJSONObject("args").getString("feature")),"Native pause retains its exact feature and operation");
+        }finally{workspace.close();}
+    }
     static void remount()throws Exception{
         Server server=new Server();AtomicBoolean live=new AtomicBoolean(true);AtomicLong now=new AtomicLong(0);
         CommunicationBudgetWorkspace.Control first=control(server,live,now);first.load();server.fail=1;denied(first::approve,"Uncertain approval");
@@ -113,23 +136,18 @@ public final class CommunicationBudgetWorkspaceTest {
     }
     static boolean contains(List<String> rows,String text){for(String row:rows)if(row.contains(text))return true;return false;}
     static void nativeEntry()throws Exception{
-        LauncherActivity a=new LauncherActivity();AtomicBoolean approved=new AtomicBoolean();
-        a.api.handler=command->{
-            if("budget.approve".equals(command.getString("op"))){approved.set(true);return object("ok",true,"id",command.getJSONObject("args").getString("clientMutationId"));}
-            return status(true,true,approved.get()?object("id","fixture","maxMicros","5000000","spentMicros","0","reservedMicros","0","endsAt",CommunicationBudgetWorkspace.PILOT_END):null);
-        };
+        LauncherActivity a=new LauncherActivity();
+        // Exact legacy approval requests and expiry are covered by the Control's injected clock.
+        a.api.handler=command->status(true,true,object("id","fixture","maxMicros","5000000","spentMicros","0",
+            "reservedMicros","0","endsAt",CommunicationBudgetWorkspace.PILOT_END));
         CommunicationBudgetWorkspace workspace=new CommunicationBudgetWorkspace(a);
         try{
-            workspace.home(()->{});await(()->a.actions.containsKey("Review USD 5 pilot approval"),"Native owner entry renders confirmation action");
+            workspace.home(()->{});await(()->a.actions.containsKey("Pause Messages"),"Native owner entry renders available controls");
             check(contains(a.cards,"provider and operating evidence")&&contains(a.cards,"Feature gates off"),"Native screen shows operating and feature holds");
             check(a.api.requests.size()==1&&"budget.status".equals(a.api.requests.get(0).getString("op")),"Opening is read only");
-            a.actions.get("Review USD 5 pilot approval").run();
-            check(a.dialog.message.equals(CommunicationBudgetWorkspace.PILOT_CONFIRMATION)&&"Approve USD 5 total".equals(a.dialog.label),"Native dialog contains exact pilot policy");
-            check(a.api.requests.size()==1,"Review alone does not approve");
-            a.dialog.positive.accept(null,1);await(()->approved.get(),"Explicit native confirmation invokes owner API");
-            await(()->contains(a.cards,"Current usage"),"Confirmed approval refreshes current usage");
-            check(!a.actions.containsKey("Review USD 5 pilot approval"),"Active grant has no renewal action");
-            JSONObject body=a.api.requests.get(1);check("budget.approve".equals(body.getString("op"))&&"5000000".equals(body.getJSONObject("args").getString("maxMicros")),"Native entry sends authenticated fixed approval command");
+            check(contains(a.cards,"Current approval")&&contains(a.cards,"Current usage"),"Native entry displays the legacy grant and recorded usage");
+            check(contains(a.cards,"USD 5.000000")&&contains(a.cards,"Dubai"),"Native legacy grant retains its exact cap and local expiry display");
+            check(!a.actions.containsKey("Review USD 5 pilot approval"),"Recorded grant has no renewal action");
         }finally{workspace.close();}
         LauncherActivity monitor=new LauncherActivity();monitor.api.handler=command->status(false,true,null);
         CommunicationBudgetWorkspace monitors=new CommunicationBudgetWorkspace(monitor);
@@ -145,47 +163,60 @@ public final class CommunicationBudgetWorkspaceTest {
         }finally{guests.close();}
     }
     static void staleDialog()throws Exception{
-        LauncherActivity a=new LauncherActivity();a.api.handler=command->status(true,true,null);
+        LauncherActivity a=new LauncherActivity();a.api.handler=command->status(true,true,null).put("costMode","manual");
         CommunicationBudgetWorkspace workspace=new CommunicationBudgetWorkspace(a);
         try{
-            workspace.home(()->{});await(()->a.actions.containsKey("Review USD 5 pilot approval"),"Owner screen ready for stale-dialog check");
-            a.actions.get("Review USD 5 pilot approval").run();LauncherActivity.DialogBuilder old=a.dialog;
+            workspace.home(()->{});await(()->a.actions.containsKey("Pause Messages"),"Owner screen ready for stale-dialog check");
+            a.actions.get("Pause Messages").run();LauncherActivity.DialogBuilder old=a.dialog;
             a.page(MobileRoute.Id.CHAT_PAGE,()->{},true);old.positive.accept(null,1);
             check(a.api.requests.size()==1,"Leaving the native visit invalidates an open confirmation dialog");
         }finally{workspace.close();}
     }
     static void shellIntegration()throws Exception{
-        LauncherActivity a=new LauncherActivity();AtomicBoolean eligible=new AtomicBoolean(true);
+        LauncherActivity a=new LauncherActivity();AtomicBoolean eligible=new AtomicBoolean(false);
         a.api.handler=command->{
-            if("communications.profile".equals(command.getString("op")))return object("profileId","1","chat",object("eligible",false),"ptt",object("eligible",false),"budget",object("eligible",eligible.get()));
-            return status(true,true,null);
+            if("communications.profile".equals(command.getString("op")))return object("profileId","1","chat",object("eligible",eligible.get()),"ptt",object("eligible",false),"budget",object("eligible",true));
+            throw new AssertionError("No budget requests from the employee shell");
         };
-        CommunicationBudgetWorkspace budget=new CommunicationBudgetWorkspace(a);
         try{
-            a.communications.mountBudget(budget);
-            android.widget.LinearLayout rows=new android.widget.LinearLayout();
-            android.widget.Button messages=new android.widget.Button(),ptt=new android.widget.Button(),button=new android.widget.Button();
-            a.communications.bindRows(rows,messages,ptt,button);
-            check(rows.visibility==android.view.View.GONE&&button.visibility==android.view.View.GONE,"Unverified budget entry starts hidden");
+            a.communications.mount(new ChatWorkspace(),new PttWorkspace());
+            AtomicBoolean chatVisible=new AtomicBoolean(), radioVisible=new AtomicBoolean();
+            AtomicInteger unread = new AtomicInteger();
+            a.communications.bindTabBar(()->{
+                chatVisible.set(a.communications.canOpenChat());
+                unread.set(a.communications.unreadChat());
+            });
+            a.communications.bindShortcuts(()->radioVisible.set(a.communications.canOpenRadio()));
+            check(!chatVisible.get() && !radioVisible.get(), "Unverified communication entries are hidden");
             AtomicBoolean refreshed=new AtomicBoolean();a.communications.refreshAccess(()->refreshed.set(true));
             await(refreshed::get,"Own authenticated profile verified");
-            check(a.communications.available()&&rows.visibility==android.view.View.VISIBLE&&button.visibility==android.view.View.VISIBLE,"Budget-only profile can enter the shell while chat and PTT are off");
-            check(messages.visibility==android.view.View.GONE&&ptt.visibility==android.view.View.GONE,"Budget visibility does not enable chat/PTT entries");
-            a.communications.mountNotifications(new MobileCommunications.Notifications(){public void home(Runnable back){}public void openEvent(String id,Runnable back){}});
+            check(!a.communications.available()&&!chatVisible.get()&&!radioVisible.get(),"Budget-only status cannot authorize any mobile service");
+            AtomicBoolean settings=new AtomicBoolean();
+            a.communications.mountNotifications(new MobileCommunications.Notifications(){
+                public void home(Runnable back){}
+                public void settings(Runnable back){settings.set(true);}
+                public void openEvent(String id,Runnable back){}
+            });
             android.view.View notificationButton=new android.view.View();a.communications.bindNotificationButton(notificationButton);
-            check(notificationButton.visibility==android.view.View.GONE,"Budget-only shell preserves existing service notification visibility");
-            Runnable stale=a.communications.budgetEntry(()->{});a.visit++;int count=a.api.requests.size();stale.run();
-            check(a.api.requests.size()==count,"Budget shell action is tied to the original view");
-            a.communications.budgetEntry(()->{}).run();await(()->a.actions.containsKey("Review USD 5 pilot approval"),"Current native shell button opens owner workspace");
-            Runnable oldLogin=a.communications.budgetEntry(()->{});count=a.api.requests.size();a.api.epoch++;oldLogin.run();
-            check(a.api.requests.size()==count&&!a.communications.available(),"Sign-in epoch change invalidates budget entry and verified eligibility");
+            check(notificationButton.visibility==android.view.View.VISIBLE,"ERP notifications are independent of chat and radio");
+            a.communications.openNotificationSettings(()->{});
+            check(settings.get(),"ERP notification settings directly accessible without Chat");
+            eligible.set(true);refreshed.set(false);a.communications.refreshAccess(()->refreshed.set(true));await(refreshed::get,"Eligibility refreshed");
+            check(a.communications.available()&&chatVisible.get()&&!radioVisible.get(),"Chat permission updates navigation without a new screen");
+            a.communications.updateUnread(()->true, 3);
+            check(unread.get()==3,"Current unread count updates the visible tab");
+            a.communications.updateUnread(()->false, 1);
+            check(unread.get()==3,"Stale callback cannot change the count");
+            a.communications.unbindView();
+            a.communications.updateUnread(()->true, 2);
+            check(unread.get()==3&&a.communications.unreadChat()==2,"Old tab released on page change");
+            a.api.epoch++;
+            check(!a.communications.available()&&a.communications.unreadChat()==0,"Sign-in epoch change invalidates profile and unread state");
             a.communications.invalidateAccess();check(!a.communications.available(),"Revoked verified profile removes shell availability");
-            eligible.set(false);refreshed.set(false);a.communications.refreshAccess(()->refreshed.set(true));await(refreshed::get,"Revoked budget eligibility refreshed");
-            count=a.api.requests.size();a.communications.budgetEntry(()->{}).run();check(a.api.requests.size()==count,"Ineligible account cannot open budget workspace");
+            check(a.api.requests.size()==2,"Only profile requests dispatched");
         }finally{a.communications.close();}
-        int count=a.api.requests.size();budget.home(()->{});check(a.api.requests.size()==count,"Shell destruction closes retained budget workspace");
     }
     public static void main(String[] args)throws Exception{
-        approval();access();fencing();remount();feedback();nativeEntry();staleDialog();shellIntegration();System.out.println("CommunicationBudgetWorkspaceTest passed: "+assertions+" assertions");
+        approval();access();fencing();manualCostMonitoring();remount();feedback();nativeEntry();staleDialog();shellIntegration();System.out.println("CommunicationBudgetWorkspaceTest passed: "+assertions+" assertions");
     }
 }

@@ -42,5 +42,14 @@ export async function dispatchPolicy(command: CommunicationCommand, actor: Commu
     throw new CommunicationHttpError("invalid_request");
   }
   // The RPC rechecks ERP identity and debits existing safety capacity only for an actual change.
-  return userRpc("erp_communications_policy_v1", { p_request: { op: command.op, args } });
+  const result = await userRpc("erp_communications_policy_v1", { p_request: { op: command.op, args } });
+  if (
+    command.op === "policy.status" && result && typeof result === "object"
+    && "currentVersion" in result && result.currentVersion === "terms-v1"
+    && "privacyPath" in result && result.privacyPath === "/communications-disclosure.html"
+  ) {
+    // Older Android clients already hide the disclosure link when the path is empty.
+    return { ...result, privacyPath: "", privacyDisclosureStatus: "pending" };
+  }
+  return result;
 }

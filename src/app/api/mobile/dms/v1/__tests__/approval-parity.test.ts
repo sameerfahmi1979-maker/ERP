@@ -47,14 +47,14 @@ describe("T27 mobile and web approval parity", () => {
     const response = await post({op: "profile"});
     expect(await response.json()).toMatchObject({success: true, data: {
       latestRelease: {versionName: "5.0.0", versionCode: 11},
-      signedCandidate: {versionName: "1.0", versionCode: 17, releaseBuild: 4},
+      signedCandidate: {versionName: "1.0", versionCode: 20, releaseBuild: 7},
       decisionContract: {approvalIdRequired: true, renewalReviewRequired: true},
     }});
   });
 
   it("freezes the queue step and refuses the offline decision after web rejection", async () => {
     db.read.mockResolvedValueOnce({success: true, data: {rows: [{documentId: 7, currentApprovalId: 20,
-      approvalStatus: "pending_approval", canAct: true}], totalCount: 1}});
+      approvalStatus: "pending_approval", canAct: true, isRedacted: false}], totalCount: 1}});
     const queue = await (await post({op: "tasks", kind: "approvals", page: 1})).json();
     const row = queue.data.rows[0];
     expect(row).toMatchObject({documentId: 7, approvalId: 20, canAct: true});

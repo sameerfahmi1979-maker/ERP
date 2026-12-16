@@ -105,22 +105,39 @@ final class OfflineDocuments {
         JSONObject result = error.isEmpty() ? new JSONObject(entry.toString())
             : ErpApi.object("fileId",entry.getLong("fileId"),"title","Locked offline copy","expiresAt",entry.opt("expiresAt"));
         result.put("days",OfflineGrant.days(entry));
-        if(remaining!=null) result.put("remainingMillis",remaining);
+        if(remaining!=null) result.put("remainingMillis",remaining).put("validUntilElapsed",elapsed+remaining);
         result.remove("blob"); result.remove("anchorWall"); result.remove("anchorElapsed"); result.remove("lastWall"); result.remove("lastElapsed"); result.remove("boot");
         result.put("available", error.isEmpty()).put("offlineStatus", error.isEmpty() ? "Available offline" : error);
         return result;
     }
+    static boolean matches(JSONObject row,String query) {
+        String term=query==null?"":query.trim().toLowerCase(Locale.ROOT);
+        if(term.isEmpty()) return true;
+        String text=ErpApi.str(row,"documentNo")+" "+ErpApi.str(row,"title")+" "+ErpApi.str(row,"name");
+        return text.toLowerCase(Locale.ROOT).contains(term);
+    }
+    /** Only an expired timed grant is disposable. A restart, clock anomaly or
+     * temporary loss of identity must leave the encrypted file for verification. */
+    private void commitChecked(JSONArray items) throws Exception {
+        JSONArray kept=new JSONArray();
+        java.util.List<File> expired=new java.util.ArrayList<>();
+        for(int i=0;i<items.length();i++){
+            JSONObject entry=items.getJSONObject(i);
+            if(entry.optBoolean("spent") && OfflineGrant.days(entry)>0) expired.add(blob(entry));
+            else kept.put(entry);
+        }
+        write(kept);
+        for(File file:expired) new AtomicFile(file).delete();
+    }
     JSONArray list(String query) throws Exception {
         synchronized (LocalSecurity.STORAGE_LOCK) {
             require(); JSONArray items = read(), matches = new JSONArray();
-            String term = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
             long wall = System.currentTimeMillis(), elapsed = SystemClock.elapsedRealtime(); int boot = boot();
             for (int i = 0; i < items.length(); i++) {
                 JSONObject entry = items.getJSONObject(i), result = display(entry, wall, elapsed, boot);
-                String text = (ErpApi.str(result, "documentNo") + " " + ErpApi.str(result, "title") + " " + ErpApi.str(result, "name")).toLowerCase(Locale.ROOT);
-                if (term.isEmpty() || text.contains(term)) matches.put(result);
+                if (!entry.optBoolean("spent") && matches(result,query)) matches.put(result);
             }
-            write(items); return matches;
+            commitChecked(items); return matches;
         }
     }
     JSONObject item(long fileId) throws Exception {
@@ -138,11 +155,17 @@ final class OfflineDocuments {
             int count=Math.min(40,items.length());
             long wall=System.currentTimeMillis(),elapsed=SystemClock.elapsedRealtime();
             int boot=boot();
+            boolean prune=false;
             for(int offset=0;offset<count;offset++){
                 JSONObject entry=items.getJSONObject((start+offset)%items.length());
                 Boolean expired=OfflineGrant.reminder(entry,user,generation,needsCredentials(entry),wall,elapsed,boot);
                 if(expired!=null) due.put(ErpApi.object("fileId",entry.getLong("fileId"),"grant",entry.getLong("authorizedAt"),"expired",expired));
+                if(Boolean.TRUE.equals(expired)) {
+                    entry.put("spent",true);
+                    prune=true;
+                }
             }
+            if(prune) commitChecked(items);
             locks(context).edit().putInt(cursorKey,(start+count)%items.length()).apply();
             return due;
         }
@@ -195,6 +218,21 @@ final class OfflineDocuments {
             write(items);
         }
     }
+    /** A server outage allows only the local grant already on this phone.
+     * Never treat access, account, version, format or integrity failures as offline. */
+    boolean refreshAccess(ErpApi api,long onlyFileId) throws Exception {
+        try {
+            reconcile(api,onlyFileId);
+            return true;
+        } catch (java.net.SocketTimeoutException | java.net.UnknownHostException |
+                 java.net.ConnectException | java.net.NoRouteToHostException disconnected) {
+            return false;
+        } catch (ErpApi.Rejected error) {
+            if (!error.terminalSession() && (error.status==429 || error.status>=500 && error.status<600))
+                return false;
+            throw error;
+        }
+    }
     void reconcile(ErpApi api, long onlyFileId) throws Exception {
         synchronized (VALIDATION_LOCK) {
             JSONArray snapshot;
@@ -220,10 +258,12 @@ final class OfflineDocuments {
                             || current.optLong("fileId")!=fileId || current.optLong("documentId")!=saved.getLong("documentId")
                             || !OfflineGrant.sameBinding(current,current)) throw new IOException("Invalid ERP verification response.");
                 } catch(ErpApi.Rejected error) {
-                    if(error.status==401 || ((error.status==403) && !api.signedIn())) {
+                    if (error.terminalSession()) {
                         lockSession();
                         throw error;
                     }
+                    // An unconfirmed 401 is an unsuccessful authority check, not a revocation receipt.
+                    if (error.status == 401) throw error;
                     denial=OfflineGrant.onHttpFailure(error.status);
                     // An unstructured 404 may be a proxy/service outage, rather than a missing ERP row.
                     if((error.status==404 || error.status==403) && (error.response==null ||
@@ -265,7 +305,7 @@ final class OfflineDocuments {
             if (selected == null) throw new IOException("This document is not saved offline.");
             if(!OfflineGrant.sameBinding(selected,displayed)) throw new IOException("Refresh the list before opening this original.");
             try { check(selected, System.currentTimeMillis(), SystemClock.elapsedRealtime(), boot()); }
-            catch (LeasePolicy.Expired expired) { selected.put("spent",true); write(items); throw expired; }
+            catch (LeasePolicy.Expired expired) { selected.put("spent",true); commitChecked(items); throw expired; }
             catch (Exception error) { selected.put("invalidated", true); write(items); throw error; }
             write(items);
             try {

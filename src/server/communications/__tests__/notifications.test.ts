@@ -10,6 +10,13 @@ const env={ERP_COMM_PUSH_ENABLED:"true",ERP_FCM_PROJECT_ID:"demo-fixture",ERP_FC
   ERP_FCM_PRIVATE_KEY:privateKey.export({format:"pem",type:"pkcs8"}).toString()};
 const permit={ok:true as const,permitId:B,newReservation:true,expiresAt:new Date(Date.now()+60000)};
 describe("communication push dispatch",()=>{
+  it("retains a category for a discreet fallback without sending document or employee text to Firebase",()=>{
+    for(const category of ["intake","timesheet","leaveStart"] as const) {
+      const data=fcmMessage({...row,category,label:"Private case details"}).message.data;
+      expect(data).toEqual({eventId:A,accountId:B,category,sound:"false",vibrate:"true"});
+    }
+    expect(fcmMessage({...row,category:"budget"}).message.data.category).toBe("control");
+  });
   it("holds without credentials or explicit feature gate",async()=>{
     const rpc=vi.fn(),fetcher=vi.fn();
     expect(pushConfigured({})).toBe(false);

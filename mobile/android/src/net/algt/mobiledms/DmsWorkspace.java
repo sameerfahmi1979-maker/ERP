@@ -118,7 +118,9 @@ final class DmsWorkspace {
     boolean page(String title,Runnable back,Runnable reopen){ return page(DMS_PAGE,title,back,reopen); }
     boolean page(MobileRoute.Id id,String title,Runnable back,Runnable reopen){
         if(!a.hrActive()||!available()){a.unlockAndOpen();return false;}
-        a.page(id,back,!id.viewer());current=new Ticket();resume=reopen==null?this::hub:reopen;a.title(title);return true;
+        a.page(id,back,!id.viewer());current=new Ticket();resume=reopen==null?this::hub:reopen;
+        if (!title.isEmpty()) a.title(title);
+        return true;
     }
     void hub(){ a.mobile().documentsHome(); }
 
@@ -147,7 +149,7 @@ final class DmsWorkspace {
                 try{
                     if(problem!=null&&t.online!=null&&a.at(CONNECT)){a.connectionError(problem);return;}
                     if(accessDenied(problem)){
-                        clear();a.closeDmsDialog();a.page(DMS_PAGE,a::openHrParent,true);a.title("Document access unavailable");a.action("Refresh ERP access",a::reconnect,true);return;
+                        clear();a.closeDmsDialog();a.page(DMS_PAGE,a::openHrParent,true);a.title("Access changed");a.action("Refresh ERP access",a::reconnect,true);return;
                     }
                     if(problem!=null){if(fail!=null)fail.show(problem);else error(problem);}else show.show(value);
                 }catch(Exception malformed){error(malformed);}

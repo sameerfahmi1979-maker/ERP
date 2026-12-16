@@ -4,6 +4,10 @@ import androidBuilds from "./android-builds.json";
 import {NextRequest} from "next/server";
 import {createHash} from "node:crypto";
 import {canUseApplication,hasPermission,hasPermissionsInScope,isGlobalAdmin,type AuthContext} from "@/lib/rbac/check";
+import {requireMobileAuthContext} from "./session-authority";
+import {assignmentScopeError} from "@/lib/rbac/administrator-policy";
+import {readScopeVersion} from "@/lib/reads/scope-version";
+import {canViewApprovalInbox} from "@/lib/global-approvals/inbox";
 import {getLinkedEmployeeId} from "@/lib/rbac/employee-access";
 import {createClient} from "@/lib/supabase/server";
 import {readAllPages} from "@/server/reads/all-pages";
@@ -30,13 +34,36 @@ const any=(ctx:AuthContext,permissions:string[])=>permissions.some(p=>allowed(ct
 const admitted=(ctx:AuthContext)=>{if(!canUseApplication(ctx))denied("Your ERP session is unavailable.");};
 const staffEmployee=(ctx:AuthContext)=>hasPermission(ctx,"hr.employees.view");
 const staffSite=(ctx:AuthContext)=>["common_md.view","common_md.work_sites.view"].some(p=>hasPermission(ctx,p));
+
+// Never advertise a compound capability by joining permissions across assignments.
+// A navigation hint still requires the owning workflow's exact record check.
+function oneAssignment(ctx:AuthContext, permits:(grant:AuthContext)=>boolean) {
+ return canUseApplication(ctx) && !!ctx.roleAssignments?.some(a=>
+  Number.isSafeInteger(a.roleId) && a.roleId>0 && a.roleCode.trim() &&
+  !assignmentScopeError(a.roleCode,a.ownerCompanyId,a.branchId) &&
+  permits({...ctx,roleAssignments:[a],roleCodes:[a.roleCode],permissionCodes:a.permissionCodes,
+    globalPermissionCodes:a.ownerCompanyId===null?a.permissionCodes:[]}));
+}
+
+/** Same cache generation for profile and Home. It never grants access. */
+export function mobileAccessRevision(ctx:AuthContext,linked:number|null){
+ return createHash("sha256").update(JSON.stringify([readScopeVersion(ctx),ctx.profile?.id,linked])).digest("hex");
+}
+
+const offlineRights=["dms.documents.preview","dms.documents.download"];
 export function mobileCapabilities(ctx:AuthContext){
  const view=allowed(ctx,"dms.documents.view"),upload=allowed(ctx,"dms.documents.upload"),preview=allowed(ctx,"dms.documents.preview"),download=allowed(ctx,"dms.documents.download");
  const review=allowed(ctx,"dms.documents.review_ai"),renewals=any(ctx,["dms.renewals.view","dms.renewals.manage"]),approvals=any(ctx,["dms.approvals.view","dms.approvals.act","dms.documents.approve","dms.approvals.admin"]);
  const notifications=any(ctx,["dms.notifications.view","dms.notifications.manage"]);
  const hr=["hr.admin","hr.employees.view","hr.employee_profile.view","hr.employee_profile.view.self","hr.employee_profile.view.team","hr.employees.view.self","hr.employees.view.team","hr.leave.view","hr.leave.view.self","hr.leave.view.team","hr.attendance.view","hr.attendance.view.self","hr.attendance.view.team","hr.medical.view","hr.medical.view.self","hr.medical.view.team","hr.actions.view","hr.actions.view.self","hr.actions.view.team","hr.compliance.view","hr.compliance.view.self","hr.compliance.view.team","hr.assignments.view","hr.assignments.view.self","hr.assignments.view.team","hr.requests.submit.self"].some(code=>hasPermission(ctx,code));
+ const tasks=view||upload||review||renewals||approvals||notifications;
+ const inbox=tasks||oneAssignment(ctx,canViewApprovalInbox);
+ const employeeFolders=view&&oneAssignment(ctx,g=>allowed(g,"dms.documents.view")&&staffEmployee(g));
+ const siteFolders=view&&oneAssignment(ctx,g=>allowed(g,"dms.documents.view")&&staffSite(g));
+ const records=employeeFolders||siteFolders;
+ const offline=preview&&download&&oneAssignment(ctx,g=>allowed(g,"dms.documents.view")&&offlineRights.every(code=>hasPermission(g,code)));
  return {apiVersion:2,view,upload,preview,download,review,numbering:hasPermission(ctx,"numbering.rules.generate"),
-  personal:false,records:view&&(staffEmployee(ctx)||staffSite(ctx)),tasks:view||upload||review||renewals||approvals||notifications,renewals,renewalsManage:allowed(ctx,"dms.renewals.manage"),approvals,offline:preview&&download,notifications,hr};
+  personal:false,records,employeeFolders,siteFolders,tasks,inbox,renewals,renewalsManage:allowed(ctx,"dms.renewals.manage"),approvals,offline,notifications,hr};
 }
 export async function readMobileProfile(ctx:AuthContext){
  admitted(ctx);const linked=await getLinkedEmployeeId(ctx);let employee:{id:number;label:string;code:string|null}|null=null;
@@ -45,19 +72,22 @@ export async function readMobileProfile(ctx:AuthContext){
   if(r.error)throw new MobileDmsError("Your linked employee profile could not be loaded.");
   if(r.data){const row=z.object({id:z.number(),full_name_en:z.string(),employee_code:z.string().nullable()}).parse(r.data);if(row.id!==linked)throw new MobileDmsError("Employee identity mismatch.");employee={id:linked,label:row.full_name_en,code:row.employee_code};}
  }
- return {apiVersion:2,userId:ctx.profile!.auth_user_id,name:ctx.profile!.full_name,employee,
+ const company=ctx.profile!.owner_company_id,branch=ctx.profile!.branch_id;
+ const personal=employee!==null&&company!==null&&(isGlobalAdmin(ctx)||
+  hasPermissionsInScope(ctx,["dms.documents.view"],company,branch)||hasPermissionsInScope(ctx,["dms.admin"],company,branch));
+ return {apiVersion:2,userId:ctx.profile!.auth_user_id,name:ctx.profile!.full_name,employee,accessRevision:mobileAccessRevision(ctx,linked),
   // The employee APK and signed Android candidate have separate release gates.
   latestRelease:androidBuilds.latestRelease.profile,
   signedCandidate:androidBuilds.signedCandidate.profile,
   decisionContract:{approvalIdRequired:true,renewalReviewRequired:true},
-  capabilities:{...mobileCapabilities(ctx),personal:employee!==null&&allowed(ctx,"dms.documents.view")}};
+  capabilities:{...mobileCapabilities(ctx),personal}};
 }
 
 type Db=Awaited<ReturnType<typeof createClient>>;
 const rowId=z.number().int().positive().safe();
 const linkSchema=z.object({id:rowId,document_id:rowId}).strip();
 const documentSummarySchema=z.object({id:rowId,title:z.string(),document_no:z.string(),expiry_date:z.string().nullable(),status:z.string(),document_type:z.object({name_en:z.string().nullable()}).nullable()});
-const documentSchema=documentSummarySchema.extend({description:z.string().nullable()});
+const documentSchema=documentSummarySchema.extend({description:z.string().nullable(),legacy_document_code:z.string().nullish()});
 type DocumentSummary=z.infer<typeof documentSummarySchema>;
 const documentSummaryFields="id,title,document_no,expiry_date,status,document_type:dms_document_types(name_en)";
 const normalized=(s:string)=>normalizeIdentity(s);
@@ -91,23 +121,47 @@ export async function suggestMobileRecords(search:string,ctx:AuthContext):Promis
  const scored=candidates.map(r=>{const words=terms(`${r.label} ${r.code??""} ${r.description??""} ${r.alternateLabel??""}`),distances=ts.map(t=>Math.min(...words.map(w=>editDistance(t,w))));return {row:r,score:distances.reduce((a,b)=>a+b,0),eligible:distances.every((d,i)=>d<=(ts[i].length>=6?2:1))};});
  return scored.filter(r=>r.eligible&&r.score>0).sort((a,b)=>a.score-b.score||a.row.label.localeCompare(b.row.label)||a.row.id-b.row.id).slice(0,5).map(({row:r})=>({id:r.id,label:r.label,code:r.code,entityType:r.entityType,...(r.description?{description:r.description}:{})}));
 }
+const folderRow=z.object({id:rowId}).catchall(z.unknown());
+const folderColumns=(kind:"employee"|"site")=>kind==="employee"?["full_name_en","employee_code","known_name","full_name_ar"]:["site_name","site_code"];
+function folderMatch(entityType:"employee"|"site",r:z.infer<typeof folderRow>):RecordMatch {
+ const [name,code]=folderColumns(entityType);
+ return {id:r.id,label:String(r[name]??r[code]??`${entityType==="employee"?"Employee":"Site"} #${r.id}`),
+  code:typeof r[code]==="string"?r[code]:null,entityType,
+  ...(entityType==="employee"&&typeof r.known_name==="string"&&r.known_name?{description:r.known_name}:{}),
+  ...(entityType==="employee"&&typeof r.full_name_ar==="string"&&r.full_name_ar?{alternateLabel:r.full_name_ar}:{})};
+}
 async function recordMatches(db:Db,ctx:AuthContext,search:string,entityType:"employee"|"site"):Promise<RecordMatch[]>{
  if(entityType==="employee"?!staffEmployee(ctx):!staffSite(ctx))return [];
- const columns=entityType==="employee"?["full_name_en","employee_code","known_name","full_name_ar"]:["site_name","site_code"];
+ const columns=folderColumns(entityType);
  const rows=await readAllPages(async(from,to)=>{
   let q=db.from(entityType==="employee"?"employees":"work_sites").select(`id,${columns.join(",")}`,{count:"exact"}).is("deleted_at",null);
   // Candidate matching stays inside the existing parent's RLS. Final search
   // terms are checked together below; a matching name is never a row grant.
   const ts=terms(search);if(ts.length)q=q.or(ts.flatMap(t=>columns.map(c=>`${c}.ilike.${literalContains(t)}`)).join(","));
-  const r=await q.order("id").range(from,to);const shape=z.object({id:rowId}).catchall(z.unknown());return {...r,data:z.array(shape).parse(r.data)};
+  const r=await q.order("id").range(from,to);return {...r,data:z.array(folderRow).parse(r.data)};
  },{identity:r=>r.id,maxRows:1000,batchSize:100});
- return rows.map(r=>({id:r.id,label:String(r[columns[0]]??r[columns[1]]??`${entityType==="employee"?"Employee":"Site"} #${r.id}`),code:typeof r[columns[1]]==="string"?r[columns[1]] as string:null,entityType,...(entityType==="employee"&&typeof r.known_name==="string"&&r.known_name?{description:r.known_name}:{}),...(entityType==="employee"&&typeof r.full_name_ar==="string"&&r.full_name_ar?{alternateLabel:r.full_name_ar}:{})}));
+ return rows.map(r=>folderMatch(entityType,r));
 }
 export async function readMobileRecords(entityType:"employee"|"site",search:string,ctx:AuthContext){
  admitted(ctx);if(!allowed(ctx,"dms.documents.view")||(entityType==="employee"?!staffEmployee(ctx):!staffSite(ctx)))denied("Staff record lookup permission required.");
- const db=await createClient(),ts=terms(search),all=(await recordMatches(db,ctx,search,entityType)).filter(r=>ts.every(t=>normalized(`${r.label} ${r.code??""} ${r.description??""} ${r.alternateLabel??""}`).includes(t)));
+ const ts=terms(search);
+ const reply=(rows:RecordMatch[],total:number)=>({success:true,data:rows.slice(0,30).map(r=>({id:r.id,label:r.code&&entityType==="employee"?`${r.label} (${r.code})`:r.label,code:r.code,description:r.description??null})),total,more:total>30});
+ if(search.trim()&&!ts.length)return reply([],0);
+ const db=await createClient();
+ if(!ts.length){
+  // The initial folder picker shows 30 choices. Do not collect every employee or site.
+  const columns=folderColumns(entityType);
+  const r=await db.from(entityType==="employee"?"employees":"work_sites")
+   .select(`id,${columns.join(",")}`,{count:"exact"}).is("deleted_at",null).order(columns[0]).order("id").range(0,29);
+  const parsed=z.array(folderRow).safeParse(r.data);
+  if(r.error||r.count===null||!Number.isSafeInteger(r.count)||r.count<0||!parsed.success||
+     parsed.data.length!==Math.min(30,r.count)||new Set(parsed.data.map(row=>row.id)).size!==parsed.data.length)
+   throw new MobileDmsError("Folder results could not be verified. Try a name or code.");
+  return reply(parsed.data.map(row=>folderMatch(entityType,row)),r.count);
+ }
+ const all=(await recordMatches(db,ctx,search,entityType)).filter(r=>ts.every(t=>normalized(`${r.label} ${r.code??""} ${r.description??""} ${r.alternateLabel??""}`).includes(t)));
  all.sort((a,b)=>a.label.localeCompare(b.label)||a.id-b.id);
- return {success:true,data:all.slice(0,30).map(r=>({id:r.id,label:r.code&&entityType==="employee"?`${r.label} (${r.code})`:r.label,code:r.code,description:r.description??null})),total:all.length,more:all.length>30};
+ return reply(all,all.length);
 }
 export async function readMobileFolder(input:{entityType:"employee"|"site";entityId:number;page:number},ctx:AuthContext){
  await admitFolder(ctx,input.entityType,input.entityId);
@@ -131,8 +185,11 @@ export async function readMobileDocuments(raw:MobileDocumentsInput,ctx:AuthConte
   if(!r.success||!r.data)throw new MobileDmsError(r.error??"Documents unavailable.");
   return {rows:r.data.rows.map(mobileDocumentRow),total:r.data.totalCount,more:input.page*25<r.data.totalCount};
  }
- const db=await createClient(),ts=terms(input.search),parentIds=entityType&&entityId?await linksFor(db,entityType,entityId):null;
- const empty=()=>({rows:[] as ReturnType<typeof mobileDocumentRow>[],total:0,more:false});if(parentIds?.length===0)return empty();
+ const ts=terms(input.search);
+ const empty=()=>({rows:[] as ReturnType<typeof mobileDocumentRow>[],total:0,more:false});
+ if(input.search&&!ts.length)return empty();
+ const db=await createClient(),parentIds=entityType&&entityId?await linksFor(db,entityType,entityId):null;
+ if(parentIds?.length===0)return empty();
  const matches=input.search&&!entityId?(await Promise.all([recordMatches(db,ctx,input.search,"employee"),recordMatches(db,ctx,input.search,"site")])).flat():[];
  if(matches.length>50)throw new MobileDmsError("Too many matching records. Refine the name or choose an exact folder.",400);
  const labels=new Map<number,string[]>();
@@ -156,9 +213,9 @@ export async function readMobileDocuments(raw:MobileDocumentsInput,ctx:AuthConte
   return {...r,data:z.array(z.object({id:rowId})).parse(r.data)};
  },{identity:r=>r.id,maxRows:500,batchSize:100}):[];
  const rows=await readAllPages(async(from,to)=>{
-  let q=base(`${documentSummaryFields},description`);
+  let q=base(`${documentSummaryFields},description,legacy_document_code`);
   if(ts.length){
-   const ors=ts.flatMap(t=>["title","document_no","description"].map(f=>`${f}.ilike.${literalContains(t)}`));
+   const ors=ts.flatMap(t=>["title","document_no","legacy_document_code","description"].map(f=>`${f}.ilike.${literalContains(t)}`));
    if(labels.size)ors.push(`id.in.(${[...labels.keys()].join(",")})`);
    if(matchingTypes.length)ors.push(`document_type_id.in.(${matchingTypes.map(type=>type.id).join(",")})`);
    q=q.or(ors.join(","));
@@ -166,7 +223,7 @@ export async function readMobileDocuments(raw:MobileDocumentsInput,ctx:AuthConte
   const r=await q.order("id").range(from,to);
   return {...r,data:z.array(documentSchema).parse(r.data)};
  },{identity:r=>r.id,maxRows:5000,batchSize:200});
- const candidates=new Map<number,DocumentSummary>(rows.filter(r=>ts.every(t=>normalized(`${r.title} ${r.document_no} ${r.description??""} ${r.document_type?.name_en??""} ${(labels.get(r.id)??[]).join(" ")}`).includes(t))).map(r=>[r.id,r]));
+ const candidates=new Map<number,DocumentSummary>(rows.filter(r=>ts.every(t=>normalized(`${r.title} ${r.document_no} ${r.legacy_document_code??""} ${r.description??""} ${r.document_type?.name_en??""} ${(labels.get(r.id)??[]).join(" ")}`).includes(t))).map(r=>[r.id,r]));
  // Supplement metadata/name partial matches with the existing invoker content
  // search. Extracted text is never returned; the RPC retains its native RLS.
  if(input.search){
@@ -190,11 +247,11 @@ export async function readMobileDocuments(raw:MobileDocumentsInput,ctx:AuthConte
 
 export async function readMobileUploads(beforeId:number|undefined,ctx:AuthContext,page=1){
  admitted(ctx);const caps=mobileCapabilities(ctx);if(!caps.upload&&!caps.review&&!caps.view)denied();
- const db=await createClient();let q=db.from("dms_upload_sessions").select("id,session_code,intake_status,original_filename,document_id,uploaded_at",{count:"exact"})
+ const db=await createClient();let q=db.from("dms_upload_sessions").select("id,session_code,intake_status,original_filename,document_id,uploaded_at,status,approve_status",{count:"exact"})
   .is("deleted_at",null).is("batch_id",null).not("status","in","(cancelled,expired)").order("id",{ascending:false});
  if(!caps.review)q=q.eq("uploaded_by",ctx.profile!.id);if(beforeId)q=q.lt("id",beforeId);
  const offset=(page-1)*30,r=await q.range(offset,offset+29);
- const rows=z.array(z.object({id:rowId,session_code:z.string(),intake_status:z.string(),original_filename:z.string(),document_id:rowId.nullable(),uploaded_at:z.string()})).safeParse(r.data);
+ const rows=z.array(z.object({id:rowId,session_code:z.string(),intake_status:z.string(),original_filename:z.string(),document_id:rowId.nullable(),uploaded_at:z.string(),status:z.string().nullish(),approve_status:z.string().nullish()})).safeParse(r.data);
  if(r.error||!rows.success||r.count===null||!Number.isSafeInteger(r.count)||r.count<0||rows.data.length!==Math.min(30,Math.max(0,r.count-offset))||new Set(rows.data.map(x=>x.id)).size!==rows.data.length)throw new MobileDmsError("Upload status could not be completely checked.");
  return {rows:rows.data,total:r.count,more:offset+30<r.count};
 }
@@ -228,11 +285,20 @@ async function actionableRenewals(rows:DmsRenewalRequestRow[],ctx:AuthContext) {
 }
 export async function readMobileTasks(input:MobileTasksInput,ctx:AuthContext){
  admitted(ctx);const caps=mobileCapabilities(ctx),page=input.page??1;
- if(input.kind==="uploads"){const r=await readMobileUploads(input.beforeId,ctx,page);return {...r,rows:r.rows.map(x=>({id:x.id,title:x.original_filename,status:x.intake_status,sessionCode:x.session_code,documentId:x.document_id,canAct:false}))};}
+ if(input.kind==="uploads"){const r=await readMobileUploads(input.beforeId,ctx,page);return {...r,rows:r.rows.map(x=>({id:x.id,title:x.original_filename,status:x.intake_status,sessionCode:x.session_code,documentId:x.document_id,canAct:false,
+   filed:x.document_id!==null && x.intake_status==="approved" && x.status==="completed" && x.approve_status==="completed"}))};}
  if(input.kind==="approvals"){
   if(!caps.approvals)denied();const r=await readDmsApprovals({mode:"queue",page,pageSize:25},ctx);
   if(!r.success||!("rows" in r.data)||!("totalCount" in r.data))throw new MobileDmsError(!r.success?r.error:"Approval queue unavailable.");
-  const rows=r.data.rows.map(x=>{if(!("canAct" in x))throw new MobileDmsError("Unexpected approval row.");return {id:x.documentId,title:x.title,status:x.approvalStatus??"pending_approval",documentId:x.documentId,approvalId:x.currentApprovalId,canAct:x.canAct,description:x.documentNo};});return {rows,total:r.data.totalCount,more:page*25<r.data.totalCount};
+  const rows=r.data.rows.map(x=>{
+   if(!("canAct" in x))throw new MobileDmsError("Unexpected approval row.");
+   // The queue is a hint. The decision endpoint checks the current step and
+   // the separate approve/reject grants again before invoking the ERP writer.
+   const canAct=x.canAct===true&&x.isRedacted===false&&x.approvalStatus==="pending_approval"&&rowId.safeParse(x.currentApprovalId).success;
+   return {id:x.documentId,title:x.title,status:x.approvalStatus??"unavailable",documentId:x.documentId,
+    approvalId:canAct?x.currentApprovalId:null,canAct,description:x.documentNo};
+  });
+  return {rows,total:r.data.totalCount,more:page*25<r.data.totalCount};
  }
  if(input.kind==="renewals"){
   if(!caps.renewals)denied();const r=await readDmsRenewalPage({page,pageSize:25});if(!r.success||!r.data)throw new MobileDmsError(r.error??"Renewals unavailable.");
@@ -301,6 +367,15 @@ async function hashProtectedOriginal(fileId:number,size:number):Promise<string>{
  finally{if(timer)clearTimeout(timer);try{void reader.cancel().catch(()=>undefined);}catch{/* Cancellation cannot delay failure. */}try{reader.releaseLock();}catch{/* A failed stream may still own its read. */}}
 }
 
+function canKeepOriginal(ctx:AuthContext,doc:{owning_company_id:number|null;owning_branch_id:number|null;confidentiality_level:string}){
+ const {owning_company_id:company,owning_branch_id:branch,confidentiality_level:level}=doc;
+ if(company===null||!["internal","company","hr","finance","legal","executive"].includes(level))return false;
+ const sensitive=level!=="internal"&&level!=="company";
+ if(!sensitive && isGlobalAdmin(ctx))return true;
+ const required=sensitive?[...offlineRights,"dms.documents.view."+level]:offlineRights;
+ return ["dms.documents.view","dms.admin"].some(base=>hasPermissionsInScope(ctx,[base,...required],company,branch));
+}
+
 export async function authorizeOfflineDocument(raw:OfflinePermitInput,ctx:AuthContext){
  admitted(ctx);const input=offlinePermitCriteria.parse(raw);if(!mobileCapabilities(ctx).offline)denied("Preview and download permissions are required to save offline.");
  const db=await createClient();
@@ -316,6 +391,7 @@ export async function authorizeOfflineDocument(raw:OfflinePermitInput,ctx:AuthCo
   return result.data;
  };
  const doc=await readDocument();
+ if(!canKeepOriginal(ctx,doc))denied("Current document permission is required.");
  const original=await db.from("dms_document_files").select("id,document_id,version_id,file_name,mime_type,file_role,sha256_hash,file_size_bytes").eq("id",input.fileId).eq("document_id",input.documentId).eq("file_role","original").is("deleted_at",null).maybeSingle();
  if(original.error)throw new MobileDmsError("The selected original could not be checked.");
  const file=z.object({id:rowId,document_id:rowId,version_id:rowId,file_name:z.string(),mime_type:z.string(),file_role:z.literal("original"),sha256_hash:z.string().nullable(),file_size_bytes:z.number().int().nonnegative()}).safeParse(original.data);
@@ -332,7 +408,13 @@ export async function authorizeOfflineDocument(raw:OfflinePermitInput,ctx:AuthCo
  if(!binding||Object.keys(checked).some(key=>binding[key as keyof typeof binding]!==checked[key as keyof typeof checked]))throw new MobileDmsError("The selected original changed. Refresh and save it again.",409);
  await verify();
  const finalDocument=await readDocument();
- if(finalDocument.current_version_id!==doc.current_version_id||finalDocument.updated_at!==doc.updated_at)
+ const currentActor=await requireMobileAuthContext();
+ if(currentActor.profile.auth_user_id!==ctx.profile!.auth_user_id ||
+    currentActor.profile.id!==ctx.profile!.id)throw new MobileDmsError("Please sign in again to verify this document.",401);
+ if(!canKeepOriginal(currentActor,finalDocument))denied("Current document permission is required.");
+ if(finalDocument.current_version_id!==doc.current_version_id||finalDocument.updated_at!==doc.updated_at ||
+    finalDocument.owning_company_id!==doc.owning_company_id || finalDocument.owning_branch_id!==doc.owning_branch_id ||
+    finalDocument.confidentiality_level!==doc.confidentiality_level)
   throw new MobileDmsError("The document changed during authorization. Refresh the document.",409);
  const authorizedAt=Date.now();
  const lease=input.leaseVersion===2

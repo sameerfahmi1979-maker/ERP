@@ -5,7 +5,6 @@ import static net.algt.mobiledms.ErpApi.str;
 
 import android.content.Intent;
 import android.view.View;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -21,6 +20,7 @@ final class MobileCommunications {
 
     interface Notifications {
         void home(Runnable back);
+        void settings(Runnable back);
         void openEvent(String eventId, Runnable back);
     }
 
@@ -29,12 +29,12 @@ final class MobileCommunications {
     private MobileRoute.Scope verified;
     private JSONObject features;
     private BooleanSupplier checking;
-    private Runnable refreshRows;
+    private final ChatNotice chatNotice = new ChatNotice();
+    private Runnable refreshShortcuts;
+    private Runnable refreshTabBar;
     private Runnable refreshHeader;
     private int unread = -1;
-    private boolean checked;
     private Notifications notifications;
-    private CommunicationBudgetWorkspace budget;
     private String pendingId = "", pendingAccount = "", pendingPttEpoch = "";
 
     ChatWorkspace chat;
@@ -53,11 +53,37 @@ final class MobileCommunications {
         drain();
     }
 
-    void mountBudget(CommunicationBudgetWorkspace controller) { budget = controller; updateEntries(); }
+    boolean canOpenChat() { return chat != null && eligible("chat"); }
+    boolean canOpenRadio() { return ptt != null && eligible("ptt"); }
+    boolean available() { return canOpenChat() || canOpenRadio(); }
+    boolean canOpenNotifications() { return a.profile != null && notifications != null; }
+    int unreadChat() { return canOpenChat() ? Math.max(0, unread) : 0; }
 
-    private boolean servicesAvailable() { return eligible("chat") || eligible("ptt"); }
+    // Notification resolution and the profile check run on separate workers.
+    // Wait only for chat, and never open a thread after leaving its alert.
+    static final class ChatNotice {
+        private Runnable pending;
 
-    boolean available() { return servicesAvailable() || eligible("budget"); }
+        void open(BooleanSupplier checking, BooleanSupplier current, Runnable show) {
+            pending = () -> { if (current.getAsBoolean()) show.run(); };
+            if (checking == null || !checking.getAsBoolean()) resolved();
+        }
+
+        void resolved() {
+            Runnable next = pending;
+            clear();
+            if (next != null) next.run();
+        }
+
+        void clear() { pending = null; }
+    }
+
+    void openChatNotice(String conversation, String message, Runnable back) {
+        chatNotice.open(checking, a.communicationsViewTicket(), () -> {
+            if (canOpenChat()) chat.openConversation(conversation, message, back);
+            else a.subtitle("Chat is unavailable right now.");
+        });
+    }
 
     private JSONObject feature(String name) {
         return features != null && verified != null && a.routeScope().matches(verified)
@@ -66,12 +92,7 @@ final class MobileCommunications {
 
     private boolean eligible(String name) {
         JSONObject feature = feature(name);
-        return feature != null && ("budget".equals(name) ? Boolean.TRUE.equals(feature.opt("eligible")) : feature.optBoolean("eligible"));
-    }
-
-    private boolean held(String name) {
-        JSONObject feature = feature(name);
-        return feature != null && "held".equals(str(feature, "availability"));
+        return feature != null && Boolean.TRUE.equals(feature.opt("eligible"));
     }
 
     boolean chatManualRefresh() {
@@ -79,8 +100,32 @@ final class MobileCommunications {
         return chat == null || !"live".equals(str(chat, "refreshMode"));
     }
 
+    boolean chatActivityConfigured() {
+        JSONObject chat = feature("chat");
+        if (chat == null || "held".equals(str(chat, "availability"))) return false;
+        Object configured = chat.opt("activityConfigured");
+        return configured == null ? "live".equals(str(chat, "refreshMode")) : Boolean.TRUE.equals(configured);
+    }
+
+    boolean chatPilotRefreshConfigured() {
+        JSONObject chat = feature("chat");
+        return chat != null && "manual".equals(str(chat, "refreshMode"))
+            && !"held".equals(str(chat, "availability"))
+            && Boolean.TRUE.equals(chat.opt("pilotRefreshConfigured"));
+    }
+
+    String pttTransport() {
+        JSONObject ptt = feature("ptt");
+        if (ptt == null || !Boolean.TRUE.equals(ptt.opt("eligible"))
+            || !Boolean.TRUE.equals(ptt.opt("configured"))
+            || !"requiresAdmission".equals(str(ptt, "availability"))) return "";
+        String transport = str(ptt, "transport");
+        return "erp_relay_v1".equals(transport) || "cloudflare_sfu".equals(transport) ? transport : "";
+    }
+
     void refreshAccess(Runnable complete) {
-        if (checked || checking != null && checking.getAsBoolean()) return;
+        // Recheck on resume as well as sign-in. Roles can change while away.
+        if (checking != null && checking.getAsBoolean()) return;
         ErpApi api = a.api;
         if (api == null || !api.signedIn()) return;
         BooleanSupplier ticket = a.communicationsSessionTicket();
@@ -102,57 +147,50 @@ final class MobileCommunications {
                 if (checking != ticket) return;
                 checking = null;
                 if (!ticket.getAsBoolean()) return;
-                checked = true;
                 verified = access == null ? null : a.routeScope();
                 features = access;
+                if (!canOpenChat()) unread = -1;
                 updateEntries();
                 complete.run();
+                chatNotice.resolved();
                 drain();
             });
         });
     }
 
-    void bindRows(LinearLayout rows, Button messages, Button walkieTalkie, Button budgetButton) {
+    private Runnable bindView(Runnable refresh) {
         BooleanSupplier current = a.communicationsViewTicket();
-        rows.setVisibility(View.GONE);
-        refreshRows = () -> {
-            if (!current.getAsBoolean()) return;
-            rows.setVisibility(available() ? View.VISIBLE : View.GONE);
-            messages.setVisibility(eligible("chat") ? View.VISIBLE : View.GONE);
-            walkieTalkie.setVisibility(eligible("ptt") ? View.VISIBLE : View.GONE);
-            budgetButton.setVisibility(eligible("budget") && budget != null ? View.VISIBLE : View.GONE);
-            String label = unread > 0 ? "Messages (" + unread + ")" : "Messages";
-            String spoken = unread > 0 ? "Messages, " + unread + " unread" : "Messages";
-            messages.setText(held("chat") ? label + " · Service on hold" : label);
-            messages.setContentDescription(held("chat") ? spoken + ", service on hold" : spoken);
-            walkieTalkie.setText(held("ptt") ? "Walkie-Talkie · Service on hold" : "Walkie-Talkie");
-        };
-        updateEntries();
+        refresh.run();
+        return () -> { if (current.getAsBoolean()) refresh.run(); };
     }
 
+    void bindTabBar(Runnable refresh) { refreshTabBar = bindView(refresh); }
+    void bindShortcuts(Runnable refresh) { refreshShortcuts = bindView(refresh); }
     void bindNotificationButton(View button) {
-        BooleanSupplier current = a.communicationsViewTicket();
-        button.setVisibility(View.GONE);
-        refreshHeader = () -> {
-            if (current.getAsBoolean())
-                button.setVisibility(servicesAvailable() && notifications != null ? View.VISIBLE : View.GONE);
-        };
-        updateEntries();
+        refreshHeader = bindView(() -> button.setVisibility(canOpenNotifications() ? View.VISIBLE : View.GONE));
+    }
+
+    void unbindView() {
+        chatNotice.clear();
+        refreshTabBar = null;
+        refreshShortcuts = null;
+        refreshHeader = null;
     }
 
     void updateUnread(BooleanSupplier current, int count) {
-        if (!current.getAsBoolean() || !eligible("chat")) return;
+        if (!current.getAsBoolean() || !eligible("chat") || unread == count) return;
         unread = Math.max(0, count);
-        updateEntries();
+        if (refreshTabBar != null) refreshTabBar.run();
     }
 
     private void updateEntries() {
-        if (refreshRows != null) refreshRows.run();
+        if (refreshTabBar != null) refreshTabBar.run();
+        if (refreshShortcuts != null) refreshShortcuts.run();
         if (refreshHeader != null) refreshHeader.run();
     }
 
-    void openMessages(Runnable back) {
-        if (eligible("chat") && chat != null && a.communicationsSessionTicket().getAsBoolean()) chat.home(back);
+    void openChat(Runnable back) {
+        if (canOpenChat() && a.communicationsSessionTicket().getAsBoolean()) chat.home(back);
     }
 
     void openOfflineMessages(Runnable back) {
@@ -160,20 +198,18 @@ final class MobileCommunications {
             chat.home(back);
     }
 
-    void openPtt(Runnable back) {
-        if (eligible("ptt") && ptt != null && a.communicationsSessionTicket().getAsBoolean()) ptt.home(back);
-    }
-
-    Runnable budgetEntry(Runnable back) {
-        BooleanSupplier current = a.communicationsTicket();
-        return () -> {
-            if (current.getAsBoolean() && eligible("budget") && budget != null) budget.home(back);
-        };
+    void openRadio(Runnable back) {
+        if (canOpenRadio() && a.communicationsSessionTicket().getAsBoolean()) ptt.home(back);
     }
 
     void openNotifications(Runnable back) {
-        if (servicesAvailable() && notifications != null && a.communicationsSessionTicket().getAsBoolean())
+        if (canOpenNotifications() && a.communicationsSessionTicket().getAsBoolean())
             notifications.home(back);
+    }
+
+    void openNotificationSettings(Runnable back) {
+        if (canOpenNotifications() && a.communicationsSessionTicket().getAsBoolean())
+            notifications.settings(back);
     }
 
     void addEmployeeMessage(LinearLayout panel, long employee, Runnable back) {
@@ -246,11 +282,10 @@ final class MobileCommunications {
             if (!eligible("ptt") || ptt == null) return;
             discardPending();
             PttService.cancelReminder(a);
-            openPtt(a.mobile()::home);
+            openRadio(a.mobile()::home);
             return;
         }
-        if (notifications == null) return;
-        if (!servicesAvailable()) return;
+        if (!canOpenNotifications()) return;
         String event = pendingId;
         discardPending();
         notifications.openEvent(event, a.mobile()::home);
@@ -266,17 +301,17 @@ final class MobileCommunications {
     }
 
     void lock() {
+        unbindView();
         invalidateAccess();
-        unread = -1;
-        refreshRows = null;
-        refreshHeader = null;
     }
 
     void invalidateAccess() {
+        chatNotice.clear();
         verified = null;
         features = null;
-        checked = false;
         checking = null;
+        unread = -1;
+        updateEntries();
     }
 
     void clearForSignOut() { lock(); discardPending(); }
@@ -286,7 +321,6 @@ final class MobileCommunications {
     }
 
     void close() {
-        if (budget != null) budget.close();
         worker.shutdownNow();
         lock();
     }

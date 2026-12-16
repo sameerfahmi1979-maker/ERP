@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
@@ -16,6 +17,7 @@ final class DocumentPreview extends View {
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF frame = new RectF();
     private final ScaleGestureDetector pinch;
+    private final GestureDetector taps;
     private Bitmap page;
     private float fit, zoom = MIN_ZOOM, left, top;
     private float lastX, lastY;
@@ -34,6 +36,14 @@ final class DocumentPreview extends View {
             }
         });
         pinch.setQuickScaleEnabled(false);
+        taps = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent event) { return true; }
+            @Override public boolean onDoubleTap(MotionEvent event) {
+                if (zoom > MIN_ZOOM) reset();
+                else scale(2.5f, event.getX(), event.getY());
+                return true;
+            }
+        });
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -78,6 +88,7 @@ final class DocumentPreview extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        taps.onTouchEvent(event);
         pinch.onTouchEvent(event);
         int index;
         switch (event.getActionMasked()) {

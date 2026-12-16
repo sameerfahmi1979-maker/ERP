@@ -22,7 +22,7 @@ final class DmsCollections {
         ui.read(b,r->{String outcome=str(r,"outcome");
             if("clarification_required".equals(outcome)){a.subtitle(str(r,"message"));ui.action("Choose exact employee or site",()->ui.subject("employee","",p->natural(query,p,1),back),true);return;}
             a.subtitle(r.getLong("totalCount")+" matches · "+str(r,"asOf"));
-            for(JSONObject hit:rows(r,"rows")){long id=id(hit,"id");hash(hit,"sourceHash");ui.card(str(hit,"title"),str(hit,"number")+" · "+str(hit,"matchSource")+" "+str(hit,"snippet"),()->ui.docs.detail(id,subject,()->runNatural(query,subject,page)));}
+            for(JSONObject hit:rows(r,"rows")){long id=id(hit,"id");hash(hit,"sourceHash");ui.card(str(hit,"title"),str(hit,"number")+" · "+str(hit,"matchSource")+" "+str(hit,"snippet"),()->ui.docs.openResult(id,subject,()->runNatural(query,subject,page)));}
             if(page>1)ui.action("Previous",()->runNatural(query,subject,page-1),false);if(r.optBoolean("hasMore"))ui.action("Next",()->runNatural(query,subject,page+1),false);
         });
     }

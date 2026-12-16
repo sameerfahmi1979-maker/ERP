@@ -52,6 +52,55 @@ describe("HTTP compatibility",()=>{
    expect(await denied.json()).toMatchObject({ success: true, data: { companyId: 1, branchId: 4, canReview: false } });
  });
 });
+describe("V3 mobile upload", () => {
+  const permissionCodes = ["dms.documents.preview", "dms.documents.view", "dms.documents.upload", "dms.documents.review_ai", "dms.documents.edit"];
+  function allow(...grants: string[][]) {
+    const actor = ctx(grants.flat());
+    actor.roleAssignments = grants.map((codes, i) => ({ roleId: 10+i, roleCode: "reviewer", ownerCompanyId: 1, branchId: 3, permissionCodes: codes }));
+    mocks.auth.mockResolvedValue(actor);
+  }
+  const row = {id: 1, session_code: "UP-1", uploaded_by: 7, owning_company_id: 1, owning_branch_id: 3,
+    intake_status: "uploaded", status: "uploaded", document_id: null, ai_job_id: null, ai_result_id: null, is_duplicate: false, batch_draft_operation_id: null};
+  function upload(fields: Record<string, unknown>) {
+    mocks.createClient.mockResolvedValue({from: vi.fn(() => query({data: {...row,...fields},error:null}))});
+  }
+  async function status() {
+    return (await (await POST(request({op:"intake",code:"UP-1"}))).json()).data;
+  }
+  it("blocks split grants for processing and review even on the same branch", async () => {
+    allow(permissionCodes.slice(0,3),permissionCodes.slice(3));
+    upload({});
+    expect(await status()).toMatchObject({canStart:false});
+    expect((await POST(request({op:"start",sessionId:1}))).status).toBe(403);
+    upload({intake_status:"review_pending"});
+    expect(await status()).toMatchObject({canReview:false,ai:null});
+    expect(mocks.intake).not.toHaveBeenCalled();
+  });
+  it("rejects a duplicate at start and permits a clean original", async () => {
+    allow(permissionCodes);
+    upload({is_duplicate:true});
+    expect(await status()).toMatchObject({duplicate:true,canStart:false,filed:false});
+    expect((await POST(request({op:"start",sessionId:1}))).status).toBe(409);
+    upload({ai_job_id:202});
+    expect(await status()).toMatchObject({canStart:false,filed:false});
+    expect((await POST(request({op:"start",sessionId:1}))).status).toBe(409);
+    upload({});
+    expect(await status()).toMatchObject({duplicate:false,canStart:true,filed:false});
+  });
+  it("displays only a completed filing with an authorized title and reference", async () => {
+    allow(permissionCodes);
+    upload({status:"completed",intake_status:"approved",document_id:17,approve_status:"processing"});
+    expect(await status()).toMatchObject({filed:false,canOpenDocument:false});
+    expect(mocks.record).not.toHaveBeenCalled();
+    upload({status:"completed",intake_status:"approved",document_id:17,approve_status:"completed"});
+    mocks.record.mockResolvedValueOnce({success:true,data:{id:17,document_no:"DOC-17",title:"Permit"}});
+    expect(await status()).toMatchObject({filed:true,canOpenDocument:true,documentNo:"DOC-17",documentTitle:"Permit"});
+    mocks.record.mockResolvedValueOnce({success:false});
+    expect(await status()).toMatchObject({filed:true,canOpenDocument:false,documentNo:null,documentTitle:null});
+    mocks.record.mockResolvedValueOnce({success:true,data:{id:18,document_no:"DOC-18",title:"Other"}});
+    expect(await status()).toMatchObject({filed:true,canOpenDocument:false,documentNo:null,documentTitle:null});
+  });
+});
 describe("employee lifecycle document catalog API", () => {
   it("returns exact catalog codes and policy alongside the original native type fields", async () => {
     mocks.auth.mockResolvedValue(ctx(["dms.documents.view"]));
@@ -185,6 +234,14 @@ describe("renewal task actions",()=>{
 describe("permission admission",()=>{
  it("does not expose staff selectors for self employee permission",()=>expect(mobileCapabilities(ctx(["dms.documents.view","hr.employees.view.self"])).records).toBe(false));
  it("rejects task reads before invoking authoritative readers",async()=>{await expect(readMobileTasks({kind:"approvals",page:1},ctx())).rejects.toMatchObject({status:403});expect(mocks.approvals).not.toHaveBeenCalled();});
+ it("hides legacy DMS decisions for restricted, resolved or unverified steps",async()=>{
+  const current={documentId:7,title:"Permit",documentNo:"DMS-7",approvalStatus:"pending_approval",currentApprovalId:15,canAct:true,isRedacted:false};
+  const rows=[current,{...current,isRedacted:true},{...current,currentApprovalId:null},{...current,approvalStatus:"approved"},{...current,canAct:false},{...current,approvalStatus:null}];
+  mocks.approvals.mockResolvedValueOnce({success:true,data:{rows,totalCount:rows.length}});
+  const result=await readMobileTasks({kind:"approvals",page:1},ctx(["dms.approvals.act"]));
+  expect(result.rows.map(row=>row.canAct)).toEqual([true,false,false,false,false,false]);
+  expect(result.rows[1]).toMatchObject({approvalId:null});
+ });
  it("retains reader failures as errors",async()=>{mocks.renewals.mockResolvedValue({success:false,error:"Failed read"});await expect(readMobileTasks({kind:"renewals",page:1},ctx(["dms.renewals.view"]))).rejects.toThrow("Failed read");});
  it("uses the selected approval and cannot act on self or revoked grants",async()=>{mocks.approvals.mockResolvedValue({success:true,data:{record:{canApprove:false,currentApprovalId:91}}});await expect(actOnMobileApproval({documentId:3,approvalId:91,decision:"approve",comment:""},ctx(["dms.approvals.act"]))).rejects.toMatchObject({status:403});expect(mocks.approve).not.toHaveBeenCalled();});
  it("does not let a DMS module administrator browse staff records without parent permission",async()=>{await expect(readMobileRecords("employee","same",ctx(["dms.admin"]))).rejects.toMatchObject({status:403});await expect(readMobileRecords("site","yard",ctx(["dms.admin"]))).rejects.toMatchObject({status:403});});
@@ -203,17 +260,53 @@ describe("permission admission",()=>{
  it("denies personal notifications without the existing notification permission",async()=>{await expect(readMobileTasks({kind:"notifications",page:1},ctx(["dms.documents.view"]))).rejects.toMatchObject({status:403});expect(mocks.notifications).not.toHaveBeenCalled();});
 });
 describe("offline authorization",()=>{
+ const scope={owning_company_id:1,owning_branch_id:7,confidentiality_level:"internal"};
+ const rights=["dms.documents.view","dms.documents.download","dms.documents.preview"];
+ const grant=(branchId:number, permissionCodes=rights,roleId=1)=>({roleId,roleCode:"staff",ownerCompanyId:1,branchId,permissionCodes});
+ const offlineActor=()=>({...ctx(rights),roleAssignments:[grant(7)]});
+ beforeEach(()=>{mocks.auth.mockResolvedValue(offlineActor());});
+ it("rejects split access on the document branch even with a full grant elsewhere",async()=>{
+   db();
+   const split={...offlineActor(),roleAssignments:[grant(8),grant(7,rights.slice(0,2),2),grant(7,[rights[2]],3)]};
+   mocks.auth.mockResolvedValue(split);
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},split)).rejects.toMatchObject({status:403});
+ });
+ it("requires sensitive rights on the same assignment before retaining a protected original",async()=>{
+   db();
+   mocks.record.mockResolvedValue({success:true,data:{id:1,...scope,confidentiality_level:"hr",current_version_id:4}});
+   const split={...offlineActor(),roleAssignments:[grant(7),grant(7,["dms.documents.view.hr"],2)]};
+   mocks.auth.mockResolvedValue(split);
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},split)).rejects.toMatchObject({status:403});
+ });
+ it("rechecks a live branch transfer before issuing even a permanent grant",async()=>{
+   db();
+   mocks.auth.mockResolvedValue({...offlineActor(),roleAssignments:[grant(8)]});
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:0,leaseVersion:2},offlineActor())).rejects.toMatchObject({status:403});
+ });
+ it("keeps a failed session refresh retriable while authorizing offline access",async()=>{
+   db();
+   mocks.auth.mockRejectedValueOnce(new Error("unavailable"));
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor()))
+     .rejects.toMatchObject({status:503,code:"session_unavailable"});
+ });
+ it("allows a sensitive document with one current grant covering its full scope",async()=>{
+   db();
+   const sensitive={...offlineActor(),roleAssignments:[grant(7,[...rights,"dms.documents.view.hr"])]};
+   mocks.auth.mockResolvedValue(sensitive);
+   mocks.record.mockResolvedValue({success:true,data:{id:1,...scope,confidentiality_level:"hr",current_version_id:4}});
+   expect(await authorizeOfflineDocument({documentId:1,fileId:2,days:1},sensitive)).toMatchObject({documentId:1});
+ });
  const file={id:2,document_id:1,version_id:4,file_name:"passport.pdf",mime_type:"application/pdf",file_role:"original",sha256_hash:"a".repeat(64),file_size_bytes:123};
  const version={id:4,document_id:1,version_number:2,version_label:null};
- function db(record:unknown=file,permit:unknown=true){const from=vi.fn((table:string)=>query({data:table==="dms_document_files"?record:version,error:null}));const rpc=vi.fn(()=>Promise.resolve({data:permit,error:null}));mocks.createClient.mockResolvedValue({from,rpc});mocks.record.mockResolvedValue({success:true,data:{id:1,title:"Passport",document_no:"DMS-1",expiry_date:"2027-01-01",current_version_id:4,updated_at:"2026-11-20T12:00:00Z"}});return {from,rpc};}
+ function db(record:unknown=file,permit:unknown=true){const from=vi.fn((table:string)=>query({data:table==="dms_document_files"?record:version,error:null}));const rpc=vi.fn(()=>Promise.resolve({data:permit,error:null}));mocks.createClient.mockResolvedValue({from,rpc});mocks.record.mockResolvedValue({success:true,data:{id:1,...scope,title:"Passport",document_no:"DMS-1",expiry_date:"2027-01-01",current_version_id:4,updated_at:"2026-11-20T12:00:00Z"}});return {from,rpc};}
  it.each([1,3,7] as const)("keeps the old client's %i-day response",async days=>{
-   db(); const result=await authorizeOfflineDocument({documentId:1,fileId:2,days},ctx(["dms.documents.download","dms.documents.preview"]));
+   db(); const result=await authorizeOfflineDocument({documentId:1,fileId:2,days},offlineActor());
    expect(result).toMatchObject({documentId:1,fileId:2,versionId:4,currentVersionId:4,authUserId:"11111111-1111-4111-8111-111111111111",version:"2026-11-20T12:00:00Z",size:123});
    expect(result.expiresAt).toBe(result.authorizedAt+days*86400000);
    expect(result).not.toHaveProperty("leaseVersion");
  });
  it.each([0,1,15,30] as const)("negotiates a v2 %i-day grant through the installed API route",async days=>{
-   db(); mocks.auth.mockResolvedValue(ctx(["dms.documents.download","dms.documents.preview"]));
+   db(); mocks.auth.mockResolvedValue(offlineActor());
    const response=await POST(request({op:"offlinePermit",documentId:1,fileId:2,days,leaseVersion:2}));
    expect(response.status).toBe(200);
    const {data}=await response.json();
@@ -225,36 +318,71 @@ describe("offline authorization",()=>{
  });
  it("keeps an uncertain protected document lookup retriable",async()=>{
    db(); mocks.record.mockResolvedValue({success:false,error:"Document record is unavailable or outside your access. Please retry."});
-   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:503});
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},offlineActor())).rejects.toMatchObject({status:503});
  });
  it("revokes a permanent copy on a confirmed confidentiality denial",async()=>{
    db(); mocks.record.mockResolvedValue({success:false,error:"Document access is restricted."});
-   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:403});
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},offlineActor())).rejects.toMatchObject({status:403});
  });
  it("refuses a permit when the document version changes during original verification",async()=>{
-   db(); const doc={id:1,title:"Passport",current_version_id:4,updated_at:"2026-11-20T12:00:00Z"};
+   db(); const doc={id:1,...scope,title:"Passport",current_version_id:4,updated_at:"2026-11-20T12:00:00Z"};
    mocks.record.mockResolvedValueOnce({success:true,data:doc}).mockResolvedValueOnce({success:true,data:{...doc,current_version_id:5}});
-   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:409});
+   await expect(authorizeOfflineDocument({documentId:1,fileId:2,leaseVersion:2,days:0},offlineActor())).rejects.toMatchObject({status:409});
  });
- it.each([{...file,document_id:9},{...file,file_role:"preview"}])("rejects unrelated or derived files",async bad=>{db(bad);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:404});});
- it("requires both current preview and download permission",async()=>{db(file,false);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:3},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:403});});
- it.each([1,3] as const)("uses exactly %s day without confusing document expiry",async days=>{db();const r=await authorizeOfflineDocument({documentId:1,fileId:2,days},ctx(["dms.documents.download","dms.documents.preview"]));expect(r.expiresAt).toBe(r.authorizedAt+days*86400000);expect(r.expiry).toBe("2027-01-01");});
- it("rejects a version that belongs to another document",async()=>{const base=db();base.from.mockImplementation((table:string)=>query({data:table==="dms_document_files"?file:{...version,document_id:8},error:null}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:404});});
- it("rejects permission revocation during the permit read",async()=>{const base=db();base.rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:403});});
- it("rejects concurrent original-file rebinding",async()=>{const base=db();base.from.mockImplementationOnce(()=>query({data:file,error:null})).mockImplementationOnce(()=>query({data:version,error:null})).mockImplementationOnce(()=>query({data:{...file,version_id:8},error:null}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:409});});
- it("keeps valid stored-hash offline authorization on its existing fast path",async()=>{db();await authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]));expect(mocks.delivery).not.toHaveBeenCalled();});
- it.each([null,"invalid"])("computes a legacy SHA only from successful protected delivery",async sha256_hash=>{const bytes=Buffer.from("legacy original");db({...file,sha256_hash,file_size_bytes:bytes.length});mocks.delivery.mockResolvedValue(new Response(bytes));const permit=await authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]));expect(permit.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));const request=mocks.delivery.mock.calls[0][0] as Request;expect(request.headers.get("authorization")).toBe("Bearer existing-scoped-token");expect(new URL(request.url).searchParams.get("fileId")).toBe("2");expect(new URL(request.url).searchParams.get("disposition")).toBe("attachment");});
- it("does not fall back to a cookie principal when the mobile token is absent",async()=>{db({...file,sha256_hash:null});mocks.mobileToken.mockReturnValue(undefined);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:401});expect(mocks.delivery).not.toHaveBeenCalled();});
- it.each([403,409,503])("never issues a legacy permit after protected delivery HTTP %s",async status=>{db({...file,sha256_hash:null});mocks.delivery.mockResolvedValue(new Response("unavailable",{status}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status});});
- it.each([2,4])("rejects truncated/excess legacy streams against their exact admitted size (%s)",async actual=>{db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new Uint8Array(actual)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:409});});
- it("rejects legacy originals above the hard 50 MiB bound before delivery",async()=>{db({...file,sha256_hash:null,file_size_bytes:52_428_801});await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:413});expect(mocks.delivery).not.toHaveBeenCalled();});
- it("rejects a failed legacy byte stream",async()=>{db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new ReadableStream({start(controller){controller.error(new Error("PRIVATE_STREAM_ERROR"));}})));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:503});});
- it("cancels an oversized legacy stream before issuing any permit",async()=>{const cancel=vi.fn();db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(4));},cancel})));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:409});expect(cancel).toHaveBeenCalledTimes(1);});
- it("rechecks file binding after hashing a legacy original",async()=>{const base=db({...file,sha256_hash:null,file_size_bytes:3});base.from.mockImplementationOnce(()=>query({data:{...file,sha256_hash:null,file_size_bytes:3},error:null})).mockImplementationOnce(()=>query({data:version,error:null})).mockImplementationOnce(()=>query({data:{...file,sha256_hash:null,file_size_bytes:3,version_id:8},error:null}));mocks.delivery.mockResolvedValue(new Response(new Uint8Array(3)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:409});});
- it("rechecks current authority after hashing a legacy original",async()=>{const base=db({...file,sha256_hash:null,file_size_bytes:3});base.rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});mocks.delivery.mockResolvedValue(new Response(new Uint8Array(3)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).rejects.toMatchObject({status:403});});
- it("normalizes the verified SHA and retains historical/current version distinction",async()=>{db({...file,sha256_hash:"AB".repeat(32)});mocks.record.mockResolvedValue({success:true,data:{id:1,title:"Passport",document_no:"DMS-1",expiry_date:"2027-01-01",current_version_id:8,updated_at:"2026-11-20T12:00:00Z"}});expect(await authorizeOfflineDocument({documentId:1,fileId:2,days:1},ctx(["dms.documents.download","dms.documents.preview"]))).toMatchObject({versionId:4,currentVersionId:8,sha256:"ab".repeat(32)});});
+ it.each([{...file,document_id:9},{...file,file_role:"preview"}])("rejects unrelated or derived files",async bad=>{db(bad);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:404});});
+ it("requires both current preview and download permission",async()=>{db(file,false);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:3},offlineActor())).rejects.toMatchObject({status:403});});
+ it.each([1,3] as const)("uses exactly %s day without confusing document expiry",async days=>{db();const r=await authorizeOfflineDocument({documentId:1,fileId:2,days},offlineActor());expect(r.expiresAt).toBe(r.authorizedAt+days*86400000);expect(r.expiry).toBe("2027-01-01");});
+ it("rejects a version that belongs to another document",async()=>{const base=db();base.from.mockImplementation((table:string)=>query({data:table==="dms_document_files"?file:{...version,document_id:8},error:null}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:404});});
+ it("rejects permission revocation during the permit read",async()=>{const base=db();base.rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:403});});
+ it("rejects concurrent original-file rebinding",async()=>{const base=db();base.from.mockImplementationOnce(()=>query({data:file,error:null})).mockImplementationOnce(()=>query({data:version,error:null})).mockImplementationOnce(()=>query({data:{...file,version_id:8},error:null}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:409});});
+ it("keeps valid stored-hash offline authorization on its existing fast path",async()=>{db();await authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor());expect(mocks.delivery).not.toHaveBeenCalled();});
+ it.each([null,"invalid"])("computes a legacy SHA only from successful protected delivery",async sha256_hash=>{const bytes=Buffer.from("legacy original");db({...file,sha256_hash,file_size_bytes:bytes.length});mocks.delivery.mockResolvedValue(new Response(bytes));const permit=await authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor());expect(permit.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));const request=mocks.delivery.mock.calls[0][0] as Request;expect(request.headers.get("authorization")).toBe("Bearer existing-scoped-token");expect(new URL(request.url).searchParams.get("fileId")).toBe("2");expect(new URL(request.url).searchParams.get("disposition")).toBe("attachment");});
+ it("does not fall back to a cookie principal when the mobile token is absent",async()=>{db({...file,sha256_hash:null});mocks.mobileToken.mockReturnValue(undefined);await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:401});expect(mocks.delivery).not.toHaveBeenCalled();});
+ it.each([403,409,503])("never issues a legacy permit after protected delivery HTTP %s",async status=>{db({...file,sha256_hash:null});mocks.delivery.mockResolvedValue(new Response("unavailable",{status}));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status});});
+ it.each([2,4])("rejects truncated/excess legacy streams against their exact admitted size (%s)",async actual=>{db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new Uint8Array(actual)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:409});});
+ it("rejects legacy originals above the hard 50 MiB bound before delivery",async()=>{db({...file,sha256_hash:null,file_size_bytes:52_428_801});await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:413});expect(mocks.delivery).not.toHaveBeenCalled();});
+ it("rejects a failed legacy byte stream",async()=>{db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new ReadableStream({start(controller){controller.error(new Error("PRIVATE_STREAM_ERROR"));}})));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:503});});
+ it("cancels an oversized legacy stream before issuing any permit",async()=>{const cancel=vi.fn();db({...file,sha256_hash:null,file_size_bytes:3});mocks.delivery.mockResolvedValue(new Response(new ReadableStream({start(controller){controller.enqueue(new Uint8Array(4));},cancel})));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:409});expect(cancel).toHaveBeenCalledTimes(1);});
+ it("rechecks file binding after hashing a legacy original",async()=>{const base=db({...file,sha256_hash:null,file_size_bytes:3});base.from.mockImplementationOnce(()=>query({data:{...file,sha256_hash:null,file_size_bytes:3},error:null})).mockImplementationOnce(()=>query({data:version,error:null})).mockImplementationOnce(()=>query({data:{...file,sha256_hash:null,file_size_bytes:3,version_id:8},error:null}));mocks.delivery.mockResolvedValue(new Response(new Uint8Array(3)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:409});});
+ it("rechecks current authority after hashing a legacy original",async()=>{const base=db({...file,sha256_hash:null,file_size_bytes:3});base.rpc.mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:true,error:null}).mockResolvedValueOnce({data:false,error:null});mocks.delivery.mockResolvedValue(new Response(new Uint8Array(3)));await expect(authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).rejects.toMatchObject({status:403});});
+ it("normalizes the verified SHA and retains historical/current version distinction",async()=>{db({...file,sha256_hash:"AB".repeat(32)});mocks.record.mockResolvedValue({success:true,data:{id:1,...scope,title:"Passport",document_no:"DMS-1",expiry_date:"2027-01-01",current_version_id:8,updated_at:"2026-11-20T12:00:00Z"}});expect(await authorizeOfflineDocument({documentId:1,fileId:2,days:1},offlineActor())).toMatchObject({versionId:4,currentVersionId:8,sha256:"ab".repeat(32)});});
 });
 describe("partial search",()=>{
+ it("opens the first employee-folder page without loading the entire directory",async()=>{
+  const rows=Array.from({length:30},(_,i)=>({id:i+1,full_name_en:`Employee ${i}`,employee_code:`EMP-${i}`}));
+  const list=query({data:rows,count:5023,error:null});
+  mocks.createClient.mockResolvedValue({from:vi.fn(()=>list)});
+  const result=await readMobileRecords("employee","",ctx(["dms.documents.view","hr.employees.view"]));
+  expect(result).toMatchObject({success:true,total:5023,more:true});
+  expect(result.data).toHaveLength(30);
+  expect(list.range).toHaveBeenCalledExactlyOnceWith(0,29);
+  expect(list.order).toHaveBeenCalledWith("full_name_en");
+ });
+ it("does not broaden a symbols-only query to list all authorized records",async()=>{
+  const user=ctx(["dms.documents.view","hr.employees.view"]);
+  expect(await readMobileRecords("employee","%%",user)).toMatchObject({data:[],total:0});
+  expect(await readMobileDocuments({search:"%%",page:1,validity:"all",personal:false},user)).toMatchObject({rows:[],total:0});
+  expect(mocks.createClient).not.toHaveBeenCalled();
+ });
+ it.each([["Same","full_name_en"],["emp-41","employee_code"]])("finds an authorized employee folder by partial %s",async(search,column)=>{
+  const list=query({data:[{id:4,full_name_en:"Sameer Fahmi",employee_code:"EMP-415",known_name:null}],count:1,error:null});
+  mocks.createClient.mockResolvedValue({from:vi.fn(()=>list)});
+  const result=await readMobileRecords("employee",search,ctx(["dms.documents.view","hr.employees.view"]));
+  expect(list.or).toHaveBeenCalledWith(expect.stringContaining(`${column}.ilike."%${search.toLowerCase()}%"`));
+  expect(result).toMatchObject({total:1,data:[{id:4,label:"Sameer Fahmi (EMP-415)"}]});
+ });
+ it.each([["DMS-2026-0","document_no"],["REF-109","legacy_document_code"]])("matches %s within authorized references without returning internal fields",async(search,column)=>{
+  const doc={id:6,title:"Permit",document_no:"DMS-2026-0006",legacy_document_code:"REF-10945",description:null,expiry_date:null,status:"active",document_type:null};
+  const list=query({data:[doc],count:1,error:null});
+  const empty=()=>query({data:[],count:0,error:null});
+  const from=vi.fn((table:string)=>table==="dms_documents"?list:empty());
+  mocks.createClient.mockResolvedValue({from,rpc:vi.fn(empty)});
+  const result=await readMobileDocuments({search,page:1,validity:"all",personal:false},ctx(["dms.documents.view"]));
+  expect(from).not.toHaveBeenCalledWith("employees");
+  expect(list.or).toHaveBeenCalledWith(expect.stringContaining(`${column}.ilike."%${search.toLowerCase()}%"`));
+  expect(result).toMatchObject({total:1,rows:[{id:6,number:"DMS-2026-0006"}]});
+  expect(result.rows[0]).not.toHaveProperty("legacy_document_code");
+ });
  it("finds a document by its permitted type label when its own metadata does not match",async()=>{
   const doc={id:5,title:"Permit A",document_no:"DMS-5",description:null,expiry_date:null,status:"active",document_type_id:4,document_type:{name_en:"Trade licence"}};
   const matchesType=query({data:[{id:4}],count:1,error:null});

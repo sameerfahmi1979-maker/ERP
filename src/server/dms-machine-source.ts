@@ -366,6 +366,7 @@ export async function readMachineSourcePages(
   bytes: Buffer, sourceHash: string, content: ExtractedContent, signal: AbortSignal,
   onHold?: (reason: "original_page_ocr_unavailable" | "original_layer_not_corroborated") => void,
   onDispute?: (detail: Dispute & { page: number }) => void,
+  alternateRead?: (png: Buffer, page: number, signal: AbortSignal) => Promise<string | undefined>,
 ): Promise<string[] | undefined> {
   if (signal.aborted || !content.hasContent || !bytes.length || bytes.length > BATCH_MAX_BYTES ||
       createHash("sha256").update(bytes).digest("hex") !== sourceHash) return;
@@ -474,7 +475,7 @@ export async function readMachineSourcePages(
           hasContent: true, text: "", method: "pdf-rendered-images", pageCount: 1,
           images: [{ fileName: "page.png", mimeType: "image/png", base64 }],
         };
-        const scan = await readIndependentScanPages(raster, signal);
+        let scan = await readIndependentScanPages(raster, signal);
         if (signal.aborted) return;
         // Native evidence is already available. A missing OCR engine must
         // never hide a known dispute behind an availability-only retry.
@@ -486,6 +487,12 @@ export async function readMachineSourcePages(
           onHold?.("original_layer_not_corroborated");
           onDispute?.({ ok: false, reason: "original_layer_unsafe_text", page: index + 1 });
           return;
+        }
+        // An alternate read can fill an unavailable scan, never replace conflicting evidence.
+        if (alternateRead && !digital && !text.trim() && !projectedConflict && !scan?.some(value => value.trim())) {
+          const alternate = await alternateRead(png, index + 1, signal);
+          if (signal.aborted) return;
+          if (alternate) scan = [alternate];
         }
         if (scan?.length !== 1 || !usable(scan[0])) {
           if (scan?.some(value => value.trim()) || projectedConflict || (text.trim() && !printedRows(text, false))) {

@@ -80,4 +80,6 @@ begin
  execute definition;
 end $$;
 
+-- New installations must explicitly retain the existing denial of anonymous execution.
+REVOKE EXECUTE ON FUNCTION erp_comm_cost.start_notification_tick_plan(uuid) FROM PUBLIC, anon;
 commit;

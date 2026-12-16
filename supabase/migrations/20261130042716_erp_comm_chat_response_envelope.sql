@@ -52,4 +52,6 @@ BEGIN
 END $$;
 
 NOTIFY pgrst,'reload schema';
+-- New installations must explicitly retain the existing denial of anonymous execution.
+REVOKE EXECUTE ON FUNCTION public.erp_chat_v1(jsonb) FROM PUBLIC, anon;
 COMMIT;

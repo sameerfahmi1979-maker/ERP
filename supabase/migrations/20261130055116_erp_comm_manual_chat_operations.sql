@@ -366,4 +366,6 @@ revoke all on function public.erp_chat_stage_manual_claim(uuid,uuid),public.erp_
 grant execute on function public.erp_chat_stage_manual_claim(uuid,uuid),public.erp_chat_stage_manual_finish(uuid,uuid,uuid,boolean)
   to service_role;
 notify pgrst,'reload schema';
+-- New installations must explicitly retain the existing denial of anonymous execution.
+REVOKE EXECUTE ON FUNCTION public.erp_chat_stage_open(uuid,bigint,uuid,uuid) FROM PUBLIC, anon;
 commit;

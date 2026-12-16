@@ -301,5 +301,7 @@ revoke all on function erp_private.ptt_legacy_provider(text,jsonb),erp_private.p
  erp_private.ptt_relay_recording_stage_allowed(uuid,uuid,uuid),erp_private.ptt_relay_claim_recording_drain(uuid,uuid,timestamptz)
  from public,anon,authenticated,service_role;
 
+-- New installations must explicitly retain the existing denial of anonymous execution.
+REVOKE EXECUTE ON FUNCTION public.erp_ptt_provider_v1(text,jsonb) FROM PUBLIC, anon;
 commit;
 

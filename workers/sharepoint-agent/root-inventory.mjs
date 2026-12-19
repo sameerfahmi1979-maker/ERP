@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { entraCredentialFailure } from './connection.mjs';
 
 const graphOrigin = 'https://graph.microsoft.com';
 const selection = 'id,name,parentReference,sharepointIds,file,folder,deleted,remoteItem,package,size,cTag,eTag';
+const observationFields = new Set(selection.toLowerCase().split(','));
 const itemId = /^[A-Za-z0-9_!-]{1,256}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const digest = text => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -47,18 +49,22 @@ export function bindInventory(scope, env) {
 export function scopedCursor(value, scope, terminal) {
   const path = '/v1.0/drives/' + scope.drive + '/items/' + scope.root + '/delta';
   requireThat(typeof value === 'string' && value.length <= 12288 &&
-    value.startsWith(graphOrigin+path+'?') && !/[#\u0000-\u0020\u007f]/.test(value), 'bound_delta_cursor_invalid');
+    value.startsWith(graphOrigin+path+'?') && value.lastIndexOf('?')===graphOrigin.length+path.length &&
+    !/[#\u0000-\u0020\u007f]/.test(value), 'bound_delta_cursor_invalid');
   let url;
   try { url = new URL(value); } catch { throw new ObservationError('bound_delta_cursor_invalid'); }
   const entries = [...url.searchParams.keys()].map(k=>k.toLowerCase());
   const allowed = new Set(['$select','token','$deltatoken','$skiptoken','skiptoken']);
   const cursorKeys = entries.filter(k=>k !== '$select');
+  const selected = [...url.searchParams].find(([name])=>name.toLowerCase()==='$select')?.[1];
   requireThat(url.origin === graphOrigin && !url.username && !url.password && !url.hash && url.pathname === path &&
+    (selected===undefined || selected.toLowerCase().split(',').every(field=>observationFields.has(field))) &&
     entries.every(k=>allowed.has(k)) && new Set(entries).size === entries.length && cursorKeys.length === 1,
     'bound_delta_cursor_invalid');
   const key = cursorKeys[0];
   const token = [...url.searchParams].find(([name])=>name.toLowerCase()===key)[1];
-  requireThat(typeof token === 'string' && token.trim().length > 0 && !/^'?latest'?$/i.test(token.trim()) &&
+  requireThat(typeof token === 'string' && token.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(token) &&
+    !/^'?latest'?$/i.test(token.trim()) &&
     (terminal === undefined || (terminal ? ['token','$deltatoken'].includes(key) : ['token','$skiptoken','skiptoken'].includes(key))),
     'bound_delta_cursor_invalid');
   return value;
@@ -140,8 +146,11 @@ export function makeInventoryGraph(env,{fetchImpl=globalThis.fetch,now=Date.now,
         const n=/^[0-9]+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry)-now())/1000);
         if(Number.isFinite(n)) seconds=Math.max(1,Math.min(604800,n));
       }
+      const credentialFailure=type==='entra' && !response.redirected && (!response.url || response.url===url)
+        ? await entraCredentialFailure(response) : null;
       await response.body?.cancel().catch(()=>{});
       if (response.status===401) cached=null;
+      if (credentialFailure) throw new ObservationError(credentialFailure,Math.max(300,seconds));
       throw new ObservationError(type+'_http_'+response.status,seconds);
     }
     return boundedJson(response,limit);
@@ -221,13 +230,27 @@ export async function inventoryTick({db,graph,env,signal,makeLease=randomUUID,as
   }
   checkPermit();
   const lease=makeLease();
-  const read=await db('claim',lease);
-  if(read.state!=='claimed') return {state:read.state};
+  let read;
   try {
-    const scope=bindInventory(read,env);
-    const page=await graph.page(scope,AbortSignal.any([signal,AbortSignal.timeout(75000)]),checkPermit);
+    read=await db('claim',lease);
+  } catch {
     if(signal.aborted) return {state:'stopping'};
     checkPermit();
+    return {state:'unavailable',operation:'claim',reason:'inventory_operation_unconfirmed'};
+  }
+  if(read.state!=='claimed') return {state:read.state};
+  try {
+    const scope=Object.freeze(bindInventory(read,env));
+    const mode=env.DMS_FOUR_INTAKE_SCOPE;
+    const checkPage = () => {
+      checkPermit();
+      // A live permit does not make a changed source registration safe.
+      requireThat(env.DMS_FOUR_INTAKE_SCOPE===mode,'source_binding_mismatch');
+      bindInventory(scope,env);
+    };
+    const page=await graph.page(scope,AbortSignal.any([signal,AbortSignal.timeout(75000)]),checkPage);
+    if(signal.aborted) return {state:'stopping'};
+    checkPage();
     const ack=await db('page',lease,scope.revision,page);
     return {state:ack.state,terminal:ack.terminal===true,items:page.items.length};
   } catch (error) {
@@ -237,7 +260,16 @@ export async function inventoryTick({db,graph,env,signal,makeLease=randomUUID,as
     const code=error instanceof ObservationError ? error.message : 'inventory_operation_unconfirmed';
     // On an uncertain commit the old revision and lease cannot affect the winner.
     const reset=code==='graph_http_410' && read.cursor!==null;
-    await db(reset?'resync':'retry',lease,read.revision,{error:code,retrySeconds:error.retrySeconds||60});
+    const operation=reset?'resync':'retry';
+    try {
+      await db(operation,lease,read.revision,{error:code,retrySeconds:error.retrySeconds||60});
+    } catch {
+      if(signal.aborted) return {state:'stopping'};
+      checkPermit();
+      // Preserve the local, classified Graph failure even when recording
+      // it fails. Do not report an unconfirmed retry as durably scheduled.
+      return {state:'unavailable',operation,reason:code};
+    }
     return {state:'deferred',reason:code};
   }
 }
@@ -268,7 +300,7 @@ export async function startRootInventory({env,signal,report,runInventory}) {
         requireThat(typeof request==='function' && typeof assertCurrent==='function','observer_configuration_invalid');
         return inventoryTick({db:createInventoryDatabase(request),graph,env,signal,assertCurrent});
       });
-      if(['committed','deferred'].includes(result.state)) report('dms_intake_root_inventory',result);
+      if(['committed','deferred','unavailable'].includes(result.state)) report('dms_intake_root_inventory',result);
     } catch { if(!signal.aborted) report('dms_intake_root_inventory',{state:'unavailable'}); }
     if(!signal.aborted) await delay(15000,undefined,{signal}).catch(()=>{});
   }

@@ -81,7 +81,7 @@
     "zod": "4.6.6"
   },
   "overrides": {
-    "vite": "8.3.3",
+    "vite": "8.3.7",
     "vitest": "4.1.12",
     "@vitest/coverage-v8": "4.1.12",
     "cross-spawn": "7.1.2",

@@ -75,6 +75,62 @@ const imageSignatures = new Map([
 
 export class ConnectionError extends Error {}
 
+const graphErrors = new Set([
+  'entra_client_secret_expired', 'entra_client_secret_invalid',
+  'source_exclusion_registry_required', 'source_exclusion_registry_invalid', 'loopback_origin_invalid',
+  'dms_intake_scope_invalid', 'distinct_folders_required', 'graph_identity_mismatch', 'entra_token_invalid',
+  'source_folder_mismatch', 'index_folder_mismatch', 'catalog_folder_mismatch',
+  'delta_item_mismatch', 'delta_item_invalid', 'delta_page_invalid', 'delta_resync_invalid',
+  'delta_cursor_invalid', 'delta_file_metadata_invalid', 'delta_ancestry_invalid',
+  'reconciliation_child_out_of_scope', 'reconciliation_child_conflict', 'reconciliation_folder_changed',
+  'reconciliation_children_page_invalid', 'reconciliation_children_invalid', 'reconciliation_folder_out_of_scope',
+  'reconciliation_folder_excluded', 'reconciliation_file_metadata_invalid', 'reconciliation_delta_metadata_invalid',
+  'reconciliation_item_limit_invalid', 'reconciliation_inventory_bound_or_repeated_item',
+  'reconciliation_file_binding_invalid', 'reconciliation_file_unverified', 'reconciliation_file_changed',
+  'reconciliation_file_signature_invalid', 'pilot_download_destination_invalid', 'pilot_download_unavailable',
+  'pilot_size_changed', 'pilot_item_invalid', 'pilot_source_unverified', 'pilot_source_changed', 'pilot_source_version_invalid',
+]);
+const graphRequestError = /^(?:entra_token|(?:source|index|catalog)_metadata|delta_(?:cursor|item|page)|reconciliation_(?:child|children)|pilot_download)_(?:http_[1-5]\d{2}|invalid_json|unreachable)$/;
+
+// Report a closed set of failure classes only. A provider message, object ID
+// or opaque cursor must never become a worker log field.
+export function safeGraphFailure(error) {
+  if (!(error instanceof ConnectionError) || typeof error.message !== 'string') return undefined;
+  if (graphErrors.has(error.message) || graphRequestError.test(error.message)) return error.message;
+}
+
+// Entra error descriptions contain tenant and application details. Only a
+// single documented numeric code from the token endpoint may leave this read.
+export async function entraCredentialFailure(response) {
+  if (response.status !== 400 && response.status !== 401) return null;
+  const limit = 16 * 1024;
+  const length = response.headers?.get('content-length');
+  if (!response.body || (length != null && (!/^\d+$/.test(length) || Number(length) > limit))) return null;
+  let reader;
+  try {
+    reader = response.body.getReader();
+    const bytes = Buffer.alloc(limit);
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > limit - size) return null;
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)));
+    if (!Array.isArray(data?.error_codes) || data.error_codes.length !== 1) return null;
+    if (data.error_codes[0] === 7000222) return 'entra_client_secret_expired';
+    if (data.error_codes[0] === 7000215) return 'entra_client_secret_invalid';
+    return null;
+  } catch {
+    // A failed diagnostic read must not replace the original HTTP status.
+    return null;
+  } finally {
+    reader?.releaseLock();
+  }
+}
+
 function registeredControlMatcher(env, config) {
   const raw = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS;
   const checksum = env.DMS_FOUR_WORKER_SOURCE_EXCLUSIONS_SHA256;
@@ -314,6 +370,17 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
   const validDeltaCursor = (cursor, terminal) => scopedDelta
     ? isFolderDeltaCursor(cursor, config, graphOrigin, terminal) : isDeltaCursor(cursor, config.driveId, graphOrigin);
 
+  function httpError(stage, response, credentialReason) {
+    const error = new ConnectionError(credentialReason ?? stage + '_http_' + response.status);
+    const retry = response.headers?.get('retry-after');
+    if (retry && (credentialReason || response.status === 429 || response.status === 503)) {
+      const delay = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - now();
+      if (Number.isFinite(delay) && delay > 0) error.retryAfterMs = Math.min(604_800_000, Math.ceil(delay));
+    }
+    if (credentialReason) error.retryAfterMs = Math.max(300_000, error.retryAfterMs ?? 0);
+    return error;
+  }
+
   async function request(stage, url, options) {
     let response;
     try {
@@ -325,8 +392,10 @@ export function createSharePointConnection(config, { fetch = globalThis.fetch, n
     }
     if (!response.ok) {
       if (response.status === 401) cachedToken = undefined;
+      const credentialReason = stage === 'entra_token' && !fixtureOrigin && url === tokenURL &&
+        !response.redirected && (!response.url || response.url === tokenURL) ? await entraCredentialFailure(response) : null;
       await response.body?.cancel().catch(() => {});
-      throw new ConnectionError(`${stage}_http_${response.status}`);
+      throw httpError(stage, response, credentialReason);
     }
     try {
       return await response.json();

@@ -373,3 +373,69 @@ test('a paused control or a missing dispatch guard produces no Graph or gateway 
  }
  assert.equal(fetcher.mock.callCount(),0);
 });
+
+test('a changed registration during Graph paging cannot publish or dispatch under an earlier pin', async () => {
+ const effective = { ...hr };
+ const calls = [];
+ const {fetchImpl, requests} = mockGraph();
+ const graph = makeInventoryGraph(effective, { fetchImpl: async (...args) => {
+   const reply = await fetchImpl(...args);
+   if (requests.length===2) effective.GRAPH_SOURCE_FOLDER_ID='outside';
+   return reply;
+ }});
+ const db = async op => {
+   calls.push(op);
+   return op==='claim' ? {...s,state:'claimed'} : {state:'committed'};
+ };
+ const result = await inventoryTick({db,graph,env:effective,signal});
+ assert.deepEqual(calls,['claim','retry']);
+ assert.equal(result.reason,'source_binding_mismatch');
+ assert.equal(requests.length,2);
+});
+
+test('observation cursors cannot request file content, omit token boundaries or query sibling scopes', () => {
+ for(const query of ['$select=id,@microsoft.graph.downloadUrl&token=a',
+   'token=a%00', 'token=a?query=b', 'token=a&$select=id%2Fcontent', 'token=%27latest%27'])
+   assert.throws(()=>scopedCursor(origin+query,scope),/bound_delta_cursor_invalid/);
+});
+
+test('an unconfirmed observer retry preserves the safe Graph cause without leaking transport details', async () => {
+ const db = async operation => {
+   if (operation === 'claim') return {...s,state:'claimed'};
+   throw Error('private gateway details');
+ };
+ const {graph} = mockGraph({pinCode:403});
+ const result = await inventoryTick({db,graph,env:hr,signal});
+ assert.deepEqual(result,{state:'unavailable',operation:'retry',reason:'graph_pin_http_403'});
+ const denied = await inventoryTick({db:()=>db('denied'),graph,env:hr,signal});
+ assert.deepEqual(denied,{state:'unavailable',operation:'claim',reason:'inventory_operation_unconfirmed'});
+});
+
+test('an expired Entra credential defers observation without requesting Graph or exposing the response', async () => {
+ for (const [status,error_codes,reason,seconds,retry] of [
+   [401,[7000222],'entra_client_secret_expired',300],
+   [400,[7000215],'entra_client_secret_invalid',300],
+   [401,[7000222],'entra_client_secret_expired',600,'600'],
+   [401,[9999999],'entra_http_401',60],
+   [401,[7000222,7000215],'entra_http_401',60],
+   [401,['7000222'],'entra_http_401',60],
+   [403,[7000222],'entra_http_403',60],
+ ]) {
+   const requests=[], calls=[];
+   const graph=makeInventoryGraph(hr,{fetchImpl:async url=>{
+     requests.push(url);
+     return Response.json({error_codes,error_description:'sensitive text AADSTS7000222'},
+       {status,headers:retry?{'Retry-After':retry}:{}});
+   }});
+   const db=async (operation,lease,revision,page)=>{
+     calls.push({operation,page});
+     return operation==='claim'?{...s,state:'claimed'}:{state:'deferred'};
+   };
+   const result=await inventoryTick({db,graph,env:hr,signal});
+   assert.deepEqual(result,{state:'deferred',reason});
+   assert.equal(requests.length,1);
+   assert.ok(requests[0].startsWith('https://login.microsoftonline.com/'));
+   assert.deepEqual(calls[1],{operation:'retry',page:{error:reason,retrySeconds:seconds}});
+   assert.doesNotMatch(JSON.stringify({result,calls}),/sensitive text|AADSTS/);
+ }
+});

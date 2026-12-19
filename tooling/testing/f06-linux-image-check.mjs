@@ -45,8 +45,8 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'vendor/shadcn/tailwind.css':'146941ac3ff65496fdf1cb306e697255328e4dadc7c105d66e36bb031b00f6d6',
  // Reviewed registry fixes for cross-spawn and DOMPurify preserve the
  // exact resolved package versions and integrity checks.
- 'package.json':'8d8badfe2efdb5826e3351301991f419bbdf5bbe8c888eaa3667be977fa6486b',
- 'package-lock.json':'288a5b2be355c28e7e75f9aa583c1544242fd7943c65cd54ebdfdaf77c6b2a6b',
+ 'package.json':'e879f2514e8012ead5bcbe14d2b4b5ce71077c49af739e89c674b92f463f1007',
+ 'package-lock.json':'2a0481bbe81c2e8786bcb0d7a59d970f69090fcdf23e2dfce4619b48f3c55b45',
  'src/lib/branding/constants.ts':'70a0e8005ce9b8ec76334643b8a345a2908944169252b2fcd59db33f41236e14',
  // Reviewed Arabic OCR successor; preserve historical F06 hashes above.
  // Strict 16-page worker rendering, complete Office/text evidence and bounded intake validation.
@@ -59,7 +59,7 @@ export const IMPACT={...HISTORICAL_RAW_IMPACT,
  'tooling/dms/validate-intake.cjs':'1009a3b13975b84c5199dc84c3f0f2e1feb26e6931460c05ba1f2857c4d026e2'
 };
 // Reviewed npm 10.9.9 graph with the patched ExcelJS archive reader (unzipper 0.12.5).
-export const LOCK_GRAPH_SHA='69a89fcb1dcdd68e54cb347ae9789becdcf15838722c1f97acfdcf92d0938b5d';
+export const LOCK_GRAPH_SHA='79a85fe6a1fa27e3bbf2e835dd46e82ef56e762cbaf72e2ca5301f7c60b65e57';
 export const TRUST_ROOTS=['/etc/ssl/certs','/usr/local/share/ca-certificates','/etc/ca-certificates.conf','/usr/local/etc/npmrc','/etc/npmrc','/root/.npmrc','/home/node/.npmrc','/root/.npm','/home/node/.npm'];
 // F07 ships exactly one reviewed parser subprocess, not the developer tooling
 // tree. Keep strict runtime layout/hash checks and all original trust gates.

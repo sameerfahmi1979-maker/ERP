@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { createSharePointConnection, readConnectionConfig } from './connection.mjs';
+import { ConnectionError, createSharePointConnection, readConnectionConfig, safeGraphFailure } from './connection.mjs';
 import { createDmsFourIntakeAdapter } from './dms-four-intake.mjs';
 
 const env = {
@@ -76,6 +76,53 @@ test('invalidates a rejected Graph token and redacts response details', async ()
     await assert.rejects(f.connection.probe(), { message: 'source_metadata_http_401' });
   }
   assert.deepEqual(f.requests.map(r => r.url), [f.authURL, source, f.authURL, source]);
+});
+
+test('Entra numeric credential failures report a safe reason and a minimum five-minute delay', async () => {
+  const { authURL } = fixture();
+  for (const [status, code, reason, retry, expectedMs] of [
+    [401, 7000222, 'entra_client_secret_expired', '20', 300000],
+    [400, 7000215, 'entra_client_secret_invalid', '660', 660000],
+    [400, 7000222, 'entra_client_secret_expired', new Date(720000).toUTCString(), 720000],
+    [401, 7000215, 'entra_client_secret_invalid', 'invalid', 300000],
+  ]) {
+    const f = fixture({ [authURL]: Response.json({ error_codes: [code], error_description: 'private synthetic detail' },
+      { status, headers: { 'retry-after': retry } }) });
+    await assert.rejects(f.connection.probe(), error => {
+      assert.equal(error.message, reason);
+      assert.equal(safeGraphFailure(error), reason);
+      assert.equal(error.retryAfterMs, expectedMs);
+      assert.deepEqual(Object.keys(error), ['retryAfterMs']);
+      assert.doesNotMatch(error.stack, /private synthetic detail|fixture-secret/);
+      return true;
+    });
+    assert.equal(f.requests.length, 1);
+  }
+});
+
+test('unknown, ambiguous, oversized or misplaced credential error payloads preserve HTTP status', async () => {
+  const { authURL, source } = fixture();
+  const known = { error_codes: [7000222] };
+  for (const response of [
+    new Response(null, { status: 401 }),
+    new Response('credential error', { status: 400 }),
+    Response.json({ error_description: 'AADSTS7000222' }, { status: 401 }),
+    Response.json({ error_codes: ['7000222'] }, { status: 401 }),
+    Response.json({ error_codes: [123] }, { status: 401 }),
+    Response.json({ error_codes: [7000215, 7000222] }, { status: 400 }),
+    Response.json(known, { status: 403 }),
+    Response.json(known, { status: 401, headers: { 'content-length': '999999' } }),
+    Response.json({ ...known, extra: 'x'.repeat(20000) }, { status: 400 }),
+  ]) {
+    const f = fixture({ [authURL]: response });
+    await assert.rejects(f.connection.probe(), error => {
+      assert.equal(safeGraphFailure(error), 'entra_token_http_' + response.status);
+      assert.equal(error.retryAfterMs, undefined);
+      return true;
+    });
+  }
+  const graph = fixture({ [source]: Response.json(known, { status: 401 }) });
+  await assert.rejects(graph.connection.probe(), { message: 'source_metadata_http_401' });
 });
 
 test('fails closed if the index folder is moved outside the source', async () => {
